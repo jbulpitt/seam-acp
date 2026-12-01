@@ -1,18 +1,4 @@
-/**
- * #361 — agy's quota refresh must not pay for a model turn.
- *
- * `fetchAgyUserStatus` ran `agy -p ok …`. `-p` is agy's `--print`: "run a
- * single prompt non-interactively and print the response". Every cold quota
- * refresh billed a real turn, purely as a side effect of needing a language
- * server up. Threading a cancellation signal into that would only have made
- * the charge shorter — cancelling a billable probe still bills.
- *
- * `agy models` starts the same language server and takes no prompt, and the
- * quota RPC is answerable during its lifetime (measured: `500` during
- * silent-auth, then `200` at +1.4s to +2.2s, process exiting at +1.7s to
- * +2.8s). The absence of the prompt is the thing being bought, so it is the
- * first thing asserted here.
- */
+/** Quota uses the CLI-local /usage command, never an ordinary model turn. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentQuotaSources } from "./quota-source-fixture.js";
 import fs from "node:fs";
@@ -33,6 +19,7 @@ import {
   QuotaRegistry,
   QUOTA_SOURCE_TIMEOUT_MS,
 } from "../packages/core/src/core/quota/quota-registry.js";
+import { mapAgyQuota } from "../packages/core/src/core/quota/agent-quota.js";
 import type { AgentQuota } from "../packages/core/src/core/quota/agent-quota.js";
 import type { AgentAdapter } from "@seam/adapters";
 import type { Logger } from "../packages/core/src/lib/logger.js";
@@ -48,10 +35,27 @@ afterEach(() => {
   for (const fn of cleanups.splice(0)) fn();
 });
 
-/** Flags that make agy run a turn. None may appear on the quota path. */
-const PROMPT_FLAGS = ["-p", "--print", "--prompt", "-i", "--prompt-interactive"];
+interface Invocation { args?: string[]; prompt?: string; command?: string; conversationId?: string | null }
 
-interface Invocation { args?: string[]; prompt?: string }
+const commandData = {
+  description: "Synthetic native-shape quota",
+  groups: [
+    { name: "Gemini Models", description: "Gemini pool", buckets: [
+      { id: "gemini-weekly", name: "Weekly", description: "Weekly allowance", window: "weekly", remaining_fraction: 0,
+        reset_time: "2026-12-08T00:00:00Z" },
+      { id: "gemini-5h", name: "Five hours", window: "5h", remaining_fraction: 0.5,
+        reset_time: "2026-12-01T05:00:00Z" },
+    ] },
+    { name: "Claude and GPT models", buckets: [
+      { id: "other-weekly", name: "Weekly", window: "weekly", remaining_fraction: 1,
+        reset_time: "2026-12-08T01:00:00Z" },
+      { id: "other-5h", name: "Five hours", window: "5h", remaining_fraction: 0.25,
+        reset_time: "2026-12-01T06:00:00Z" },
+    ] },
+  ],
+};
+const envelope = (data: unknown) => JSON.stringify({ status: "SUCCESS", conversation_id: "", num_turns: 0,
+  response: "wrong human values: 99%", command: { name: "usage", data } });
 
 function agyFixture(extraEnv: Record<string, string> = {}): {
   runtime: ReturnType<typeof createOrdinaryAgyFixture>["runtime"];
@@ -106,99 +110,100 @@ function quota(agentId: string, displayName: string): AgentQuota {
   };
 }
 
-describe("#361 the agy quota refresh issues no model turn", () => {
-  it("never passes a prompt flag, and reads quota anyway", async () => {
-    // THE assertion. This is what the change buys; if someone reinstates a
-    // prompt the charge comes back silently, so it has to break here.
-    const { runtime, invocations } = agyFixture();
-    const usage = await fetchAgyUserStatus(runtime);
-
-    expect(usage.groups.length).toBeGreaterThan(0);
-    const rows = invocations();
-    expect(rows.length).toBeGreaterThan(0);
-    for (const row of rows) {
-      const args = row.args ?? [];
-      expect(args.filter((arg) => PROMPT_FLAGS.includes(arg))).toEqual([]);
-      expect(row.prompt ?? "").toBe("");
-      // The literal probe that used to be here.
-      expect(args).not.toContain("ok");
-    }
-    // And it got there by the prompt-free route.
-    expect(rows.some((row) => (row.args ?? []).includes("models"))).toBe(true);
-  }, 30_000);
-
-  it("tolerates the silent-auth 500 before the language server answers", async () => {
-    // The retry loop is the reason the window is usable at all; without it the
-    // first 500 would be read as a refusal.
-    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_500S: "3" });
-    const usage = await fetchAgyUserStatus(runtime);
-    expect(usage.groups[0]?.buckets[0]?.window).toBe("weekly");
-  }, 30_000);
-
-  it("keeps an unknown prompt-free probe failure unclassified with its safe cause", async () => {
-    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_DROP_CONNECTION: "1" });
-    const caught = await fetchAgyUserStatus(runtime).then(
-      () => undefined,
-      (error: unknown) => error,
-    );
-
-    expect(caught).toBeInstanceOf(Error);
-    expect(readErrorClassification(caught)).toMatchObject({
-      agentId: "agy",
-      errorKind: "unclassified",
+describe("CLI-local quota command", () => {
+  it("reads fresh quota after the old models listener would have exited", async () => {
+    const { runtime, invocations } = agyFixture({
+      SEAM_AGY_MODELS_HOLD_MS: "700", SEAM_AGY_QUOTA_500S: "9999",
+      SEAM_AGY_QUOTA_COMMAND_DELAY_MS: "1000", SEAM_AGY_QUOTA_COMMAND_OUTPUT: envelope(commandData),
     });
-    expect(String(caught)).toContain("fetch failed");
-    expect(String(caught)).toContain("UND_ERR_SOCKET");
-    expect(String(caught)).toContain("other side closed");
+    const usage = await fetchAgyUserStatus(runtime);
+    expect(usage).toMatchObject({ description: commandData.description, groups: [
+      { displayName: "Gemini Models", description: "Gemini pool", buckets: [
+        { bucketId: "gemini-weekly", displayName: "Weekly", description: "Weekly allowance", window: "weekly",
+          remainingFraction: 0, resetTime: "2026-12-08T00:00:00Z" },
+        { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-01T05:00:00Z" },
+      ] },
+      { displayName: "Claude and GPT models", buckets: [
+        { bucketId: "other-weekly", remainingFraction: 1 }, { bucketId: "other-5h", remainingFraction: 0.25 },
+      ] },
+    ] });
+    const mapped = mapAgyQuota({ agentId: "agy", displayName: "Antigravity" }, usage);
+    expect(mapped).toMatchObject({ ok: true, weekly: { usedPercent: 100, resetsAt: Date.parse("2026-12-08T00:00:00Z") / 1000 },
+      rolling: { usedPercent: 75, resetsAt: Date.parse("2026-12-01T06:00:00Z") / 1000 } });
+    const launches = invocations().filter(row => row.args);
+    expect(launches).toHaveLength(1);
+    const args = launches[0]!.args!;
+    expect(args).toEqual(["--disable-slash-commands=false", "--log-file", expect.any(String), "--output-format", "json", "--print", "/usage"]);
+    expect(launches[0]).toMatchObject({ command: "usage", prompt: "", conversationId: null });
+    expect(args).not.toContain("--model");
+    expect(args).not.toContain("--conversation");
+    expect(args).not.toContain("--csrf_token");
+    expect(args).not.toContain("models");
   }, 30_000);
 
-  it("#779 returns the real fetch socket cause in agent_quota and the refresh log", async () => {
-    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_DROP_CONNECTION: "1" });
-    const registry = new QuotaRegistry();
-    const logs: string[] = [];
+  it("keeps zero remaining distinct from a missing fraction", async () => {
+    const data = { groups: [{ name: "Gemini Models", buckets: [
+      { name: "Weekly", window: "weekly", remaining_fraction: 0 },
+      { name: "Five hours", window: "5h" },
+    ] }] };
+    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_COMMAND_OUTPUT: envelope(data) });
+    const usage = await fetchAgyUserStatus(runtime);
+    expect(usage.groups[0]!.buckets).toEqual([{ displayName: "Weekly", window: "weekly", remainingFraction: 0 }]);
+    expect(mapAgyQuota({ agentId: "agy", displayName: "Antigravity" }, usage)).toMatchObject({
+      weekly: { usedPercent: 100 }, rolling: { usedPercent: null },
+    });
+  });
+
+  it.each([
+    ["not JSON", "not JSON"],
+    [JSON.stringify({ status: "ERROR", error: "quota backend HTTP 500: unavailable" }), "quota backend HTTP 500: unavailable"],
+    [JSON.stringify({ status: "SUCCESS", response: "100% left" }), "usage command data missing"],
+  ])("preserves an unusable command result as a failure: %s", async (output, message) => {
+    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_COMMAND_OUTPUT: output });
+    await expect(fetchAgyUserStatus(runtime)).rejects.toThrow(message);
+  });
+
+  it("does not turn missing windows into a current healthy reading", async () => {
+    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_COMMAND_OUTPUT: envelope({ groups: [{ name: "Gemini Models", buckets: [] }] }) });
+    const usage = await fetchAgyUserStatus(runtime);
+    expect(mapAgyQuota({ agentId: "agy", displayName: "Antigravity" }, usage).ok).toBe(false);
+  });
+
+  it("caches successful readings within one runtime scope, without borrowing another", async () => {
+    const a = agyFixture(), b = agyFixture({ SEAM_AGY_QUOTA_COMMAND_OUTPUT: envelope(commandData) });
+    const first = await fetchAgyUserStatus(a.runtime);
+    expect(await fetchAgyUserStatus(a.runtime)).toBe(first);
+    expect(a.invocations().filter(row => row.args)).toHaveLength(1);
+    expect((await fetchAgyUserStatus(b.runtime)).groups).toHaveLength(2);
+    expect(b.invocations().filter(row => row.args)).toHaveLength(1);
+  });
+
+  it("preserves the CLI's real exit and backend diagnostic", async () => {
+    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_COMMAND_EXIT: "7" });
+    const caught = await fetchAgyUserStatus(runtime).catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(Error);
+    expect(String(caught)).toContain("code=7");
+    expect(String(caught)).toContain("ECONNREFUSED");
+    expect(readErrorClassification(caught)?.agentId).toBe("agy");
+  });
+
+  it("carries command failures into agent_quota and the existing refresh log", async () => {
+    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_COMMAND_EXIT: "7" });
+    const registry = new QuotaRegistry(), logs: string[] = [];
     const logger = pino({}, { write: line => { logs.push(line); } }) as unknown as Logger;
     const poller = new AgentQuotaPoller({ logger, registry, sources: [agySource(runtime)] });
     await poller.refreshAll(true);
-    const result = await quotaMcp(registry)[0]!.handle(
-      { threadId: "quota-779", args: { agentId: "agy" } }, {} as PluginContext,
-    );
+    const result = await quotaMcp(registry)[0]!.handle({ threadId: "quota-fixture", args: { agentId: "agy" } }, {} as PluginContext);
     const [reading] = JSON.parse(result.content[0]!.text);
     const failure = logs.map(line => JSON.parse(line)).find(row => row.msg === "agent quota refresh failed");
-    expect(reading).toMatchObject({ agentId: "agy", ok: false });
-    for (const message of [reading.error, failure?.error.message]) {
-      expect(message).toContain("fetch failed");
-      expect(message).toContain("UND_ERR_SOCKET");
-      expect(message).toContain("other side closed");
-    }
-  }, 30_000);
-
-  it("preserves the quota RPC's real 401 response", async () => {
-    const { runtime } = agyFixture({ SEAM_AGY_QUOTA_REJECT: "1" });
-    await expect(fetchAgyUserStatus(runtime)).rejects.toThrow(
-      "RetrieveUserQuotaSummary HTTP 401 (unauthenticated) missing CSRF token",
-    );
-  }, 30_000);
-
-  it("redacts the child-owned CSRF token even when the CLI echoes it", async () => {
-    const { runtime } = agyFixture({ SEAM_AGY_CSRF_FLAG_MODE: "echo-fail" });
-    const prepare = runtime.prepare.bind(runtime);
-    let token = "";
-    runtime.prepare = (args, cwd, options) => {
-      token = args.find(arg => arg.startsWith("--csrf_token="))?.slice("--csrf_token=".length) ?? "";
-      return prepare(args, cwd, options);
-    };
-    const error = await fetchAgyUserStatus(runtime).catch(error => error);
-    expect(error).toBeInstanceOf(Error);
-    expect(token.length).toBeGreaterThan(0);
-    expect(String(error)).toContain("synthetic child rejected csrf capability [redacted]");
-    expect(String(error)).not.toContain(token);
-  }, 30_000);
+    expect(reading.ok).toBe(false);
+    for (const message of [reading.error, failure?.error.message]) expect(message).toContain("ECONNREFUSED");
+  });
 });
 
-describe("#361 missing the window refuses one reading and nothing else", () => {
-  it("degrades to unavailable with last-known-good intact, and other sources still report", async () => {
-    // The risk the owner named: the usable window is ~0.5-1.5s, so a cold or
-    // slow silent-auth can miss it. This is the whole failure mode, asserted.
+describe("Quota command failure remains isolated", () => {
+  it("reports a failed command honestly while other sources still report", async () => {
+    // A failed quota command must not make a healthy source unavailable.
     const registry = new QuotaRegistry();
 
     // First, a healthy refresh so there is a last-known-good to preserve.
@@ -215,9 +220,8 @@ describe("#361 missing the window refuses one reading and nothing else", () => {
     const lastKnownGood = registry.get("agy");
     expect(lastKnownGood?.ok).toBe(true);
 
-    // Now a binding whose language server dies before it can answer — a
-    // separate fixture, because a successful read is cached for 60s.
-    const missed = agyFixture({ SEAM_AGY_MODELS_NO_LS: "1" });
+    // Use a separate runtime scope because successful reads are cached for 60s.
+    const missed = agyFixture({ SEAM_AGY_QUOTA_COMMAND_EXIT: "7" });
     let healthyCalls = 0;
     const otherAgent: AgentQuotaSource = {
       agentId: "claude",
@@ -241,8 +245,7 @@ describe("#361 missing the window refuses one reading and nothing else", () => {
     expect(byAgent.get("agy")?.quota.ok).toBe(false);
     expect(byAgent.get("agy")?.outcome).not.toBe("refreshed");
 
-    // Last-known-good survives the miss: the card shows the old number rather
-    // than nothing, which is why missing the window is an annoyance.
+    // The registry still reports this agent, with the failed reading above.
     expect(registry.get("agy")?.agentId).toBe("agy");
 
     // The negative assertion: nothing else is collateral.
@@ -270,12 +273,13 @@ describe("#361 missing the window refuses one reading and nothing else", () => {
   it("stops the probe process when the refresh is aborted mid-flight", async () => {
     // #361's other half: the old nested bounds were 30s + 15s + 10s and could
     // outlive the poller's own 30s deadline. The signal now reaches the spawn.
-    // The quota RPC must NEVER answer, or the probe finishes before the
+    // The command must NEVER finish, or the probe finishes before the
     // deadline can fire and the child is torn down by ordinary cleanup — which
     // would make this test pass with or without the signal. An earlier draft
     // did exactly that and a mutation dropping the poller's wiring survived it.
     const { runtime, invocations } = agyFixture({
       SEAM_AGY_MODELS_HOLD_MS: "30000",
+      SEAM_AGY_QUOTA_COMMAND_DELAY_MS: "30000",
       SEAM_AGY_QUOTA_500S: "9999",
     });
     const registry = new QuotaRegistry();

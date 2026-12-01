@@ -54,6 +54,36 @@ if (args.includes("--version")) {
   process.exit(0);
 }
 
+if (argValue("--print") === "/usage") {
+  appendInvocation({ pid: process.pid, command: "usage", args: safeArgs, prompt: "", conversationId: null });
+  if (!args.includes("--disable-slash-commands=false") || argValue("--output-format") !== "json") {
+    process.stderr.write("expected CLI-local quota command\n");
+    process.exit(2);
+  }
+  process.on("SIGTERM", () => {
+    appendInvocation({ pid: process.pid, signal: "SIGTERM" });
+    process.exit(0);
+  });
+  await new Promise(resolve => setTimeout(resolve, Number(process.env.SEAM_AGY_QUOTA_COMMAND_DELAY_MS ?? 0)));
+  if (process.env.SEAM_AGY_QUOTA_COMMAND_EXIT) {
+    process.stderr.write("quota backend fetch failed: ECONNREFUSED: connect ECONNREFUSED 127.0.0.1\n");
+    process.exit(Number(process.env.SEAM_AGY_QUOTA_COMMAND_EXIT));
+  }
+  const data = {
+    description: "Sanitized fixture quota",
+    groups: [{ name: "Fixture plan", buckets: [{ id: "fixture-weekly", name: "Weekly",
+      window: "weekly", remaining_fraction: 0.75 }] }],
+  };
+  const output = process.env.SEAM_AGY_QUOTA_COMMAND_OUTPUT ?? JSON.stringify({
+    status: "SUCCESS", conversation_id: "", num_turns: 0,
+    usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+    response: "Human-oriented quota text must not be parsed",
+    command: { name: "usage", data },
+  });
+  process.stdout.write(output);
+  process.exit(0);
+}
+
 if (argValue("--model") === "__seam_probe_invalid__") {
   process.stderr.write(
     "Unknown model\nAvailable models:\n" +

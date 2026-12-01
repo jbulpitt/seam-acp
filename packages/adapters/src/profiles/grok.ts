@@ -946,7 +946,7 @@ export const GROK_BILLING_METHOD = "_x.ai/billing";
 
 function grokQuotaRpcError(method: string, cause: unknown): Error {
   const rpc = cause as { code?: unknown; message?: unknown } | null;
-  const code = typeof rpc?.code === "number" ? rpc.code : undefined;
+  const code = typeof rpc?.code === "number" || typeof rpc?.code === "string" ? rpc.code : undefined;
   const message = typeof rpc?.message === "string" ? rpc.message
     : cause && typeof cause === "object" ? `rpc error ${code ?? ""}`.trim() : String(cause);
   return Object.assign(new Error(

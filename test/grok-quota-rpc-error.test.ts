@@ -138,6 +138,52 @@ describe("Grok quota RPC diagnostics", () => {
       .toEqual(["initialize", GROK_BILLING_METHOD, "initialize", GROK_BILLING_METHOD]);
   });
 
+  it("preserves a borrowed SDK write failure's string code through the poller", async () => {
+    const original = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    const fromAgent = new PassThrough();
+    const methods: string[] = [], logs: string[] = [];
+    const connection = new ClientSideConnection(() => ({
+      sessionUpdate: async () => {},
+      requestPermission: async () => ({ outcome: { outcome: "cancelled" as const } }),
+    }), ndJsonStream(new WritableStream<Uint8Array>({
+      write(chunk) {
+        const request = JSON.parse(new TextDecoder().decode(chunk));
+        methods.push(request.method);
+        if (request.method === GROK_BILLING_METHOD) throw original;
+        fromAgent.write(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+          result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] },
+        }) + "\n");
+      },
+    }), Readable.toWeb(fromAgent) as ReadableStream<Uint8Array>));
+    try {
+      await connection.initialize({ protocolVersion: 1, clientCapabilities: {} });
+      let readerError: unknown;
+      const port = createUsageProviderPort({ profiles: [profile], liveRequest: () =>
+        (method, params) => connection.request(method, params),
+      });
+      const logger = pino({ level: "warn" }, { write: line => { logs.push(line); } });
+      const poller = new AgentQuotaPoller({ logger, registry: new QuotaRegistry(), sources: [{
+        agentId: "grok", displayName: "Grok", eventDriven: true,
+        fetch: async signal => {
+          try { await port.readUsage(port.binding("grok", "owned-write-fixture"), signal); }
+          catch (error) { readerError = error; throw error; }
+          throw new Error("expected the controlled transport write to fail");
+        },
+      }] });
+      const result = await poller.refreshAll(true);
+      expect(readerError).toMatchObject({ method: GROK_BILLING_METHOD, code: "EPIPE", cause: original });
+      expect((readerError as Error).cause).toBe(original);
+      const message = `grok quota RPC ${GROK_BILLING_METHOD} failed (code=EPIPE): write EPIPE`;
+      expect(result.sources[0]).toMatchObject({ outcome: "unavailable", error: message });
+      const warning = logs.map(line => JSON.parse(line)).find(row => row.msg === "agent quota refresh failed");
+      expect(warning.error).toMatchObject({ code: "EPIPE", message });
+      expect(methods).toEqual(["initialize", GROK_BILLING_METHOD]);
+    } finally {
+      fromAgent.end();
+      await connection.closed;
+    }
+  });
+
   it("preserves a pre-aborted borrowed request without sending anything", async () => {
     const controller = new AbortController(), request = vi.fn();
     const cause = new Error("owned cancellation");

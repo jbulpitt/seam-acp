@@ -141,6 +141,17 @@ describe("CLI-local quota command", () => {
     expect(args).not.toContain("models");
   }, 30_000);
 
+  it("preserves quota labels split across UTF-8 chunks", async () => {
+    const data = { groups: [{ name: "Gemini modèles", buckets: [
+      { name: "Quota hebdomadaire", window: "weekly", remaining_fraction: 0.5 },
+    ] }] };
+    const { runtime } = agyFixture({
+      SEAM_AGY_QUOTA_COMMAND_OUTPUT: envelope(data),
+      SEAM_AGY_QUOTA_SPLIT_UTF8: "1",
+    });
+    expect((await fetchAgyUserStatus(runtime)).groups[0]?.displayName).toBe("Gemini modèles");
+  });
+
   it("keeps zero remaining distinct from a missing fraction", async () => {
     const data = { groups: [{ name: "Gemini Models", buckets: [
       { name: "Weekly", window: "weekly", remaining_fraction: 0 },

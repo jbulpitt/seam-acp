@@ -2941,7 +2941,8 @@ export async function fetchAgyUserStatus(
     "--output-format", "json", "--print", "/usage",
   ], AGY_QUOTA_PROBE_TIMEOUT_MS, async handle => {
     let output = "";
-    for await (const chunk of addAbortSignal(handle.signal, handle.stdout)) output += chunk.toString();
+    const stdout = addAbortSignal(handle.signal, handle.stdout).setEncoding("utf8");
+    for await (const chunk of stdout) output += chunk;
     await handle.completed;
     const data = parseAgyQuotaCommand(output);
     usageCache.set(runtime.identityKey, { at: Date.now(), data });

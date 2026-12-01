@@ -80,7 +80,16 @@ if (argValue("--print") === "/usage") {
     response: "Human-oriented quota text must not be parsed",
     command: { name: "usage", data },
   });
-  process.stdout.write(output);
+  if (process.env.SEAM_AGY_QUOTA_SPLIT_UTF8 === "1") {
+    const bytes = Buffer.from(output);
+    const split = bytes.findIndex(byte => byte >= 0xc2) + 1;
+    if (split === 0) throw new Error("quota fixture needs a multibyte character to split");
+    await new Promise(resolve => process.stdout.write(bytes.subarray(0, split), resolve));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await new Promise(resolve => process.stdout.write(bytes.subarray(split), resolve));
+  } else {
+    process.stdout.write(output);
+  }
   process.exit(0);
 }
 

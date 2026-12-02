@@ -113,6 +113,7 @@ export interface SelfCanaryDispatchResult {
   deliveredOutput: string;
   toolSeen: boolean;
   statusCardDone: boolean;
+  statusCardFinalizeTimeout?: { durationMs: number; timeoutMs: number };
 }
 
 interface SelfCanaryRunnerOptions {
@@ -939,7 +940,12 @@ export class SelfCanaryRunner {
         issues.push("no Discord reply contained the nonce");
       }
       if (!result.toolSeen) issues.push("no tool step was visible on the status card");
-      if (!result.statusCardDone) issues.push("status card did not finish Done");
+      if (!result.statusCardDone) {
+        const timeout = result.statusCardFinalizeTimeout;
+        issues.push(timeout
+          ? `status-card-finalize timed out after ${timeout.durationMs}ms (configured bound ${timeout.timeoutMs}ms)`
+          : "status card did not finish Done");
+      }
       if (issues.length > 0) {
         return this.failedRow(host, agent, this.now() - started, issues.join("; "), threadId);
       }

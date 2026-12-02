@@ -309,6 +309,29 @@ describe("self canary", () => {
         "no Discord reply contained the nonce; no tool step was visible on the status card; status card did not finish Done",
     });
   });
+
+  it("preserves every failed check while naming an observed terminal-card timeout", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "seam-self-canary-timeout-"));
+    tempDirs.push(dataDir);
+    const runner = new SelfCanaryRunner({
+      dataDir,
+      inventory: () => ({ bridges: [{ host: "local", ready: true,
+        agents: [{ id: "codex", installed: true, ready: true }] }] }),
+      threadExists: async () => true,
+      createThread: async () => "thread-codex",
+      nonce: () => "nonce",
+      dispatchTurn: async () => ({
+        output: "", deliveredOutput: "", toolSeen: false, statusCardDone: false,
+        statusCardFinalizeTimeout: { durationMs: 5_900, timeoutMs: 5_000 },
+      }),
+    });
+    const result = await runner.run("self");
+    expect(result.rows[0]).toMatchObject({ status: "failed", cause:
+      "agent output did not contain the nonce; no Discord reply contained the nonce; " +
+      "no tool step was visible on the status card; " +
+      "status-card-finalize timed out after 5900ms (configured bound 5000ms)",
+    });
+  });
 });
 
 describe("staging canary result card", () => {

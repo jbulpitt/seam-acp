@@ -372,6 +372,7 @@ import {
   formatCanaryResult,
   type CanaryRunResult,
   type CanaryTarget,
+  type SelfCanaryDispatchResult,
 } from "../../core/canary.js";
 import {
   isSessionRecord,
@@ -806,6 +807,7 @@ export interface DispatchInjectTurnResult {
   deliveredOutput: string;
   toolSeen: boolean;
   statusCardDone: boolean;
+  statusCardFinalizeTimeout?: SelfCanaryDispatchResult["statusCardFinalizeTimeout"];
 }
 
 /**
@@ -9947,6 +9949,7 @@ export class Orchestrator {
       let deliveredOutput = "";
       let toolSeen = false;
       let statusCardDone = false;
+      let statusCardFinalizeTimeout: SelfCanaryDispatchResult["statusCardFinalizeTimeout"];
 
       // STATUS PANEL: post the traditional live panel FIRST (above the answer),
       // driven from injectTurn's onEvent below. Resolve the panel's model/effort/
@@ -10387,8 +10390,14 @@ export class Orchestrator {
           "status-card-finalize",
           statusPanel.finalize(finalState, finalAction)
         );
-        statusCardDone = cardSettlement === "completed" &&
+        statusCardDone = cardSettlement.outcome === "completed" &&
           finalState === "Done" && statusPanel.lastEditSucceeded;
+        if (cardSettlement.outcome === "timed_out") {
+          statusCardFinalizeTimeout = {
+            durationMs: cardSettlement.durationMs,
+            timeoutMs: cardSettlement.timeoutMs,
+          };
+        }
       }
 
       if (result.error) {
@@ -10408,6 +10417,7 @@ export class Orchestrator {
         deliveredOutput,
         toolSeen,
         statusCardDone,
+        ...(statusCardFinalizeTimeout ? { statusCardFinalizeTimeout } : {}),
       };
     };
 
@@ -12031,7 +12041,7 @@ export class Orchestrator {
     dispatchId: string,
     step: string,
     settlement: Promise<void>
-  ): Promise<"completed" | "failed" | "timed_out"> {
+  ): Promise<{ outcome: "completed" | "failed" | "timed_out"; durationMs: number; timeoutMs: number }> {
     const startedAt = Date.now();
     const guarded = settlement.then(
       () => ({ outcome: "completed" as const }),
@@ -12066,7 +12076,7 @@ export class Orchestrator {
         "dispatch: settlement step"
       );
     }
-    return result.outcome;
+    return { outcome: result.outcome, durationMs: record.durationMs, timeoutMs: DISPATCH_SETTLEMENT_WARN_MS };
   }
 
   /** Build the streaming/indicator panel for a dispatch. `done: false` renders

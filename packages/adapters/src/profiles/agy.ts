@@ -29,7 +29,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import type { SessionSummary, SessionSummaryLine } from "../session-manager.js";
-import { PassThrough, Readable, Writable } from "node:stream";
+import { addAbortSignal, PassThrough, Readable, Writable } from "node:stream";
 import {
   AgentSideConnection,
   ndJsonStream,
@@ -716,6 +716,48 @@ export function makeAgyProfile(opts: {
     mappingFile,
     mappingFile === LEGACY_MAPPING_FILE ? undefined : LEGACY_MAPPING_FILE,
   );
+  const fetchCatalog = async (refresh: boolean) => {
+    const rows = await getCatalogRows(runtime, refresh);
+    let models: ReadonlyArray<ManifestCatalogModel>;
+    if (opts.staticModels && opts.staticModels.length > 0) {
+      const byId = new Map(rows.map((row) => [row.modelId, row]));
+      models = opts.staticModels.map((model) => {
+        const row = byId.get(model.modelId);
+        return agyManifestModel(
+          model,
+          row,
+          runtime.descriptor.provenance.version,
+          catalogScope.fingerprint,
+        );
+      });
+    } else {
+      models = [...rows.filter((row) => row.recommended), ...rows.filter((row) => !row.recommended)]
+        .map((row) => agyManifestModel(
+          { modelId: row.modelId, name: row.displayName },
+          row,
+          runtime.descriptor.provenance.version,
+          catalogScope.fingerprint,
+        ));
+    }
+    const enriched = models.some((model) => model.evidence?.some((entry) =>
+      entry.kind === "live-observation" && entry.source === "agy language server"));
+    const candidate = await manifestCatalogSource({
+      provider: "google-antigravity",
+      backend: catalogScope.backend,
+      credentialProfile: catalogScope.credentialProfile,
+      policy: catalogScope.policy,
+      defaultModel,
+      models: () => models,
+      effort: { mechanism: "modelBaked", choices: ["default"] },
+      adapterVersion: AGENT_ADAPTER_VERSION,
+      source: opts.staticModels?.length
+        ? enriched ? "validated-manifest+agy-session-language-server" : "validated-manifest+agy-models"
+        : enriched ? "agy-models+session-language-server" : "agy-models",
+    }).fetch();
+    runtime.verify(process.cwd());
+    candidate.cliVersion = runtime.descriptor.provenance.version;
+    return candidate;
+  };
   const profile: AgentAdapter = asLocalAdapter({
     id: "agy",
     harness: "agy", provider: catalogScope.provider,
@@ -724,49 +766,7 @@ export function makeAgyProfile(opts: {
     defaultModel,
     catalog: {
       scope: () => catalogScope,
-      async fetch() {
-        let models: ReadonlyArray<ManifestCatalogModel>;
-        if (opts.staticModels && opts.staticModels.length > 0) {
-          const rows = await getCatalog(runtime);
-          const byId = new Map(rows.map((row) => [row.modelId, row]));
-          models = opts.staticModels.map((model) => {
-            const row = byId.get(model.modelId);
-            return agyManifestModel(
-              model,
-              row,
-              runtime.descriptor.provenance.version,
-              catalogScope.fingerprint,
-            );
-          });
-        } else {
-          const rows = await getCatalog(runtime);
-          models = [...rows.filter((row) => row.recommended), ...rows.filter((row) => !row.recommended)]
-            .map((row) => agyManifestModel(
-              { modelId: row.modelId, name: row.displayName },
-              row,
-              runtime.descriptor.provenance.version,
-              catalogScope.fingerprint,
-            ));
-        }
-        const enriched = models.some((model) => model.evidence?.some((entry) =>
-          entry.kind === "live-observation" && entry.source === "agy language server"));
-        const candidate = await manifestCatalogSource({
-          provider: "google-antigravity",
-          backend: catalogScope.backend,
-          credentialProfile: catalogScope.credentialProfile,
-          policy: catalogScope.policy,
-          defaultModel,
-          models: () => models,
-          effort: { mechanism: "modelBaked", choices: ["default"] },
-          adapterVersion: AGENT_ADAPTER_VERSION,
-          source: opts.staticModels?.length
-            ? enriched ? "validated-manifest+agy-session-language-server" : "validated-manifest+agy-models"
-            : enriched ? "agy-models+session-language-server" : "agy-models",
-        }).fetch();
-        runtime.verify(process.cwd());
-        candidate.cliVersion = runtime.descriptor.provenance.version;
-        return candidate;
-      },
+      fetch: () => fetchCatalog(true),
     },
     // agy bakes effort into the model choice (high/med/low model variants) —
     // there is no separate reasoning-effort knob, so the picker is suppressed.
@@ -780,7 +780,7 @@ export function makeAgyProfile(opts: {
     spawn() {
       return makeFakeAgyProcess(
         runtime,
-        profile.catalog,
+        { scope: profile.catalog.scope, fetch: () => fetchCatalog(false) },
         sessionStore,
         defaultModel,
         opts.printTimeoutSeconds,
@@ -2754,6 +2754,7 @@ export function selectAgyTurnModel(opts: {
 }
 
 const catalogRowsPromises = new Map<string, Promise<AgyCatalogEntry[]>>();
+const catalogRowsRefreshes = new Map<string, Promise<AgyCatalogEntry[]>>();
 const sessionCatalogMetadata = new Map<string, {
   rows: AgyCatalogEntry[];
   observedAt: string;
@@ -2768,29 +2769,29 @@ function catalogFailure(error: unknown): never {
   throw error;
 }
 
-async function getCatalogRows(runtime: AgyLaunchRuntime): Promise<AgyCatalogEntry[]> {
-  const cached = catalogRowsPromises.get(runtime.identityKey);
-  const base = cached ?? fetchAgyModelCatalog(runtime)
-    .then((rows) => {
-      // Don't PIN an empty result. A cold-start LS (or any transient empty
-      // response) would otherwise poison this module-level cache for the whole
-      // process lifetime, leaving the model picker permanently empty for every
-      // agy session — direct /seam model AND the new-thread wizard both read it.
-      // Only memoize a real catalog; reset so the next caller retries.
-      if (rows.length === 0) {
-        catalogRowsPromises.delete(runtime.identityKey);
-        console.error("[agy] catalog fetch returned no usable models — not caching; will retry");
-      }
-      return rows;
-    })
-    .catch((err) => {
-      // Don't pin the cache to an error — let the next caller retry.
-      catalogRowsPromises.delete(runtime.identityKey);
-      console.error("[agy] catalog fetch failed");
-      // A failed lifecycle is not an empty catalog; retain its classified error.
-      throw err;
-    });
-  if (!cached) catalogRowsPromises.set(runtime.identityKey, base);
+async function getCatalogRows(runtime: AgyLaunchRuntime, refresh = false): Promise<AgyCatalogEntry[]> {
+  const key = runtime.identityKey;
+  // Operational refreshes rediscover selectable ids; sessions reuse the last
+  // successful rows. Concurrent discoveries still share the same scoped probe.
+  let base = (!refresh && catalogRowsPromises.get(key)) || catalogRowsRefreshes.get(key);
+  if (!base) {
+    base = fetchAgyModelCatalog(runtime)
+      .then((rows) => {
+        if (rows.length === 0) {
+          console.error("[agy] catalog fetch returned no usable models — not caching; will retry");
+        } else {
+          catalogRowsPromises.set(key, Promise.resolve(rows));
+        }
+        return rows;
+      })
+      .catch((err) => {
+        console.error("[agy] catalog fetch failed");
+        // Return the real failure while retaining warm rows for sessions.
+        throw err;
+      })
+      .finally(() => catalogRowsRefreshes.delete(key));
+    catalogRowsRefreshes.set(key, base);
+  }
   const rows = await base;
   const observed = sessionCatalogMetadata.get(runtime.identityKey);
   return observed ? mergeAgyCatalogMetadata(rows, observed.rows, observed.observedAt, observed.runtimeVersion) : rows;
@@ -2884,59 +2885,48 @@ export function parseAgyQuotaSummary(json: UserQuotaSummaryResponse): AgyUsage {
   };
 }
 
-// Cache the usage snapshot briefly so repeated `/seam usage` calls don't pay
-// the ~5s LS spawn cost. 60s strikes a balance between freshness and snappiness.
-const USAGE_CACHE_TTL_MS = 60_000;
+interface AgyQuotaCommandResult {
+  status?: string;
+  error?: string;
+  command?: { name?: string; data?: {
+    description?: string;
+    groups?: Array<{ name?: string; description?: string; buckets?: Array<{
+      id?: string; name?: string; description?: string; window?: string;
+      remaining_fraction?: number; reset_time?: string;
+    }> }>;
+  } };
+}
 
-/**
- * Upper bound on the whole prompt-free quota probe (#361).
- *
- * Must stay UNDER the quota poller's per-source deadline
- * (`QUOTA_SOURCE_TIMEOUT_MS`, 30s), or this path can outlive the refusal that
- * is supposed to contain it — which was half of what #361 reported. The old
- * probe's bounds were 30s + 15s + 10s sequentially and did exactly that.
- * `agy models` exits on its own in ~1.7-2.8s, so 15s is roughly five times the
- * observed need and still half the deadline. `test/agy-quota-no-prompt.test.ts`
- * asserts the inequality, because it is arithmetic no timing test can see.
- */
+/** Read the CLI-local /usage payload, never its human-oriented response text. */
+function parseAgyQuotaCommand(stdout: string): AgyUsage {
+  let result: AgyQuotaCommandResult;
+  try { result = JSON.parse(stdout) as AgyQuotaCommandResult; }
+  catch { throw new Error("agy quota command output is not JSON"); }
+  if (result?.status !== "SUCCESS") {
+    throw new Error(`agy quota command failed: ${result?.error || result?.status || "missing status"}`);
+  }
+  const data = result.command?.data;
+  if (result.command?.name !== "usage" || !data || !Array.isArray(data.groups)) {
+    throw new Error("agy quota usage command data missing");
+  }
+  return parseAgyQuotaSummary({ response: {
+    description: data.description,
+    groups: data.groups.map(group => ({
+      displayName: group.name, description: group.description,
+      buckets: group.buckets?.map(bucket => ({
+        bucketId: bucket.id, displayName: bucket.name, description: bucket.description,
+        window: bucket.window, remainingFraction: bucket.remaining_fraction, resetTime: bucket.reset_time,
+      })),
+    })),
+  } });
+}
+
+const USAGE_CACHE_TTL_MS = 60_000;
+/** Keep the finite quota command inside the poller's 30-second deadline. */
 export const AGY_QUOTA_PROBE_TIMEOUT_MS = 15_000;
 const usageCache = new Map<string, { at: number; data: AgyUsage }>();
 
-/**
- * Fetch the current user's Antigravity usage snapshot, WITHOUT paying for a
- * model turn (#361).
- *
- * This used to run `agy -p ok …`. `-p` is agy's `--print` — "run a single
- * prompt non-interactively and print the response" — so every cold quota
- * refresh billed a real turn, purely as a side effect of needing a language
- * server up. Threading a cancellation signal into that would only have made
- * the charge shorter; cancelling a billable probe still bills.
- *
- * `agy models` starts the same language server and takes no prompt. Measured
- * on agy 1.1.27, four runs: the LS port appears ~0.6s in, the quota RPC
- * answers `500` during silent-auth and then `200` at +1.4s to +2.2s, with the
- * process exiting at +1.7s to +2.8s. This is the difference from R4a (#260),
- * where `GetAvailableModels` returned `400` for the entire window and the
- * catalog had to give up on enrichment — quota does not have that problem.
- *
- * The retry loop is therefore bounded by the CHILD'S LIFETIME rather than a
- * 10s wall clock: `agy models` exits on its own, `handle.signal` aborts with
- * it, and there is nothing to wait for afterwards. That also fixes the second
- * half of #361 — the old nested bounds were 30s + 15s + 10s sequentially,
- * which could outlive the quota poller's own 30s per-source deadline. The
- * worst case here is the 15s probe bound, comfortably inside it.
- *
- * The honest cost: the usable window is roughly 0.5–1.5s wide, so a cold or
- * slow silent-auth can miss it. What that refuses is ONE agy quota reading,
- * which degrades to "we cannot currently tell you agy's quota" with the
- * registry's last-known-good left in place. What keeps working: every other
- * agent's quota source, each with its own controller; and agy itself as an
- * agent, because the only process involved is this throwaway `models` reader
- * and no model runtime is on this path. Missing a reading is an annoyance;
- * paying for a turn to avoid missing it was the wrong trade.
- *
- * Cached for {@link USAGE_CACHE_TTL_MS} after a successful call.
- */
+/** The CLI answers /usage locally, without a model turn or a borrowed session. */
 export async function fetchAgyUserStatus(
   runtime: AgyLaunchRuntime,
   signal?: AbortSignal
@@ -2946,55 +2936,18 @@ export async function fetchAgyUserStatus(
     return cached.data;
   }
   const logFile = await newSpawnLogPath();
-  const csrfToken = newAgyCsrfToken();
-  try {
-    // An already-aborted refresh never spawns: `runBoundedProbe` refuses
-    // before spawn when `options.signal` is set and aborted. #361 briefly had
-    // a second `throwIfAborted` here; it was redundant with that one and
-    // survived mutation, so it is gone rather than kept as decoration.
-    //
-    // NO PROMPT FLAG BELOW. `models` is a subcommand that lists models and
-    // exits 0; adding `-p`/`--print`/`--prompt` here would restore a billable
-    // turn on every cold quota refresh. `test/agy-quota-no-prompt.test.ts`
-    // fails if one reappears.
-    return await runAgyProbe(runtime, ["--log-file", logFile, "models"], AGY_QUOTA_PROBE_TIMEOUT_MS, async (handle) => {
-    handle.stdout.resume();
-    const ls = await discoverAgyLs({
-      logFile,
-      timeoutMs: 8_000,
-      signal: handle.signal,
-    });
-    // /healthz comes up before the LS finishes silent-auth, so quota retrieval
-    // can initially 500. Retry until auth lands (usually 1–2s) or the child
-    // goes away, whichever comes first.
-    const url = `http://localhost:${ls.port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`;
-    let lastStatus = 0;
-    while (!handle.signal.aborted) {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: agyRpcHeaders(csrfToken),
-        body: JSON.stringify({}),
-        signal: handle.signal,
-      });
-      if (res.ok) {
-        const json = (await readAgyJsonResponse(res)) as UserQuotaSummaryResponse;
-        const data = parseAgyQuotaSummary(json);
-        usageCache.set(runtime.identityKey, { at: Date.now(), data });
-        return data;
-      }
-      lastStatus = res.status;
-      if (res.status !== 500) {
-        const detail = await readAgyJsonResponse(res) as { code?: string; message?: string };
-        throw new Error(`RetrieveUserQuotaSummary HTTP ${res.status} (${detail.code ?? "error"}) ${detail.message ?? ""}`);
-      }
-      await res.body?.cancel();
-      await delay(250, undefined, { signal: handle.signal });
-    }
-    throw new Error(`RetrieveUserQuotaSummary HTTP ${lastStatus}`);
-    }, { signal, csrfToken });
-  } finally {
-    /* no CLI log path is claimed for this probe */
-  }
+  return runAgyProbe(runtime, [
+    "--disable-slash-commands=false", "--log-file", logFile,
+    "--output-format", "json", "--print", "/usage",
+  ], AGY_QUOTA_PROBE_TIMEOUT_MS, async handle => {
+    let output = "";
+    const stdout = addAbortSignal(handle.signal, handle.stdout).setEncoding("utf8");
+    for await (const chunk of stdout) output += chunk;
+    await handle.completed;
+    const data = parseAgyQuotaCommand(output);
+    usageCache.set(runtime.identityKey, { at: Date.now(), data });
+    return data;
+  }, { signal });
 }
 
 /**

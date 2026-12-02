@@ -220,7 +220,7 @@ describe.sequential("#503 child-owned AGY CSRF authentication", () => {
     expect(requestRows.every((row) => row.csrfStatus === "match")).toBe(true);
   }, 20_000);
 
-  it("keeps catalog discovery independent and authenticates the quota RPC (AGY 1.2.16)", async () => {
+  it("keeps catalog and local quota commands independent of turn CSRF", async () => {
     const catalog = subject({
       SEAM_AGY_MODELS_NO_LS: "1",
     });
@@ -243,14 +243,11 @@ describe.sequential("#503 child-owned AGY CSRF authentication", () => {
       groups: [expect.objectContaining({ displayName: "Fixture plan" })],
     });
     const quotaRows = rows(quota.log);
-    const quotaLaunch = quotaRows.find((row) => row.pid && row.args?.includes("models"));
-    const quotaRpc = quotaRows.find((row) => row.rpc === "RetrieveUserQuotaSummary");
-    expect(quotaLaunch?.csrfFingerprint).toBeTruthy();
-    expect(quotaLaunch?.args).not.toContain("-p");
-    expect(quotaRpc).toMatchObject({
-      csrfFingerprint: quotaLaunch?.csrfFingerprint ?? null,
-      csrfStatus: "match",
-    });
+    const quotaLaunch = quotaRows.find((row) => row.pid && row.args?.includes("/usage"));
+    expect(quotaLaunch?.csrfFingerprint ?? null).toBeNull();
+    expect(quotaLaunch?.args).toContain("--disable-slash-commands=false");
+    expect(quotaLaunch?.args).not.toContain(`${AGY_CSRF_FLAG}=[redacted]`);
+    expect(quotaRows.some((row) => row.rpc)).toBe(false);
   }, 20_000);
 
   

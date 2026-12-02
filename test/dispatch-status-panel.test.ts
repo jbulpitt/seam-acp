@@ -6,6 +6,7 @@ import path from "node:path";
 import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { DispatchStatusPanel } from "../packages/core/src/core/dispatch-status-panel.js";
+import { SelfCanaryRunner } from "../packages/core/src/core/canary.js";
 import { TurnStatus, formatContextUsage } from "../packages/core/src/core/status-panel.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { serializePanelText } from "../packages/core/src/platforms/renderer.js";
@@ -601,6 +602,79 @@ describe("dispatchInjectTurn: status panel ON (default)", () => {
     expect(result.output).toBe("answer survives panel failure");
     expect(result.deliveredOutput).toBe("answer survives panel failure");
     expect(result.statusCardDone).toBe(false);
+    expect(result).not.toHaveProperty("statusCardFinalizeTimeout");
+  });
+
+  it("reports the observed finalize timeout through the canary despite a late Done ACK", async () => {
+    let releaseEdit!: () => void;
+    let editStarted!: () => void;
+    const editGate = new Promise<void>(resolve => { releaseEdit = resolve; });
+    const started = new Promise<void>(resolve => { editStarted = resolve; });
+    let acknowledged = false;
+    const rt = fakeRuntime({
+      text: ["proof1146"],
+      events: [{ kind: "tool-start", toolCallId: "tool", title: "echo proof1146" }],
+    });
+    const prompt = vi.spyOn(rt, "prompt");
+    const { adapter, calls } = spyAdapter();
+    adapter.editPanel = async (ref, panel) => {
+      calls.editPanel.push({ ref, panel });
+      if (panel.title.includes("· Done")) {
+        editStarted();
+        await editGate;
+        acknowledged = true;
+      }
+    };
+    const orch = makeOrch({ dataDir, rt, adapter });
+    await orch.loadPlugins();
+    const info = vi.spyOn((orch as any).logger, "info");
+    let dispatchResult: Awaited<ReturnType<Orchestrator["dispatchCanaryTurn"]>> | undefined;
+    const dispatchTurn = vi.fn(async (_thread: string, text: string, id: string) => {
+      dispatchResult = await orch.dispatchCanaryTurn(baseSpec({ id, prompt: text }));
+      return dispatchResult;
+    });
+    const runner = new SelfCanaryRunner({
+      dataDir,
+      inventory: () => ({ bridges: [{ host: "local", ready: true,
+        agents: [{ id: "claude", installed: true, ready: true }] }] }),
+      createThread: async () => "thread-w",
+      threadExists: async () => true,
+      nonce: () => "proof1146",
+      dispatchTurn,
+    });
+
+    vi.useFakeTimers();
+    try {
+      const run = runner.run("self", { onePerHost: true });
+      await started;
+      // Timer scheduling can outlast its configured bound; report the measured wait.
+      vi.setSystemTime(Date.now() + 900);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const result = await run;
+      const cause = "status-card-finalize timed out after 5900ms (configured bound 5000ms)";
+      expect(result.rows[0]).toMatchObject({ status: "failed", cause });
+      expect(dispatchResult).toMatchObject({
+        output: "proof1146", deliveredOutput: "proof1146", toolSeen: true,
+        statusCardDone: false, statusCardFinalizeTimeout: { durationMs: 5_900, timeoutMs: 5_000 },
+      });
+      expect(acknowledged).toBe(false);
+      releaseEdit();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(acknowledged).toBe(true);
+      expect(info).toHaveBeenCalledWith(expect.objectContaining({
+        step: "status-card-finalize", outcome: "completed_late",
+      }), "dispatch: settlement step");
+      expect(result.rows[0]).toMatchObject({ status: "failed", cause });
+      expect(dispatchResult?.statusCardDone).toBe(false);
+      expect(dispatchTurn).toHaveBeenCalledTimes(1);
+      expect(prompt).toHaveBeenCalledTimes(1);
+      expect(calls.sendPanel).toHaveLength(1);
+    } finally {
+      releaseEdit();
+      await vi.advanceTimersByTimeAsync(1);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
   });
 
   it("reports a canary attempt's durable failure cause instead of lost ownership", async () => {
@@ -690,6 +764,7 @@ describe("dispatchInjectTurn: status panel ON (default)", () => {
       toolSeen: true,
       statusCardDone: true,
     });
+    expect(res).not.toHaveProperty("statusCardFinalizeTimeout");
   });
 
   it("titles the panel by dispatch kind (wake / watch / report_back)", async () => {

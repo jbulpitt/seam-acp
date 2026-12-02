@@ -372,6 +372,7 @@ import {
   formatCanaryResult,
   type CanaryRunResult,
   type CanaryTarget,
+  type SelfCanaryDispatchResult,
 } from "../../core/canary.js";
 import {
   isSessionRecord,
@@ -806,6 +807,7 @@ export interface DispatchInjectTurnResult {
   deliveredOutput: string;
   toolSeen: boolean;
   statusCardDone: boolean;
+  statusCardFinalizeTimeout?: SelfCanaryDispatchResult["statusCardFinalizeTimeout"];
 }
 
 /**
@@ -3733,18 +3735,20 @@ export class Orchestrator {
     let pendingRefresh: NodeJS.Timeout | undefined;
     const statusEditQueue = new SerialQueue();
     let statusCardSettled = false;
-    // Read the latest snapshot when the queued write runs, like adopted cards.
+    // Keep live edits current; freeze terminal projections before later output arrives.
     // Status I/O must never hold the ACP answer-processing queue.
     const editStatusSnapshot = (settlement = false): void => {
+      const settledStatus = settlement ? TurnStatus.restore(status.snapshot()) : undefined;
       void statusEditQueue.run(async () => {
+        const renderedStatus = settledStatus ?? status;
         if (statusCardSettled && !settlement) return;
-        if (humanAttempt) this.store.turnAttempts.saveStatusCardState(humanAttempt, status.snapshot());
+        if (humanAttempt) this.store.turnAttempts.saveStatusCardState(humanAttempt, renderedStatus.snapshot());
         const now = Date.now();
-        const viewed = observationFromTurn(status);
+        const viewed = observationFromTurn(renderedStatus);
         statusCard.publish(viewed.observation, viewed.contextWindow, now);
         if (statusCard.plan().action === "skip") return;
-        const stamped = status.startedUtc + (statusCard.current()?.elapsedSeconds ?? 0) * 1000;
-        const panel = renderStatusPanel(this.renderer, status.toInput(), stamped);
+        const stamped = renderedStatus.startedUtc + (statusCard.current()?.elapsedSeconds ?? 0) * 1000;
+        const panel = renderStatusPanel(this.renderer, renderedStatus.toInput(), stamped);
         const fingerprint = JSON.stringify(panel);
         if (fingerprint === lastRendered) {
           statusCard.acknowledge();
@@ -3781,6 +3785,14 @@ export class Orchestrator {
       }
       editStatusSnapshot();
     };
+    const freezeStatusCard = (): void => {
+      statusCardSettled = true;
+      if (pendingRefresh) {
+        clearTimeout(pendingRefresh);
+        pendingRefresh = undefined;
+      }
+      editStatusSnapshot(true);
+    };
     const settleAttemptCard = async (): Promise<void> => {
       if (!humanAttempt) return;
       const projection = projectAttemptCard(
@@ -3789,14 +3801,9 @@ export class Orchestrator {
       );
       if (!projection) return;
       // Final settlement grants no execution ownership; it edits only this captured card.
-      statusCardSettled = true;
-      if (pendingRefresh) {
-        clearTimeout(pendingRefresh);
-        pendingRefresh = undefined;
-      }
       status.setState(projection.state);
       status.setAction(projection.action);
-      editStatusSnapshot(true);
+      freezeStatusCard();
     };
 
     // Heartbeat: tick the elapsed clock while nothing else changes, so a long
@@ -4073,7 +4080,7 @@ export class Orchestrator {
         // after it goes quiet, back to Done. Display-only — no session state
         // touched. A tool title is not evidence of pending work.
         if (
-          turnFinalized &&
+          turnFinalized && !statusCardSettled &&
           (event.kind === "agent-text" ||
             event.kind === "agent-thought" ||
             event.kind === "tool-start")
@@ -4933,7 +4940,8 @@ export class Orchestrator {
           this.currentSpeakerIds.delete(record.channelRef);
           this.currentAuthorIds.delete(record.channelRef);
         }
-        void refresh(true);
+        if (status.state === "Failed" && humanAttempt) freezeStatusCard();
+        else void refresh(true);
         if (isSimpleCardGifTerminal(status.state)) {
           await wrapUpStep("status-gif-delete", () => deleteSimpleCardGifMessage({
             ref: gifMsg,
@@ -9346,7 +9354,7 @@ export class Orchestrator {
       || (spec.kind === "ingest" && spec.session !== "live")) return;
     const target: ChannelRef = { platform: this.platformForChannel(spec.target), id: spec.target };
     const record = await this.bindThreadRecord(target, spec.cwd);
-    const preset = spec.preset ? this.store.getPresetByName(spec.preset) : null;
+    const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
     const isolated = spec.session === "isolated" || Boolean(preset || spec.agentId);
     const described = this.router.describeConfig(record, isolated ? {
       agent: preset?.agentId ?? spec.agentId ?? spec.preset,
@@ -9541,7 +9549,7 @@ export class Orchestrator {
     // the target thread's own session. Resolve the preset, force an isolated run
     // under its agent/model/effort/cwd, and prepend its instructions as cold-start
     // identity. `target` remains where output is posted for visibility.
-    const preset = spec.preset ? this.store.getPresetByName(spec.preset) : null;
+    const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
     const threadLocation = this.router.describeConfig(record).location?.value
       ?? resolveThreadLocation(this.config, spec.target);
     const requestedWorkerLocation = spec.location ?? threadLocation;
@@ -9941,6 +9949,7 @@ export class Orchestrator {
       let deliveredOutput = "";
       let toolSeen = false;
       let statusCardDone = false;
+      let statusCardFinalizeTimeout: SelfCanaryDispatchResult["statusCardFinalizeTimeout"];
 
       // STATUS PANEL: post the traditional live panel FIRST (above the answer),
       // driven from injectTurn's onEvent below. Resolve the panel's model/effort/
@@ -10381,8 +10390,14 @@ export class Orchestrator {
           "status-card-finalize",
           statusPanel.finalize(finalState, finalAction)
         );
-        statusCardDone = cardSettlement === "completed" &&
+        statusCardDone = cardSettlement.outcome === "completed" &&
           finalState === "Done" && statusPanel.lastEditSucceeded;
+        if (cardSettlement.outcome === "timed_out") {
+          statusCardFinalizeTimeout = {
+            durationMs: cardSettlement.durationMs,
+            timeoutMs: cardSettlement.timeoutMs,
+          };
+        }
       }
 
       if (result.error) {
@@ -10402,6 +10417,7 @@ export class Orchestrator {
         deliveredOutput,
         toolSeen,
         statusCardDone,
+        ...(statusCardFinalizeTimeout ? { statusCardFinalizeTimeout } : {}),
       };
     };
 
@@ -12025,7 +12041,7 @@ export class Orchestrator {
     dispatchId: string,
     step: string,
     settlement: Promise<void>
-  ): Promise<"completed" | "failed" | "timed_out"> {
+  ): Promise<{ outcome: "completed" | "failed" | "timed_out"; durationMs: number; timeoutMs: number }> {
     const startedAt = Date.now();
     const guarded = settlement.then(
       () => ({ outcome: "completed" as const }),
@@ -12060,7 +12076,7 @@ export class Orchestrator {
         "dispatch: settlement step"
       );
     }
-    return result.outcome;
+    return { outcome: result.outcome, durationMs: record.durationMs, timeoutMs: DISPATCH_SETTLEMENT_WARN_MS };
   }
 
   /** Build the streaming/indicator panel for a dispatch. `done: false` renders
@@ -20730,15 +20746,14 @@ async function raceWithTimeout<T>(
   timeoutMs: number,
   lastActivityAt?: () => number,
 ): Promise<T | "timeout"> {
-  // #460: the deadline is silence since the same last-output mark turnHealth
-  // reads, not wall time since prompt start. Omitting the mark keeps the old
-  // wall clock (no runtime yet). A missing hang-probe report is not read.
+  // A new prompt gets a full silence window while it prepares its submission.
+  // Later runtime activity extends the deadline.
   const started = Date.now();
   return raceUntilSilence(promise, {
     silenceMs: timeoutMs,
     lastActivityAt: () => {
       const at = lastActivityAt?.();
-      return typeof at === "number" && Number.isFinite(at) ? at : started;
+      return typeof at === "number" && Number.isFinite(at) ? Math.max(started, at) : started;
     },
   });
 }

@@ -944,6 +944,17 @@ export function makeGrokProfile(opts: {
 /** Custom ACP method the TUI `/usage` panel uses (leading underscore is load-bearing). */
 export const GROK_BILLING_METHOD = "_x.ai/billing";
 
+function grokQuotaRpcError(method: string, cause: unknown): Error {
+  const rpc = cause as { code?: unknown; message?: unknown } | null;
+  const code = typeof rpc?.code === "number" || typeof rpc?.code === "string" ? rpc.code : undefined;
+  const message = typeof rpc?.message === "string" ? rpc.message
+    : cause && typeof cause === "object" ? `rpc error ${code ?? ""}`.trim() : String(cause);
+  return Object.assign(new Error(
+    `grok quota RPC ${method} failed${code === undefined ? "" : ` (code=${code})`}: ${message}`,
+    { cause },
+  ), { method, ...(code === undefined ? {} : { code }) });
+}
+
 export interface GrokUsageData {
   subscriptionTier: string | null;
   /** 0–100 weekly (or current-period) allowance used. */
@@ -1018,7 +1029,12 @@ export async function fetchGrokUsageFromConnection(
   signal?: AbortSignal
 ): Promise<GrokUsageData> {
   signal?.throwIfAborted();
-  const raw = await request(GROK_BILLING_METHOD, {});
+  let raw: unknown;
+  try {
+    raw = await request(GROK_BILLING_METHOD, {});
+  } catch (error) {
+    throw grokQuotaRpcError(GROK_BILLING_METHOD, error);
+  }
   return parseGrokBilling(raw);
 }
 
@@ -1062,7 +1078,7 @@ export async function fetchGrokUsage(
   let nextId = 1;
   const pending = new Map<
     number,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void }
+    { method: string; resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
 
   const onData = (chunk: Buffer) => {
@@ -1087,9 +1103,7 @@ export async function fetchGrokUsage(
         const p = pending.get(msg.id)!;
         pending.delete(msg.id);
         if (msg.error) {
-          p.reject(
-            new Error(msg.error.message || `rpc error ${msg.error.code ?? ""}`.trim())
-          );
+          p.reject(grokQuotaRpcError(p.method, msg.error));
         } else {
           p.resolve(msg.result);
         }
@@ -1114,6 +1128,7 @@ export async function fetchGrokUsage(
         reject(new Error(`grok ${method} timed out after ${timeoutMs / 1000}s`));
       }, timeoutMs);
       pending.set(id, {
+        method,
         resolve: (v) => {
           clearTimeout(timer);
           resolve(v);

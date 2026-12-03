@@ -10,6 +10,7 @@ export function recoveryArmFixture(options: {
   existingOwner?: "armed" | "executing";
   observedInput?: "partial" | "prompt";
   disarmUnavailable?: boolean;
+  isAbandonedRecoveryArm?: (acpSessionId: string, submissionId: string) => boolean;
 } = {}) {
   const slot = 14, sid = "fixture-retained-session";
   const logger = { warn() {}, info() {}, error() {}, debug() {}, child() { return this; } } as unknown as Logger;
@@ -30,10 +31,11 @@ export function recoveryArmFixture(options: {
   let faulted = false;
   let armWaiting!: () => void;
   const armPending = new Promise<void>(resolve => { armWaiting = resolve; });
+  let disarmUnavailable = options.disarmUnavailable;
   const sendCmd = vi.fn(async (action: string, payload: any) => {
-    if (action === "listSlots") return { health: [{ slot, alive: true, attached: true }] };
+    if (action === "listSlots") return { health: [{ slot, alive: true, attached: true, recovery: owner.snapshot(slot) }] };
     if (action === "disarmRung1Recovery") {
-      if (options.disarmUnavailable) throw new Error("synthetic disarm reply unavailable");
+      if (disarmUnavailable) throw new Error("synthetic disarm reply unavailable");
       return { disarmed: owner.disarm(slot, payload.submissionId) };
     }
     if (action !== "armRung1Recovery") throw new Error(`unexpected control: ${action}`);
@@ -61,6 +63,7 @@ export function recoveryArmFixture(options: {
   });
   const runtime = new AgentRuntime({
     profile: { id: "fixture" } as AgentAdapter, logger, bridgeHealth: { sendCmd },
+    isAbandonedRecoveryArm: options.isAbandonedRecoveryArm,
     spawnFn: () => { throw new Error("fixture must retain its child"); },
   });
   const child = { slot, remoteRung1Recovery: true };
@@ -69,5 +72,6 @@ export function recoveryArmFixture(options: {
   runtime.onEvent(async event => { evidence.push(event); });
   const bind = vi.fn(async () => {}), release = vi.fn(async () => {});
   return { runtime, child, owner, slot, sid, timeout, prompt, sendCmd, evidence, bind, release, armPending,
+    restoreDisarm() { disarmUnavailable = false; },
     opts: { onRemoteRecovery: bind, onRemoteRecoveryReleased: release } };
 }

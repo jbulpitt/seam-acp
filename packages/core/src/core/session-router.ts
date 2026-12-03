@@ -1704,6 +1704,8 @@ export class SessionRouter {
       mcpServers,
       spawnFn: plan.spawnChild,
       bridgeHealth: plan.bridgeHealth,
+      isAbandonedRecoveryArm: (sessionId, submissionId) =>
+        this.store.turnAttempts.hasAbandonedRecoveryArm(record.channelRef, sessionId, submissionId),
       modelFallbacks: (requestedModel, used, requestedEffort) =>
         this.planModelFallbacks({ agentId, location }, requestedModel, requestedEffort, used ?? plan.fallbackContextTokens ?? null),
       ...(effortDescriptor ? { effortDescriptor } : {}),

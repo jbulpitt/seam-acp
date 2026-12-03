@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
+import { TurnAttemptStore } from "../packages/core/src/core/dispatch/attempt-store.js";
 import { recoveryArmFixture } from "./helpers/recovery-arm.js";
 
 afterEach(() => { vi.useRealTimers(); });
@@ -104,4 +106,49 @@ describe("pre-submit recovery arm ownership", () => {
     expect(h.owner.snapshot(h.slot)).toMatchObject({ phase: "armed" });
     expect(h.prompt).not.toHaveBeenCalled();
   });
+
+  it.each([undefined, "partial"] as const)(
+    "uses a terminal unsent receipt after both control replies were lost (prior input: %s)",
+    async observedInput => {
+      vi.useFakeTimers();
+      const db = new Database(":memory:");
+      try {
+        const ledger = new TurnAttemptStore(db);
+        const target = "thread";
+        const h = recoveryArmFixture({
+          fail: "timeout", disarmUnavailable: true, observedInput,
+          isAbandonedRecoveryArm: (sid, id) => ledger.hasAbandonedRecoveryArm(target, sid, id),
+        });
+        const spec = { id: "prior", target, session: "live" as const, kind: "handoff" as const,
+          createdUtc: new Date().toISOString(), prompt: "synthetic first request" };
+        const attempt = ledger.claim(spec, "fixture", "first-controller");
+        ledger.bind(attempt, h.sid);
+        const first = h.runtime.prompt(spec.prompt, undefined, h.opts).catch(error => error);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(await first).toBe(h.timeout);
+        const saved = h.evidence.filter(e => e.kind === "submission-evidence").at(-1)!.evidence;
+        expect(saved).toMatchObject({ outcome: "not_sent", phase: "intent" });
+        expect(ledger.recordSubmission(attempt, saved)).toBe(true);
+        expect(ledger.complete(attempt, { id: spec.id, target, status: "failed", finishedUtc: new Date().toISOString() })).toBe(true);
+        h.restoreDisarm();
+        h.sendCmd.mockClear();
+        const next = h.runtime.prompt("synthetic next request", undefined, h.opts);
+        if (observedInput) {
+          await expect(next).rejects.toThrow("rung-1 recovery already owns this slot submission");
+          expect(h.sendCmd).toHaveBeenCalledWith("disarmRung1Recovery", { slot: h.slot, submissionId: saved.id });
+          expect(h.owner.snapshot(h.slot)?.submissionId).toBe(saved.id);
+          expect(h.prompt).not.toHaveBeenCalled();
+        } else {
+          await expect(next).resolves.toEqual({ stopReason: "end_turn", cancelled: false });
+          expect(h.sendCmd.mock.calls.map(([action]) => action)).toEqual([
+            "armRung1Recovery", "listSlots", "disarmRung1Recovery", "armRung1Recovery",
+          ]);
+          expect(h.prompt.mock.calls.map(([{ sessionId, prompt }]) => ({ sessionId, prompt }))).toEqual([
+            { sessionId: h.sid, prompt: [{ type: "text", text: "synthetic next request" }] },
+          ]);
+        }
+      } finally {
+        db.close();
+      }
+    });
 });

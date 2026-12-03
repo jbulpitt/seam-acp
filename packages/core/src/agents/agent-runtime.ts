@@ -54,6 +54,7 @@ import {
   isRemoteRecoverySnapshot,
   type AgentAdapter,
   type AdapterErrorClassification,
+  type BridgeSlotHealth,
   type CatalogEffort,
   type RemoteExitEvidence,
   type makeMux,
@@ -462,6 +463,7 @@ export class AgentRuntime {
   ) => ReturnType<AgentAdapter["spawn"]> | Promise<ReturnType<AgentAdapter["spawn"]>>;
   private readonly catalogEffort?: CatalogEffort;
   private readonly bridgeHealth?: Partial<BridgeHealthSource>;
+  private readonly isAbandonedRecoveryArm?: (sessionId: string, submissionId: string) => boolean;
   private readonly modelFallbacks?: (model: string, used?: number, effort?: string) => ModelFallbackPlan;
   private observedContextUsed?: number;
   private lastModelFallbackNotice?: string;
@@ -623,6 +625,7 @@ export class AgentRuntime {
     effortDescriptor?: CatalogEffort;
     /** Bridge child owner; absent only in narrow test/embedding shims. */
     bridgeHealth?: Partial<BridgeHealthSource>;
+    isAbandonedRecoveryArm?: (sessionId: string, submissionId: string) => boolean;
     /** Upstream precomputation, called before trying a model, never on failure. */
     modelFallbacks?: (model: string, used?: number, effort?: string) => ModelFallbackPlan;
     elicitationHandler?: ElicitationHandler;
@@ -658,6 +661,7 @@ export class AgentRuntime {
     this.mcpServers = opts.mcpServers ?? [];
     this.catalogEffort = opts.effortDescriptor;
     this.bridgeHealth = opts.bridgeHealth;
+    this.isAbandonedRecoveryArm = opts.isAbandonedRecoveryArm;
     this.modelFallbacks = opts.modelFallbacks;
     this.loadSessionTimeoutMs = opts.loadSessionTimeoutMs ?? SESSION_LOAD_TIMEOUT_MS;
     this.hangSilenceMs = opts.hangSilenceMs ?? HANG_SILENCE_MS;
@@ -1220,6 +1224,37 @@ export class AgentRuntime {
     return flattenConfigSelectOptions(option.options).map((candidate) => candidate.value);
   }
 
+  private async armRemoteRecovery(
+    send: BridgeHealthSource["sendCmd"], slot: number, acpSessionId: string, submissionId: string
+  ): Promise<unknown> {
+    const arm = () => send("armRung1Recovery", {
+      slot, submissionId, acpSessionId, continuation: CONTINUE_PROMPT,
+    });
+    try {
+      return await arm();
+    } catch (error) {
+      const isAbandoned = this.isAbandonedRecoveryArm;
+      if (!isAbandoned || errorMessage(error) !== "rung-1 recovery already owns this slot submission") throw error;
+      try {
+        const listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
+        const owner = listed?.health?.find(row => row.slot === slot && row.alive)?.recovery;
+        if (!isRemoteRecoverySnapshot(owner) || owner.phase !== "armed"
+          || owner.acpSessionId !== acpSessionId || owner.submissionId === submissionId
+          || !isAbandoned(acpSessionId, owner.submissionId)) throw error;
+        // The child also refuses disarm if it observed any input.
+        const result = await send("disarmRung1Recovery", { slot, submissionId: owner.submissionId });
+        if (result?.disarmed !== true) throw error;
+        this.logger.info({ slot, submissionId: owner.submissionId }, "released abandoned pre-submit recovery arm");
+      } catch (recoveryError) {
+        if (recoveryError !== error) {
+          this.logger.warn({ err: recoveryError, slot }, "abandoned pre-submit recovery could not be confirmed");
+        }
+        throw error;
+      }
+      return arm();
+    }
+  }
+
   async prompt(
     text: string,
     attachments?: ReadonlyArray<MessageAttachment>,
@@ -1424,14 +1459,7 @@ export class AgentRuntime {
         && opts.onRemoteRecoveryReleased
       ) {
         try {
-          const snapshot = await this.bridgeHealth.sendCmd("armRung1Recovery", {
-            slot,
-            submissionId: receipt.submission.id,
-            acpSessionId: sid,
-            // Never the original brief. All adapters share this ACP prompt path,
-            // so this is the same no-replay guarantee for every remote profile.
-            continuation: CONTINUE_PROMPT,
-          });
+          const snapshot = await this.armRemoteRecovery(this.bridgeHealth.sendCmd, slot, sid, receipt.submission.id);
           if (!isRemoteRecoverySnapshot(snapshot)
             || snapshot.submissionId !== receipt.submission.id
             || snapshot.acpSessionId !== sid

@@ -1083,6 +1083,22 @@ export class TurnAttemptStore {
     return row ? this.get(row.id) : null;
   }
 
+  /** Only a terminal receipt proves a different turn will never send this prompt. */
+  hasAbandonedRecoveryArm(target: string, acpSessionId: string, submissionId: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM turn_attempts AS attempt
+      JOIN json_each(attempt.runtime_json, '$.submissions') AS submission
+      WHERE attempt.acp_session_id=? AND attempt.state IN ('completed','cancelled')
+        AND json_extract(attempt.spec_json, '$.target')=?
+        AND json_extract(submission.value, '$.id')=?
+        AND json_extract(submission.value, '$.acpSessionId')=attempt.acp_session_id
+        AND json_extract(submission.value, '$.generation')=attempt.generation
+        AND json_extract(submission.value, '$.phase')='intent'
+        AND json_extract(submission.value, '$.outcome')='not_sent'
+        AND json_extract(submission.value, '$.acceptance.reason')='rpc_never_invoked'
+        AND json_extract(submission.value, '$.rpcInvokedUtc') IS NULL
+      LIMIT 1`).get(acpSessionId, target, submissionId) !== undefined;
+  }
+
   list(state: TurnAttempt["state"], onUnreadable: (id: string, err: unknown) => void =
     (id, err) => console.error("dispatch: unreadable SQL attempt; other attempts remain available", id, err)): TurnAttempt[] {
     const attempts: TurnAttempt[] = [];

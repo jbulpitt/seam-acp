@@ -1275,7 +1275,7 @@ describe("ServiceStatusStore", () => {
           observedAt: T0,
         });
       }
-      expect(store.listIncidents({ limit: 100 })).toHaveLength(2);
+      expect(store.listIncidents({ limit: 100 }, T0)).toHaveLength(2);
 
       store.recordSuccess({
         source: SOURCE,
@@ -1284,9 +1284,9 @@ describe("ServiceStatusStore", () => {
         observedAt: at(HISTORY_RETENTION_MS + 60_000),
       });
 
-      // The other source's row is untouched by a refresh it did not take part in.
-      expect(store.listIncidents({ sourceId: SOURCE.id, limit: 100 })).toHaveLength(0);
-      expect(store.listIncidents({ sourceId: OTHER.id, limit: 100 })).toHaveLength(1);
+      // Read at T0 to distinguish a pruned row from a retained but expired row.
+      expect(store.listIncidents({ sourceId: SOURCE.id, limit: 100 }, T0)).toHaveLength(0);
+      expect(store.listIncidents({ sourceId: OTHER.id, limit: 100 }, T0)).toHaveLength(1);
     });
 
     it("ages resolved history out even when every later poll fails", () => {

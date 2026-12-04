@@ -19,6 +19,7 @@
  * report-back own correlation and delivery — exactly as the operator-dispatch
  * bridge and the `<seam-*>` fence directives already do.
  */
+import type { ChoiceSelectionInput, ChoiceReviewResult, ChoiceListResult, ChoiceSelectionResult } from "../choice/review.js";
 import type { TestDriverClient } from "../test-driver.js";
 import type { MessageLink } from "../../platforms/chat-adapter.js";
 import type { TestInteractionSpec } from "../../platforms/discord/synthetic-interaction.js";
@@ -463,6 +464,10 @@ export interface SeamMcpServerDeps {
       } & MessageLink)
     | { ok: false; error: string }
   >;
+  /** Existing project cards; the backend applies shared scope and explicit owner delegation. */
+  listChoices?: (record: SessionRecord, channel?: string) => Promise<ChoiceListResult>;
+  getChoice?: (record: SessionRecord, choiceId: string) => Promise<ChoiceReviewResult>;
+  selectChoice?: (record: SessionRecord, input: ChoiceSelectionInput) => Promise<ChoiceSelectionResult>;
   /** Cancel an open choice card in the calling (authoring) thread (#91). */
   cancelChoice?: (
     record: SessionRecord,
@@ -1623,6 +1628,25 @@ const TOOLS = [
     },
   },
   {
+    name: "list_choices",
+    description: "Find open existing choice cards in your configured project channels. Frozen options and selection delegation are included. No selection is made.",
+    inputSchema: { type: "object", properties: { channel: { type: "string", description: "Optional project channel ID; omit to list cards in your visible projects." } } },
+  },
+  {
+    name: "get_choice",
+    description: "Inspect an existing choice card's frozen options, source link, agent/human selection and existing dispatch delivery state in your project scope.",
+    inputSchema: { type: "object", properties: { choiceId: { type: "string" } }, required: ["choiceId"] },
+  },
+  {
+    name: "select_choice",
+    description: "Select frozen options on an existing project choice card only with explicit owner delegation. Attributed to YOUR authenticated agent session, never a human. The same single-use claim and ordinary option dispatch run; repeated calls/human races cannot select twice.",
+    inputSchema: { type: "object", properties: {
+      choiceId: { type: "string" }, optionIndex: { type: "integer", minimum: 0, description: "Zero-based frozen option index for a single selection." },
+      optionIndices: { type: "array", items: { type: "integer", minimum: 0 }, description: "Frozen option indices for a multi-select Confirm." },
+      customText: { type: "string", description: "Response for an existing custom option; frozen prompt options ignore it." },
+    }, required: ["choiceId"] },
+  },
+  {
     name: "cancel_choice",
     description:
       "Cancel an open choice card you published in THIS thread. Participants cannot cancel. Exhausted/cancelled cards have disabled buttons.",
@@ -1826,6 +1850,7 @@ const INSTRUCTIONS = [
   "  the woken turn to continue a loop. This is the working substrate for \"wake me in N minutes\"; the",
   "  native ScheduleWakeup / Monitor tools do NOT function here, so use this instead.",
   "- cancel_wake(wakeId): cancel a pending wake you scheduled.",
+  "- list_choices / get_choice / select_choice: inspect existing project cards and select only with explicit owner delegation; agent identity and ordinary single-use delivery are preserved. See docs/agent-guides/interactive-prompts.md.",
   "- create_choice / cancel_choice / submit_result: frozen click-cards; HTTP ingest + declared JSON result. Participants cannot author. See docs/agent-guides/interactive-prompts.md.",
   "- create_ingest / cancel_ingest: headless HTTP endpoint (no Discord card). Isolated silent scoring, retries unlimited. Token once. Same POST /ingest + submit_result. `thread` instead makes each POST a live handoff into that thread (no HTTP result).",
   "- create_live_help / cancel_live_help: Gemini joins a Discord voice channel (audio↔audio). Parallel to this text session. Course participants may start and stop their own live-help session. See docs/agent-guides/live-help.md.",
@@ -2195,6 +2220,10 @@ export class SeamMcpServer {
           return rpcResult(id, await this.toolConfigPropose(record, args));
         case "create_choice":
           return rpcResult(id, await this.toolCreateChoice(record, args));
+        case "list_choices":
+        case "get_choice":
+        case "select_choice":
+          return rpcResult(id, await this.toolReviewChoice(name, record, args));
         case "cancel_choice":
           return rpcResult(id, await this.toolCancelChoice(record, args));
         case "submit_result":
@@ -3295,6 +3324,31 @@ export class SeamMcpServer {
     return result.ok
       ? textResult(`Live help ${liveId} hanging up.`)
       : textResult(result.error, true);
+  }
+
+  private async toolReviewChoice(
+    name: string, caller: SessionRecord, args: Record<string, unknown>
+  ): Promise<McpToolResult> {
+    let result: ChoiceListResult | ChoiceReviewResult | ChoiceSelectionResult;
+    if (name === "list_choices") {
+      if (!this.deps.listChoices) return textResult("Choice review is not supported on this deployment.", true);
+      const channel = optionalString(args, "channel");
+      result = await this.deps.listChoices(caller, channel);
+      if (result.ok && channel && this.deps.checkProjectChannel) await this.deps.checkProjectChannel(channel);
+    } else if (name === "get_choice") {
+      if (!this.deps.getChoice) return textResult("Choice review is not supported on this deployment.", true);
+      result = await this.deps.getChoice(caller, requireString(args, "choiceId"));
+    } else {
+      if (!this.deps.selectChoice) return textResult("Delegated choice selection is not supported on this deployment.", true);
+      result = await this.deps.selectChoice(caller, {
+        choiceId: requireString(args, "choiceId"),
+        ...(args.optionIndex !== undefined ? { optionIndex: args.optionIndex as number } : {}),
+        ...(args.optionIndices !== undefined ? { optionIndices: args.optionIndices as number[] } : {}),
+        ...(args.customText !== undefined ? { customText: requireString(args, "customText") } : {}),
+      });
+    }
+    if (!result.ok) return textResult(result.error, true);
+    return { ...textResult(JSON.stringify(result)), structuredContent: result };
   }
 
   private async toolCancelChoice(

@@ -369,14 +369,16 @@ export function wrapChoicePrompt(opts: {
   authoringThread: string;
   destination: string;
   payload: string;
-  source?: "discord" | "http";
+  source?: "discord" | "http" | "agent";
   wrapper?: string;
   untrustedStudentId?: string | null;
 }): string {
   const http = opts.source === "http";
   const who = http
     ? `HTTP ingest (site token; not a Discord user). Actor ${opts.clickerName} (id ${opts.clickerId}). Claimed student id (untrusted): ${opts.untrustedStudentId || "(none)"}.`
-    : `clicked by ${opts.clickerName} (id ${opts.clickerId}).`;
+    : opts.source === "agent"
+      ? `selected by agent ${opts.clickerName.replace(/^Agent /, "")} (id ${opts.clickerId}).`
+      : `clicked by ${opts.clickerName} (id ${opts.clickerId}).`;
   const resultHint = http
     ? `Declare the student-facing HTTP body with submit_result({...}) or a seam-result fence. That JSON is the HTTP response — not the Discord transcript.`
     : "";
@@ -402,7 +404,7 @@ export function wrapChoiceMultiPrompt(opts: {
   authoringThread: string;
   destination: string;
   payloads: readonly string[];
-  source?: "discord" | "http";
+  source?: "discord" | "http" | "agent";
   wrapper?: string;
   untrustedStudentId?: string | null;
 }): string {
@@ -410,7 +412,9 @@ export function wrapChoiceMultiPrompt(opts: {
   const http = opts.source === "http";
   const who = http
     ? `HTTP ingest (site token; not a Discord user). Actor ${opts.clickerName} (id ${opts.clickerId}). Claimed student id (untrusted): ${opts.untrustedStudentId || "(none)"}.`
-    : `clicked by ${opts.clickerName} (id ${opts.clickerId}).`;
+    : opts.source === "agent"
+      ? `selected by agent ${opts.clickerName.replace(/^Agent /, "")} (id ${opts.clickerId}).`
+      : `clicked by ${opts.clickerName} (id ${opts.clickerId}).`;
   const resultHint = http
     ? `Declare the student-facing HTTP body with submit_result({...}) or a seam-result fence. That JSON is the HTTP response — not the Discord transcript.`
     : "";

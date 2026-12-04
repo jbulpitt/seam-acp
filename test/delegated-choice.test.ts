@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pino } from "pino";
@@ -9,6 +9,7 @@ import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrato
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import type { SessionRecord } from "../packages/core/src/core/types.js";
+import { buildChannelPresetMaps } from "../packages/core/src/config.js";
 import { testSessionRouter } from "./helpers/session-fixture.js";
 
 const cleanups: Array<() => unknown | Promise<unknown>> = [];
@@ -28,19 +29,19 @@ async function fixture() {
   const author = record("201", "200", "claude");
   const stranger = record("301", "300");
   for (const r of [reviewer, author, stranger]) store.upsert(r);
-  const config = { DATA_DIR: dir, REPOS_ROOT: "/fixture", DISCORD_ALLOWED_USER_IDS: new Set(["owner"]),
+  const config = { DATA_DIR: dir, REPOS_ROOT: "/fixture", DISCORD_ALLOWED_USER_IDS: new Set(["1"]),
     SEAM_PARTICIPANT_USER_IDS: new Set(), SEAM_CONFIG_ADMIN_USER_IDS: new Set(),
     threadPresets: new Map([["101", { projectChannels: ["200"], choiceSelectionChannels: ["200"], location: "review-host" }]]),
     channelPresets: new Map() };
   const adapter = {
     sendChoiceCard: vi.fn(async (channel) => ({ channel, id: "900", jumpUrl: "https://discord.com/channels/fixture/201/900" })),
-    editChoiceCard: vi.fn(async () => {}),
+    editChoiceCard: vi.fn(async (_ref: any, _card: any) => {}),
     getThreadLiveState: vi.fn(async () => ({ locked: false, archived: false })),
     getMessageLink: vi.fn(async (channel, messageId) => ({ jumpUrl: `https://discord.com/channels/fixture/${channel.id}/${messageId}` })),
   };
   const orch = new Orchestrator({ logger: logger as any, store, config: config as any,
     router: testSessionRouter({ listProfiles: () => [] }) as any, adapter: adapter as any, renderer: {} as any });
-  (orch as any).currentAuthorIds.set(author.channelRef, "owner");
+  (orch as any).currentAuthorIds.set(author.channelRef, "1");
   const deps = { logger, resolveSession: (token) => token === "reviewer" ? reviewer : token === "stranger" ? stranger : undefined,
     enqueueDispatch: async () => {},
     listChoices: (caller, channel) => (orch as any).listChoices(caller, channel),
@@ -76,7 +77,7 @@ describe("delegated selection of existing choice cards", () => {
     expect(view.structuredContent.card).toMatchObject({ body: "Fixture text only; no external send.",
       options: [expect.objectContaining({ index: 0, label: "Send as drafted" }), expect.objectContaining({ index: 1, label: "Revise" })],
       jumpUrl: "https://discord.com/channels/fixture/201/900" });
-    const selected = await h.call("select_choice", { choiceId, optionIndex: 0, userId: "owner", agentId: "forged" });
+    const selected = await h.call("select_choice", { choiceId, optionIndex: 0, userId: "1", agentId: "forged" });
     expect(selected.isError).not.toBe(true);
     const specs = h.pending(); expect(specs).toHaveLength(1);
     const spec = specs[0]!;
@@ -128,26 +129,26 @@ describe("delegated selection of existing choice cards", () => {
 
   it("a human racing the agent shares the single durable claim and one option dispatch", async () => {
     const h = await fixture(); const choiceId = await h.publish(); const replies: string[] = [];
-    const human = (h.orch as any).handleChoiceCardInteraction({ userId: "owner", userName: "Human owner",
+    const human = (h.orch as any).handleChoiceCardInteraction({ userId: "1", userName: "Human owner",
       channel: { platform: "discord", id: "201" }, customId: makeChoiceCustomId(choiceId, 1), kind: "button",
       messageId: "900", replyEphemeral: async t => { replies.push(t); }, followUpEphemeral: async t => { replies.push(t); } });
     const agent = h.call("select_choice", { choiceId, optionIndex: 0 });
     await Promise.all([human, agent]);
     expect(h.store.getChoiceCard(choiceId)?.clickCount).toBe(1); expect(h.pending()).toHaveLength(1);
     const card = h.store.getChoiceCard(choiceId)!;
-    expect(["owner", "agent:discord:101"]).toContain(card.lastClickerId);
-    expect(h.pending()[0]!.prompt).toContain(card.lastClickerId === "owner" ? "clicked by Human owner" : "selected by agent");
+    expect(["1", "agent:discord:101"]).toContain(card.lastClickerId);
+    expect(h.pending()[0]!.prompt).toContain(card.lastClickerId === "1" ? "clicked by Human owner" : "selected by agent");
   });
 
   it("preserves human-only cards targeted to a named user and ordinary human selection", async () => {
-    const h = await fixture(); const choiceId = await h.publish({ targetUserId: "owner" });
+    const h = await fixture(); const choiceId = await h.publish({ targetUserId: "1" });
     const refused = await h.call("select_choice", { choiceId, optionIndex: 0 });
     expect(refused.isError).toBe(true); expect(h.store.getChoiceCard(choiceId)?.clickCount).toBe(0);
-    await (h.orch as any).handleChoiceCardInteraction({ userId: "owner", userName: "Human owner",
+    await (h.orch as any).handleChoiceCardInteraction({ userId: "1", userName: "Human owner",
       channel: { platform: "discord", id: "201" }, customId: makeChoiceCustomId(choiceId, 0), kind: "button",
       messageId: "900", replyEphemeral: async () => {}, followUpEphemeral: async () => {} });
-    expect(h.store.getChoiceCard(choiceId)).toMatchObject({ lastClickerId: "owner", lastClickerName: "Human owner", clickCount: 1 });
-    expect(h.pending()[0]!.prompt).toContain("clicked by Human owner (id owner).");
+    expect(h.store.getChoiceCard(choiceId)).toMatchObject({ lastClickerId: "1", lastClickerName: "Human owner", clickCount: 1 });
+    expect(h.pending()[0]!.prompt).toContain("clicked by Human owner (id 1).");
   });
 
   it("invalid option and unavailable destination do not consume; cancellation remains authoritative", async () => {
@@ -168,6 +169,37 @@ describe("delegated selection of existing choice cards", () => {
     expect(h.store.getChoiceCard(choiceId)?.lastOptionIndices).toEqual([0, 1]);
     expect(h.pending()).toHaveLength(1); expect(h.pending()[0]!.prompt).toContain("REVISION_REQUESTED");
     expect(h.pending()[0]!.prompt).toContain("selected by agent");
+  });
+
+  it.each(["reauth-accept:fixture", "parked-turn:resume:fixture", "parked-turn:cancel:fixture"])("leaves controller recovery action %s on its existing human handler", async payload => {
+    const h = await fixture(); const choiceId = await h.publish({ options: [{ label: "Recovery", kind: "prompt", payload }] });
+    expect((await h.call("get_choice", { choiceId })).structuredContent.card.canSelect).toBe(false);
+    const result = await h.call("select_choice", { choiceId, optionIndex: 0 });
+    expect(result.isError).toBe(true); expect(result.content[0].text).toContain("human");
+    expect(h.store.getChoiceCard(choiceId)?.clickCount).toBe(0);
+  });
+
+  it("custom options use the provided response, frozen prompt payloads cannot be replaced", async () => {
+    const h = await fixture(); const choiceId = await h.publish({ options: [{ label: "Describe revision", kind: "custom" }] });
+    expect((await h.call("select_choice", { choiceId, optionIndex: 0 })).isError).toBe(true);
+    expect((await h.call("select_choice", { choiceId, optionIndex: 0, customText: "Synthetic revision only." })).isError).not.toBe(true);
+    expect(h.pending()[0]!.prompt).toContain("Synthetic revision only.");
+    const frozen = await h.publish();
+    expect((await h.call("select_choice", { choiceId: frozen, optionIndex: 1, customText: "REPLACE FROZEN PAYLOAD" })).isError).not.toBe(true);
+    const selected = h.pending().find(spec => spec.correlationId === frozen)!;
+    expect(selected.prompt).toContain("REVISION_REQUESTED"); expect(selected.prompt).not.toContain("REPLACE FROZEN PAYLOAD");
+  });
+
+  it("loads and revokes owner delegation through the real presets file parser", async () => {
+    const h = await fixture(); const file = path.join(h.dir, "presets.json");
+    writeFileSync(file, JSON.stringify({ threads: { "101": { projectChannels: ["200"], choiceSelectionChannels: ["200"] } } }));
+    h.config.threadPresets = buildChannelPresetMaps(file).threadPresets as typeof h.config.threadPresets;
+    const choiceId = await h.publish();
+    expect((await h.call("get_choice", { choiceId })).structuredContent.card.canSelect).toBe(true);
+    writeFileSync(file, JSON.stringify({ threads: { "101": { projectChannels: ["200"] } } }));
+    h.config.threadPresets = buildChannelPresetMaps(file).threadPresets as typeof h.config.threadPresets;
+    expect((await h.call("select_choice", { choiceId, optionIndex: 0 })).isError).toBe(true);
+    expect(h.store.getChoiceCard(choiceId)?.clickCount).toBe(0);
   });
 
   it("durable attribution and single-use survive reopening the store", async () => {

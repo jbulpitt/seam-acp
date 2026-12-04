@@ -180,6 +180,8 @@ async function makeHarness(opts?: {
   searchMessages?: SeamMcpServerDeps["searchMessages"];
   listThreads?: SeamMcpServerDeps["listThreads"];
   resolveThread?: SeamMcpServerDeps["resolveThread"];
+  projectChannels?: SeamMcpServerDeps["projectChannels"];
+  checkProjectChannel?: SeamMcpServerDeps["checkProjectChannel"];
   getThreadLiveState?: SeamMcpServerDeps["getThreadLiveState"];
   configureThread?: SeamMcpServerDeps["configureThread"];
   rebuildThread?: SeamMcpServerDeps["rebuildThread"];
@@ -305,6 +307,8 @@ async function makeHarness(opts?: {
     ...(opts?.searchMessages ? { searchMessages: opts.searchMessages } : {}),
     ...(opts?.listThreads ? { listThreads: opts.listThreads } : {}),
     ...(opts?.resolveThread ? { resolveThread: opts.resolveThread } : {}),
+    ...(opts?.projectChannels ? { projectChannels: opts.projectChannels } : {}),
+    ...(opts?.checkProjectChannel ? { checkProjectChannel: opts.checkProjectChannel } : {}),
     ...(opts?.getThreadLiveState ? { getThreadLiveState: opts.getThreadLiveState } : {}),
     ...(opts?.configureThread ? { configureThread: opts.configureThread } : {}),
     ...(opts?.rebuildThread ? { rebuildThread: opts.rebuildThread } : {}),
@@ -2125,6 +2129,42 @@ describe("SeamMcpServer", () => {
     expect(body.result.content[0].text).toContain("cross-channel context");
     expect(readMessages).toHaveBeenCalledWith("outside-unmanaged-thread", { limit: 7 });
     expect(resolveThread).not.toHaveBeenCalled();
+  });
+
+  it("reads and searches designated project threads without granting thread administration", async () => {
+    const target = makeRecord({ id: "discord:700000000000000003", channelRef: "700000000000000003", parentRef: "700000000000000002" });
+    const checkProjectChannel = vi.fn(async () => {});
+    const readMessages = vi.fn(async () => ({ threadId: target.channelRef, messages: [], hasMoreBefore: false, hasMoreAfter: false }));
+    const searchMessages = vi.fn(async () => ({ query: "needle", hits: [], truncated: false, pagesFetched: 0 }));
+    const configureThread = vi.fn();
+    h = await makeHarness({ resolveThread: id => id === target.channelRef ? target : undefined,
+      projectChannels: () => [target.parentRef!], checkProjectChannel, readMessages, searchMessages, configureThread });
+    const call = (name: string, args: unknown) => h.call("tools/call", { name, arguments: args }, { "X-Seam-Session": "good-token" });
+    const read = await call("read_messages", { thread: target.channelRef, limit: 3, before: "anchor" });
+    expect(read.body.result.isError).not.toBe(true);
+    expect(readMessages).toHaveBeenCalledWith(target.channelRef, { limit: 3, before: "anchor" });
+    expect((await call("search_messages", { query: "needle", threads: [target.channelRef] })).body.result.isError).not.toBe(true);
+    expect(searchMessages).toHaveBeenCalledWith(expect.objectContaining({ threads: [{ id: target.channelRef, name: null }] }));
+    expect(checkProjectChannel).toHaveBeenCalledTimes(2);
+    expect((await call("configure_thread", { thread: target.channelRef, role: "reviewer" })).body.result.isError).toBe(true);
+    expect(configureThread).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes an unavailable project from an accessible empty project", async () => {
+    let unavailable = true;
+    const listThreads = vi.fn(async () => []);
+    h = await makeHarness({ projectChannels: () => ["700000000000000002"], listThreads,
+      checkProjectChannel: async () => { if (unavailable) throw new Error("Discord Missing Access (50001)"); } });
+    const call = () => h.call("tools/call", { name: "threads", arguments: { scope: "700000000000000002" } }, { "X-Seam-Session": "good-token" });
+    const failed = await call();
+    expect(failed.body.result.isError).toBe(true);
+    expect(failed.body.result.content[0].text).toContain("Discord Missing Access (50001)");
+    expect(listThreads).not.toHaveBeenCalled();
+    unavailable = false;
+    const empty = await call();
+    expect(empty.body.result.isError).not.toBe(true);
+    expect(empty.body.result.content[0].text).toContain("No Seam threads found in project channel");
+    expect(listThreads).toHaveBeenCalledWith(expect.objectContaining({ channelRef: "thread-caller" }), "700000000000000002");
   });
 
   // --- threads: discover addressable teammate threads (#73) ----------------

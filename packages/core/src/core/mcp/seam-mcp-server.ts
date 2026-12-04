@@ -213,7 +213,7 @@ export interface SeamMcpServerDeps {
     originRef: string;
     promptPreview?: string | null;
   }) => { chainId: string; firstHop: string };
-  /** Shared cursor reader used by same-channel read_messages and cross-channel peek. */
+  /** Shared cursor reader used by local/project read_messages and raw cross-channel peek. */
   readMessages?: (threadId: string, input: ReadMessagesInput) => Promise<ReadMessagesResult>;
   /** Swappable search backend (live Discord walk in v1; future FTS may replace it). */
   searchMessages?: (input: SearchMessagesInput) => Promise<SearchMessagesResult>;
@@ -222,7 +222,7 @@ export interface SeamMcpServerDeps {
    * activity first. Composed in index.ts from `listSessionsByParent` (the SQL
    * per-channel query, so a quiet-but-bound thread is never lost to a global
    * newest-N cap), `router.isBusy`/`describeConfig`, and the platform's
-   * thread-name / live-state lookups. Self-scoped by construction — the channel
+   * thread-name / live-state lookups. The channel
    * defaults to `record.parentRef`; authorized project calls pass a parent ID. Undefined ⇒ thread
    * discovery is unsupported on this deployment.
    */
@@ -233,7 +233,7 @@ export interface SeamMcpServerDeps {
   checkProjectChannel?: (channelId: string) => Promise<void>;
   /** Token-scoped work metadata, separate from thread busy and global counters. */
   getScheduledWork?: (record: SessionRecord) => ScheduledActivitySnapshot;
-  /** Resolve one target thread. The tool independently enforces same-channel scope. */
+  /** Resolve one target thread. Each operation applies its existing scope. */
   resolveThread?: (threadId: string) => SessionRecord | null | undefined;
   /** Authoritative platform existence check for an addressed thread. Undefined
    *  means confirmed gone; rejection means the platform could not be checked. */
@@ -2981,14 +2981,9 @@ export class SeamMcpServer {
     const scope = optionalString(args, "scope");
     const external = Boolean(scope && scope !== "self" && scope !== caller.channelRef &&
       scope !== caller.id && scope !== caller.parentRef);
-    if (
-      scope &&
-      scope !== "self" &&
-      scope !== caller.channelRef &&
-      scope !== caller.id &&
-      scope !== caller.parentRef &&
-      !this.deps.projectChannels?.(caller).includes(scope)
-    ) {
+    const projects = (this.deps.projectChannels?.(caller) ?? []).filter(id => id !== caller.parentRef);
+    const hint = projects.length ? `\nOwner-configured project channels: ${projects.join(", ")}. Use threads(scope: "<channel ID>") to discover each project.` : "";
+    if (external && !projects.includes(scope!)) {
       return textResult(
         `Refused: listing another channel's threads is a privileged capability that is not ` +
           `available here. You can only list your own channel. Requested scope: "${scope}".`,
@@ -2999,7 +2994,7 @@ export class SeamMcpServer {
     // session is not a thread under a channel, so there are no teammates to list.
     if (!caller.parentRef && !external) {
       return textResult(
-        "This session is not a thread under a channel, so it has no sibling threads to discover."
+        "This session is not a thread under a channel, so it has no sibling threads to discover." + hint
       );
     }
 
@@ -3007,11 +3002,12 @@ export class SeamMcpServer {
     const entries = external ? await this.deps.listThreads(caller, scope) : await this.deps.listThreads(caller);
     const scheduled = external ? undefined : this.deps.getScheduledWork?.(caller);
     if (entries.length === 0 && !scheduled) {
-      return textResult(external ? `No Seam threads found in project channel ${scope}.` : "No threads found in your channel.");
+      return textResult(external ? `No Seam threads found in project channel ${scope}.` : "No threads found in your channel." + hint);
     }
 
     const lines = [external ? `Threads in project channel ${scope} (${entries.length}, newest first):`
       : `Threads in your channel (${entries.length}, newest first):`, ""];
+    if (!external && hint) lines.push(hint, "");
     for (const t of entries) {
       const addressable = looksLikeThreadId(t.id) || Boolean(this.deps.resolveThread?.(t.id));
       const name = t.name ?? "(unnamed)";

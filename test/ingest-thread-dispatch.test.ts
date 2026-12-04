@@ -50,6 +50,11 @@ import { isolatedBindSessionId, planIsolatedBridgeSpawn } from "../packages/core
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import type { McpServer } from "@agentclientprotocol/sdk";
 
+import { buildChannelPresetMaps } from "../packages/core/src/config.js";
+import { projectChannelsFor, assertProjectChannelAvailable } from "../packages/core/src/core/project-scope.js";
+import { MessageReader, LiveMessageSearch } from "../packages/core/src/core/message-reader.js";
+import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+
 const silent = pino({ level: "silent" }) as unknown as Logger;
 const THREAD = "1516907849349857421";
 
@@ -149,6 +154,7 @@ function makeOrch(
   } = {}
 ): {
   orch: Orchestrator;
+  rt: ReturnType<typeof fakeRuntime>;
   ensured: string[];
   runtimeFor: string[];
   profileLookups: Array<{ id: string; location?: string }>;
@@ -229,7 +235,7 @@ function makeOrch(
     ),
   });
   attachLocalBridge(orch, (opts.catalogProfile ? [opts.catalogProfile] : opts.profile ? [opts.profile] : []) as any, dataDir);
-  return { orch, ensured, runtimeFor, profileLookups, restrictionChecks };
+  return { orch, rt, ensured, runtimeFor, profileLookups, restrictionChecks };
 }
 
 let dataDir: string;
@@ -1423,5 +1429,109 @@ describe("#246 isolated ingest owns every terminal transition", () => {
       error: null,
     });
     expect(store.getDelegation(successId)?.status).toBe("failed");
+  });
+});
+
+
+describe("portfolio MCP coordination across Discord guilds", () => {
+  it("discovers, reads and dispatches through the durable queue and returns to the portfolio", async () => {
+    const origin = "700000000000000001", local = "700000000000000002";
+    const project = "700000000000000003", worker = "700000000000000004";
+    const otherTopic = "700000000000000005";
+    const file = path.join(dataDir, "projects.json");
+    fs.writeFileSync(file, JSON.stringify({ threads: { [origin]: { projectChannels: [project] } } }));
+    const config = buildChannelPresetMaps(file);
+    for (const [id, parent] of [[origin, local], [worker, project], [otherTopic, project]]) {
+      store.upsert(sessionRecord({ id: `discord:${id}`, channelRef: id!, parentRef: parent! }));
+    }
+    const caller = store.get(`discord:${origin}`)!;
+    const { orch, rt, runtimeFor } = makeOrch(dataDir, store, { answer: "PROJECT_RESULT_1149" });
+    const prompt = vi.spyOn(rt, "prompt");
+    Object.assign((orch as any).router, { ensureSessionRecord: ({ channelRef }: { channelRef: string }) => store.getByChannelRef(channelRef)! });
+    await orch.loadPlugins();
+    const messages: Array<{ channel: string; text: string }> = [];
+    const adapter = (orch as any).adapter;
+    const send = adapter.sendMessage.bind(adapter);
+    adapter.sendMessage = async (channel: ChannelRef, text: string) => {
+      messages.push({ channel: channel.id, text });
+      return send(channel, text);
+    };
+    const guilds = new Map([[origin, "guild-a"], [worker, "guild-b"], [otherTopic, "guild-b"]]);
+    const reader = new MessageReader({ fetchMessagePage: async id => ({
+      messages: [{ messageId: "700000000000000006", timestampMs: Date.UTC(2026, 11, 3),
+        authorId: "synthetic-owner", authorName: "Owner", authorType: "human", content: "project update",
+        attachmentNames: [], hasEmbeds: false, hasComponents: false,
+        jumpUrl: `https://discord.com/channels/${guilds.get(id)}/${id}/700000000000000006` }],
+      rawCount: 1, oldestRawId: "700000000000000006", oldestRawTimestampMs: Date.UTC(2026, 11, 3),
+    }) });
+    const registry = new SeamTokenRegistry();
+    const token = registry.mint(caller.id);
+    const server = new SeamMcpServer({ logger: silent,
+      resolveSession: t => { const id = registry.resolve(t); return id ? store.get(id) ?? undefined : undefined; },
+      projectChannels: c => projectChannelsFor(config, c),
+      checkProjectChannel: id => assertProjectChannelAvailable(id, {
+        allowedChannels: new Set([local, project]), isChannelActive: () => false,
+        resolveChannel: async channel => ({ ...channel }),
+      }),
+      resolveThread: id => store.getByChannelRef(id),
+      getThreadLiveState: async () => ({ locked: false, archived: false }),
+      listThreads: (c, parent) => listSiblingThreadEntries(c, {
+        listSessionsByParent: (platform, ref) => store.listSessionsByParent(platform, ref),
+        describeConfig: rec => (orch as any).router.describeConfig(rec), isRuntimeBusy: () => false,
+        adapter: { getThreadName: async ref => ref.id === worker ? "guild-b lead" : "guild-b topic" },
+        inspectChannels: refs => orch.inspectChannelQueues(refs),
+        locationFor: () => ({ location: "local", hostEmoji: "" }),
+      }, parent),
+      readMessages: (id, input) => reader.readMessages(id, input),
+      searchMessages: input => new LiveMessageSearch(reader).search(input),
+      enqueueDispatch: spec => enqueueDispatchSpec(dataDir, spec, store.turnAttempts),
+    });
+    const watcher = createRuntimeDispatchWatcher({ logger: silent, dataDir, attempts: store.turnAttempts, runtime: orch });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const busy = new Promise<void>(resolve => { entered = resolve; });
+    const held = (orch as any).queueOnChannel(worker, async () => { entered(); await gate; });
+    await busy;
+    await server.start();
+    const call = async (name: string, args: unknown = {}) => {
+      const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, { method: "POST",
+        headers: { "content-type": "application/json", "X-Seam-Session": token },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      const body = await response.json() as any;
+      expect(body.error).toBeUndefined(); expect(body.result.isError).not.toBe(true); return body.result;
+    };
+    try {
+      const localList = await call("threads");
+      expect(localList.content[0].text).not.toContain(worker);
+      expect(localList.content[0].text).toContain(project);
+      const localHistory = await call("read_messages", { thread: origin, limit: 1 });
+      expect(localHistory.structuredContent.messages[0].jumpUrl).toContain("/guild-a/");
+      const roster = await call("threads", { scope: project });
+      expect(roster.structuredContent.threads).toHaveLength(2);
+      expect(roster.structuredContent.threads.find((t: { id: string }) => t.id === worker)).toMatchObject({ busy: true, isSelf: false });
+      const history = await call("read_messages", { thread: worker, limit: 1 });
+      expect(history.structuredContent.messages).toHaveLength(1);
+      expect(history.structuredContent.messages[0].jumpUrl).toContain(`/guild-b/${worker}/`);
+      const search = await call("search_messages", { threads: [worker], query: "project update", limit: 1 });
+      expect(search.structuredContent.hits[0].jumpUrl).toContain("/guild-b/");
+      await call("handoff", { worker, prompt: "Produce the synthetic project status" });
+      const pending = fs.readdirSync(dispatchDirs(dataDir).pending).map(f => JSON.parse(fs.readFileSync(path.join(dispatchDirs(dataDir).pending, f), "utf8")));
+      expect(pending).toHaveLength(1);
+      const spec = pending[0] as DispatchSpec;
+      expect(spec).toMatchObject({ target: worker, session: "live", returnTo: origin, originThreadRef: origin });
+      await watcher.start({ waitForInitialDispatches: false });
+      expect(runtimeFor).toEqual([]);
+      release(); await held;
+      await vi.waitFor(() => expect(store.turnAttempts.get(spec.id)?.state).toBe("completed"));
+      await watcher.tick();
+      await vi.waitFor(() => expect(messages.some(m => m.channel === origin && m.text === "PROJECT_RESULT_1149")).toBe(true));
+      expect(messages.filter(m => m.channel === worker && m.text === "PROJECT_RESULT_1149")).toHaveLength(1);
+      const back = store.getReportBackByCorrelation(spec.correlationId!)!;
+      expect(back).toMatchObject({ sourceRef: worker, targetRef: origin });
+      expect(store.turnAttempts.get(back.id)?.spec).toMatchObject({ kind: "report_back", originThreadRef: worker, correlationId: spec.correlationId });
+      expect([...new Set(runtimeFor)]).toEqual([`discord:${worker}`, `discord:${origin}`]);
+      expect(prompt).toHaveBeenCalledTimes(2);
+    } finally { release(); await held; watcher.stop(); await watcher.drain(); await server.stop(); }
   });
 });

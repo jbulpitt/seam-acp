@@ -113,7 +113,7 @@ export interface ChatAdapter {
   getMessageLink?(channel: ChannelRef, messageId: string | null): Promise<MessageLink>;
 
   /** Resolve a bare channel id, including its thread parent. */
-  resolveChannel?(channel: ChannelRef): Promise<ChannelRef>;
+  resolveChannel?(channel: ChannelRef, options?: { fresh?: boolean }): Promise<ChannelRef>;
 
   configurationThread?(channel: ChannelRef): Promise<{ name: string; parentId: string; guildId: string } | undefined>;
 

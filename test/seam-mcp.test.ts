@@ -470,6 +470,12 @@ describe("SeamMcpServer", () => {
     for (const t of body.result.tools) {
       expect(t.inputSchema.type).toBe("object");
     }
+    const searchMessages = body.result.tools.find(
+      (t: { name: string }) => t.name === "search_messages"
+    );
+    expect(searchMessages.description).toContain("explicitly selected owner-configured project threads");
+    expect(searchMessages.description).toContain("Default and channel scopes stay local");
+    expect(searchMessages.description).not.toContain("never searches another channel");
     const configPropose = body.result.tools.find(
       (t: { name: string }) => t.name === "config_propose"
     );

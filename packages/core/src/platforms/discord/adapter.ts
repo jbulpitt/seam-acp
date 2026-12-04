@@ -1663,8 +1663,10 @@ export class DiscordAdapter implements ChatAdapter {
   }
 
   /** Resolve a thread's parent without treating a channel's category as one. */
-  async resolveChannel(channel: ChannelRef): Promise<ChannelRef> {
-    const ch = await this.client.channels.fetch(channel.id);
+  async resolveChannel(channel: ChannelRef, options?: { fresh?: boolean }): Promise<ChannelRef> {
+    const ch = options?.fresh
+      ? await this.client.channels.fetch(channel.id, { force: true })
+      : await this.client.channels.fetch(channel.id);
     if (!ch) throw new Error(`Discord channel ${channel.id} was not found`);
     return { platform: this.platform, id: ch.id,
       ...(ch.isThread() && ch.parentId ? { parentId: ch.parentId } : {}) };

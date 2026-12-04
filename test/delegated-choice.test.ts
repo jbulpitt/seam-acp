@@ -64,7 +64,7 @@ async function fixture() {
   };
   const pending = () => readdirSync(path.join(dir, "dispatch", "pending")).filter(f => f.endsWith(".json"))
     .map(f => JSON.parse(readFileSync(path.join(dir, "dispatch", "pending", f), "utf8")) as DispatchSpec);
-  return { store, orch, config, adapter, reviewer, author, call, publish, pending, dir };
+  return { store, orch, config, adapter, reviewer, author, call, publish, pending, dir, deps };
 }
 
 describe("delegated selection of existing choice cards", () => {
@@ -116,6 +116,14 @@ describe("delegated selection of existing choice cards", () => {
     const next = await h.publish(); h.config.threadPresets.get("101")!.choiceSelectionChannels = [];
     expect((await h.call("select_choice", { choiceId: next, optionIndex: 0 })).isError).toBe(true);
     expect(h.pending()).toHaveLength(1);
+  });
+
+  it("reuses project availability checks before applying a selection", async () => {
+    const h = await fixture(); const choiceId = await h.publish();
+    (h.deps as any).checkProjectChannel = vi.fn(async () => { throw Error("Project channel 200 is not enabled for Seam."); });
+    const result = await h.call("select_choice", { choiceId, optionIndex: 0 });
+    expect(JSON.stringify(result)).toContain("Project channel 200 is not enabled for Seam.");
+    expect(h.store.getChoiceCard(choiceId)?.clickCount).toBe(0);
   });
 
   it("a card reference outside shared project scope is unavailable even if a selection channel was configured", async () => {

@@ -45,7 +45,7 @@ export interface EmitChoiceInput {
    */
   destLive?: "ok" | "gone" | "archived";
   defaultModel?: string;
-  source?: "discord" | "http";
+  source?: "discord" | "http" | "agent";
   wrapper?: string;
   untrustedStudentId?: string | null;
 }
@@ -116,7 +116,7 @@ export interface EmitChoiceMultiInput {
   authoringSession: SessionRecord | null;
   destLive?: "ok" | "gone" | "archived";
   defaultModel?: string;
-  source?: "discord" | "http";
+  source?: "discord" | "http" | "agent";
   wrapper?: string;
   untrustedStudentId?: string | null;
   /** Effective authoring cwd for isolated inherit. See EmitChoiceInput.cwd. */

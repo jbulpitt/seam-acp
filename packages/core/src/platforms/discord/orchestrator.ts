@@ -1,4 +1,7 @@
 import { ThreadReconfiguration } from "../../core/thread-reconfigure.js";
+import { canAccessProjectChannel, projectChannelsFor } from "../../core/project-scope.js";
+import type { ChoiceSelectionInput, ChoiceReview, ChoiceReviewResult, ChoiceListResult, ChoiceSelectionResult } from "../../core/choice/review.js";
+
 import { createThreadReconfigurePlugin } from "../../plugins/thread-reconfigure/index.js";
 import { acknowledgeInteraction, replyToInteraction, collectAcknowledgedInteractions, awaitAcknowledgedInteraction, ignoreCollectorTimeout } from "./interaction-response.js";
 import { runAcknowledged } from "../interaction-response.js";
@@ -498,7 +501,7 @@ import {
   type ChoiceCard,
   type ChoiceSpec,
 } from "../../core/choice/types.js";
-import { emitChoice, emitChoiceMulti, planChoiceDispatch, planChoiceMultiDispatch } from "../../core/choice/emit.js";
+import { planChoiceDispatch, planChoiceMultiDispatch } from "../../core/choice/emit.js";
 import { ChoiceResultHub, parseResultFence, extractSeamResultFromText } from "../../core/choice/result.js";
 import {
   isDiscordSnowflake,
@@ -19118,6 +19121,85 @@ export class Orchestrator {
    * Publish a frozen choice card (#91). Shared by MCP `create_choice` and the
    * `seam-choice` fence. Availability follows the requesting turn's origin.
    */
+  async listChoices(record: SessionRecord, channel?: string): Promise<ChoiceListResult> {
+    const channels = projectChannelsFor(this.config, record);
+    if (channel && !channels.includes(channel)) {
+      return { ok: false, error: `Project channel ${channel} is not in this agent's configured project scope.` };
+    }
+    const cards = this.store.listOpenChoiceCards(record.platform).filter(card =>
+      (channel ? [channel] : channels).includes(card.parentRef ?? card.channelRef));
+    return { ok: true, cards: await Promise.all(cards.map(card => this.choiceReview(record, card))) };
+  }
+
+  async getChoice(record: SessionRecord, choiceId: string): Promise<ChoiceReviewResult> {
+    const card = this.store.getChoiceCard(choiceId);
+    if (!card || !this.choiceVisible(record, card)) {
+      return { ok: false, error: "Choice card unavailable in this agent's configured project scope." };
+    }
+    return { ok: true, card: await this.choiceReview(record, card) };
+  }
+
+  async selectChoice(record: SessionRecord, input: ChoiceSelectionInput): Promise<ChoiceSelectionResult> {
+    const card = this.store.getChoiceCard(input.choiceId);
+    if (!card || !this.choiceVisible(record, card)) {
+      return { ok: false, error: "Choice card unavailable in this agent's configured project scope." };
+    }
+    if (!this.choiceDelegated(record, card)) {
+      return { ok: false, error: "The owner has not delegated choice selection in this project to this agent thread." };
+    }
+    if (card.targetUserId) return { ok: false, error: "This card is reserved for its named human recipient." };
+    if (this.choiceNeedsHuman(card)) return { ok: false, error: "Recovery control cards require a human selection." };
+    if (input.optionIndices !== undefined && !Array.isArray(input.optionIndices)) return { ok: false, error: "optionIndices must be an array of frozen option indices." };
+    const indices = card.select ? input.optionIndices : [input.optionIndex];
+    if (!indices?.length || indices.some(index => !Number.isInteger(index) || index! < 0 || !card.options[index!]) ||
+        new Set(indices).size !== indices.length || (!card.select && input.optionIndices !== undefined)) {
+      return { ok: false, error: "Specify valid frozen option indices (optionIndex, or optionIndices for a multi-select)." };
+    }
+    const orderedIndices = (indices as number[]).slice().sort((a, b) => a - b);
+    const option = card.options[orderedIndices[0]!]!;
+    const payload = option.kind === "custom" ? (input.customText ?? "").slice(0, CHOICE_CUSTOM_TEXT_MAX) : option.payload ?? "";
+    if (option.kind === "custom" && !payload.trim()) return { ok: false, error: "Type something before submitting." };
+    const origin = this.choiceTurnOrigin(record);
+    const attempt = origin ? this.store.turnAttempts.get(origin.id) : null;
+    const identity = attempt ? parseExecutionIdentity(attempt.identity) : null;
+    const agent = identity?.agent || record.agentId;
+    const location = identity?.location || resolveThreadLocation(this.config, record.channelRef);
+    const actor = { id: `agent:${record.id}`, name: `Agent ${agent}@${location} (thread ${record.channelRef})` };
+    const result = await this.commitChoiceSelection(card, orderedIndices, actor, payload, "agent");
+    if (!result.ok) return result;
+    return { ok: true, dispatchId: result.dispatchId, card: await this.choiceReview(record, this.store.getChoiceCard(card.id)!) };
+  }
+
+  private choiceNeedsHuman(card: ChoiceCard): boolean {
+    return card.options.some(option => option.kind === "prompt" &&
+      (reauthAcceptAttemptId(option.payload) || parkedTurnAction(option.payload)));
+  }
+
+  private choiceVisible(record: SessionRecord, card: ChoiceCard): boolean {
+    return record.platform === card.platform && canAccessProjectChannel(this.config, record, card.parentRef ?? card.channelRef);
+  }
+
+  private choiceDelegated(record: SessionRecord, card: ChoiceCard): boolean {
+    return this.choiceVisible(record, card) && Boolean(this.config.threadPresets.get(record.channelRef)
+      ?.choiceSelectionChannels?.includes(card.parentRef ?? card.channelRef));
+  }
+
+  private async choiceReview(record: SessionRecord, card: ChoiceCard): Promise<ChoiceReview> {
+    const dispatchId = card.lastClickerId ? this.store.getChoiceClickDelivery(card.id, card.lastClickerId) : null;
+    const attempt = dispatchId ? this.store.turnAttempts.get(dispatchId) : null;
+    const link = this.adapter.getMessageLink
+      ? await this.adapter.getMessageLink({ platform: card.platform, id: card.channelRef }, card.messageId)
+      : { jumpLinkUnavailableReason: "The platform does not provide message links." };
+    return { id: card.id, title: card.title, body: card.body, channelRef: card.channelRef, parentRef: card.parentRef,
+      status: card.status, defaultTarget: card.defaultTarget, targetUserId: card.targetUserId,
+      maxClicks: card.maxClicks, clickCount: card.clickCount, ...(card.select ? { select: card.select } : {}),
+      options: card.options.map((option, index) => ({ ...option, index })),
+      canSelect: card.status === "open" && !card.targetUserId && !this.choiceNeedsHuman(card) && this.choiceDelegated(record, card),
+      selectedBy: card.lastClickerId ? { id: card.lastClickerId, name: card.lastClickerName } : null,
+      delivery: dispatchId ? { dispatchId, state: attempt?.state ?? "pending", ...(attempt?.outcome ? { outcome: attempt.outcome.status } : {}) } : null,
+      ...link };
+  }
+
   async createChoice(
     record: SessionRecord,
     specInput: unknown
@@ -19952,55 +20034,13 @@ export class Orchestrator {
       return;
     }
 
-    const destLive = await this.choiceDestLive(card, optionIndex);
-    const planned = await this.planAndCheckChoice(card, optionIndex, {
-      id: evt.userId,
-      name: evt.userName,
-    }, payload, destLive);
-    if (!planned.ok) {
-      await evt.replyEphemeral(planned.error);
-      return;
+    const selected = await this.commitChoiceSelection(card, [optionIndex], {
+      id: evt.userId, name: evt.userName,
+    }, payload);
+    if (!selected.ok) {
+      if (selected.phase === "validation") await evt.replyEphemeral(selected.error);
+      else await evt.followUpEphemeral(selected.error).catch(() => {});
     }
-
-    const claimed = this.store.claimChoiceClick({
-      choiceId: card.id,
-      userId: evt.userId,
-      userName: evt.userName,
-      optionIndex,
-    });
-    if (!claimed.ok) {
-      const msg =
-        claimed.reason === "already-clicked"
-          ? "You already used this card."
-          : claimed.reason === "exhausted"
-            ? "This card is already taken."
-            : "This card is closed.";
-      await evt.followUpEphemeral(msg).catch(() => {});
-      return;
-    }
-    try {
-      const authoringSession = this.store.getByChannel(card.platform, card.channelRef);
-      const emitted = await emitChoice({
-        card: claimed.card,
-        optionIndex,
-        actor: { id: evt.userId, name: evt.userName },
-        payload,
-        enqueue: (spec) => enqueueDispatchSpec(this.config.DATA_DIR, spec, this.store.turnAttempts),
-        authoringSession,
-        ...(authoringSession ? { cwd: this.effectiveCwd(authoringSession) } : {}),
-        destLive,
-        defaultModel: this.choiceDefaultModel(authoringSession),
-      });
-      if (emitted.ok) {
-        this.store.setChoiceClickDelivery(card.id, evt.userId, emitted.dispatchId);
-      } else {
-        this.logger.warn({ err: emitted.error, choiceId: card.id }, "choice: emit failed after claim");
-      }
-    } catch (err) {
-      this.logger.warn({ err, choiceId: card.id }, "choice: enqueue failed after claim");
-    }
-    const fresh = this.store.getChoiceCard(card.id) ?? claimed.card;
-    await this.refreshChoiceCard(fresh);
   }
 
   /**
@@ -20012,7 +20052,6 @@ export class Orchestrator {
     card: ChoiceCard,
     parsed: { choiceId: string; optionIndex?: number; kind: "option" | "select" | "modal" | "confirm" }
   ): Promise<void> {
-    const select = card.select!;
     if (parsed.kind === "select") {
       const indices = parseChoiceSelectValues(evt.values, card.options.length);
       this.choicePending.set(choicePendingKey(card.id, evt.userId), indices);
@@ -20024,102 +20063,45 @@ export class Orchestrator {
       return;
     }
     const indices = this.choicePending.get(choicePendingKey(card.id, evt.userId)) ?? [];
-    if (!choiceSelectionInRange(indices.length, select)) {
-      await evt.replyEphemeral(choiceConfirmNudge(select));
-      return;
-    }
-    const destLive = await this.choiceTargetLive(card, card.defaultTarget ?? { type: "live" });
-    const authoringSession = this.store.getByChannel(card.platform, card.channelRef);
-    const planned = planChoiceMultiDispatch({
-      card,
-      optionIndices: indices,
-      actor: { id: evt.userId, name: evt.userName },
-      enqueue: async () => {},
-      authoringSession,
-      ...(authoringSession ? { cwd: this.effectiveCwd(authoringSession) } : {}),
-      destLive,
-      defaultModel: this.choiceDefaultModel(authoringSession),
-    });
-    if (!planned.ok) {
-      await evt.replyEphemeral(planned.error);
-      return;
-    }
-    const target = card.defaultTarget ?? { type: "live" };
-    if (target.type === "thread" && target.threadId) {
-      const dest = this.store.getByChannel(card.platform, target.threadId);
-      if (!dest) {
-        await evt.replyEphemeral("Unknown destination thread.");
-        return;
-      }
-    }
-    const claimed = this.store.claimChoiceClick({
-      choiceId: card.id,
-      userId: evt.userId,
-      userName: evt.userName,
-      optionIndex: indices[0]!,
-      optionIndices: indices,
-    });
-    if (!claimed.ok) {
-      const msg =
-        claimed.reason === "already-clicked"
-          ? "You already used this card."
-          : claimed.reason === "exhausted"
-            ? "This card is already taken."
-            : "This card is closed.";
-      await evt.followUpEphemeral(msg).catch(() => {});
-      return;
-    }
-    this.choicePending.delete(choicePendingKey(card.id, evt.userId));
-    try {
-      const emitted = await emitChoiceMulti({
-        card: claimed.card,
-        optionIndices: indices,
-        actor: { id: evt.userId, name: evt.userName },
-        enqueue: (spec) => enqueueDispatchSpec(this.config.DATA_DIR, spec, this.store.turnAttempts),
-        authoringSession,
-        ...(authoringSession ? { cwd: this.effectiveCwd(authoringSession) } : {}),
-        destLive,
-        defaultModel: this.choiceDefaultModel(authoringSession),
-      });
-      if (emitted.ok) {
-        this.store.setChoiceClickDelivery(card.id, evt.userId, emitted.dispatchId);
-      } else {
-        this.logger.warn({ err: emitted.error, choiceId: card.id }, "choice: multi emit failed after claim");
-      }
-    } catch (err) {
-      this.logger.warn({ err, choiceId: card.id }, "choice: multi enqueue failed after claim");
-    }
-    const fresh = this.store.getChoiceCard(card.id) ?? claimed.card;
-    await this.refreshChoiceCard(fresh);
+    const selected = await this.commitChoiceSelection(card, indices, { id: evt.userId, name: evt.userName });
+    if (!selected.ok) {
+      if (selected.phase === "validation") await evt.replyEphemeral(selected.error);
+      else await evt.followUpEphemeral(selected.error).catch(() => {});
+    } else this.choicePending.delete(choicePendingKey(card.id, evt.userId));
   }
 
-  private async planAndCheckChoice(
-    card: ChoiceCard,
-    optionIndex: number,
-    actor: { id: string; name: string },
-    payload: string,
-    destLive: "ok" | "gone" | "archived"
-  ): Promise<{ ok: true } | { ok: false; error: string }> {
-    const authoringSession = this.store.getByChannel(card.platform, card.channelRef);
-    const planned = planChoiceDispatch({
-      card,
-      optionIndex,
-      actor,
-      payload,
-      enqueue: async () => {},
-      authoringSession,
-      ...(authoringSession ? { cwd: this.effectiveCwd(authoringSession) } : {}),
-      destLive,
-      defaultModel: this.choiceDefaultModel(authoringSession),
-    });
-    if (!planned.ok) return { ok: false, error: planned.error };
-    const option = card.options[optionIndex]!;
-    const target = resolveOptionTarget(card, option);
-    if (target.type === "thread" && target.threadId) {
-      const dest = this.store.getByChannel(card.platform, target.threadId);
-      if (!dest) return { ok: false, error: "Unknown destination thread." };
+  private async commitChoiceSelection(
+    card: ChoiceCard, indices: number[], actor: { id: string; name: string }, payload = "", source: "discord" | "agent" = "discord"
+  ): Promise<{ ok: true; dispatchId: string } | { ok: false; error: string; phase: "validation" | "claim" | "publication" }> {
+    if (card.select && !choiceSelectionInRange(indices.length, card.select)) {
+      return { ok: false, error: choiceConfirmNudge(card.select), phase: "validation" };
     }
-    return { ok: true };
+    const authoringSession = this.store.getByChannel(card.platform, card.channelRef);
+    const target = card.select ? (card.defaultTarget ?? { type: "live" as const }) : resolveOptionTarget(card, card.options[indices[0]!]!);
+    const destLive = await this.choiceTargetLive(card, target);
+    const shared = { card, actor, enqueue: async () => {}, authoringSession, destLive, source,
+      ...(authoringSession ? { cwd: this.effectiveCwd(authoringSession) } : {}), defaultModel: this.choiceDefaultModel(authoringSession) };
+    const planned = card.select
+      ? planChoiceMultiDispatch({ ...shared, optionIndices: indices })
+      : planChoiceDispatch({ ...shared, optionIndex: indices[0]!, payload });
+    if (!planned.ok) return { ...planned, phase: "validation" };
+    if (target.type === "thread" && target.threadId && !this.store.getByChannel(card.platform, target.threadId)) {
+      return { ok: false, error: "Unknown destination thread.", phase: "validation" };
+    }
+    const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: actor.id, userName: actor.name,
+      optionIndex: indices[0]!, ...(card.select ? { optionIndices: indices } : {}) });
+    if (!claimed.ok) return { ok: false, error: claimed.reason === "already-clicked" ? "You already used this card."
+      : claimed.reason === "exhausted" ? "This card is already taken." : "This card is closed.", phase: "claim" };
+    try {
+      await enqueueDispatchSpec(this.config.DATA_DIR, planned.spec, this.store.turnAttempts);
+      this.store.setChoiceClickDelivery(card.id, actor.id, planned.dispatchId);
+      return { ok: true, dispatchId: planned.dispatchId };
+    } catch (error) {
+      this.logger.warn({ err: error, choiceId: card.id }, "choice: enqueue failed after claim");
+      return { ok: false, error: error instanceof Error ? error.message : String(error), phase: "publication" };
+    } finally {
+      await this.refreshChoiceCard(this.store.getChoiceCard(card.id) ?? claimed.card);
+    }
   }
 
   private async choiceDestLive(

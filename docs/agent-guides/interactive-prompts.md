@@ -212,6 +212,69 @@ Authoring thread: <channelRef>. Destination: live|isolated|thread <id>.
 
 ---
 
+## Delegated agent review of existing cards
+
+An owner can delegate routine project choices to a portfolio/reviewer **thread**.
+In the deployment's existing `CHANNEL_PRESETS_FILE`, add raw channel-ID arrays
+to that reviewer's thread entry (not to a channel entry):
+
+```json
+{
+  "threads": {
+    "REVIEWER_THREAD_ID": {
+      "projectChannels": ["PROJECT_CHANNEL_ID"],
+      "choiceSelectionChannels": ["PROJECT_CHANNEL_ID"]
+    }
+  }
+}
+```
+
+Replace the placeholders with numeric Discord IDs. `projectChannels` grants
+project discovery/history visibility; `choiceSelectionChannels` explicitly
+delegates selection of ordinary cards in that project. Reading a project alone
+never grants selection. Both are owner configuration, hot-reloaded by the
+existing presets loader; agents cannot self-grant through `config_propose`.
+Remove a selection channel to revoke it, including for cards already published.
+No card replacement is needed. A reviewer thread's location/model can be
+configured normally; the selection is attributed to its authenticated agent
+and session, never to the owner or a caller-supplied human ID.
+
+The project agent publishes its normal `create_choice` card. For example,
+place a **synthetic** draft in `body` and use frozen prompt options such as
+“Send as drafted” / “Revise”; each payload tells the originating agent which
+existing workflow to continue. Delegation does not create a sending connector
+or grant any new sending permission. The originating workflow still owns its
+usual sender authorization. For tests, payloads should simply return a fixture
+status such as `DRAFT_ACCEPTED`, with no external send.
+
+The delegated reviewer uses:
+
+```json
+{ "tool": "list_choices", "arguments": { "channel": "PROJECT_CHANNEL_ID" } }
+{ "tool": "get_choice", "arguments": { "choiceId": "RETURNED_CHOICE_ID" } }
+{ "tool": "select_choice", "arguments": { "choiceId": "RETURNED_CHOICE_ID", "optionIndex": 0 } }
+```
+
+`get_choice` also works with an existing card ID supplied by another agent.
+Read the full frozen option labels/payloads and source jump link first. Indices
+are zero-based. Multi-select cards accept `optionIndices: [0, 1]` as their
+existing combined Confirm; custom options accept `customText`. A custom response
+cannot override a frozen prompt option's payload.
+
+Selections share the human click's durable first claim, ordinary option dispatch
+and card update. A human race or repeated tool call cannot take a single-use
+card twice. The original card shows **Agent agent@host** and its selected option;
+`get_choice` returns that attribution and the existing delivery ID/state so the
+reviewer can observe completion without a new completion system. There is no
+new general decisions ledger.
+
+Cards in projects without selection delegation remain human-only. Cards with a
+named `targetUserId` remain reserved for that human. Controller reauth and
+parked-turn recovery cards retain their existing human recovery handlers;
+project-choice delegation does not add session administration.
+
+---
+
 ## HTTP ingest is a separate workflow
 
 If a microsite or service must submit work over HTTP, continue with the

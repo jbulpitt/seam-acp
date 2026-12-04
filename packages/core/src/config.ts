@@ -1023,6 +1023,7 @@ const ChannelPresetSchema = PresetValuesSchema.extend({
 // is only for agent/model/cwd/effort/rider). Absent / default false = attached.
 // `location` is a raw string (not `{value}`): omit / undefined ⇒ `local` (D10 / #86).
 const ThreadPresetSchema = PresetValuesSchema.extend({
+  choiceSelectionChannels: z.array(z.string().regex(/^\d+$/, "choice selection channel must be a Discord channel ID")).optional(),
   projectChannels: z.array(z.string().regex(/^\d+$/, "project channel must be a Discord channel ID")).optional(),
   hostTools: z
     .undefined({
@@ -1084,6 +1085,8 @@ export type PresetValues = {
 };
 export type ChannelPreset = PresetValues & { locked: boolean; hostTools?: boolean };
 export type ThreadPreset = PresetValues & {
+  /** Owner delegation to select existing choice cards in these project channels. */
+  choiceSelectionChannels?: string[];
   /** Additional project channels visible to this thread's coordination tools. */
   projectChannels?: string[];
   detached?: boolean;

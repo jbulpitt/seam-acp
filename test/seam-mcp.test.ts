@@ -444,8 +444,10 @@ describe("SeamMcpServer", () => {
       "create_ingest",
       "create_live_help",
       "forward",
+      "get_choice",
       "handoff",
       "inspect_image",
+      "list_choices",
       "migrate_self",
       "model_metadata_get",
       "model_metadata_query",
@@ -456,6 +458,7 @@ describe("SeamMcpServer", () => {
       "reset_thread_session",
       "schedule_wake",
       "search_messages",
+      "select_choice",
       "send",
       "steer",
       "submit_result",
@@ -1471,7 +1474,7 @@ describe("SeamMcpServer", () => {
     const { body } = await h.call("tools/list", undefined, { "X-Seam-Session": "good-token" });
     const byName = new Map(body.result.tools.map((t: any) => [t.name, t]));
     // Options do not add tools; service status is supplied by its plugin.
-    expect(body.result.tools).toHaveLength(38);
+    expect(body.result.tools).toHaveLength(41);
     expect(byName.get("handoff").inputSchema.properties.watchFeedback.type).toBe("boolean");
   });
 
@@ -2755,7 +2758,7 @@ describe("SeamMcpServer", () => {
     h = await makeHarness();
     const { body } = await h.call("tools/list", undefined, { "X-Seam-Session": "good-token" });
     // Params on `send` must not add a tool.
-    expect(body.result.tools).toHaveLength(38);
+    expect(body.result.tools).toHaveLength(41);
     const byName = new Map(body.result.tools.map((t: any) => [t.name, t]));
     expect(byName.get("send").inputSchema.properties.interrupt.type).toBe("boolean");
     expect(byName.get("send").inputSchema.properties.fresh.type).toBe("boolean");

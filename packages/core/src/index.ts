@@ -25,7 +25,7 @@ import { installBridgeUpdater, type BridgeUpdaterHandle } from "./core/bridge-up
 import { DEPLOY_REQUEST_FILE, DEPLOY_RESULT_FILE, deployFleetRows, readDeployFile, sameController,
   verifyDeploy, writeDeployFile, type DeployRequest } from "./core/deploy-verification.js";
 import { bootObserver } from "./lib/boot-observation.js";
-import { projectChannelsFor } from "./core/project-scope.js";
+import { projectChannelsFor, assertProjectChannelAvailable } from "./core/project-scope.js";
 import { loadConfig, loadBootChannelPresets, configDisabledFeatures, disabledFeatureReason, areHostToolsEnabled, isChannelLocked, resolveThreadLocation, resolveThreadTtsVoice, resolveThreadTtsPace, resolveThreadTtsStyle, adminParticipantOverlapIds } from "./config.js";
 import {
   hostEmoji,
@@ -1043,15 +1043,14 @@ async function main(): Promise<void> {
         }
         return { chainId, firstHop: advanced.nextHop };
       },
+      getScheduledWork: (record) => orchestrator.scheduledWorkForCaller(record),
       // Project scopes reuse local inventory; configuration is read live on each call.
       projectChannels: record => projectChannelsFor(config, record),
-      checkProjectChannel: async channelId => {
-        const enabled = !config.DISCORD_ALLOWED_CHANNEL_IDS || config.DISCORD_ALLOWED_CHANNEL_IDS.has(channelId) || store.isChannelActive(channelId);
-        if (!enabled) throw new Error(`Project channel ${channelId} is not enabled for Seam.`);
-        if (!chatAdapter.resolveChannel) throw new Error("Project channel resolution is not supported on this platform.");
-        const channel = await chatAdapter.resolveChannel({ platform: "discord", id: channelId });
-        if (channel.parentId) throw new Error(`Project scope ${channelId} is a thread, not a project channel.`);
-      },
+      checkProjectChannel: channelId => assertProjectChannelAvailable(channelId, {
+        allowedChannels: config.DISCORD_ALLOWED_CHANNEL_IDS,
+        isChannelActive: id => store.isChannelActive(id),
+        resolveChannel: chatAdapter.resolveChannel?.bind(chatAdapter),
+      }),
       listThreads: (record, projectChannel) => listSiblingThreadEntries(record, {
         listSessionsByParent: (platform, parentRef) =>
           store.listSessionsByParent(platform, parentRef),

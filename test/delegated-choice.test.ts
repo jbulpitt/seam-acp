@@ -42,6 +42,7 @@ async function fixture() {
   };
   const orch = new Orchestrator({ logger: logger as any, store, config: config as any,
     router: testSessionRouter({ listProfiles: () => [] }) as any, adapter: adapter as any, renderer: {} as any });
+  cleanups.push(() => orch.loadPlugins());
   (orch as any).currentAuthorIds.set(author.channelRef, "1");
   const deps = { logger, resolveSession: (token) => token === "reviewer" ? reviewer : token === "stranger" ? stranger : undefined,
     enqueueDispatch: async () => {},

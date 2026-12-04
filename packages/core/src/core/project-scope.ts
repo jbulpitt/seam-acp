@@ -14,7 +14,7 @@ export async function assertProjectChannelAvailable(
     throw new Error(`Project channel ${channelId} is not enabled for Seam.`);
   }
   if (!deps.resolveChannel) throw new Error("Project channel resolution is not supported on this platform.");
-  const channel = await deps.resolveChannel({ platform: "discord", id: channelId });
+  const channel = await deps.resolveChannel({ platform: "discord", id: channelId }, { fresh: true });
   if (channel.parentId) throw new Error(`Project scope ${channelId} is a thread, not a project channel.`);
 }
 

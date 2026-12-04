@@ -660,9 +660,9 @@ const TOOLS = [
   {
     name: "search_messages",
     description:
-      "Search live human and agent conversation text in YOUR thread or sibling threads in the same " +
-      "channel. UI/status cards are excluded and consecutive streamed bot fragments collapse into one hit. " +
-      "Returns stable messageId anchors for read_messages; never searches another channel.",
+      "Search live human and agent conversation text in your thread, local siblings, or explicitly selected " +
+      "owner-configured project threads. Default and channel scopes stay local. UI/status cards are excluded " +
+      "and consecutive streamed bot fragments collapse into one hit. Returns stable messageId anchors for read_messages.",
     inputSchema: {
       type: "object",
       properties: {

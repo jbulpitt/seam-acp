@@ -19159,7 +19159,7 @@ export class Orchestrator {
     const option = card.options[orderedIndices[0]!]!;
     const payload = option.kind === "custom" ? (input.customText ?? "").slice(0, CHOICE_CUSTOM_TEXT_MAX) : option.payload ?? "";
     if (option.kind === "custom" && !payload.trim()) return { ok: false, error: "Type something before submitting." };
-    const actor = { id: `agent:${record.id}`, name: `Agent ${record.agentId}@${resolveThreadLocation(this.config, record.channelRef)} (session ${record.id}; ACP ${record.acpSessionId || "unbound"})` };
+    const actor = { id: `agent:${record.id}`, name: `Agent ${record.agentId}@${resolveThreadLocation(this.config, record.channelRef)} (thread ${record.channelRef})` };
     const result = await this.commitChoiceSelection(card, orderedIndices, actor, payload, "agent");
     if (!result.ok) return result;
     return { ok: true, dispatchId: result.dispatchId, card: await this.choiceReview(record, this.store.getChoiceCard(card.id)!) };
@@ -20032,7 +20032,10 @@ export class Orchestrator {
     const selected = await this.commitChoiceSelection(card, [optionIndex], {
       id: evt.userId, name: evt.userName,
     }, payload);
-    if (!selected.ok) await evt.followUpEphemeral(selected.error).catch(() => {});
+    if (!selected.ok) {
+      if (selected.phase === "validation") await evt.replyEphemeral(selected.error);
+      else await evt.followUpEphemeral(selected.error).catch(() => {});
+    }
   }
 
   /**
@@ -20056,39 +20059,41 @@ export class Orchestrator {
     }
     const indices = this.choicePending.get(choicePendingKey(card.id, evt.userId)) ?? [];
     const selected = await this.commitChoiceSelection(card, indices, { id: evt.userId, name: evt.userName });
-    if (!selected.ok) await evt.followUpEphemeral(selected.error).catch(() => {});
-    else this.choicePending.delete(choicePendingKey(card.id, evt.userId));
+    if (!selected.ok) {
+      if (selected.phase === "validation") await evt.replyEphemeral(selected.error);
+      else await evt.followUpEphemeral(selected.error).catch(() => {});
+    } else this.choicePending.delete(choicePendingKey(card.id, evt.userId));
   }
 
   private async commitChoiceSelection(
     card: ChoiceCard, indices: number[], actor: { id: string; name: string }, payload = "", source: "discord" | "agent" = "discord"
-  ): Promise<{ ok: true; dispatchId: string } | { ok: false; error: string }> {
+  ): Promise<{ ok: true; dispatchId: string } | { ok: false; error: string; phase: "validation" | "claim" | "publication" }> {
     if (card.select && !choiceSelectionInRange(indices.length, card.select)) {
-      return { ok: false, error: choiceConfirmNudge(card.select) };
+      return { ok: false, error: choiceConfirmNudge(card.select), phase: "validation" };
     }
     const authoringSession = this.store.getByChannel(card.platform, card.channelRef);
-    const target = card.select ? card.defaultTarget : resolveOptionTarget(card, card.options[indices[0]!]!);
+    const target = card.select ? (card.defaultTarget ?? { type: "live" as const }) : resolveOptionTarget(card, card.options[indices[0]!]!);
     const destLive = await this.choiceTargetLive(card, target);
     const shared = { card, actor, enqueue: async () => {}, authoringSession, destLive, source,
       ...(authoringSession ? { cwd: this.effectiveCwd(authoringSession) } : {}), defaultModel: this.choiceDefaultModel(authoringSession) };
     const planned = card.select
       ? planChoiceMultiDispatch({ ...shared, optionIndices: indices })
       : planChoiceDispatch({ ...shared, optionIndex: indices[0]!, payload });
-    if (!planned.ok) return planned;
+    if (!planned.ok) return { ...planned, phase: "validation" };
     if (target.type === "thread" && target.threadId && !this.store.getByChannel(card.platform, target.threadId)) {
-      return { ok: false, error: "Unknown destination thread." };
+      return { ok: false, error: "Unknown destination thread.", phase: "validation" };
     }
     const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: actor.id, userName: actor.name,
       optionIndex: indices[0]!, ...(card.select ? { optionIndices: indices } : {}) });
     if (!claimed.ok) return { ok: false, error: claimed.reason === "already-clicked" ? "You already used this card."
-      : claimed.reason === "exhausted" ? "This card is already taken." : "This card is closed." };
+      : claimed.reason === "exhausted" ? "This card is already taken." : "This card is closed.", phase: "claim" };
     try {
       await enqueueDispatchSpec(this.config.DATA_DIR, planned.spec, this.store.turnAttempts);
       this.store.setChoiceClickDelivery(card.id, actor.id, planned.dispatchId);
       return { ok: true, dispatchId: planned.dispatchId };
     } catch (error) {
       this.logger.warn({ err: error, choiceId: card.id }, "choice: enqueue failed after claim");
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      return { ok: false, error: error instanceof Error ? error.message : String(error), phase: "publication" };
     } finally {
       await this.refreshChoiceCard(this.store.getChoiceCard(card.id) ?? claimed.card);
     }

@@ -7,6 +7,7 @@ import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
+import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import type { SessionRecord } from "../packages/core/src/core/types.js";
 import { buildChannelPresetMaps } from "../packages/core/src/config.js";
@@ -102,6 +103,18 @@ describe("delegated selection of existing choice cards", () => {
     expect((await h.call("get_choice", { choiceId })).structuredContent.card.delivery).toMatchObject({ state: "completed" });
     expect((await h.call("select_choice", { choiceId, optionIndex: 1 })).isError).toBe(true);
     expect(h.pending()).toHaveLength(1);
+  });
+
+  it("attributes an isolated reviewer to its recorded execution rather than its host thread's configuration", async () => {
+    const h = await fixture(); const choiceId = await h.publish();
+    const spec: DispatchSpec = { id: "isolated-reviewer", target: "101", session: "isolated", kind: "forward", prompt: "Synthetic review", createdUtc: new Date().toISOString() };
+    h.store.turnAttempts.registerOwner("fixture-boot");
+    h.store.turnAttempts.claim(spec, executionIdentity({ agent: "claude", location: "actual-host", session: "isolated" }), "fixture-boot");
+    h.reviewer.id = "dispatch:isolated-reviewer";
+    expect((await h.call("select_choice", { choiceId, optionIndex: 0 })).isError).not.toBe(true);
+    expect(h.store.getChoiceCard(choiceId)).toMatchObject({ lastClickerId: "agent:dispatch:isolated-reviewer",
+      lastClickerName: expect.stringContaining("Agent claude@actual-host") });
+    expect(h.pending()[0]!.prompt).toContain("selected by agent claude@actual-host");
   });
 
   it("read scope alone cannot select, and the owner can grant and revoke selection on an already-published card", async () => {

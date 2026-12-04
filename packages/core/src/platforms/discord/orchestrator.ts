@@ -19159,7 +19159,12 @@ export class Orchestrator {
     const option = card.options[orderedIndices[0]!]!;
     const payload = option.kind === "custom" ? (input.customText ?? "").slice(0, CHOICE_CUSTOM_TEXT_MAX) : option.payload ?? "";
     if (option.kind === "custom" && !payload.trim()) return { ok: false, error: "Type something before submitting." };
-    const actor = { id: `agent:${record.id}`, name: `Agent ${record.agentId}@${resolveThreadLocation(this.config, record.channelRef)} (thread ${record.channelRef})` };
+    const origin = this.choiceTurnOrigin(record);
+    const attempt = origin ? this.store.turnAttempts.get(origin.id) : null;
+    const identity = attempt ? parseExecutionIdentity(attempt.identity) : null;
+    const agent = identity?.agent || record.agentId;
+    const location = identity?.location || resolveThreadLocation(this.config, record.channelRef);
+    const actor = { id: `agent:${record.id}`, name: `Agent ${agent}@${location} (thread ${record.channelRef})` };
     const result = await this.commitChoiceSelection(card, orderedIndices, actor, payload, "agent");
     if (!result.ok) return result;
     return { ok: true, dispatchId: result.dispatchId, card: await this.choiceReview(record, this.store.getChoiceCard(card.id)!) };

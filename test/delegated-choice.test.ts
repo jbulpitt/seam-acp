@@ -127,6 +127,27 @@ describe("delegated selection of existing choice cards", () => {
     expect(h.store.getChoiceCard(choiceId)?.clickCount).toBe(0);
   });
 
+  it.each([false, true])("preserves the human pre-claim reply route (multi-select=%s)", async multi => {
+    const h = await fixture(); const choiceId = await h.publish(multi ? { select: { min: 1, max: 2 } } : {});
+    h.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: true });
+    const reply = vi.fn(async (_text: string) => {}), followUp = vi.fn(async (_text: string) => {});
+    await (h.orch as any).handleChoiceCardInteraction({ userId: "1", userName: "Human owner",
+      channel: { platform: "discord", id: "201" },
+      customId: multi ? `choice:${choiceId}:c` : makeChoiceCustomId(choiceId, 0), kind: multi ? "button" : "button",
+      messageId: "900", replyEphemeral: reply, followUpEphemeral: followUp });
+    expect(reply).toHaveBeenCalledOnce(); expect(followUp).not.toHaveBeenCalled();
+    expect(h.store.getChoiceCard(choiceId)?.clickCount).toBe(0);
+  });
+
+  it("retains a legacy multi-select card's default live destination", async () => {
+    const h = await fixture(); const choiceId = await h.publish({ select: { min: 1, max: 2 } });
+    const card = h.store.getChoiceCard(choiceId)!;
+    h.store.insertChoiceCard({ ...card, id: "legacy-default", defaultTarget: null as any });
+    const result = await h.call("select_choice", { choiceId: "legacy-default", optionIndices: [0, 1] });
+    expect(result.isError).not.toBe(true); expect(h.pending()).toHaveLength(1);
+    expect(h.pending()[0]!.target).toBe("201");
+  });
+
   it("a human racing the agent shares the single durable claim and one option dispatch", async () => {
     const h = await fixture(); const choiceId = await h.publish(); const replies: string[] = [];
     const human = (h.orch as any).handleChoiceCardInteraction({ userId: "1", userName: "Human owner",

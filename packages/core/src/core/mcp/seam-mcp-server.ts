@@ -3335,20 +3335,24 @@ export class SeamMcpServer {
       const channel = optionalString(args, "channel");
       const visible = this.deps.projectChannels?.(caller);
       if (this.deps.checkProjectChannel && visible && (!channel || visible.includes(channel))) {
-        await Promise.all((channel ? [channel] : visible).map(id => this.deps.checkProjectChannel!(id)));
+        await Promise.all((channel ? [channel] : visible).filter(id => id !== caller.parentRef).map(id => this.deps.checkProjectChannel!(id)));
       }
       result = await this.deps.listChoices(caller, channel);
     } else if (name === "get_choice") {
       if (!this.deps.getChoice) return textResult("Choice review is not supported on this deployment.", true);
       result = await this.deps.getChoice(caller, requireString(args, "choiceId"));
-      if (result.ok && this.deps.checkProjectChannel) await this.deps.checkProjectChannel(result.card.parentRef ?? result.card.channelRef);
+      if (result.ok && this.deps.checkProjectChannel && (result.card.parentRef ?? result.card.channelRef) !== caller.parentRef) {
+        await this.deps.checkProjectChannel(result.card.parentRef ?? result.card.channelRef);
+      }
     } else {
       if (!this.deps.selectChoice) return textResult("Delegated choice selection is not supported on this deployment.", true);
       const choiceId = requireString(args, "choiceId");
       if (this.deps.checkProjectChannel && this.deps.getChoice) {
         const existing = await this.deps.getChoice(caller, choiceId);
         if (!existing.ok) return textResult(existing.error, true);
-        await this.deps.checkProjectChannel(existing.card.parentRef ?? existing.card.channelRef);
+        if ((existing.card.parentRef ?? existing.card.channelRef) !== caller.parentRef) {
+          await this.deps.checkProjectChannel(existing.card.parentRef ?? existing.card.channelRef);
+        }
       }
       result = await this.deps.selectChoice(caller, {
         choiceId,

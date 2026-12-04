@@ -31,10 +31,11 @@ export interface ThreadInventoryDeps {
 /** Compose platform presence with one batched queue/progress read per inventory. */
 export async function listSiblingThreadEntries(
   caller: SessionRecord,
-  deps: ThreadInventoryDeps
+  deps: ThreadInventoryDeps,
+  parentRef = caller.parentRef
 ): Promise<ThreadEntry[]> {
-  if (!caller.parentRef) return [];
-  const siblings = deps.listSessionsByParent(caller.platform, caller.parentRef);
+  if (!parentRef) return [];
+  const siblings = deps.listSessionsByParent(caller.platform, parentRef);
   const presentation = await Promise.all(
     siblings.map(async (session) => {
       let name: string | null = null;

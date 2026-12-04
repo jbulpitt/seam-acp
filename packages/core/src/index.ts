@@ -25,6 +25,7 @@ import { installBridgeUpdater, type BridgeUpdaterHandle } from "./core/bridge-up
 import { DEPLOY_REQUEST_FILE, DEPLOY_RESULT_FILE, deployFleetRows, readDeployFile, sameController,
   verifyDeploy, writeDeployFile, type DeployRequest } from "./core/deploy-verification.js";
 import { bootObserver } from "./lib/boot-observation.js";
+import { projectChannelsFor } from "./core/project-scope.js";
 import { loadConfig, loadBootChannelPresets, configDisabledFeatures, disabledFeatureReason, areHostToolsEnabled, isChannelLocked, resolveThreadLocation, resolveThreadTtsVoice, resolveThreadTtsPace, resolveThreadTtsStyle, adminParticipantOverlapIds } from "./config.js";
 import {
   hostEmoji,
@@ -1042,14 +1043,16 @@ async function main(): Promise<void> {
         }
         return { chainId, firstHop: advanced.nextHop };
       },
-      // #73: discover the addressable teammate threads in the caller's OWN
-      // channel. Composes the per-channel SQL query (listSessionsByParent — NOT
-      // an in-memory filter over list(100), so a quiet-but-bound thread past the
-      // global newest-N cap still surfaces), the DERIVED busy read + config
-      // precedence from the router, and the platform's thread-name/live-state
-      // lookups. Self-scoped: the channel is record.parentRef, never an arg.
-      getScheduledWork: (record) => orchestrator.scheduledWorkForCaller(record),
-      listThreads: (record) => listSiblingThreadEntries(record, {
+      // Project scopes reuse local inventory; configuration is read live on each call.
+      projectChannels: record => projectChannelsFor(config, record),
+      checkProjectChannel: async channelId => {
+        const enabled = !config.DISCORD_ALLOWED_CHANNEL_IDS || config.DISCORD_ALLOWED_CHANNEL_IDS.has(channelId) || store.isChannelActive(channelId);
+        if (!enabled) throw new Error(`Project channel ${channelId} is not enabled for Seam.`);
+        if (!chatAdapter.resolveChannel) throw new Error("Project channel resolution is not supported on this platform.");
+        const channel = await chatAdapter.resolveChannel({ platform: "discord", id: channelId });
+        if (channel.parentId) throw new Error(`Project scope ${channelId} is a thread, not a project channel.`);
+      },
+      listThreads: (record, projectChannel) => listSiblingThreadEntries(record, {
         listSessionsByParent: (platform, parentRef) =>
           store.listSessionsByParent(platform, parentRef),
         describeConfig: (session) => router.describeConfig(session),
@@ -1064,7 +1067,7 @@ async function main(): Promise<void> {
             hostEmoji: hostEmoji(host, location),
           };
         },
-      }),
+      }, projectChannel),
       // #58 P1: read-only config introspection. describeConfig re-derives the
       // exact precedence startRuntime applies (which layer won); listConfigEntities
       // projects the schedules/presets visible to the calling thread. Both are

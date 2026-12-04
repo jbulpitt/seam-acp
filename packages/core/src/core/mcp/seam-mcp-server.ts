@@ -217,15 +217,19 @@ export interface SeamMcpServerDeps {
   /** Swappable search backend (live Discord walk in v1; future FTS may replace it). */
   searchMessages?: (input: SearchMessagesInput) => Promise<SearchMessagesResult>;
   /**
-   * Discover the sibling threads in the CALLER'S OWN channel (#73), newest
+   * Discover Seam threads in the caller's channel or an authorized project, newest
    * activity first. Composed in index.ts from `listSessionsByParent` (the SQL
    * per-channel query, so a quiet-but-bound thread is never lost to a global
    * newest-N cap), `router.isBusy`/`describeConfig`, and the platform's
    * thread-name / live-state lookups. Self-scoped by construction — the channel
-   * is `record.parentRef`, never a caller-supplied arg. Undefined ⇒ thread
+   * defaults to `record.parentRef`; authorized project calls pass a parent ID. Undefined ⇒ thread
    * discovery is unsupported on this deployment.
    */
-  listThreads?: (record: SessionRecord) => Promise<ThreadEntry[]>;
+  listThreads?: (record: SessionRecord, projectChannel?: string) => Promise<ThreadEntry[]>;
+  /** Owner-configured visibility; omitted keeps the existing local scope. */
+  projectChannels?: (record: SessionRecord) => readonly string[];
+  /** Reject unavailable/disabled project channels before reporting an empty inventory. */
+  checkProjectChannel?: (channelId: string) => Promise<void>;
   /** Token-scoped work metadata, separate from thread busy and global counters. */
   getScheduledWork?: (record: SessionRecord) => ScheduledActivitySnapshot;
   /** Resolve one target thread. The tool independently enforces same-channel scope. */
@@ -664,7 +668,7 @@ const TOOLS = [
             { type: "array", items: { type: "string" }, minItems: 1 },
           ],
           description:
-            "Omit for YOUR thread, use channel for all sibling threads, or pass same-channel thread ids.",
+            "Omit for your thread, use channel for local siblings, or pass local/owner-configured project thread IDs.",
         },
         author: {
           type: "string",
@@ -682,7 +686,7 @@ const TOOLS = [
   {
     name: "read_messages",
     description:
-      "Read an ordered, unfiltered message window from YOUR thread or a sibling in the same channel. " +
+      "Read an ordered, unfiltered message window from your thread, a local sibling, or an owner-configured project thread. " +
       "Includes human messages, bot messages, and UI cards; isCard identifies card/noise rows. Use around " +
       "with a search_messages hit for surrounding context.",
     inputSchema: {
@@ -700,7 +704,7 @@ const TOOLS = [
   {
     name: "threads",
     description:
-      "Discover the addressable teammate threads in YOUR OWN channel, newest-activity first — the way " +
+      "Discover the addressable teammate threads in your own or an owner-configured project channel, newest-activity first — the way " +
       "to TURN A TASK INTO A THREAD ID before calling any other coordination tool (handoff/forward/steer/" +
       "send/chain all take a thread id you must first obtain here). Each entry reports: `id` (pass this " +
       "verbatim as the thread arg elsewhere), `name` (the human thread title — how you pick the right " +
@@ -714,7 +718,7 @@ const TOOLS = [
       "(3) busy:false and no mid-recovery line: the teammate is free. `handoff`/`forward` start a turn. Choose on fit. " +
       "A retained or stalled attempt is housekeeping, not mid-recovery and not a health verdict. It still surfaces as retained work and does NOT block handoff — never skip the thread or replace it with a cold preset because of it. " +
       "`queueState` is runtime_busy, queued, wedged, or idle. Read-only and " +
-      "self-scoped: it ALWAYS lists your own channel (resolved from your session, never an argument) and " +
+      "local by default; scope may name a project channel the owner configured for your thread. It " +
       "works even in a locked channel (metadata only, no message content). A `status:\"gone\"` entry is a " +
       "dead thread — do not address it.",
     inputSchema: {
@@ -723,8 +727,8 @@ const TOOLS = [
         scope: {
           type: "string",
           description:
-            "Optional. Only \"self\" (or your own thread/channel id) is accepted — you can only ever list " +
-            "YOUR OWN channel's threads. Naming another channel is refused. Defaults to your own channel.",
+            "Optional. Default local; an owner-configured project channel ID lists that project. " +
+            "Use self (or your own thread/channel ID) for local discovery.",
         },
       },
       required: [],
@@ -1812,8 +1816,8 @@ const INSTRUCTIONS = [
   "- configure_thread(thread, agent?, cwd?, model?, effort?, role?, disableThreadPrefix?, fastMode?, rebuild?): reconfigure a teammate in YOUR channel; agent@host binds that host (bare agent keeps the current host), cwd uses the shared repo picker path. Returns exact changed/no-change identity and posts a target confirmation card. rebuild:true then runs deterministic Discord reconstruction with a durable card in the target (and may be used alone). Agent/host switches reset context; repo changes wait for an in-flight turn to finish. `fastMode` defaults off and requires the current live model's option: Codex applies live, preserving ACP/context and increasing quota/credit usage; Claude forges a fresh session and spends paid usage credits.",
   "- reset_thread_session(thread): deliberately drop a teammate's context and forge a fresh session with its current agent/model.",
   "- migrate_self(agent?, model?, effort?, manifest, rebuild?): migrate YOUR OWN thread after this turn ends. Default: the manifest is the replacement session's first prompt. rebuild:true rebuilds from Discord history first, then fires the manifest as the next live turn. Purpose-agnostic and rollback-safe.",
-  "- search_messages(query, threads?, author?, since?, limit?): search live conversation text in your thread or same-channel siblings.",
-  "- read_messages(thread, around?/before?/after?, limit?): read an unfiltered same-channel message window; use around on a search hit.",
+  "- search_messages(query, threads?, author?, since?, limit?): search your thread, local siblings or explicit owner-configured project thread IDs.",
+  "- read_messages(thread, around?/before?/after?, limit?): read a bounded local or owner-configured project message window; use around on a search hit.",
   "- peek(thread, count?): cross-channel recent-N read by raw Discord thread id; shares the reader but does not require a Seam session.",
   "- chain(workers, prompt, returnTo?): pipe a prompt through an ordered list of workers where each",
   "  hop's output feeds the next; the final output is delivered back to you. Durable across restarts.",
@@ -2839,6 +2843,21 @@ export class SeamMcpServer {
     return { ...textResult(`Recent messages in thread ${thread}:\n\n${rendered}`), structuredContent: result };
   }
 
+  private async checkProjectChannel(channelId: string): Promise<void> {
+    if (!this.deps.checkProjectChannel) throw new Error("Project channel availability is not supported on this deployment.");
+    await this.deps.checkProjectChannel(channelId);
+  }
+
+  private async resolveReadableTarget(caller: SessionRecord, threadId: string) {
+    const target = this.deps.resolveThread?.(threadId);
+    if (target && target.platform === caller.platform && target.parentRef &&
+        target.parentRef !== caller.parentRef && this.deps.projectChannels?.(caller).includes(target.parentRef)) {
+      await this.checkProjectChannel(target.parentRef);
+      return { ok: true as const, record: target };
+    }
+    return this.resolveSameChannelTarget(caller, threadId);
+  }
+
   private async toolReadMessages(
     caller: SessionRecord,
     args: Record<string, unknown>
@@ -2847,7 +2866,7 @@ export class SeamMcpServer {
       return textResult("read_messages is not supported on this platform.", true);
     }
     const thread = requireString(args, "thread");
-    const target = this.resolveSameChannelTarget(caller, thread);
+    const target = await this.resolveReadableTarget(caller, thread);
     if (!target.ok) return textResult(target.error, true);
     const input: ReadMessagesInput = {
       ...(optionalString(args, "around") ? { around: optionalString(args, "around") } : {}),
@@ -2909,7 +2928,7 @@ export class SeamMcpServer {
       if (typeof value !== "string" || !value.trim()) {
         return { ok: false, error: "threads must contain only non-empty thread ids." };
       }
-      const target = this.resolveSameChannelTarget(caller, value.trim());
+      const target = await this.resolveReadableTarget(caller, value.trim());
       if (!target.ok) return target;
       if (!seen.has(target.record.channelRef)) {
         seen.add(target.record.channelRef);
@@ -2922,18 +2941,7 @@ export class SeamMcpServer {
     return { ok: true, threads };
   }
 
-  /**
-   * Discover the addressable sibling threads in the caller's OWN channel (#73).
-   * Self-scope by construction (D3, matching config_describe): the channel is
-   * `caller.parentRef` — resolved from the token-minted record, NEVER a
-   * caller-supplied arg. The optional `scope` may only echo "self" or the
-   * caller's own thread/channel id; naming another channel is refused as a
-   * cross-channel read this tool does not grant. Read-only metadata only, so it
-   * is ALLOWED in a locked channel (same posture as peek — no message content is
-   * exposed). The heavy lifting (per-channel SQL query, busy derivation, config
-   * resolution, platform name/live-state lookups) lives behind `listThreads`,
-   * wired in index.ts; this method owns scope enforcement + rendering.
-   */
+  /** Local discovery stays the default; explicit project scopes use the same inventory. */
   private async toolThreads(
     caller: SessionRecord,
     args: Record<string, unknown>
@@ -2942,12 +2950,15 @@ export class SeamMcpServer {
       return textResult("thread discovery is not supported on this deployment.", true);
     }
     const scope = optionalString(args, "scope");
+    const external = Boolean(scope && scope !== "self" && scope !== caller.channelRef &&
+      scope !== caller.id && scope !== caller.parentRef);
     if (
       scope &&
       scope !== "self" &&
       scope !== caller.channelRef &&
       scope !== caller.id &&
-      scope !== caller.parentRef
+      scope !== caller.parentRef &&
+      !this.deps.projectChannels?.(caller).includes(scope)
     ) {
       return textResult(
         `Refused: listing another channel's threads is a privileged capability that is not ` +
@@ -2957,19 +2968,21 @@ export class SeamMcpServer {
     }
     // A thread's siblings live under its parent channel. Without a parent this
     // session is not a thread under a channel, so there are no teammates to list.
-    if (!caller.parentRef) {
+    if (!caller.parentRef && !external) {
       return textResult(
         "This session is not a thread under a channel, so it has no sibling threads to discover."
       );
     }
 
-    const entries = await this.deps.listThreads(caller);
-    const scheduled = this.deps.getScheduledWork?.(caller);
+    if (external) await this.checkProjectChannel(scope!);
+    const entries = external ? await this.deps.listThreads(caller, scope) : await this.deps.listThreads(caller);
+    const scheduled = external ? undefined : this.deps.getScheduledWork?.(caller);
     if (entries.length === 0 && !scheduled) {
-      return textResult("No threads found in your channel.");
+      return textResult(external ? `No Seam threads found in project channel ${scope}.` : "No threads found in your channel.");
     }
 
-    const lines = [`Threads in your channel (${entries.length}, newest first):`, ""];
+    const lines = [external ? `Threads in project channel ${scope} (${entries.length}, newest first):`
+      : `Threads in your channel (${entries.length}, newest first):`, ""];
     for (const t of entries) {
       const addressable = looksLikeThreadId(t.id) || Boolean(this.deps.resolveThread?.(t.id));
       const name = t.name ?? "(unnamed)";
@@ -3071,7 +3084,7 @@ export class SeamMcpServer {
         "only: they NEVER make a thread an invalid target and do NOT block handoff. Prefer a stateful thread over a cold " +
         "preset whenever its context is relevant. Never hand off to the entry marked YOU."
     );
-    return textResult(lines.join("\n"));
+    return { ...textResult(lines.join("\n")), ...(external ? { structuredContent: { channelId: scope, threads: entries } } : {}) };
   }
 
 

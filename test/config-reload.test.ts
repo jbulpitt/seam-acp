@@ -62,6 +62,18 @@ describe("channel-presets hot-reload (#58 P0)", () => {
     expect(live.threadPresets.get("333")?.cwd?.value).toBe(path.resolve("/tmp/new-thread"));
   });
 
+  it("hot-reloads a portfolio thread's designated project channels and preserves the last valid mapping", () => {
+    writePresets(file, { threads: { "222": { projectChannels: ["333", "444"] } } });
+    expect(reloadChannelPresets(live, file, silent).ok).toBe(true);
+    expect(live.threadPresets.get("222")?.projectChannels).toEqual(["333", "444"]);
+    writePresets(file, { threads: { "222": { projectChannels: ["not-a-channel-id"] } } });
+    expect(reloadChannelPresets(live, file, silent).ok).toBe(false);
+    expect(live.threadPresets.get("222")?.projectChannels).toEqual(["333", "444"]);
+    writePresets(file, { threads: { "222": {} } });
+    expect(reloadChannelPresets(live, file, silent).ok).toBe(true);
+    expect(live.threadPresets.get("222")?.projectChannels).toBeUndefined();
+  });
+
   it("loads hostTools only as a raw channel setting", () => {
     writePresets(file, {
       channels: { "111": { hostTools: true } },

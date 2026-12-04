@@ -36,8 +36,9 @@ do not make the human proxy an action the agent is already authorized to take.
 The useful mental model is:
 
 - **This thread** is your stateful workspace and conversation.
-- **This channel** is your addressable team boundary. Cross-thread coordination
-  tools normally cannot reach beyond it.
+- **This channel** is your default roster and history scope. An owner can give
+  a portfolio thread [additional project scopes](portfolio-projects.md), including
+  channels in another guild. Existing raw-ID dispatch routes keep their behavior.
 - A **thread worker** is a stateful teammate with its existing context.
 - A **preset worker** is a fresh, stateless specialist configured for one job.
 - A thread's **role** records what it is for (`worker`, `qa`, `orchestrator`,

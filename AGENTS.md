@@ -52,10 +52,14 @@ hand-editing runtime state.
 - **Another thread in this channel:** `threads()` first. Idle → `handoff` /
   `forward`. Busy → `send` (inbox; they `poll_inbox`). Set `reportBack: false`
   when no report-back is wanted. Never hand off to `isSelf`.
+- **Owner-configured project channels:** `threads(scope: "<channel ID>")`
+  discovers their Seam threads; bounded `read_messages` and explicit
+  `search_messages` thread lists share that scope. Setup:
+  `docs/agent-guides/portfolio-projects.md`. Local defaults remain local.
 - **Find or read prior conversation:** `search_messages` searches your thread,
   selected siblings, or all threads in this channel and returns message-id
   anchors; `read_messages` loads latest / around / before / after context,
-  including cards. Those two live reads never cross channels. `peek(thread,
+  including cards. They can also read owner-configured project threads. `peek(thread,
   count?)` shares their reader but retains cross-channel recent-N reach by raw
   Discord thread id, including threads without a Seam session.
 - **Reconfigure or reset another thread's session** (not just message it):

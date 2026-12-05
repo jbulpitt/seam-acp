@@ -18,11 +18,11 @@ import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.restoreAllMocks(); });
 const space = { name: "spaces/team", spaceType: "SPACE", spaceThreadingState: "THREADED_MESSAGES" };
-const audio = { contentName: "voice.ogg", contentType: "audio/ogg", source: "UPLOADED_CONTENT",
-  attachmentDataRef: { resourceName: "spaces/team/messages/voice/attachments/audio" } };
+const audio = { name: "spaces/team/messages/voice/attachments/audio", contentName: "voice_message.m4a",
+  contentType: "audio/mpeg", source: "UPLOADED_CONTENT", attachmentDataRef: { resourceName: "native-audio-resource" } };
 const audioBytes = Buffer.from("fixture audio bytes");
 
-// Chat attachment metadata is synthetic; native microphone capture is a separate live proof.
+// Native mobile metadata: omitted text, audio/mpeg for AAC/M4A. IDs and bytes are synthetic.
 function setup() {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-chat-voice-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -55,7 +55,8 @@ function setup() {
     getOrStartRuntime: vi.fn(async () => runtime) });
   const logger = pino({ level: "silent" });
   const request = vi.fn(async (_scope: string, r: any): Promise<any> => {
-    if (r.responseType === "arraybuffer") return r.url.endsWith("/audio") ? audioBytes : Buffer.from("image bytes");
+    if (r.responseType === "arraybuffer") return r.url === `https://chat.googleapis.com/v1/media/${audio.attachmentDataRef.resourceName}`
+      ? audioBytes : Buffer.from("image bytes");
     if (r.url.includes("/members/")) return { state: "JOINED" };
     return { name: `spaces/team/messages/reply-${request.mock.calls.length}`, sender: { name: "users/seam", type: "BOT" },
       thread: r.data?.thread ?? { name: "spaces/team/threads/reply" } };
@@ -106,7 +107,10 @@ function setup() {
 describe("Google Chat audio reaches the shared voice-note turn path", () => {
   it.each([false, true])("downloads authenticated audio and posts Heard before one answer (topic reply=%s)", async reply => {
     const h = setup();
-    await h.deliver(h.message(reply), true);
+    const native = h.message(reply);
+    delete (native as Partial<typeof native>).text;
+    if (!reply) delete (native as Partial<typeof native>).threadReply;
+    await h.deliver(native, true);
     expect(h.runtime.prompt).toHaveBeenCalledOnce();
     expect(h.runtime.prompt.mock.calls[0]![0]).toContain('_The user (Taylor) sent a voice note:_ "Spoken words from Taylor"');
     expect(h.runtime.prompt.mock.calls[0]![0]).not.toContain("Discord CDN");
@@ -114,7 +118,7 @@ describe("Google Chat audio reaches the shared voice-note turn path", () => {
     expect(h.mediaCalls()).toEqual([["media", expect.objectContaining({ method: "GET", responseType: "arraybuffer",
       url: `https://chat.googleapis.com/v1/media/${audio.attachmentDataRef.resourceName}`, params: { alt: "media" } })]]);
     const sttBody = JSON.parse(h.stt.mock.calls[0]![1]!.body as string);
-    expect(sttBody.contents[0].parts).toContainEqual({ inline_data: { mime_type: "audio/ogg", data: audioBytes.toString("base64") } });
+    expect(sttBody.contents[0].parts).toContainEqual({ inline_data: { mime_type: "audio/mpeg", data: audioBytes.toString("base64") } });
     expect(h.sentText()).toEqual(['_Heard:_ "Spoken words from Taylor"', "VOICE_TURN_REPLY"]);
     const writes = h.request.mock.calls.filter(([, r]) => r.data?.text || r.data?.cardsV2);
     expect(writes.every(([, r]) => r.url.includes("spaces/team/messages"))).toBe(true);

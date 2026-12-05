@@ -392,6 +392,51 @@ describe("Vertex speech synthesis", () => {
     message: "Request contains an invalid argument.",
   };
 
+  it("synthesizes a long family briefing in ordered, direct speech segments", async () => {
+    const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    const reply = days.map(day =>
+      day + " starts with a check of the school calendar, the weather, and the library return bin. " +
+      "The group meets at 4827 Example Oak Road, Austin, TX 78704. " +
+      "The pickup window is 11:45 a.m.–2 p.m. " +
+      "Pack the signed permission slip, a bottle of water, and an extra lunch. " +
+      "Leave the supplies for the afternoon volunteer at the front desk. " +
+      "If pickup changes, call the front desk before leaving home."
+    ).join("\n\n");
+    const requests: string[] = [];
+    const result = await synthesizeSpeechWithGemini({
+      ...vertex,
+      text: reply,
+      pace: "fast",
+      fetchFn: ttsFetch(async req => {
+        const body = await req.json() as { contents: { parts: Array<{ text: string }> } };
+        requests.push(body.contents.parts[0]!.text);
+        const index = requests.length;
+        return Response.json({ candidates: [{ content: { parts: [{ inlineData: {
+          mimeType: "audio/L16;rate=24000",
+          data: Buffer.from([index, 0]).toString("base64"),
+        } }] } }] });
+      }),
+    });
+
+    expect(requests.length).toBeGreaterThan(1);
+    const cue = "Read the following text aloud verbatim in a brisk voice:\n";
+    const segments = requests.map(request => {
+      expect(request.startsWith(cue)).toBe(true);
+      const speech = request.slice(cue.length);
+      expect(speech.length).toBeLessThanOrEqual(1000);
+      return speech;
+    });
+    expect(segments.join(" ").replace(/\s+/g, " ")).toBe(reply.replace(/\s+/g, " "));
+    expect(result).toEqual({
+      ok: true,
+      audio: {
+        pcm: Buffer.from(requests.flatMap((_, index) => [index + 1, 0])),
+        sampleRate: 24000,
+        channels: 1,
+      },
+    });
+  });
+
   it("speaks a quoted checkout update using direct input after an unqualified Vertex 400", async () => {
     const pcm = Buffer.from([1, 2, 3, 4]);
     const requests: Array<{ text: string; voice: string }> = [];

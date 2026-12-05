@@ -101,11 +101,11 @@ export function buildTtsInput(text: string, pace: TtsPace = "natural", style: Tt
   return (
     `Director's notes: ${paceNote} ${styleNote} ` +
     `When the transcript contains a URL, name the site or page in a few words ` +
-    `(e.g. "a Google search", "a GitHub link") — do not read the address, path, or query string. ` +
+    `(e.g. "a Google search", "a GitHub link") — do not read the web address, path, or query string. ` +
     `Paraphrase highly technical content (long shell commands, flags, file paths) in a few words. ` +
     `Opaque identifiers, hashes, and complex numeric values have already been replaced with plain labels. ` +
     `Read those labels exactly. Never reconstruct, guess, approximate, substitute, or invent an omitted value. ` +
-    `Only pronounce the simple numbers that remain in the transcript, without changing them. ` +
+    `Read the numbers that remain in the transcript as written, including street numbers, postal codes, and clock times. ` +
     `Slash commands: say the words without the leading slash (e.g. "seam config tts").\n` +
     `Speak this Discord reply clearly. Read only the following transcript, no commentary.\n\n` +
     `TRANSCRIPT:\n${transcript}`
@@ -133,6 +133,21 @@ export function sanitizeTtsTranscript(text: string): string {
   return simplifyOpaqueSpeechValues(controlsRemoved).trim();
 }
 
+const CLOCK_TIME = String.raw`(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?`;
+const CLOCK_OR_NUMERIC_CHAIN = new RegExp(
+  String.raw`\b(?:(${CLOCK_TIME}(?:-${CLOCK_TIME})?)(?![-/:]\d)|\d{2,}(?:[-/:]\d{2,})+)\b`,
+  "g"
+);
+const US_STREET_NAME =
+  /^[ \t]+(?:[\p{L}\d][\p{L}\d.'’-]*[ \t]+){1,6}(?:ave(?:nue)?|blvd|boulevard|cir(?:cle)?|ct|court|dr(?:ive)?|hwy|highway|ln|lane|pkwy|parkway|pl|place|rd|road|st(?:reet)?|ter(?:race)?|trl|trail|way)\b/iu;
+const US_ZIP_PREFIX =
+  /(?:\bzip(?:[ \t]+code)?[ \t]*:?[ \t]*|,[ \t]*(?:AK|AL|AR|AS|AZ|CA|CO|CT|DC|DE|FL|GA|GU|HI|IA|ID|IL|IN|KS|KY|LA|MA|MD|ME|MI|MN|MO|MP|MS|MT|NC|ND|NE|NH|NJ|NM|NV|NY|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VA|VI|VT|WA|WI|WV|WY)[ \t]+)$/i;
+
+function isUsZipCode(value: string, offset: number, transcript: string): boolean {
+  return /^\d{5}(?:-\d{4})?$/.test(value)
+    && US_ZIP_PREFIX.test(transcript.slice(Math.max(0, offset - 32), offset));
+}
+
 /**
  * Remove values that generative speech can mispronounce or silently mutate.
  * The replacement is deterministic and happens before the provider sees the
@@ -149,15 +164,19 @@ export function simplifyOpaqueSpeechValues(text: string): string {
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi, "an identifier")
     .replace(/\b(?=[A-Za-z0-9_-]{12,}\b)(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9][A-Za-z0-9_-]*\b/g, "an identifier")
     .replace(/\b(?=[0-9a-f]{7,64}\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]+\b/gi, "a hash")
-    // Keep only simple numeric forms. Complex values become semantic labels;
-    // the TTS model is never invited to round or invent an approximation.
+    // Keep clock times and address numbers in context. Other complex values
+    // become labels so the speech model does not have to approximate them.
     .replace(/\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/g, "a date")
-    .replace(/\b\d{2,}(?:[-/:]\d{2,})+\b/g, "a numeric value")
+    .replace(CLOCK_OR_NUMERIC_CHAIN, (value, clock: string | undefined, offset: number, transcript: string) =>
+      clock || isUsZipCode(value, offset, transcript) ? value : "a numeric value")
     .replace(/\bv?\d+(?:\.\d+){2,}\b/gi, "a version number")
     .replace(/\b\d+(?:\.\d+)?[eE][+-]?\d+\b/g, "a scientific value")
     .replace(/\b\d+\.\d{3,}\b/g, "a precise decimal value")
     .replace(/\b\d{1,3}(?:,\d{3})+\b/g, "a large number")
-    .replace(/\b\d{4,}\b/g, "a large number");
+    .replace(/\b\d{4,}(?:-\d{4})?\b/g, (value, offset: number, transcript: string) => {
+      const streetNumber = value.length <= 6 && US_STREET_NAME.test(transcript.slice(offset + value.length));
+      return streetNumber || isUsZipCode(value, offset, transcript) ? value : "a large number";
+    });
 }
 
 export type TtsPcm = {

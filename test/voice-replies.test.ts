@@ -87,11 +87,11 @@ describe("Gemini TTS voices", () => {
     expect(input).toMatch(/Warm, friendly/i);
     expect(input).toContain("TRANSCRIPT:\nHello there");
     expect(input).toMatch(/name the site or page/i);
-    expect(input).toMatch(/do not read the address/i);
+    expect(input).toMatch(/do not read the web address/i);
     expect(input).toMatch(/Paraphrase highly technical content/i);
     expect(input).toMatch(/already been replaced with plain labels/i);
     expect(input).toMatch(/Never reconstruct, guess, approximate, substitute, or invent/i);
-    expect(input).toMatch(/Only pronounce the simple numbers that remain/i);
+    expect(input).toMatch(/Read the numbers that remain in the transcript as written/i);
     expect(input).toMatch(/without the leading slash/i);
   });
 
@@ -118,6 +118,23 @@ describe("Gemini TTS voices", () => {
     );
     expect(buildTtsInput(transcript)).not.toMatch(
       /3058646|71f4d21|330be873|1,772|99\.12345|2026/
+    );
+  });
+
+  it("preserves street numbers, ZIP codes, and clock times in the provider transcript", () => {
+    const text =
+      "Meet at **4827 Example Oak Rd, Austin, TX 78704**. " +
+      "**11:45 a.m.–2 p.m.:** Load-out. Pickup could be at 1 p.m.";
+    expect(buildTtsInput(text).split("TRANSCRIPT:\n").at(-1)).toBe(text);
+  });
+
+  it("preserves short-hour ranges and ZIP+4 while still shortening unrelated numbers", () => {
+    const text =
+      "Meet 9:05-11:45 or 14:00 at 12345 Elm Avenue. ZIP code: 01234-5678. " +
+      "Received 12345 results for ID 54321; raw values 57:42 and 12:34:99.";
+    expect(sanitizeTtsTranscript(text)).toBe(
+      "Meet 9:05-11:45 or 14:00 at 12345 Elm Avenue. ZIP code: 01234-5678. " +
+      "Received a large number results for ID a large number; raw values a numeric value and a numeric value."
     );
   });
 

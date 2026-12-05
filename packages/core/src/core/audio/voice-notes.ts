@@ -1,5 +1,5 @@
 /**
- * Inject Discord voice-note transcripts into the agent prompt so models that
+ * Inject voice-note transcripts into the agent prompt so models that
  * cannot (or should not) see audio still get the spoken words.
  */
 import { isAudioMime } from "../../agents/attachments.js";
@@ -72,7 +72,7 @@ export async function applyVoiceNoteTranscriptions(opts: {
   onFallback?: (event: SttFallbackEvent) => void;
   speakerLabel?: string;
   fetchFn?: typeof fetch;
-  downloadFn?: (url: string) => Promise<Uint8Array>;
+  downloadFn?: (url: string, attachment: MessageAttachment) => Promise<Uint8Array>;
 } & GeminiSpeechAuth): Promise<{ prompt: string; notes: VoiceNoteResult[] }> {
   const apiKey = opts.apiKey?.trim() ?? "";
   if ((opts.provider ?? "developer") === "developer" && !apiKey) return { prompt: opts.prompt, notes: [] };
@@ -83,8 +83,9 @@ export async function applyVoiceNoteTranscriptions(opts: {
   const download = opts.downloadFn ?? defaultDownload(opts.fetchFn ?? fetch);
   const notes: VoiceNoteResult[] = [];
   for (const a of voice) {
+    const sourceUrl = !a.platform || a.platform === "discord" ? a.url : undefined;
     try {
-      const bytes = await download(a.url);
+      const bytes = await download(a.url, a);
       const result = await transcribeAudioWithGemini({
         provider: opts.provider,
         apiKey,
@@ -102,13 +103,13 @@ export async function applyVoiceNoteTranscriptions(opts: {
         ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
       });
       if (result.ok) {
-        notes.push({ filename: a.filename, transcript: result.text, sourceUrl: a.url });
+        notes.push({ filename: a.filename, transcript: result.text, sourceUrl });
       } else {
-        notes.push({ filename: a.filename, error: result.error, sourceUrl: a.url });
+        notes.push({ filename: a.filename, error: result.error, sourceUrl });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "download failed";
-      notes.push({ filename: a.filename, error: msg, sourceUrl: a.url });
+      const msg = err instanceof Error ? err.message : String(err);
+      notes.push({ filename: a.filename, error: msg, sourceUrl });
     }
   }
 

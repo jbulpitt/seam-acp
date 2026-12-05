@@ -165,6 +165,8 @@ export interface InjectTurnResult {
   /** Everything the agent emitted as `agent-text`, concatenated. Populated
    *  even on error/timeout — partial output is still output. */
   text: string;
+  /** The agent already delivered an audio file to the output channel. */
+  audioSent?: boolean;
   /** ACP stop reason, when the turn completed. */
   stopReason?: string;
   cancelled?: boolean;

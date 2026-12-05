@@ -558,7 +558,7 @@ describe("#466 scheduled execution boundary", () => {
       model: MODEL, effort: "high", channel: { platform: "discord", id: "output" }, promptText: h.row.promptText,
       owned: { occurrence, attempt } });
     expect({ result, localSpawns: h.localSpawn.mock.calls.length, remoteSpawns: h.remoteSpawn.mock.calls.length })
-      .toEqual({ result: { text: "synthetic result" }, localSpawns: 0, remoteSpawns: 1 });
+      .toMatchObject({ result: { text: "synthetic result", stopReason: "end_turn" }, localSpawns: 0, remoteSpawns: 1 });
   });
 
   it("routes an ordinary durable occurrence remotely with exact inputs, host MCP, output and cleanup", async () => {

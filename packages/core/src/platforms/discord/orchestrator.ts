@@ -5596,6 +5596,7 @@ export class Orchestrator {
       opts.outputTo ?? (target && !isSessionRecord(target) ? target : undefined);
 
     let text = "";
+    let audioSent = false;
     let budgetIdentity: ContextBudgetIdentity | undefined;
     let budgetRecord: SessionRecord | undefined;
     const handler: AgentEventHandler = async (event) => {
@@ -5628,6 +5629,7 @@ export class Orchestrator {
               filename: event.filename,
               mimeType: event.mimeType,
             });
+            if (event.mimeType.toLowerCase().startsWith("audio/")) audioSent = true;
           }
         } catch (err) {
           logger.warn({ err }, "injectTurn: forward agent file failed");
@@ -5642,6 +5644,7 @@ export class Orchestrator {
     let activityBinding: TurnBinding | undefined;
     let activitySubmitted = false;
     const settle = (result: InjectTurnResult): InjectTurnResult => {
+      if (audioSent) result.audioSent = true;
       if (activitySubmitted && activityBinding) this.plugins.turnActivity.emit({ type: "turn-completed", turnId: activityTurnId, timestampMs: Date.now(), binding: activityBinding });
       activitySubmitted = false;
       opts.lifecycle?.onOutcome(result);
@@ -10403,6 +10406,10 @@ export class Orchestrator {
         }
       }
 
+      if (outputPresentation.status === "delivered") {
+        await this.maybeSpeakCapturedTurn(target, result);
+      }
+
       if (result.error) {
         throw new DispatchTurnError(
           result.error,
@@ -12795,6 +12802,7 @@ export class Orchestrator {
       await this.postScheduledVisibleResult(target, id, row.name, result.text, row.outputType, identityFields, owned?.occurrence.id);
     }
     if (owned) this.store.turnAttempts.markDeliveryDone(owned.attempt.id);
+    await this.maybeSpeakCapturedTurn(target, result);
   }
 
   /** Non-streamed scheduled output still participates in the one shared
@@ -12850,7 +12858,7 @@ export class Orchestrator {
       /** Pre-claim row. `claim` clears the stall reason before the story is built. */
       stopped?: RecoveryAttemptSource;
     };
-  }): Promise<{ text: string; error?: string }> {
+  }): Promise<InjectTurnResult> {
     const { profile, cwd, model, effort, channel, promptText } = args;
     const record = args.record.parentRef ? args.record : await this.bindThreadRecord({
       platform: args.record.platform, id: args.record.channelRef,
@@ -12954,7 +12962,7 @@ export class Orchestrator {
             resolveChannelPreset(this.config, record.parentRef ?? record.channelRef, record.channelRef).riders),
       options,
     );
-    return { text: result.text, ...(result.error ? { error: result.error } : {}) };
+    return result;
   }
 
   /** Post captured output as fresh message(s) — blue cards or plain chunked
@@ -18746,8 +18754,23 @@ export class Orchestrator {
     });
   }
 
+  private async maybeSpeakCapturedTurn(channel: ChannelRef, result: InjectTurnResult): Promise<void> {
+    if (result.error || result.timedOut || result.cancelled
+      || !isThreadTtsEnabled(this.config, channel.id)
+      || !shouldAttachCompletedTurnVoice(this.voiceConsole?.hasActiveBinding(channel.id) ?? false)) return;
+    const prose = this.capturedAgentTextParts(result.text)
+      .map(part => "text" in part ? part.text : "")
+      .join("");
+    await this.maybeSpeakTurn({
+      channel,
+      threadId: channel.id,
+      prose,
+      alreadyHadAudio: result.audioSent === true,
+    });
+  }
+
   /**
-   * After a completed live turn, optionally attach one Gemini TTS ogg of the
+   * After a completed turn, optionally attach one Gemini TTS ogg of the
    * user-visible prose. Fail-visible on synthesis error; never fails the turn.
    */
   private async maybeSpeakTurn(opts: {

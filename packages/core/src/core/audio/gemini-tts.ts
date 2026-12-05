@@ -1045,10 +1045,8 @@ function parseStableL16Mime(
 }
 
 function isStrictBase64(value: string): boolean {
-  if (
-    value.length === 0 || value.length % 4 !== 0 ||
-    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)
-  ) return false;
+  if (value.length === 0 || value.length % 4 !== 0) return false;
+  // The canonical round trip rejects invalid encodings without regex stack growth on long audio.
   return Buffer.from(value, "base64").toString("base64") === value;
 }
 

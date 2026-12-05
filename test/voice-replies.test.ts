@@ -364,6 +364,28 @@ describe("synthesizeSpeechWithGemini", () => {
   });
 });
 
+describe("Vertex speech synthesis", () => {
+  it("decodes a long canonical PCM response without overflowing the stack", async () => {
+    const pcm = Buffer.alloc(90 * 24_000 * 2, 0x55);
+    const result = await synthesizeSpeechWithGemini({
+      provider: "vertex",
+      vertexProjectId: "test-project",
+      accessToken: "adc-token",
+      text: "A long audio response fixture.",
+      fetchFn: ttsFetch(() => Response.json({
+        candidates: [{ content: { parts: [{ inlineData: {
+          mimeType: "audio/L16;rate=24000",
+          data: pcm.toString("base64"),
+        } }] } }],
+      })),
+    });
+    if (!result.ok) throw new Error(result.error);
+    expect(result.audio.sampleRate).toBe(24_000);
+    expect(result.audio.channels).toBe(1);
+    expect(pcm.equals(result.audio.pcm)).toBe(true);
+  });
+});
+
 describe("streamSpeechWithGemini", () => {
   it("streams Vertex L16 SSE with ADC bearer auth", async () => {
     const pcm = Buffer.from([1, 2, 3, 4]);

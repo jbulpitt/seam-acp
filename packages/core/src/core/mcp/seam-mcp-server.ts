@@ -20,6 +20,8 @@
  * bridge and the `<seam-*>` fence directives already do.
  */
 import type { ChoiceSelectionInput, ChoiceReviewResult, ChoiceListResult, ChoiceSelectionResult } from "../choice/review.js";
+import type { SpaceEntry } from "./space-inventory.js";
+import { parseSpaceTarget, spaceTarget } from "../space-target.js";
 import type { TestDriverClient } from "../test-driver.js";
 import type { MessageLink } from "../../platforms/chat-adapter.js";
 import type { TestInteractionSpec } from "../../platforms/discord/synthetic-interaction.js";
@@ -227,6 +229,7 @@ export interface SeamMcpServerDeps {
    * discovery is unsupported on this deployment.
    */
   listThreads?: (record: SessionRecord, projectChannel?: string) => Promise<ThreadEntry[]>;
+  listSpaces?: (record: SessionRecord) => Promise<SpaceEntry[]>;
   /** Owner-configured visibility; omitted keeps the existing local scope. */
   projectChannels?: (record: SessionRecord) => readonly string[];
   /** Reject unavailable/disabled project channels before reporting an empty inventory. */
@@ -234,11 +237,11 @@ export interface SeamMcpServerDeps {
   /** Token-scoped work metadata, separate from thread busy and global counters. */
   getScheduledWork?: (record: SessionRecord) => ScheduledActivitySnapshot;
   /** Resolve one target thread. Each operation applies its existing scope. */
-  resolveThread?: (threadId: string) => SessionRecord | null | undefined;
+  resolveThread?: (threadId: string, platform?: string) => SessionRecord | null | undefined;
   /** Authoritative platform existence check for an addressed thread. Undefined
    *  means confirmed gone; rejection means the platform could not be checked. */
   getThreadLiveState?: (
-    threadId: string
+    threadId: string, platform?: string
   ) => Promise<{ locked: boolean; archived: boolean } | undefined>;
   /** Apply an already-addressed cross-thread session configuration (#129). */
   configureThread?: (
@@ -566,12 +569,12 @@ const TOOLS = [
       properties: {
         worker: {
           type: "string",
-          description: "Target thread id (stateful) or preset name (stateless specialist).",
+          description: "Target thread id, canonical spaces/<id> or Google Chat Space URL (stateful), or preset name (stateless specialist).",
         },
         prompt: { type: "string", description: "The task to hand off." },
         returnTo: {
           type: "string",
-          description: "Thread id to report the result back into. Defaults to YOUR thread. Use reportBack:false to opt out instead.",
+          description: "Thread id, canonical Space target or Space URL to report the result back into. Defaults to YOUR session. Use reportBack:false to opt out instead.",
         },
         reportBack: {
           type: "boolean",
@@ -607,7 +610,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        to: { type: "string", description: "Destination thread id." },
+        to: { type: "string", description: "Destination thread id, canonical spaces/<id>, or Google Chat Space URL." },
+        returnTo: { type: "string", description: "Optional result destination; same syntax as to. Defaults to this session." },
         content: { type: "string", description: "The message to deliver into that thread." },
         reportBack: {
           type: "boolean",
@@ -1810,6 +1814,12 @@ const HOST_TOOLS = [
 
 const HOST_TOOL_NAMES = new Set<string>(HOST_TOOLS.map((tool) => tool.name));
 export const KERNEL_MCP_TOOL_NAMES = [...TOOLS, ...HOST_TOOLS].map(tool => tool.name);
+const SPACE_TOOL = {
+  name: "spaces",
+  description: "List bound Google Chat session Spaces with canonical spaces/<id> targets, names, links, session identity, busy/idle and self. Native topics share the Space session. Gone or unavailable is distinct from idle. A root Space is its own context; parentRef is the existing legacy/project context, not a Discord parent. Use these targets for handoff, forward and returnTo.",
+  inputSchema: { type: "object", properties: {}, required: [] },
+};
+
 const HOST_TOOL_INSTRUCTIONS = [
   "- host_exec(host, command, cwd?, timeoutSec?): run a bounded non-interactive command on a paired host.",
   "- host_push(host, from, to): copy a file from this agent's host to a paired host.",
@@ -2072,7 +2082,7 @@ export class SeamMcpServer {
   private toolsForToken(token: string | undefined) {
     const base = this.hostToolsAvailableForToken(token) ? [...TOOLS, ...HOST_TOOLS] : TOOLS;
     const record = this.deps.resolveSession(token);
-    return [...base, ...(record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined }).map(tool => tool.descriptor) ?? [] : [])];
+    return [...base, ...(record?.platform === "google-chat" && this.deps.listSpaces ? [SPACE_TOOL] : []), ...(record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined }).map(tool => tool.descriptor) ?? [] : [])];
   }
 
   private instructionsForToken(token: string | undefined): string {
@@ -2081,7 +2091,7 @@ export class SeamMcpServer {
       : INSTRUCTIONS;
     const record = this.deps.resolveSession(token);
     const instructions = record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined }).map(tool => tool.instruction) ?? [] : [];
-    return [base, ...instructions].join("\n");
+    return [base, ...(record?.platform === "google-chat" ? ["Use spaces() to discover bound Chat session Spaces. handoff/forward accept canonical spaces/<id> or Google Chat Space links, and queue behind work in that Space. Explicit returnTo accepts the same addresses."] : []), ...instructions].join("\n");
   }
 
   private async dispatch(
@@ -2172,6 +2182,8 @@ export class SeamMcpServer {
           return rpcResult(id, await this.toolSearchMessages(record, args));
         case "read_messages":
           return rpcResult(id, await this.toolReadMessages(record, args));
+        case "spaces":
+          return rpcResult(id, await this.toolSpaces(record));
         case "threads":
           return rpcResult(id, await this.toolThreads(record, args));
         case "configure_thread":
@@ -2645,19 +2657,51 @@ export class SeamMcpServer {
     }
   }
 
+  private async toolSpaces(caller: SessionRecord): Promise<McpToolResult> {
+    if (!this.deps.listSpaces) return textResult("Google Chat Space discovery is not configured on this deployment.", true);
+    const entries = await this.deps.listSpaces(caller);
+    if (!entries.length) return textResult("No bound Google Chat session Spaces found.");
+    return textResult(`Google Chat session Spaces (${entries.length}, newest first). Root Spaces own their context; native topics share that session.\n\n` + entries.map(entry => {
+      const state = entry.status === "active" ? (entry.busy ? "busy" : "idle") : entry.status;
+      return `• ${entry.name ?? "(unnamed)"} — ${entry.id} [${entry.isSelf ? "YOU, " : ""}${state}]\n` +
+        `    session ${entry.sessionId}; ${entry.agent}@${entry.location} / ${entry.model} / effort ${entry.effort ?? "auto"} @ ${entry.cwd}\n` +
+        `    context: ${entry.parentRef ?? entry.id}${entry.link ? `; link: ${entry.link}` : ""}` +
+        (entry.error ? `\n    unavailable: ${entry.error}` : "");
+    }).join("\n"));
+  }
+
+  private async dispatchAddress(ref: string): Promise<{ id: string; platform?: string }> {
+    const space = parseSpaceTarget(ref);
+    const record = this.deps.resolveThread?.(space ?? ref, space ? "google-chat" : undefined);
+    const chat = Boolean(space || record?.platform === "google-chat");
+    if (!chat) return { id: ref };
+    if (!record || record.platform !== "google-chat") throw new Error(`Google Chat Space ${spaceTarget(space ?? ref)} has no bound session.`);
+    const live = await this.deps.getThreadLiveState?.(record.channelRef, "google-chat");
+    if (this.deps.getThreadLiveState && !live) throw new Error(`Google Chat Space ${spaceTarget(record.channelRef)} is no longer available.`);
+    return { id: record.channelRef, platform: "google-chat" };
+  }
+
   private async toolHandoff(
     caller: SessionRecord,
     args: Record<string, unknown>
   ): Promise<McpToolResult> {
     const worker = requireString(args, "worker");
     const prompt = requireString(args, "prompt");
-    const returnTo = optionalString(args, "returnTo") ?? caller.channelRef;
+    const returnArg = optionalString(args, "returnTo");
+    const returned = returnArg ? await this.dispatchAddress(returnArg) : { id: caller.channelRef,
+      ...(caller.platform === "google-chat" ? { platform: caller.platform } : {}) };
+    const returnTo = returned.id;
     const reportBack = optionalBool(args, "reportBack");
     const stream = optionalBool(args, "stream");
     const watchFeedback = optionalBool(args, "watchFeedback");
-    const parsed = parseDispatchWorker(worker, (ref) => Boolean(this.deps.resolveThread?.(ref)));
+    const explicitSpace = parseSpaceTarget(worker);
+    const parsed = explicitSpace ? { kind: "thread" as const, threadId: explicitSpace }
+      : parseDispatchWorker(worker, (ref) => Boolean(this.deps.resolveThread?.(ref)));
     const toThread = parsed.kind === "thread";
-    if (toThread) {
+    const destination = toThread ? await this.dispatchAddress(explicitSpace
+      ? spaceTarget(parsed.threadId) : parsed.threadId) : { id: caller.channelRef,
+        ...(caller.platform === "google-chat" ? { platform: caller.platform } : {}) };
+    if (toThread && destination.platform !== "google-chat") {
       const liveError = await this.threadLiveError(parsed.threadId);
       if (liveError) return textResult(liveError, true);
     }
@@ -2669,14 +2713,17 @@ export class SeamMcpServer {
     // so DispatchWatcher can bind the spawn to that bridge (#84 remainder).
     const spec: DispatchSpec = {
       id: dispatchId,
-      target: toThread ? parsed.threadId : caller.channelRef,
+      target: destination.id,
+      ...(destination.platform ? { targetPlatform: destination.platform } : {}),
       prompt,
       session: toThread ? "live" : "isolated",
       ...(toThread ? {} : { preset: parsed.name }),
       ...(parsed.kind === "named" && parsed.location ? { location: parsed.location } : {}),
       returnTo,
+      ...(returned.platform ? { returnToPlatform: returned.platform } : {}),
       ...(reportBack !== undefined ? { reportBack } : {}),
       originThreadRef: caller.channelRef,
+      ...(caller.platform === "google-chat" ? { originPlatform: caller.platform } : {}),
       kind: "handoff",
       responderUserId: this.deps.dispatchResponderUserId?.(caller),
       correlationId: dispatchId,
@@ -2690,11 +2737,11 @@ export class SeamMcpServer {
       "seam-mcp handoff enqueued"
     );
     return textResult(
-      `Handed off to ${toThread ? `thread ${worker}` : `preset "${worker}"`} ` +
+      `Handed off to ${toThread ? `${destination.platform === "google-chat" ? "Space" : "thread"} ${worker}` : `preset "${worker}"`} ` +
         `(dispatch ${dispatchId}). ` +
-        (reportBack === false || returnTo === spec.target
+        (reportBack === false || (returnTo === spec.target && returned.platform === destination.platform)
           ? "No report-back turn will be enqueued; its result stays in the worker thread."
-          : `Its result will be reported back into thread ${returnTo}.`) +
+          : `Its result will be reported back into ${returned.platform === "google-chat" ? "Space" : "thread"} ${returned.platform === "google-chat" ? spaceTarget(returnTo) : returnTo}.`) +
         (watchFeedback
           ? ` It will poll its inbox for your feedback — push mid-task steering with send(to: "${spec.target}", …).`
           : "")
@@ -2706,18 +2753,25 @@ export class SeamMcpServer {
     args: Record<string, unknown>
   ): Promise<McpToolResult> {
     const to = requireString(args, "to");
+    const destination = await this.dispatchAddress(to);
+    const returnArg = optionalString(args, "returnTo");
+    const returned = returnArg ? await this.dispatchAddress(returnArg) : { id: caller.channelRef,
+      ...(caller.platform === "google-chat" ? { platform: caller.platform } : {}) };
     const content = requireString(args, "content");
     const reportBack = optionalBool(args, "reportBack");
     const stream = optionalBool(args, "stream");
     const dispatchId = randomUUID();
     const spec: DispatchSpec = {
       id: dispatchId,
-      target: to,
+      target: destination.id,
+      ...(destination.platform ? { targetPlatform: destination.platform } : {}),
       prompt: content,
       session: "live",
-      returnTo: caller.channelRef,
+      returnTo: returned.id,
+      ...(returned.platform ? { returnToPlatform: returned.platform } : {}),
       ...(reportBack !== undefined ? { reportBack } : {}),
       originThreadRef: caller.channelRef,
+      ...(caller.platform === "google-chat" ? { originPlatform: caller.platform } : {}),
       kind: "forward",
       correlationId: dispatchId,
       responderUserId: this.deps.dispatchResponderUserId?.(caller),
@@ -2730,10 +2784,10 @@ export class SeamMcpServer {
       "seam-mcp forward enqueued"
     );
     return textResult(
-      `Forwarded into thread ${to} (dispatch ${dispatchId}). ` +
-        (reportBack === false || to === caller.channelRef
+      `Forwarded into ${destination.platform === "google-chat" ? "Space" : "thread"} ${to} (dispatch ${dispatchId}). ` +
+        (reportBack === false || (destination.id === returned.id && destination.platform === returned.platform)
           ? "No report-back turn will be enqueued; its reply stays in the worker thread."
-          : `Any reply will be reported back into thread ${caller.channelRef}.`)
+          : `Any reply will be reported back into ${returned.platform === "google-chat" ? "Space" : "thread"} ${returned.platform === "google-chat" ? spaceTarget(returned.id) : returned.id}.`)
     );
   }
 

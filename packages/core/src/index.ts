@@ -48,6 +48,7 @@ import {
 import { drainStoreWritingManagers } from "./lib/shutdown-managers.js";
 import { SessionStore } from "./core/session-store.js";
 import { DelegationReconciler } from "./core/delegation-reconciler.js";
+import type { SessionRecord } from "./core/types.js";
 import { DELEGATION_TERMINAL_STATUSES } from "./core/types.js";
 import { SessionRouter } from "./core/session-router.js";
 import { turnStalenessBoundMs } from "./core/turn-watchdog.js";
@@ -92,6 +93,7 @@ import { bindDoneDeliveryResolver, DoneRetention } from "./core/dispatch/done-re
 import { dispatchDirs, enqueueDispatchSpec, type DispatchSpec } from "./core/dispatch/types.js";
 import { SeamTokenRegistry } from "./core/mcp/token-registry.js";
 import { SeamMcpServer, KERNEL_MCP_TOOL_NAMES } from "./core/mcp/seam-mcp-server.js";
+import { listSpaceEntries } from "./core/mcp/space-inventory.js";
 import { listSiblingThreadEntries } from "./core/mcp/thread-inventory.js";
 import { watchChannelPresets } from "./core/config-reload.js";
 import { BridgeHub } from "./core/bridge-hub.js";
@@ -944,9 +946,9 @@ async function main(): Promise<void> {
       },
       enqueueDispatch: (spec) => enqueueDispatchSpec(config.DATA_DIR, spec, store.turnAttempts),
       dispatchResponderUserId: (caller) => orchestrator.dispatchResponderUserId(caller),
-      resolveThread: (threadId) => store.getByChannelRef(threadId),
-      getThreadLiveState: (threadId) =>
-        chatAdapter.getThreadLiveState!({ platform: store.getByChannelRef(threadId)?.platform ?? "discord", id: threadId }),
+      resolveThread: (threadId, platform) => platform ? store.getByChannel(platform, threadId) : store.getByChannelRef(threadId),
+      getThreadLiveState: (threadId, platform) =>
+        chatAdapter.getThreadLiveState!({ platform: platform ?? store.getByChannelRef(threadId)?.platform ?? "discord", id: threadId }),
       configureThread: async (caller, target, input) => {
         const outcome = await threadSessionControl.configure(caller, target, input);
         if (!outcome.ok) return outcome;
@@ -1054,6 +1056,14 @@ async function main(): Promise<void> {
         isChannelActive: id => store.isChannelActive(id),
         resolveChannel: chatAdapter.resolveChannel?.bind(chatAdapter),
       }),
+      ...(googleChat ? { listSpaces: (record: SessionRecord) => listSpaceEntries(record, {
+        listSessions: () => store.listSessionsUncapped(),
+        storedSpace: name => store.googleChatSpaces.get(name)?.space,
+        getSpace: id => googleChat.getSpaceInfo(id),
+        describeConfig: session => router.describeConfig(session),
+        isRuntimeBusy: id => router.isBusy(id),
+        inspectChannels: refs => orchestrator.inspectChannelQueues(refs),
+      }) } : {}),
       listThreads: (record, projectChannel) => listSiblingThreadEntries(record, {
         listSessionsByParent: (platform, parentRef) =>
           store.listSessionsByParent(platform, parentRef),

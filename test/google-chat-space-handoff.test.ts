@@ -194,7 +194,7 @@ describe("Google Chat stateful Space dispatch", () => {
     expect(discordTools.tools.map((tool: any) => tool.name)).not.toContain("spaces");
   });
 
-  it.each(["spaces/AAQ_B", "https://chat.google.com/room/AAQ_B", "https://chat.google.com/u/0/#chat/space/AAQ_B", "AAQ_B"])
+  it.each(["spaces/AAQ_B", "https://chat.google.com/room/AAQ_B", "https://chat.google.com/u/0/#chat/space/AAQ_B", "https://chat.google.com/u/0/app/chat/AAQ_B", "AAQ_B"])
     ("resolves %s into the bound live session and qualifies the durable return route", async address => {
       const h = await fixture();
       const result = await h.call("handoff", { worker: address, prompt: "STATEFUL_TASK" });
@@ -204,6 +204,16 @@ describe("Google Chat stateful Space dispatch", () => {
         originThreadRef: h.a.channelRef, originPlatform: "google-chat", returnTo: h.a.channelRef, returnToPlatform: "google-chat" });
       expect(spec.preset).toBeUndefined();
     });
+
+  it.each(["handoff", "forward"])("resolves native app/chat links for %s target and returnTo", async tool => {
+    const h = await fixture();
+    const target = "https://chat.google.com/u/0/app/chat/AAQ_B";
+    const args = tool === "handoff" ? { worker: target, prompt: "NATIVE_LINK" } : { to: target, content: "NATIVE_LINK" };
+    const result = await h.call(tool, { ...args, returnTo: "https://chat.google.com/u/0/app/chat/AAQ_C" });
+    expect(result.isError).not.toBe(true);
+    expect(h.readPending()).toEqual([expect.objectContaining({ target: h.b.channelRef, targetPlatform: "google-chat", session: "live",
+      returnTo: h.c.channelRef, returnToPlatform: "google-chat" })]);
+  });
 
   it("reports missing, gone and inaccessible Spaces without enqueueing or replacing the cause", async () => {
     const h = await fixture();

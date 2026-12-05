@@ -112,6 +112,7 @@ const Schema = z.object({
     .enum(["true", "false"])
     .default("true")
     .transform((v) => v === "true"),
+  SEAM_NTFY_TOPIC_PREFIX: z.string().max(54).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
   /**
    * Tier-C conversational mutation (#58 P3): allow the seam-MCP `config_propose`
    * tool to write `data/channel-presets.json` (the calling thread's OWN channel

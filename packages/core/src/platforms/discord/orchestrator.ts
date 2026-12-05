@@ -10473,7 +10473,10 @@ export class Orchestrator {
       // the next boot; a superseded fence cancels it. The operational sweep
       // is the net for a row this return did not reach.
       if (unstartedClaim && err instanceof DispatchSuspendedError) {
-        this.store.turnAttempts.releaseUnstartedClaim(unstartedClaim, err.suspension, err.reason);
+        const released = this.store.turnAttempts.releaseUnstartedClaim(unstartedClaim, err.suspension, err.reason);
+        if (released === "stalled" && isStatelessHandoffWorker(spec)) {
+          await this.renderPersistedAttemptCard(unstartedClaim);
+        }
       }
       throw err;
     }
@@ -11730,6 +11733,12 @@ export class Orchestrator {
     return `…${s.slice(s.length - DISPATCH_STREAM_DESC_MAX)}`;
   }
 
+  private statelessCardDelivery(target: ChannelRef, spec: DispatchSpec, card: string): [] | [DeliveryNonceOptions] {
+    return target.platform === "google-chat" && isStatelessHandoffWorker(spec)
+      ? [{ nonce: `${spec.id}-${card}`, enforceNonce: true, followBinding: false }]
+      : [];
+  }
+
   /** Post the slim start indicator for a dispatch into the target thread and
    *  return its message ref (the message that then streams/finalizes in place).
    *  In the default "messages" style this is a one-line italic plain indicator
@@ -11757,8 +11766,8 @@ export class Orchestrator {
       }
       const startPanel = this.dispatchStreamPanel({ header, text: "", done: false, elapsedMs: 0 });
       return this.adapter.sendPanel
-        ? await this.adapter.sendPanel(target, startPanel)
-        : await this.adapter.sendMessage(target, serializePanelText(startPanel));
+        ? await this.adapter.sendPanel(target, startPanel, ...this.statelessCardDelivery(target, spec, "worker-card"))
+        : await this.adapter.sendMessage(target, serializePanelText(startPanel), ...this.statelessCardDelivery(target, spec, "worker-card"));
     } catch (err) {
       this.logger.warn({ err, dispatch: spec.id }, "dispatch: start-indicator post failed");
       return undefined;
@@ -11876,8 +11885,8 @@ export class Orchestrator {
               }
             }
             const ref = this.adapter.sendPanel
-              ? await this.adapter.sendPanel(target, panel)
-              : await this.adapter.sendMessage(target, serializePanelText(panel));
+              ? await this.adapter.sendPanel(target, panel, ...this.statelessCardDelivery(target, spec, "status-card"))
+              : await this.adapter.sendMessage(target, serializePanelText(panel), ...this.statelessCardDelivery(target, spec, "status-card"));
             if (statusAttempt) this.store.turnAttempts.bindStatusCard(statusAttempt, {
               channelId: ref.channel.id, messageId: ref.id,
             }, existingCard);
@@ -12231,8 +12240,8 @@ export class Orchestrator {
         else await this.adapter.editMessage(panelRef, serializePanelText(panel));
         return;
       }
-      if (this.adapter.sendPanel) await this.adapter.sendPanel(target, panel);
-      else await this.adapter.sendMessage(target, serializePanelText(panel));
+      if (this.adapter.sendPanel) await this.adapter.sendPanel(target, panel, ...this.statelessCardDelivery(target, spec, "worker-card"));
+      else await this.adapter.sendMessage(target, serializePanelText(panel), ...this.statelessCardDelivery(target, spec, "worker-card"));
     } catch (err) {
       this.logger.warn({ err, dispatch: spec.id }, "dispatch: stateless card publish failed");
     }

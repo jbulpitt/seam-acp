@@ -285,6 +285,36 @@ and [app-auth approval guide](https://developers.google.com/workspace/chat/authe
 cover the Cloud and Workspace steps. Keep deployment-specific identifiers,
 asset paths and operator commands in `docs/local/`.
 
+## Preset specialists
+
+An agent in a session Space can use the shared Seam MCP tools to find and run
+saved specialists. `config_describe()` lists the visible preset names and their
+settings. For example:
+
+```javascript
+handoff({ worker: "research-review", prompt: "Review this synthetic plan and list two risks." })
+```
+
+The tool returns a dispatch ID without waiting for the worker. Each independent
+handoff starts its own isolated ACP session, using the preset's agent, model,
+effort, working directory and instructions. It leaves the caller's conversation
+and ACP session in place. The worker's card appears in the originating Space,
+including when the caller's current prompt came from a native topic. The result
+settles on that card by default, without another prompt to the caller.
+`reportBack: false` also keeps the visible worker card and its result.
+
+Chat and Discord share the same saved presets. Bare names use the existing
+stored project reference, then the global preset; a Space root without that
+reference sees globals. Existing `<projectRef>/<preset>` names select that
+stored project scope. `worker: "agentId@host"` selects a direct isolated agent on
+that execution host. An explicit host must be connected, and the chosen working
+directory must work on that host; failures retain their actual cause.
+
+Preset editing and applying a preset to a persistent session remain separate
+operations. This handoff does not change the caller's configuration. Canonical
+Space targets and explicit Space `returnTo` routes are described separately
+from this origin-card flow.
+
 ## Current limits
 
 The live adapter supports formatted text turns, cardsV2 status and interaction

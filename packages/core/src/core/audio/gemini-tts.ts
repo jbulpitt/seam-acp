@@ -392,7 +392,7 @@ export async function streamSpeechWithGemini(opts: {
   return { ok: false, error: "TTS failed" };
 }
 
-function directVertexTtsInput(text: string, pace: TtsPace, style: TtsStyle): string {
+function directVertexTtsInput(transcript: string, pace: TtsPace, style: TtsStyle): string {
   const pacing: Record<TtsPace, string> = {
     slow: "slow, unhurried",
     natural: "natural conversational",
@@ -400,7 +400,6 @@ function directVertexTtsInput(text: string, pace: TtsPace, style: TtsStyle): str
     faster: "very fast, intelligible",
   };
   const manner = style === "neutral" ? pacing[pace] : `${pacing[pace]}, ${style}`;
-  const transcript = sanitizeTtsTranscript(text);
   const links = /https?:\/\//i.test(transcript) ? "Say the link labels in place of web addresses. " : "";
   return `${links}Read the following text aloud verbatim in a ${manner} voice:\n${transcript}`;
 }
@@ -449,14 +448,65 @@ async function vertexTtsRequest(opts: GeminiSpeechAuth & {
   });
 }
 
-async function synthesizeSpeechWithVertex(opts: Parameters<typeof synthesizeSpeechWithGemini>[0]): Promise<TtsResult> {
+const VERTEX_REPLY_SEGMENT_CHARS = 1000;
+
+function splitVertexReply(transcript: string): string[] {
+  const chunks: string[] = [];
+  let pending = "";
+  for (const { segment } of new Intl.Segmenter("en", { granularity: "sentence" }).segment(transcript)) {
+    if (pending && pending.length + segment.length > VERTEX_REPLY_SEGMENT_CHARS) {
+      chunks.push(pending.trim());
+      pending = "";
+    }
+    pending = (pending + segment).trimStart();
+    while (pending.length > VERTEX_REPLY_SEGMENT_CHARS) {
+      const limit = VERTEX_REPLY_SEGMENT_CHARS;
+      const space = pending.slice(0, limit + 1).search(/\s\S*$/u);
+      const end = space > 0 ? space : limit - Number(pending.charCodeAt(limit - 1) >= 0xd800 &&
+        pending.charCodeAt(limit - 1) <= 0xdbff);
+      chunks.push(pending.slice(0, end).trim());
+      pending = pending.slice(end).trimStart();
+    }
+  }
+  if (pending.trim()) chunks.push(pending.trim());
+  return chunks;
+}
+
+type VertexTtsOptions = Parameters<typeof synthesizeSpeechWithGemini>[0];
+
+async function synthesizeSpeechWithVertex(opts: VertexTtsOptions): Promise<TtsResult> {
   const text = opts.text.trim();
   if (!text) return { ok: false, error: "empty text" };
+  if (text.length <= VERTEX_REPLY_SEGMENT_CHARS) return synthesizeVertexReplySegment(opts, text);
+
+  // In long replies Vertex read the director's notes and sped up the speech.
+  const chunks = splitVertexReply(sanitizeTtsTranscript(text));
+  if (chunks.length === 0) return { ok: false, error: "empty text" };
+  const results = await Promise.all(chunks.map(chunk => synthesizeVertexReplySegment(opts, chunk, true)));
+  const pcm: Uint8Array[] = [];
+  for (const result of results) {
+    if (!result.ok) return result;
+    pcm.push(result.audio.pcm);
+  }
+  // The Vertex decoder returns 24 kHz mono PCM for every segment.
+  return { ok: true, audio: { pcm: Buffer.concat(pcm), sampleRate: 24_000, channels: 1 } };
+}
+
+async function synthesizeVertexReplySegment(
+  opts: VertexTtsOptions,
+  text: string,
+  direct = false,
+): Promise<TtsResult> {
   const model = opts.model?.trim() || DEFAULT_TTS_MODEL;
   const voice = opts.voice?.trim() || DEFAULT_TTS_VOICE;
   const pace = opts.pace ?? "natural";
   const style = opts.style ?? "neutral";
-  const body = buildVertexTtsBody(buildTtsInput(text, pace, style), voice);
+  const directBody = () => buildVertexTtsBody(directVertexTtsInput(
+    direct ? text : sanitizeTtsTranscript(text),
+    pace,
+    style,
+  ), voice);
+  const body = direct ? directBody() : buildVertexTtsBody(buildTtsInput(text, pace, style), voice);
   const controller = new AbortController();
   const onAbort = (): void => controller.abort();
   opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -483,12 +533,12 @@ async function synthesizeSpeechWithVertex(opts: Parameters<typeof synthesizeSpee
       }
 
       // Vertex accepted the same transcripts with the direct read-aloud instruction.
-      const directBody = buildVertexTtsBody(directVertexTtsInput(text, pace, style), voice);
-      response = await request(directBody);
+      const retryBody = directBody();
+      response = await request(retryBody);
       if (!response.ok) {
         return { ok: false, error: await interactionHttpError(response, {
           attempt: 2,
-          requestFingerprint: ttsRequestFingerprint("vertex", model, "generateContent", directBody),
+          requestFingerprint: ttsRequestFingerprint("vertex", model, "generateContent", retryBody),
         }) };
       }
     }

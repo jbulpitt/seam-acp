@@ -31,13 +31,12 @@ async function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-chat-handoff-"));
   let store = new SessionStore(path.join(dir, "seam.db"));
   const now = new Date().toISOString(), logger = pino({ level: "silent" });
-  const records = new Map<string, SessionRecord>();
   const metadata = new Map<string, any>();
   const failures = new Map<string, number>();
   function session(id: string, platform = "google-chat", name = id, acp = `acp-${id}`) {
     const row: SessionRecord = { id: `${platform}:${id}`, platform, channelRef: id, parentRef: platform === "discord" ? "discord-parent" : null,
       agentId: "codex", acpSessionId: acp, repoPath: dir, configJson: "{}", createdUtc: now, updatedUtc: now };
-    store.upsert(row); records.set(row.id, row);
+    store.upsert(row);
     if (platform === "google-chat") {
       const space = { name: `spaces/${id.split(".")[0]}`, displayName: name, spaceType: "SPACE",
         spaceThreadingState: "THREADED_MESSAGES", spaceUri: `https://chat.google.com/room/${id.split(".")[0]}` };
@@ -59,7 +58,7 @@ async function fixture() {
       sender: { name: "users/seam", type: "BOT" } };
   }) };
   const chat = new GoogleChatAdapter({ api, logger, subscription: "projects/test/subscriptions/test", writeIntervalMs: 0,
-    allowedUserIds: new Set(["users/42"]), spaceEvents: { space: (name: string) => metadata.get(name),
+    allowedUserIds: new Set(["users/42"]), spaceEvents: { stop: async () => {}, space: (name: string) => metadata.get(name),
       appUser: () => "users/seam", recordAppUser: vi.fn() } as any });
   const discord = { platform: "discord", resolveChannel: vi.fn(async (channel: ChannelRef) => channel),
     sendPanel: vi.fn(async (channel: ChannelRef) => ({ channel, id: `discord-panel-${++messageCount}` })), editPanel: vi.fn(async () => {}),
@@ -133,6 +132,7 @@ async function fixture() {
     const result = createRuntimeDispatchWatcher({ dataDir: dir, logger: logger as any, attempts: store.turnAttempts, pollMs: 60_000, runtime: host });
     host.setDispatchWatcher(result); watchers.push(result);
     await result.start({ waitForInitialDispatches: false });
+    await result.admissionReleased();
     return result;
   }
   async function rpc(method: string, params?: any, caller = a.id) {
@@ -306,7 +306,7 @@ describe("Google Chat stateful Space dispatch", () => {
     fs.writeFileSync(path.join(dispatchDirs(h.dir).done, `${spec.id}.json`), JSON.stringify(result));
     fs.rmSync(path.join(dispatchDirs(h.dir).pending, `${spec.id}.json`));
     const newHome = h.session("AAQ_MOVED", "google-chat", "Moved", "");
-    h.store.moveChannel(h.store.get(h.a.id)!, newHome, { id: "42", name: "Test" });
+    h.store.moveChannel(h.store.get(h.a.id)!, h.store.get(newHome.id)!, { id: "42", name: "Test" });
     await h.restart();
     const route = completionRoute(result, { status: "running", kind: "handoff" });
     await h.host.replayCompletedDispatch(result, route);

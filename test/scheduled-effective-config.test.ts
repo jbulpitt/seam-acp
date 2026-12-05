@@ -331,7 +331,7 @@ async function fireSchedule(
     },
     logger: silent,
     store: harness.store,
-    config: { REPOS_ROOT, TURN_TIMEOUT_SECONDS: 60 },
+    config: { REPOS_ROOT, TURN_TIMEOUT_SECONDS: 60, threadPresets: new Map() },
     router: testSessionRouter({
       ensureSessionRecord: (opts: Parameters<SessionRouter["ensureSessionRecord"]>[0]) =>
         harness.router.ensureSessionRecord(opts),

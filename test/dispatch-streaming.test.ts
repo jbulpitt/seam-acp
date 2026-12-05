@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { readdir, readFile } from "node:fs/promises";
 import { pino } from "pino";
+import * as voiceReplies from "../packages/core/src/core/audio/voice-replies.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { dispatchDirs, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
@@ -31,7 +32,7 @@ const record = (over: Partial<SessionRecord> = {}): SessionRecord => ({
 /** A fake ACP runtime whose `prompt` streams `chunks` through the handler the
  *  orchestrator registers, then returns a clean stop. Records ordering into a
  *  shared log so a test can prove the indicator posts BEFORE the turn runs. */
-function fakeRuntime(chunks: string[], log: string[]) {
+function fakeRuntime(chunks: string[], log: string[], alreadyProvidesAudio = false) {
   let handler: ((e: unknown) => void | Promise<void>) | undefined;
   return {
     onEvent(h: (e: unknown) => void | Promise<void>) {
@@ -41,6 +42,15 @@ function fakeRuntime(chunks: string[], log: string[]) {
       log.push("prompt-start");
       for (const text of chunks) {
         await handler?.({ kind: "agent-text", text });
+      }
+      if (alreadyProvidesAudio) {
+        await handler?.({
+          kind: "agent-file",
+          filename: "agent-audio.ogg",
+          mimeType: "audio/ogg",
+          base64: false,
+          data: "agent audio",
+        });
       }
       return { stopReason: "end_turn" };
     },
@@ -98,6 +108,7 @@ function makeOrch(opts: {
   adapter: ReturnType<typeof spyAdapter>["adapter"];
   style?: "messages" | "card";
   voiceConsole?: any;
+  tts?: boolean;
   logger?: Logger;
 }): Orchestrator {
   const router = testSessionRouter({
@@ -141,7 +152,8 @@ function makeOrch(opts: {
     // dispatch-status-panel.test.ts.
     SEAM_DISPATCH_STATUS_PANEL: false,
     channelPresets: new Map(),
-    threadPresets: new Map(),
+    threadPresets: new Map(opts.tts ? [["thread-w", { tts: true, ttsVoice: "Kore", ttsPace: "fast" }]] : []),
+    SEAM_GEMINI_SPEECH_PROVIDER: "vertex",
   };
   const orchestrator = new Orchestrator({
     logger: opts.logger ?? silent,
@@ -177,6 +189,89 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe("completed dispatch voice replies", () => {
+  const reply = "The destination thread gets a voice reply.";
+  const ogg = Buffer.from("voice fixture");
+  const mockSpeech = () => vi.spyOn(voiceReplies, "speakReplyToOgg").mockResolvedValue({
+    ok: true,
+    ogg,
+    filename: "reply.ogg",
+    mimeType: "audio/ogg",
+    voiceMessage: { durationSeconds: 2, waveform: "AQID" },
+  });
+
+  it.each([
+    { kind: "forward", stream: true, style: "messages" },
+    { kind: "handoff", stream: false, style: "card" },
+    { kind: "report_back", stream: true, style: "card" },
+  ] as const)("speaks a completed $kind in its destination", async ({ kind, stream, style }) => {
+    const log: string[] = [];
+    const rt = fakeRuntime([reply], log);
+    const { adapter, calls } = spyAdapter(log);
+    const sendFile = vi.spyOn(adapter, "sendFile");
+    const speak = mockSpeech();
+    const orch = makeOrch({ dataDir, rt, adapter, style, tts: true });
+    await orch.dispatchInjectTurn(baseSpec({ kind, stream, originThreadRef: "caller" }));
+    const text = [...calls.sendMessage, ...calls.editMessage].map(call => call.text);
+    const panels = [...calls.sendPanel, ...calls.editPanel].map(call => call.panel.description);
+    expect([...text, ...panels].some(body => body?.includes(reply))).toBe(true);
+    expect(speak).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: reply,
+      voice: "Kore",
+      pace: "fast",
+    }));
+    expect(sendFile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "thread-w" }), {
+      data: ogg,
+      filename: "reply.ogg",
+      mimeType: "audio/ogg",
+      voiceMessage: { durationSeconds: 2, waveform: "AQID" },
+    });
+  });
+
+  it("keeps disabled TTS silent", async () => {
+    const log: string[] = [];
+    const rt = fakeRuntime([reply], log);
+    const { adapter } = spyAdapter(log);
+    const speak = mockSpeech();
+    const orch = makeOrch({ dataDir, rt, adapter });
+    await orch.dispatchInjectTurn(baseSpec());
+    expect(speak).not.toHaveBeenCalled();
+  });
+
+  it("uses visible prose without reading an attachment fence aloud", async () => {
+    const log: string[] = [];
+    const rt = fakeRuntime([reply + "\n\n```seam-attach\n/path/to/an/attachment\n```"], log);
+    const { adapter } = spyAdapter(log);
+    const speak = mockSpeech();
+    const orch = makeOrch({ dataDir, rt, adapter, tts: true });
+    await orch.dispatchInjectTurn(baseSpec());
+    expect(speak).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: reply }));
+  });
+
+  it("keeps the agent's own audio as the only audio file", async () => {
+    const log: string[] = [];
+    const rt = fakeRuntime([reply], log, true);
+    const { adapter, calls } = spyAdapter(log);
+    const speak = mockSpeech();
+    const orch = makeOrch({ dataDir, rt, adapter, tts: true });
+    await orch.dispatchInjectTurn(baseSpec());
+    expect(speak).not.toHaveBeenCalled();
+    expect(calls.sendFile.map(file => file.filename)).toEqual(["agent-audio.ogg"]);
+  });
+
+  it("keeps cancelled partial replies silent", async () => {
+    const log: string[] = [];
+    const rt = fakeRuntime([reply], log);
+    const prompt = rt.prompt;
+    vi.spyOn(rt, "prompt").mockImplementation(async () => ({ ...await prompt(), cancelled: true }));
+    const { adapter } = spyAdapter(log);
+    const speak = mockSpeech();
+    const orch = makeOrch({ dataDir, rt, adapter, tts: true });
+    await orch.dispatchInjectTurn(baseSpec());
+    expect(speak).not.toHaveBeenCalled();
+  });
 });
 
 describe('dispatchInjectTurn: start indicator + live streaming ("card" style)', () => {
@@ -306,7 +401,8 @@ describe('dispatchInjectTurn: start indicator + live streaming ("card" style)', 
       cancelVisibleTurn: vi.fn(async () => {}),
       markBindingActivitySettled: vi.fn(async () => {}),
     };
-    const orch = makeOrch({ dataDir, rt, adapter, style: "card", voiceConsole });
+    const speak = vi.spyOn(voiceReplies, "speakReplyToOgg");
+    const orch = makeOrch({ dataDir, rt, adapter, style: "card", voiceConsole, tts: true });
 
     let settled = false;
     const turn = orch.dispatchInjectTurn(baseSpec()).then((result) => {
@@ -323,6 +419,7 @@ describe('dispatchInjectTurn: start indicator + live streaming ("card" style)', 
     releaseDrain();
     await expect(turn).resolves.toMatchObject({ output: "First visible sentence. Second visible sentence." });
     expect(voiceConsole.markBindingActivitySettled).toHaveBeenCalledWith("thread-w");
+    expect(speak).not.toHaveBeenCalled();
   });
 
   it("keeps quiet/non-streamed dispatch completely out of the VC speech hook", async () => {

@@ -1,5 +1,6 @@
 import type { TurnAttempt } from "./dispatch/attempt-store.js";
 import type { TurnState } from "./types.js";
+import { isStatelessHandoffWorker } from "./dispatch/types.js";
 
 export interface AttemptCardProjection {
   state: TurnState;
@@ -42,7 +43,8 @@ export function projectAttemptCard(
   }
 
   if (latest.state === "suspended") {
-    return { state: "Waiting", action: "Suspended — awaiting recovery" };
+    return { state: "Waiting", action: latest.stalledReason && isStatelessHandoffWorker(latest.spec)
+      ? action("Suspended", latest.stalledReason) : "Suspended — awaiting recovery" };
   }
 
   if (latest.state === "completed") {

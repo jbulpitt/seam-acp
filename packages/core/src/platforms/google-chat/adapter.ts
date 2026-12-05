@@ -446,7 +446,7 @@ export class GoogleChatAdapter implements ChatAdapter {
 
   private async postMessage(channel: ChannelRef, body: Record<string, unknown>, delivery?: DeliveryNonceOptions, contextText?: string,
     mediaClientId?: string, followBinding = true): Promise<MessageRef> {
-    const route = !followBinding || body.privateMessageViewer ? undefined : this.commandDeps?.deliveryForChannel?.(channel, delivery?.inboundMessageId);
+    const route = !followBinding || delivery?.followBinding === false || body.privateMessageViewer ? undefined : this.commandDeps?.deliveryForChannel?.(channel, delivery?.inboundMessageId);
     channel = route?.channel ?? channel;
     const { space } = names(channel);
     const home = this.sessionRoot(space);

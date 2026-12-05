@@ -14,7 +14,7 @@ import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./p
  * Matches completionRoute's intentional no-delivery cases, not transport proof.
  */
 export function suppressedOnwardDeliveryReason(
-  outcome: Pick<DispatchResult, "suppressedOnward" | "inlinedReportBack" | "reportBack" | "returnTo" | "chainId"> & Partial<Pick<DispatchResult, "target">>
+  outcome: Pick<DispatchResult, "suppressedOnward" | "inlinedReportBack" | "reportBack" | "returnTo" | "chainId"> & Partial<Pick<DispatchResult, "target" | "targetPlatform" | "returnToPlatform">>
 ): string | null {
   if (outcome.inlinedReportBack) {
     return "onward delivery suppressed: report-back was inlined onto the card; transport never started";
@@ -25,7 +25,7 @@ export function suppressedOnwardDeliveryReason(
   if (!outcome.chainId && outcome.reportBack === false) {
     return "onward delivery suppressed: reportBack=false; transport never started";
   }
-  if (!outcome.chainId && outcome.returnTo && outcome.returnTo === outcome.target) {
+  if (!outcome.chainId && outcome.returnTo && outcome.returnTo === outcome.target && outcome.returnToPlatform === outcome.targetPlatform) {
     return "onward delivery suppressed: output is already in the worker thread; transport never started";
   }
   return null;
@@ -1028,7 +1028,7 @@ export class TurnAttemptStore {
       id: attempt.id, target: attempt.spec.target, status: "failed", workerStatus: "failed",
       error: reason, suppressedOnward: true,
       kind: attempt.spec.kind, correlationId: attempt.spec.correlationId,
-      returnTo: attempt.spec.returnTo, reportBack: attempt.spec.reportBack, chainId: attempt.spec.chainId, finishedUtc,
+      returnTo: attempt.spec.returnTo, targetPlatform: attempt.spec.targetPlatform, returnToPlatform: attempt.spec.returnToPlatform, reportBack: attempt.spec.reportBack, chainId: attempt.spec.chainId, finishedUtc,
     };
     return this.settled(attempt.id, this.db.prepare(`UPDATE turn_attempts SET state='cancelled', outcome_json=?, updated_utc=?
       WHERE id=? AND generation=? AND state='active' AND prompt_started=0 AND acp_session_id IS NULL`)
@@ -1041,10 +1041,11 @@ export class TurnAttemptStore {
       const a = this.get(id);
       if (!a || (a.state !== "pending" && a.state !== "active" && a.state !== "suspended")) return false;
       const outcome: DispatchResult = {
-        id, target: a.spec.target, status: "failed", workerStatus: "failed",
+        id, target: a.spec.target, targetPlatform: a.spec.targetPlatform, status: "failed", workerStatus: "failed",
         error: reason, suppressedOnward,
         kind: a.spec.kind, correlationId: a.spec.correlationId,
         returnTo: suppressedOnward ? a.spec.returnTo : a.spec.returnTo ?? a.spec.originThreadRef ?? a.spec.target,
+        returnToPlatform: suppressedOnward || a.spec.returnTo ? a.spec.returnToPlatform : a.spec.originPlatform ?? a.spec.targetPlatform,
         reportBack: suppressedOnward ? a.spec.reportBack : true, chainId: a.spec.chainId, finishedUtc: new Date().toISOString(),
       };
       return this.db.prepare(`UPDATE turn_attempts SET state='cancelled', outcome_json=?, updated_utc=?

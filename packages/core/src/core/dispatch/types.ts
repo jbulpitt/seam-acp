@@ -32,8 +32,10 @@ export type DispatchSessionMode = "live" | "isolated";
  *  `parseDispatchSpec`. */
 export interface DispatchSpec {
   id: string;
-  /** Discord thread/channel id to dispatch into (the worker). */
+  /** Bare thread/Space id to dispatch into (the worker). */
   target: string;
+  /** Explicit platform for new cross-platform routes; omitted keeps legacy bare lookup. */
+  targetPlatform?: string;
   prompt: string;
   session: DispatchSessionMode;
   /** Run next after the active turn; any session reset waits for this dispatch. */
@@ -62,6 +64,7 @@ export interface DispatchSpec {
   /** When set, after this turn completes the runtime auto-dispatches the
    *  captured output back into this thread (report-back). */
   returnTo?: string;
+  returnToPlatform?: string;
   /** Skip report-back delivery only; the worker still settles and shows its result. Default true. */
   reportBack?: boolean;
   /**
@@ -72,6 +75,7 @@ export interface DispatchSpec {
    * express (a report-back has no returnTo — it IS the return).
    */
   originThreadRef?: string;
+  originPlatform?: string;
   /**
    * Card observability (#153 / #203). The prompt that ORIGINATED this work,
    * when it differs from `prompt` or when `prompt` is the execution body
@@ -188,6 +192,8 @@ export interface DispatchResult {
   /** A durable side effect failed after the agent turn and must be replayed. */
   completionError?: string;
   target: string;
+  /** Explicit platform for new cross-platform routes; omitted keeps legacy bare lookup. */
+  targetPlatform?: string;
   correlationId?: string;
   finishedUtc: string;
   /**
@@ -206,6 +212,7 @@ export interface DispatchResult {
    * by guesswork. See `completionRoute`.
    */
   returnTo?: string;
+  returnToPlatform?: string;
   reportBack?: boolean;
   chainId?: string;
   /**
@@ -245,7 +252,8 @@ export interface DispatchResult {
 export const DispatchSpecSchema = z.object({
   responderUserId: z.string().optional(),
   id: z.string().optional(),
-  target: z.string().min(1, "target (a Discord thread/channel id) is required"),
+  target: z.string().min(1, "target (a thread or Space id) is required"),
+  targetPlatform: z.string().min(1).optional(),
   prompt: z.string().min(1, "prompt is required"),
   session: z.enum(["live", "isolated"]).default("live"),
   interrupt: z.object({ fresh: z.boolean() }).optional(),
@@ -257,8 +265,10 @@ export const DispatchSpecSchema = z.object({
   agentId: z.string().min(1).optional(),
   correlationId: z.string().min(1).optional(),
   returnTo: z.string().min(1).optional(),
+  returnToPlatform: z.string().min(1).optional(),
   reportBack: z.boolean().optional(),
   originThreadRef: z.string().min(1).optional(),
+  originPlatform: z.string().min(1).optional(),
   originPrompt: z.string().min(1).optional(),
   harnessProvenance: z.array(z.string()).optional(),
   kind: z.enum(["handoff", "forward", "report_back", "scheduled", "wake", "watch", "peek", "compact", "parked", "choice", "ingest", "migrate_self", "thread_voice"]).optional(),
@@ -380,6 +390,7 @@ export function parseDispatchSpec(id: string, raw: string): DispatchSpec {
   return {
     id,
     target: d.target,
+    ...(d.targetPlatform ? { targetPlatform: d.targetPlatform } : {}),
     prompt: d.prompt,
     session: d.session,
     ...(d.model ? { model: d.model } : {}),
@@ -390,8 +401,10 @@ export function parseDispatchSpec(id: string, raw: string): DispatchSpec {
     ...(d.agentId ? { agentId: d.agentId } : {}),
     ...(d.correlationId ? { correlationId: d.correlationId } : {}),
     ...(d.returnTo ? { returnTo: d.returnTo } : {}),
+    ...(d.returnToPlatform ? { returnToPlatform: d.returnToPlatform } : {}),
     ...(d.reportBack !== undefined ? { reportBack: d.reportBack } : {}),
     ...(d.originThreadRef ? { originThreadRef: d.originThreadRef } : {}),
+    ...(d.originPlatform ? { originPlatform: d.originPlatform } : {}),
     ...(d.originPrompt ? { originPrompt: d.originPrompt } : {}),
     ...(d.harnessProvenance && d.harnessProvenance.length > 0
       ? { harnessProvenance: d.harnessProvenance }
@@ -573,9 +586,9 @@ export function isStatelessHandoffWorker(
  * (the card is not in that thread). Chain hops never take this path.
  */
 export function shouldInlineCardReportBack(
-  spec: Pick<DispatchSpec, "preset" | "agentId" | "kind" | "chainId" | "returnTo" | "target">
+  spec: Pick<DispatchSpec, "preset" | "agentId" | "kind" | "chainId" | "returnTo" | "target" | "returnToPlatform" | "targetPlatform">
 ): boolean {
-  return isStatelessHandoffWorker(spec) && spec.returnTo === spec.target;
+  return isStatelessHandoffWorker(spec) && spec.returnTo === spec.target && spec.returnToPlatform === spec.targetPlatform;
 }
 
 /**

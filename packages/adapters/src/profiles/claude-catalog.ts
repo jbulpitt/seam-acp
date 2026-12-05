@@ -251,7 +251,7 @@ export interface ClaudeVerifiedOverlayEntry {
  * Versioned. Bump when entries change so an auditor can tell which generation
  * of evidence a published snapshot carries.
  */
-export const CLAUDE_VERIFIED_OVERLAY_VERSION = 4;
+export const CLAUDE_VERIFIED_OVERLAY_VERSION = 5;
 
 /**
  * Each row records its own verification date and versions (runbook §4).
@@ -267,6 +267,18 @@ export const CLAUDE_VERIFIED_OVERLAY_VERSION = 4;
  * match a hope.
  */
 export const CLAUDE_VERIFIED_OVERLAY: ReadonlyArray<ClaudeVerifiedOverlayEntry> = [
+  {
+    modelId: "claude-fable-5-2",
+    displayName: "Fable 5.2",
+    verifiedOn: "2026-12-05",
+    wrapperVersion: "claude-agent-acp 0.88.0",
+    claudeCodeVersion: "@anthropic-ai/claude-code 2.1.325 via CLAUDE_CODE_EXECUTABLE (claude-agent-sdk 0.3.293)",
+    credentialScope: "default",
+    resolvedModel: "claude-fable-5-2",
+    contextWindow: 1_000_000,
+    effortChoices: ["default", "low", "medium", "high", "xhigh", "max"],
+    evidence: "runbook §4 fresh/resumed assistant JSONL entry.message.model, standard speed, usage_update size 1000000, §4a raw-CLI /context 1m, and §11 JSONL low/medium/high/xhigh/max on 2026-12-05; live discovery advertised only the fable alias",
+  },
   {
     modelId: "default",
     displayName: "Opus latest",

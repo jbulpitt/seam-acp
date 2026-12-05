@@ -10,7 +10,7 @@ import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/ad
 import { multiplexChatAdapters } from "../packages/core/src/platforms/google-chat/multiplex.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { dispatchDirs, enqueueDispatchSpec, parseDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
-import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+import { DispatchWatcher, createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { completionRoute } from "../packages/core/src/core/dispatch/done-reconcile.js";
 import { testSessionRouter } from "./helpers/session-fixture.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
@@ -130,8 +130,7 @@ async function fixture() {
   await startMcp();
   const watchers: DispatchWatcher[] = [];
   async function watcher() {
-    const result = new DispatchWatcher({ dataDir: dir, logger: logger as any, attempts: store.turnAttempts, pollMs: 60_000, targetKey: spec => host.dispatchTargetKey(spec),
-      onDispatch: spec => host.dispatchInjectTurn(spec), onQueued: spec => host.observeQueuedDispatch(spec) });
+    const result = createRuntimeDispatchWatcher({ dataDir: dir, logger: logger as any, attempts: store.turnAttempts, pollMs: 60_000, runtime: host });
     host.setDispatchWatcher(result); watchers.push(result);
     await result.start({ waitForInitialDispatches: false });
     return result;

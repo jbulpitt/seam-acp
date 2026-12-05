@@ -210,6 +210,7 @@ describe("#232 direct Claude publishes the live list plus verified overlays", ()
         model.evidence?.every((record) => record.kind === "verified-record") === true)
       .map((model) => model.id);
     expect(overlayIds).toEqual([
+      "claude-fable-5-2",
       "claude-opus-5-5",
       "claude-opus-5",
       "claude-opus-4-8",
@@ -418,6 +419,7 @@ describe("#232 scope, determinism, and failure handling", () => {
     ]);
     expect(base.models.map((m) => m.id)).toEqual([
       "default", "opus[1m]", "claude-fable-5-1", "sonnet", "haiku",
+      "claude-fable-5-2",
       "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-fable-5", "claude-sonnet-5",
       "claude-sonnet-5-5", "claude-haiku-5-5",
     ]);

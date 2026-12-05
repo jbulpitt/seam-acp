@@ -63,6 +63,26 @@ before running any procedure in this runbook:
 
 ## Current verified picture (baseline 2026-09-30; Haiku 5.5 added 2026-10-08)
 
+**Fable 5.2 verification (2026-12-05):** canonical `claude-fable-5-2` served
+through unchanged claude-agent-acp 0.88.0 with standalone Claude Code 2.1.325,
+selected through the wrapper's existing `CLAUDE_CODE_EXECUTABLE` environment
+setting. Fresh and resumed assistant JSONL entries both matched the canonical
+ID and standard speed; ACP sizes were 1000000, and that same raw CLI's
+`/context` denominator was 1m. Explicit low/medium/high/xhigh/max efforts each
+matched the JSONL; unset effort applied medium on the tested credentials.
+This is default-credential direct-Anthropic evidence, not Vertex/gateway proof.
+Existing defaults and older canonical choices remain unchanged.
+
+Fable 5.2 needs Claude Code >=2.1.321. Updating the standalone `claude` alone
+does not update the binary bundled inside `claude-agent-acp`: 0.88.0 normally
+delegates to Code 2.1.293. Its supported `CLAUDE_CODE_EXECUTABLE` setting can
+point at a compatible standalone installation, preserving the existing wrapper
+and ACP protocol. Verify the actually delegated binary, not just `claude --version`.
+ACP 0.102.0 bundles Code 2.1.321; do not blindly upgrade a v1 deployment to
+0.103.0 or newer, which removed the wrapper's v1 bridge. Neither a new CLI nor
+a catalog refresh alone adds a missing canonical overlay row: the verified
+5.2 row is required when live discovery still advertises only `fable`.
+
 This table is the *output* of the §4 process, kept here as a quick reference.
 **It is not a substitute for re-running §4 after any update** — treat it as stale
 the moment you touch versions. Model IDs are **bare** (no `[1m]` suffix); each

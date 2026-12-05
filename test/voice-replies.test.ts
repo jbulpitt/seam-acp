@@ -382,6 +382,61 @@ describe("synthesizeSpeechWithGemini", () => {
 });
 
 describe("Vertex speech synthesis", () => {
+  const checkoutReply =
+    "Here’s the sample checkout screen. It says **“You have been blocked”** and " +
+    "**“We couldn’t load the security challenge.”** No payment went through.";
+  const vertex = { provider: "vertex" as const, vertexProjectId: "test-project", accessToken: "adc-token" };
+  const invalidArgument = {
+    code: 400,
+    status: "INVALID_ARGUMENT",
+    message: "Request contains an invalid argument.",
+  };
+
+  it("speaks a quoted checkout update using direct input after an unqualified Vertex 400", async () => {
+    const pcm = Buffer.from([1, 2, 3, 4]);
+    const requests: Array<{ text: string; voice: string }> = [];
+    const result = await synthesizeSpeechWithGemini({
+      ...vertex, text: checkoutReply, voice: "Sadaltager", pace: "fast", style: "clear",
+      fetchFn: ttsFetch(async req => {
+        const body = await req.json() as {
+          contents: { parts: Array<{ text: string }> };
+          generation_config: { speech_config: { voice_config: { prebuilt_voice_config: { voice_name: string } } } };
+        };
+        requests.push({
+          text: body.contents.parts[0]!.text,
+          voice: body.generation_config.speech_config.voice_config.prebuilt_voice_config.voice_name,
+        });
+        if (requests.length === 1) return Response.json({ error: invalidArgument }, { status: 400 });
+        return Response.json({ candidates: [{ content: { parts: [{ inlineData: {
+          mimeType: "audio/L16;rate=24000",
+          data: pcm.toString("base64"),
+        } }] } }] });
+      }),
+    });
+
+    expect(result).toEqual({ ok: true, audio: { pcm, sampleRate: 24000, channels: 1 } });
+    expect(requests).toEqual([
+      { text: buildTtsInput(checkoutReply, "fast", "clear"), voice: "Sadaltager" },
+      { text: "Read the following text aloud verbatim in a brisk, clear voice:\n" + checkoutReply, voice: "Sadaltager" },
+    ]);
+  });
+
+  it("reports a detailed Vertex validation error from the first request", async () => {
+    const fetchFn = vi.fn(ttsFetch(() => Response.json({
+      error: { ...invalidArgument, details: [{ reason: "MODEL_VALIDATION_FAILED" }] },
+    }, { status: 400 })));
+    const result = await synthesizeSpeechWithGemini({ ...vertex, text: checkoutReply, fetchFn });
+    expect(fetchFn).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("reason=MODEL_VALIDATION_FAILED") });
+  });
+
+  it("reports the final Vertex error after one direct-input retry", async () => {
+    const fetchFn = vi.fn(ttsFetch(() => Response.json({ error: invalidArgument }, { status: 400 })));
+    const result = await synthesizeSpeechWithGemini({ ...vertex, text: checkoutReply, fetchFn });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("attempt=2") });
+  });
+
   it("decodes a long canonical PCM response without overflowing the stack", async () => {
     const pcm = Buffer.alloc(90 * 24_000 * 2, 0x55);
     const result = await synthesizeSpeechWithGemini({

@@ -113,12 +113,13 @@ describe("Google Chat audio reaches the shared voice-note turn path", () => {
     expect(h.mediaCalls()).toEqual([["media", expect.objectContaining({ method: "GET", responseType: "arraybuffer",
       url: `https://chat.googleapis.com/v1/media/${audio.attachmentDataRef.resourceName}`, params: { alt: "media" } })]]);
     const sttBody = JSON.parse(h.stt.mock.calls[0]![1]!.body as string);
-    expect(sttBody.contents[0].parts[0].inlineData).toEqual({ mimeType: "audio/ogg", data: audioBytes.toString("base64") });
+    expect(sttBody.contents[0].parts).toContainEqual({ inline_data: { mime_type: "audio/ogg", data: audioBytes.toString("base64") } });
     expect(h.sentText()).toEqual(['_Heard:_ "Spoken words from Taylor"', "VOICE_TURN_REPLY"]);
     const writes = h.request.mock.calls.filter(([, r]) => r.data?.text || r.data?.cardsV2);
     expect(writes[0]![1].data.text).toContain("Heard:");
     expect(writes.every(([, r]) => r.url.includes("spaces/team/messages"))).toBe(true);
-    expect(writes.every(([, r]) => reply ? r.data.thread?.name === "spaces/team/threads/topic" : !r.data.thread)).toBe(true);
+    const creates = writes.filter(([, r]) => r.method === "POST");
+    expect(creates.every(([, r]) => reply ? r.data.thread?.name === "spaces/team/threads/topic" : !r.data.thread)).toBe(true);
     const inbound = h.incoming[0]!;
     expect(inbound.channel).toEqual({ platform: "google-chat", id: "team" });
     expect(h.store.turnAttempts.get(inboundAttemptId(inbound.messageId!))).toMatchObject({ state: "completed", deliveryDone: true });

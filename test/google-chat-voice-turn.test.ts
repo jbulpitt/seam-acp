@@ -172,7 +172,7 @@ describe("Google Chat audio reaches the shared voice-note turn path", () => {
     const h = setup(), url = "https://cdn.discordapp.com/attachments/1/2/voice.ogg?ex=signed";
     const stt = h.stt.getMockImplementation()!;
     h.stt.mockImplementation(async (...args) => String(args[0]) === url ? new Response(audioBytes) : stt(...args));
-    await h.run({ messageId: "discord-voice", channel: { platform: "discord", id: "team" }, authorId: "42",
+    await h.run({ messageId: "discord-voice", channel: { platform: "discord", id: "1300000000000000002", parentId: "1300000000000000003" }, authorId: "42",
       authorName: "Taylor", authorIsBot: false, text: "Discord caption", raw: {},
       attachments: [{ url, filename: "voice.ogg", contentType: "audio/ogg", size: audioBytes.length }] });
     expect(h.runtime.prompt).toHaveBeenCalledOnce();

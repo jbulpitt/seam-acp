@@ -392,11 +392,24 @@ export async function streamSpeechWithGemini(opts: {
   return { ok: false, error: "TTS failed" };
 }
 
-function buildVertexTtsBody(text: string, voice: string, pace: TtsPace, style: TtsStyle): object {
+function directVertexTtsInput(text: string, pace: TtsPace, style: TtsStyle): string {
+  const pacing: Record<TtsPace, string> = {
+    slow: "slow, unhurried",
+    natural: "natural conversational",
+    fast: "brisk",
+    faster: "very fast, intelligible",
+  };
+  const manner = style === "neutral" ? pacing[pace] : `${pacing[pace]}, ${style}`;
+  const transcript = sanitizeTtsTranscript(text);
+  const links = /https?:\/\//i.test(transcript) ? "Say the link labels in place of web addresses. " : "";
+  return `${links}Read the following text aloud verbatim in a ${manner} voice:\n${transcript}`;
+}
+
+function buildVertexTtsBody(input: string, voice: string): object {
   return {
     contents: {
       role: "user",
-      parts: [{ text: buildTtsInput(text, pace, style) }],
+      parts: [{ text: input }],
     },
     generation_config: {
       response_modalities: ["AUDIO"],
@@ -441,15 +454,16 @@ async function synthesizeSpeechWithVertex(opts: Parameters<typeof synthesizeSpee
   if (!text) return { ok: false, error: "empty text" };
   const model = opts.model?.trim() || DEFAULT_TTS_MODEL;
   const voice = opts.voice?.trim() || DEFAULT_TTS_VOICE;
-  const body = buildVertexTtsBody(text, voice, opts.pace ?? "natural", opts.style ?? "neutral");
-  const requestFingerprint = ttsRequestFingerprint("vertex", model, "generateContent", body);
+  const pace = opts.pace ?? "natural";
+  const style = opts.style ?? "neutral";
+  const body = buildVertexTtsBody(buildTtsInput(text, pace, style), voice);
   const controller = new AbortController();
   const onAbort = (): void => controller.abort();
   opts.signal?.addEventListener("abort", onAbort, { once: true });
   if (opts.signal?.aborted) controller.abort();
   const timer = setTimeout(() => controller.abort(), TTS_TIMEOUT_MS);
   try {
-    const response = await vertexTtsRequest({
+    const request = (body: object) => vertexTtsRequest({
       ...opts,
       model,
       method: "generateContent",
@@ -457,11 +471,26 @@ async function synthesizeSpeechWithVertex(opts: Parameters<typeof synthesizeSpee
       fetchFn: opts.fetchFn ?? fetch,
       signal: controller.signal,
     });
+    let response = await request(body);
     if (!response.ok) {
-      return {
-        ok: false,
-        error: await interactionHttpError(response, { attempt: 1, requestFingerprint }),
-      };
+      const failure = await readTtsHttpFailure(response, {
+        attempt: 1,
+        requestFingerprint: ttsRequestFingerprint("vertex", model, "generateContent", body),
+      });
+      if (!failure.unqualifiedInvalidArgument) return { ok: false, error: failure.error };
+      if (controller.signal.aborted) {
+        return { ok: false, error: opts.signal?.aborted ? "TTS cancelled" : "TTS timed out" };
+      }
+
+      // Vertex accepted the same transcripts with the direct read-aloud instruction.
+      const directBody = buildVertexTtsBody(directVertexTtsInput(text, pace, style), voice);
+      response = await request(directBody);
+      if (!response.ok) {
+        return { ok: false, error: await interactionHttpError(response, {
+          attempt: 2,
+          requestFingerprint: ttsRequestFingerprint("vertex", model, "generateContent", directBody),
+        }) };
+      }
     }
     const parsed = await response.json() as unknown;
     const audio = extractVertexAudio(parsed);
@@ -481,7 +510,7 @@ async function streamSpeechWithVertex(opts: Parameters<typeof streamSpeechWithGe
   if (opts.signal?.aborted) return { ok: false, error: "TTS cancelled" };
   const model = opts.model?.trim() || DEFAULT_TTS_MODEL;
   const voice = opts.voice?.trim() || DEFAULT_TTS_VOICE;
-  const body = buildVertexTtsBody(text, voice, opts.pace ?? "natural", opts.style ?? "neutral");
+  const body = buildVertexTtsBody(buildTtsInput(text, opts.pace ?? "natural", opts.style ?? "neutral"), voice);
   const requestFingerprint = ttsRequestFingerprint("vertex", model, "streamGenerateContent", body);
   const retryDelayMs = opts.retryDelayMs ?? TTS_RETRY_DELAY_MS;
   for (let attempt = 1; attempt <= TTS_MAX_ATTEMPTS; attempt++) {
@@ -1105,6 +1134,13 @@ async function interactionHttpError(
   response: Response,
   context: TtsHttpErrorContext = {}
 ): Promise<string> {
+  return (await readTtsHttpFailure(response, context)).error;
+}
+
+async function readTtsHttpFailure(
+  response: Response,
+  context: TtsHttpErrorContext
+): Promise<{ error: string; unqualifiedInvalidArgument: boolean }> {
   const raw = await readResponsePrefix(response, TTS_MAX_ERROR_BODY_BYTES);
   let parsed: unknown;
   let base: string;
@@ -1114,7 +1150,13 @@ async function interactionHttpError(
   } catch {
     base = `TTS HTTP ${response.status}: non-JSON body`;
   }
-  return appendTtsHttpDiagnostics(base, response, parsed, context);
+  const details = (parsed as { error?: { code?: unknown; status?: unknown; details?: unknown } } | null)?.error;
+  const unqualifiedInvalidArgument = response.status === 400
+    && details?.code === 400
+    && details.status === "INVALID_ARGUMENT"
+    && base === "Request contains an invalid argument."
+    && (details.details == null || (Array.isArray(details.details) && details.details.length === 0));
+  return { error: appendTtsHttpDiagnostics(base, response, parsed, context), unqualifiedInvalidArgument };
 }
 
 function appendTtsHttpDiagnostics(

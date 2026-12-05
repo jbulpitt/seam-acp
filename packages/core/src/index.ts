@@ -140,6 +140,13 @@ async function main(): Promise<void> {
       presets: { "presets.sqlite": path.join(config.DATA_DIR, "seam.db") } },
   });
   await plugins.loadBuiltins(BUILTIN_PLUGINS);
+  const ntfyTopicPrefix = config.SEAM_NTFY_TOPIC_PREFIX;
+  if (config.SEAM_MCP_ENABLED && ntfyTopicPrefix) {
+    await plugins.loadBuiltins([{ id: "ntfy", load: async () => {
+      const { createNtfyPlugin } = await import("./plugins/ntfy/index.js");
+      return createNtfyPlugin(ntfyTopicPrefix);
+    } }]);
+  }
   // Thread agent/model choices are saved in the presets file; with none
   // configured every switch was refused, so a fresh install keeps one here.
   if (!config.CHANNEL_PRESETS_FILE) {

@@ -59,6 +59,17 @@ survives a controller restart. ACP permission requests and config proposals use
 persistent component routes backed by durable action-card records (#775); the
 registry routes clicks, and the records own storage and expiry.
 
+## Phone notifications
+
+Set `SEAM_NTFY_TOPIC_PREFIX` to the controller's ntfy publisher prefix once
+and make its configured `notify` client available on the controller's PATH.
+`notify_phone` publishes to `<prefix>-alerts` by default. A `project` slug
+publishes to `<prefix>-project-<project>`, which ntfy creates on the first
+publish. Set `mirrorToPhone: true` to also send to the shared alerts topic.
+Subscribe to the shared topic once for mirrored alerts, and to individual
+project topics as desired. The tool reports ntfy acceptance or an error for
+each destination.
+
 ## Thread naming
 
 The trusted identity registry publishes per-thread ordered, immutable `thread-created` and

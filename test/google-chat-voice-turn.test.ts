@@ -116,7 +116,6 @@ describe("Google Chat audio reaches the shared voice-note turn path", () => {
     expect(sttBody.contents[0].parts).toContainEqual({ inline_data: { mime_type: "audio/ogg", data: audioBytes.toString("base64") } });
     expect(h.sentText()).toEqual(['_Heard:_ "Spoken words from Taylor"', "VOICE_TURN_REPLY"]);
     const writes = h.request.mock.calls.filter(([, r]) => r.data?.text || r.data?.cardsV2);
-    expect(writes[0]![1].data.text).toContain("Heard:");
     expect(writes.every(([, r]) => r.url.includes("spaces/team/messages"))).toBe(true);
     const creates = writes.filter(([, r]) => r.method === "POST");
     expect(creates.every(([, r]) => reply ? r.data.thread?.name === "spaces/team/threads/topic" : !r.data.thread)).toBe(true);

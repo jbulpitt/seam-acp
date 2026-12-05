@@ -783,12 +783,20 @@ export class GoogleChatAdapter implements ChatAdapter {
     return { jumpLinkUnavailableReason: "Google Chat message permalink is not supplied by the API" };
   }
 
+  async getThreadName(channel: ChannelRef): Promise<string | undefined> {
+    return (this.space(names(channel).space) ?? await this.getSpaceInfo(channel.id))?.displayName;
+  }
+
   async getThreadLiveState(channel: ChannelRef): Promise<{ locked: boolean; archived: boolean } | undefined> {
+    return await this.getSpaceInfo(channel.id) ? { locked: false, archived: false } : undefined;
+  }
+
+  async getSpaceInfo(id: string): Promise<GoogleChatSpace | undefined> {
     try {
-      const name = names(channel).space;
+      const name = names({ platform: this.platform, id }).space;
       const space = await this.opts.api.request<GoogleChatSpace>("chat", { method: "GET", url: `${root}/${name}` });
       this.spaces.set(name, { ...this.spaces.get(name), ...space, name });
-      return { locked: false, archived: false };
+      return this.spaces.get(name);
     } catch (err) {
       if (googleErrorStatus(err) === 404) return undefined;
       throw err;

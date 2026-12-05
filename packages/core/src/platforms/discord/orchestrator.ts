@@ -1,3 +1,4 @@
+import { spaceTarget } from "../../core/space-target.js";
 import { ThreadReconfiguration } from "../../core/thread-reconfigure.js";
 import { canAccessProjectChannel, projectChannelsFor } from "../../core/project-scope.js";
 import type { ChoiceSelectionInput, ChoiceReview, ChoiceReviewResult, ChoiceListResult, ChoiceSelectionResult } from "../../core/choice/review.js";
@@ -2044,13 +2045,27 @@ export class Orchestrator {
 
   /** Session for a bare channel ref on any platform. */
   private recordForChannel(channelRef: string, platform?: string): SessionRecord | null {
+    if (channelRef.startsWith("google-chat:")) return this.store.getByChannel("google-chat", channelRef.slice("google-chat:".length));
     return platform ? this.store.getByChannel(platform, channelRef) : this.store.getByChannelRef(channelRef);
   }
 
   /** A moved Chat home still owns the original runtime's turn FIFO and fences. */
-  private queueChannelRef(channelRef: string): string {
-    const record = this.recordForChannel(channelRef);
-    return record?.platform === "google-chat" ? record.id.slice("google-chat:".length) : channelRef;
+  private queueChannelRef(channelRef: string, platform?: string): string {
+    const record = this.recordForChannel(channelRef, platform);
+    return record?.platform === "google-chat" ? record.id : channelRef;
+  }
+
+  dispatchTargetKey(spec: DispatchSpec): string {
+    return this.queueChannelRef(spec.target, this.platformForDispatch(spec));
+  }
+
+  private platformForDispatch(spec: DispatchSpec): string {
+    return spec.targetPlatform ?? this.platformForChannel(spec.target);
+  }
+
+  private dispatchChannel(spec: DispatchSpec, platform = this.platformForDispatch(spec)): ChannelRef {
+    const record = this.recordForChannel(spec.target, platform);
+    return { platform, id: record?.channelRef ?? spec.target };
   }
 
   /** Platform that owns a bare channel ref; Discord when no session exists yet. */
@@ -2060,7 +2075,7 @@ export class Orchestrator {
 
   private platformForAttempt(attempt: TurnAttempt): string {
     return (attempt.source === "schedule" ? this.store.scheduledOccurrences.get(attempt.id)?.row.platform : undefined)
-      ?? this.platformForChannel(attempt.spec.target);
+      ?? this.platformForDispatch(attempt.spec);
   }
 
   /** Queue ownership and observed idle time used by status and operator recovery. */
@@ -2071,7 +2086,7 @@ export class Orchestrator {
     let meta = this.channelQueueMeta.get(queueRef);
     // Execution includes post-prompt wrap-up and bridge-owned restart recovery.
     const bridgeOwned = (rows?.attempts ?? this.store.turnAttempts.list("suspended"))
-      .some((attempt) => attempt.state === "suspended" && attempt.remoteRecovery && attempt.spec?.target === channelRef);
+      .some((attempt) => attempt.state === "suspended" && attempt.remoteRecovery && this.queueChannelRef(attempt.spec.target, attempt.spec.targetPlatform) === queueRef);
     const runtimeBusy = (record ? this.router.isBusy(record.id) : false)
       || (meta?.executing ?? 0) > 0
       || bridgeOwned;
@@ -2137,9 +2152,9 @@ export class Orchestrator {
     };
     const attempts = this.store.turnAttempts.readQueueDiagnostics((id, err) =>
       this.logger.warn({ id, err }, "queue diagnostics: attempt row unreadable"));
-    for (const attempt of attempts.nonterminal) group(attempt.spec.target).attempts.push(attempt);
-    for (const attempt of attempts.unsettled) group(attempt.spec.target).unsettled.push(attempt);
-    for (const inbound of this.store.listInboundNonterminal()) group(inbound.channelRef).inbound.push(inbound);
+    for (const attempt of attempts.nonterminal) group(this.queueChannelRef(attempt.spec.target, attempt.spec.targetPlatform)).attempts.push(attempt);
+    for (const attempt of attempts.unsettled) group(this.queueChannelRef(attempt.spec.target, attempt.spec.targetPlatform)).unsettled.push(attempt);
+    for (const inbound of this.store.listInboundNonterminal()) group(this.queueChannelRef(inbound.channelRef, inbound.platform)).inbound.push(inbound);
     return groups;
   }
 
@@ -2152,7 +2167,7 @@ export class Orchestrator {
     for (let i = 0; i < channelRefs.length; i++) {
       if (i > 0 && i % QUEUE_INSPECTION_BATCH_SIZE === 0) await yieldToEventLoop();
       const ref = channelRefs[i]!;
-      const diagnostic = rows.get(ref) ?? emptyQueueRows();
+      const diagnostic = rows.get(this.queueChannelRef(ref)) ?? emptyQueueRows();
       const now = Date.now();
       const queue = this.inspectChannelQueue(ref, now, diagnostic);
       inspections.set(ref, { queue, workProgress: this.inspectThreadWorkProgress(ref, now, queue, diagnostic) });
@@ -2183,7 +2198,7 @@ export class Orchestrator {
       : this.store.turnAttempts.listNonterminalDispatches(channelRef, (id, err) =>
       this.logger.warn({ id, err, channelRef }, "thread progress: attempt row unreadable")
     );
-    const watcherOwnedDispatchIds = this.dispatchWatcher?.inFlightIdsForTarget(channelRef) ?? [];
+    const watcherOwnedDispatchIds = this.dispatchWatcher?.inFlightIdsForTarget(this.queueChannelRef(channelRef)) ?? [];
     const owned = new Set(watcherOwnedDispatchIds);
     const active = attempts.filter((attempt) => attempt.state === "active");
     const pending = attempts.filter((attempt) => attempt.state === "pending");
@@ -2472,7 +2487,7 @@ export class Orchestrator {
     if (
       this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" &&
       preemptive &&
-      this.channelQueues.has(this.queueChannelRef(channelId)) &&
+      this.channelQueues.has(this.queueChannelRef(channelId, msg.channel.platform)) &&
       supersededElicitation === 0
     ) {
       await this.routeMidTurnReplyToInbox(msg);
@@ -2546,7 +2561,7 @@ export class Orchestrator {
     }
 
     // Same-session continuations observe this generation to detect interrupts.
-    const queueRef = this.queueChannelRef(channelId);
+    const queueRef = this.queueChannelRef(channelId, msg.channel.platform);
     if (preemptive) this.channelGenerations.set(queueRef, (this.channelGenerations.get(queueRef) ?? 0) + 1);
 
     let interruptedDispatchFence: DispatchTargetFence | undefined;
@@ -2566,7 +2581,7 @@ export class Orchestrator {
       }
     };
 
-    if (preemptive && this.channelQueues.has(this.queueChannelRef(channelId))) {
+    if (preemptive && this.channelQueues.has(this.queueChannelRef(channelId, msg.channel.platform))) {
       const channel = msg.channel;
       record ??= this.router.ensureSessionRecord({
         platform: channel.platform,
@@ -2584,11 +2599,11 @@ export class Orchestrator {
         );
       } else {
         this.logger.info({ channelId, sessionId: record.id }, "new message arrived while turn active; aborting running turn");
-        interruptedDispatchFence = this.dispatchWatcher?.fenceTarget(channelId);
+        interruptedDispatchFence = this.dispatchWatcher?.fenceTarget(this.queueChannelRef(channelId, msg.channel.platform));
         try {
           // Clear the superseded turn's marker before abort so a crash cannot replay it.
           await this.clearTurnMarkersForChannel(channelId, "cancelled", {
-            cancelLiveOnly: true,
+            cancelLiveOnly: true, platform: msg.channel.platform,
           });
           // Escalate to a force-kill if the turn ignores the graceful cancel, so
           // a hung turn can't block the new message behind it forever.
@@ -2614,7 +2629,7 @@ export class Orchestrator {
       return;
     }
 
-    const turn = this.queueOnChannel(channelId, async (fence) => {
+    const turn = this.queueOnChannel(this.queueChannelRef(channelId, msg.channel.platform), async (fence) => {
       if (this.restartCutoff) return;
       if (
         admissionId &&
@@ -2704,7 +2719,7 @@ export class Orchestrator {
             // An offline host is a reconnect wait, not a silent provider.
             for (const phase of this.dispatchAcquisitions) {
               const attempt = this.store.turnAttempts.get(phase.dispatchId);
-              if (attempt && this.queueChannelRef(attempt.spec.target) === channelId
+              if (attempt && this.queueChannelRef(attempt.spec.target, attempt.spec.targetPlatform) === channelId
                 && this.bridgeHub && !this.bridgeHub.isBridgeReady(
                   parseExecutionIdentity(attempt.identity)?.location ?? attempt.spec.location ?? LOCAL_LOCATION)) {
                 return startedAt = Date.now();
@@ -2905,7 +2920,7 @@ export class Orchestrator {
         }
       }
     };
-    return (queueFence ? run(queueFence) : this.queueOnChannel(row.channelRef, run, undefined, undefined, row.messageId)).catch((err) => {
+    return (queueFence ? run(queueFence) : this.queueOnChannel(this.queueChannelRef(row.channelRef, row.platform), run, undefined, undefined, row.messageId)).catch((err) => {
       if (err instanceof DispatchSuspendedError && err.suspension === "shutdown") {
         this.logger.info(
           { err, channelRef: row.channelRef, messageId: row.messageId, suspension: err.suspension, reason: err.reason },
@@ -2983,7 +2998,7 @@ export class Orchestrator {
     // armed through filesystem reconciliation and runtime abort/invalidation,
     // so neither a claim in the read→rename window nor a recovered tick can
     // enter the old channel generation.
-    const dispatchFence = this.dispatchWatcher?.fenceTarget(channelRef);
+    const dispatchFence = this.dispatchWatcher?.fenceTarget(this.queueChannelRef(channelRef));
     let dispatches: string[] = [];
     let epoch: number;
     try {
@@ -9358,7 +9373,7 @@ export class Orchestrator {
     // These executors own different cards, outside the injected-turn path.
     if (spec.kind === "compact" || spec.kind === "thread_voice"
       || (spec.kind === "ingest" && spec.session !== "live")) return;
-    const target: ChannelRef = { platform: this.platformForChannel(spec.target), id: spec.target };
+    const target: ChannelRef = this.dispatchChannel(spec);
     const record = await this.bindThreadRecord(target, spec.cwd);
     const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
     const isolated = spec.session === "isolated" || Boolean(preset || spec.agentId);
@@ -9445,8 +9460,9 @@ export class Orchestrator {
     try {
       let executionSpec = prior ? { ...prior.spec, resume: prior.promptStarted } : spec;
       if (operatorResume) {
-        const record = this.router.ensureSessionRecord({ platform: this.platformForChannel(spec.target),
-          channelRef: spec.target, cwd: this.config.REPOS_ROOT });
+        const channel = this.dispatchChannel(spec);
+        const record = this.router.ensureSessionRecord({ platform: channel.platform,
+          channelRef: channel.id, cwd: this.config.REPOS_ROOT });
         const current = this.router.describeConfig(record);
         executionSpec = { ...executionSpec, preset: undefined, agentId: undefined,
           location: current.location.value, model: current.model.value, effort: current.effort.value ?? undefined, cwd: current.cwd.value };
@@ -9487,8 +9503,8 @@ export class Orchestrator {
         // restart. Capture its terminal outcome; reuse existing onward claims.
         const workerError = err instanceof Error ? err.message : String(err);
         const outcome: DispatchResult = {
-          id: spec.id, target: spec.target, kind: spec.kind,
-          returnTo: spec.returnTo, reportBack: spec.reportBack, chainId: spec.chainId, correlationId: spec.correlationId,
+          id: spec.id, target: spec.target, targetPlatform: spec.targetPlatform, kind: spec.kind,
+          returnTo: spec.returnTo, returnToPlatform: spec.returnToPlatform, reportBack: spec.reportBack, chainId: spec.chainId, correlationId: spec.correlationId,
           status: "failed", workerStatus: "failed", error: workerError, workerError,
           output: "", finishedUtc: new Date().toISOString(),
         };
@@ -9548,7 +9564,7 @@ export class Orchestrator {
       statusCardDone: false,
     };
 
-    const target: ChannelRef = { platform: this.platformForChannel(spec.target), id: spec.target };
+    const target: ChannelRef = this.dispatchChannel(spec);
     let record = await this.bindThreadRecord(target, spec.cwd);
 
     // Preset worker (#23): dispatch to a reusable stateless identity instead of
@@ -9634,7 +9650,7 @@ export class Orchestrator {
         throw DispatchSuspendedError.shutdown(spec.id, "restart cutoff reached before the turn started");
       }
       if (effectiveSession === "live" && !isResume && !spec.interrupt && queueFence) {
-        await this.dispatchWatcher?.runNextPending(spec.target,
+        await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
           (next, resume) => this.dispatchInjectTurn(next, resume, queueFence));
       }
       await this.waitForTurnHost(spec.id, workerLocation, phase);
@@ -9862,10 +9878,10 @@ export class Orchestrator {
           // history deletion, delivery claims, or terminal ledger publication.
           try {
             outcomeOwned = this.store.turnAttempts.complete(attempt, {
-              id: spec.id, target: spec.target, status: outcome.error ? "failed" : "completed",
+              id: spec.id, target: spec.target, targetPlatform: spec.targetPlatform, status: outcome.error ? "failed" : "completed",
               output: outcome.text, stopReason: outcome.stopReason, error: outcome.error,
               workerStatus, workerError: outcome.error, kind: spec.kind,
-              returnTo: spec.returnTo, reportBack: spec.reportBack, chainId: spec.chainId, correlationId: spec.correlationId,
+              returnTo: spec.returnTo, returnToPlatform: spec.returnToPlatform, reportBack: spec.reportBack, chainId: spec.chainId, correlationId: spec.correlationId,
               inlinedReportBack: shouldInlineCardReportBack(spec), suppressedOnward: suppressed,
               finishedUtc: new Date().toISOString(),
             });
@@ -10139,7 +10155,7 @@ export class Orchestrator {
       if (isWake) this.activeWakeDepth.set(spec.target, spec.wakeChainDepth ?? 0);
       // Track live work for the explicit operator-cancel path.
       const isLiveDispatch = effectiveSession === "live";
-      if (isLiveDispatch) this.activeLiveDispatch.set(spec.target, spec.id);
+      if (isLiveDispatch) this.activeLiveDispatch.set(this.queueChannelRef(spec.target, spec.targetPlatform), spec.id);
       // Both kinds carry an HTTP waiter that must be settled when the turn ends.
       // #224 live ingest additionally treats "no declared result" as success:
       // the POST was a handoff, so the answer belongs in the thread, not in a
@@ -10270,8 +10286,8 @@ export class Orchestrator {
         // The turn is over — no more `schedule_wake` calls can nest under it.
         if (isWake) this.activeWakeDepth.delete(spec.target);
         // No longer interruptible — the turn has ended.
-        if (isLiveDispatch && this.activeLiveDispatch.get(spec.target) === spec.id) {
-          this.activeLiveDispatch.delete(spec.target);
+        if (isLiveDispatch && this.activeLiveDispatch.get(this.queueChannelRef(spec.target, spec.targetPlatform)) === spec.id) {
+          this.activeLiveDispatch.delete(this.queueChannelRef(spec.target, spec.targetPlatform));
         }
         if (bindsResult && this.choiceResults &&
           (!attempt || outcomeOwned || this.store.turnAttempts.get(spec.id)?.state === "cancelled")) {
@@ -10441,7 +10457,7 @@ export class Orchestrator {
         // Share the thread's persistent session ⇒ must not overlap a user turn.
         return await (inheritedFence
           ? prepareRun(inheritedFence).then(() => gatedRun(inheritedFence))
-          : this.queueOnChannel(spec.target, gatedRun, undefined, prepareRun));
+          : this.queueOnChannel(this.queueChannelRef(spec.target, spec.targetPlatform), gatedRun, undefined, prepareRun));
       }
       // Isolated: own throwaway runtime, so it cannot collide with the thread's
       // live session and needn't queue. It therefore appears in NO channel queue
@@ -10613,7 +10629,7 @@ export class Orchestrator {
           ...(record.acpSessionId ? { acpSessionId: record.acpSessionId } : {}),
         });
       } catch { /* best effort */ }
-      await this.queueOnChannel(spec.target, async (fence) => {
+      await this.queueOnChannel(this.queueChannelRef(spec.target, spec.targetPlatform), async (fence) => {
         if (this.quarantinedThreadVoiceDispatches.has(spec.id)) {
           throw new Error("thread_voice dispatch was quarantined while queued");
         }
@@ -11033,7 +11049,7 @@ export class Orchestrator {
    * but never silent). A self-scoped compaction has actor == target.
    */
   private async dispatchCompact(spec: DispatchSpec): Promise<{ output: string; stopReason: string }> {
-    const target: ChannelRef = { platform: this.platformForChannel(spec.target), id: spec.target };
+    const target: ChannelRef = this.dispatchChannel(spec);
     const record = await this.bindThreadRecord(target, spec.cwd);
     const actor = spec.returnTo ?? spec.target;
 
@@ -11186,22 +11202,23 @@ export class Orchestrator {
     error?: string
   ): Promise<void> {
     const returnTo = spec.returnTo;
-    if (!returnTo || spec.reportBack === false || returnTo === spec.target) return;
+    if (!returnTo || spec.reportBack === false || (returnTo === spec.target && spec.returnToPlatform === spec.targetPlatform)) return;
     const correlation = spec.correlationId ?? spec.id;
     const body = error
       ? `The worker did not complete cleanly: ${error}\n\n--- partial output ---\n${output}`
       : output;
     const wrapped = [
-      `<seam-report-back correlation="${correlation}" from-thread="${spec.target}">`,
+      `<seam-report-back correlation="${correlation}" ${spec.targetPlatform === "google-chat" ? "from-space" : "from-thread"}="${spec.targetPlatform === "google-chat" ? spaceTarget(spec.target) : spec.target}">`,
       body,
       `</seam-report-back>`,
       ``,
-      `The worker you handed off to (thread ${spec.target}) has finished — its output is above. Continue based on it.`,
+      `The worker you handed off to (${spec.targetPlatform === "google-chat" ? `Space ${spaceTarget(spec.target)}` : `thread ${spec.target}`}) has finished — its output is above. Continue based on it.`,
     ].join("\n");
     const id = randomUUID();
     const reportSpec: DispatchSpec = {
       id,
       target: returnTo,
+      ...(spec.returnToPlatform ? { targetPlatform: spec.returnToPlatform } : {}),
       prompt: wrapped,
       session: "live",
       correlationId: correlation,
@@ -11210,6 +11227,7 @@ export class Orchestrator {
       // excerpts the ORIGINAL ask — its own `prompt` is the worker's wrapped
       // output, which would show the answer where the question belongs.
       originThreadRef: spec.target,
+      ...(spec.targetPlatform ? { originPlatform: spec.targetPlatform } : {}),
       ...(spec.prompt ? { originPrompt: spec.prompt } : {}),
       createdUtc: new Date().toISOString(),
     };
@@ -11354,6 +11372,8 @@ export class Orchestrator {
     const spec: DispatchSpec = {
       id: result.id,
       target: result.target,
+      ...(result.targetPlatform ?? attempt?.spec.targetPlatform ? { targetPlatform: result.targetPlatform ?? attempt?.spec.targetPlatform } : {}),
+      ...(result.returnToPlatform ?? attempt?.spec.returnToPlatform ? { returnToPlatform: result.returnToPlatform ?? attempt?.spec.returnToPlatform } : {}),
       prompt: result.originPrompt ?? attempt?.spec.prompt ?? "",
       session: "live",
       createdUtc: new Date().toISOString(),
@@ -11678,12 +11698,15 @@ export class Orchestrator {
     const excerpt = promptExcerpt(refs.prompt);
     if (excerpt) origin.promptExcerpt = excerpt;
 
-    if (refs.threadRef && refs.threadRef !== target.id) {
+    if (refs.threadRef && (refs.threadRef !== target.id || (spec.originPlatform ?? spec.returnToPlatform ?? target.platform) !== target.platform)) {
+      const sourcePlatform = spec.originPlatform ?? spec.returnToPlatform ?? this.platformForChannel(refs.threadRef);
+      const sourceRecord = this.recordForChannel(refs.threadRef, sourcePlatform);
+      const sourceRef = { platform: sourcePlatform, id: sourceRecord?.channelRef ?? refs.threadRef };
       const name = await this.adapter
-        .getThreadName?.({ platform: this.platformForChannel(refs.threadRef), id: refs.threadRef })
+        .getThreadName?.(sourceRef)
         .catch(() => undefined);
-      if (name) origin.threadName = name;
-      const sourceParent = this.channelOfThread({ platform: this.platformForChannel(refs.threadRef), id: refs.threadRef });
+      if (name) origin.threadName = sourcePlatform === "google-chat" ? `Space ${name}` : name;
+      const sourceParent = this.channelOfThread(sourceRef);
       if (sourceParent && sourceParent !== this.channelOfThread(target)) {
         const channelName = await this.adapter
           .getChannelName?.(sourceParent)
@@ -11719,7 +11742,7 @@ export class Orchestrator {
     const source = preset
       ? `preset "${preset.name}"`
       : spec.returnTo
-        ? `thread ${spec.returnTo}`
+        ? spec.returnToPlatform === "google-chat" ? `Space ${spaceTarget(spec.returnTo)}` : `thread ${spec.returnTo}`
         : undefined;
     return source
       ? `▶ ${label} · ${source} → ${preview}`
@@ -12695,12 +12718,12 @@ export class Orchestrator {
           // and force-aborts our turn. `handleIncomingMessageInner` swallows the
           // cancellation and returns void (D5), so detect the abort by comparing
           // the generation across the turn rather than from a return value.
-          const genAtStart = this.channelGenerations.get(this.queueChannelRef(row.channelRef)) ?? 0;
+          const genAtStart = this.channelGenerations.get(this.queueChannelRef(row.channelRef, row.platform)) ?? 0;
           if (owned) await this.handleIncomingMessageInner(synthetic, fence, owned.attempt, owned.operatorResume);
           else await this.handleIncomingMessageInner(synthetic, fence);
-          aborted = (this.channelGenerations.get(this.queueChannelRef(row.channelRef)) ?? 0) > genAtStart;
+          aborted = (this.channelGenerations.get(this.queueChannelRef(row.channelRef, row.platform)) ?? 0) > genAtStart;
         };
-        await (owned?.queueFence ? run(owned.queueFence) : this.queueOnChannel(row.channelRef, run));
+        await (owned?.queueFence ? run(owned.queueFence) : this.queueOnChannel(this.queueChannelRef(row.channelRef, row.platform), run));
         // D4: record the abort; do NOT auto-retry (it would fight the user).
         // D5: otherwise we can only record "ok" — the inner path owns its own
         // turn-level error reporting and does not surface it here.
@@ -14580,7 +14603,7 @@ export class Orchestrator {
     const record = this.router.ensureSessionRecord({ platform: channel.platform, channelRef: channel.id,
       ...(channel.parentId ? { parentRef: channel.parentId } : {}), cwd: this.config.REPOS_ROOT });
     const parked = await this.clearParkedForChannel(record.channelRef);
-    const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled");
+    const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
     let outcome: Awaited<ReturnType<SessionRouter["abortTurn"]>>;
     try {
       outcome = await this.router.abortTurn(record.id, { force: false });
@@ -14605,7 +14628,7 @@ export class Orchestrator {
       this.logger.warn({ err, channelRef: record.channelRef }, "force cancel binding speech failed")
     );
     const parked = await this.clearParkedForChannel(record.channelRef);
-    const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled");
+    const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
     if (!this.router.hasRuntime(record.id)) {
       const queue = this.inspectChannelQueue(record.channelRef);
       await replyToInteraction(i, {
@@ -14678,12 +14701,15 @@ export class Orchestrator {
   private async clearTurnMarkersForChannel(
     channelRef: string,
     status: "cancelled",
-    opts?: { preserveDispatch?: boolean; cancelLiveOnly?: boolean }
+    opts?: { preserveDispatch?: boolean; cancelLiveOnly?: boolean; platform?: string }
   ): Promise<{ cancelled: boolean; starting: boolean }> {
     let cancelled = false;
     let starting = false;
-    const liveId = this.liveTurnByChannel.get(channelRef);
-    const liveDispatchId = this.activeLiveDispatch.get(channelRef);
+    const platform = opts?.platform ?? this.platformForChannel(channelRef);
+    const markerId = this.liveTurnByChannel.get(channelRef);
+    const markerAttempt = markerId ? this.store.turnAttempts.get(markerId) : undefined;
+    const liveId = markerAttempt && this.platformForAttempt(markerAttempt) !== platform ? undefined : markerId;
+    const liveDispatchId = this.activeLiveDispatch.get(this.queueChannelRef(channelRef, platform));
     if (opts?.cancelLiveOnly) {
       const attemptId = liveDispatchId ?? liveId;
       if (attemptId) {
@@ -14697,7 +14723,7 @@ export class Orchestrator {
           // A normal user turn replaces the active live schedule, not an
           // independent isolated occurrence or a schedule still queued behind it.
           if (a.source === "schedule" && (a.spec.session === "isolated" || this.liveTurnByChannel.get(channelRef) !== a.id)) continue;
-          if (a.spec.target === channelRef && this.store.turnAttempts.cancel(a.id)) {
+          if (a.spec.target === channelRef && this.platformForAttempt(a) === platform && this.store.turnAttempts.cancel(a.id)) {
             cancelled = true;
             starting ||= !a.promptStarted;
           }
@@ -14708,7 +14734,7 @@ export class Orchestrator {
     if (liveId) this.liveTurnByChannel.delete(channelRef);
     const markers = await this.liveTurnInventory();
     for (const m of markers) {
-      if (m.channelRef !== channelRef && m.id !== liveId) continue;
+      if ((m.channelRef !== channelRef && m.id !== liveId) || (this.store.get(m.sessionRecordId)?.platform ?? this.platformForChannel(m.channelRef)) !== platform) continue;
       if (opts?.preserveDispatch && m.inboundMessageId && this.store.turnAttempts.get(m.id)) continue;
       await finishLiveTurn(this.config.DATA_DIR, {
         id: m.id,
@@ -14730,7 +14756,7 @@ export class Orchestrator {
       cancelled = Boolean(settled?.length) || cancelled;
     } else if (!opts?.preserveDispatch) {
       const settled = await this.dispatchWatcher
-        ?.cancelRunning({ target: channelRef })
+        ?.cancelRunning({ target: this.queueChannelRef(channelRef, platform) })
         .catch((err) =>
           this.logger.warn({ err, channelRef }, "dispatch cancelRunning failed")
         );
@@ -14917,7 +14943,7 @@ export class Orchestrator {
     this.adoptingRemoteResults.add(attempt.id);
     const run = () => this.adoptRemoteRecoveryOwned(attempt);
     if (attempt.spec.session === "live") {
-      void this.queueOnChannel(attempt.spec.target, async (fence) => {
+      void this.queueOnChannel(this.queueChannelRef(attempt.spec.target, this.platformForAttempt(attempt)), async (fence) => {
         while (!this.restartCutoff) {
           const current = this.store.turnAttempts.get(attempt.id);
           if (!current || current.state !== "suspended" || current.generation !== attempt.generation) return;
@@ -14939,7 +14965,7 @@ export class Orchestrator {
         }
       }, {
         lastActivityAt: () => {
-          const record = this.recordForChannel(attempt.spec.target);
+          const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
           const runtime = record && this.router.getRuntime(record.id);
           const observed = this.bridgeHub?.slotHealthFor?.(attempt.remoteRecovery!.location)
             ?.find(row => row.slot === attempt.remoteRecovery!.slot)?.recovery;
@@ -15805,7 +15831,7 @@ export class Orchestrator {
       const pending = this.store.recoverInboundChannel(row.channelRef, now.toISOString(), row.messageId);
       if (pending) {
         if (pending.deliveryChannel) {
-          if (!this.channelQueues.has(this.queueChannelRef(row.channelRef)) && this.promptedAttemptBlock(row.channelRef, true) && !a) continue;
+          if (!this.channelQueues.has(this.queueChannelRef(row.channelRef, row.platform)) && this.promptedAttemptBlock(row.channelRef, true) && !a) continue;
           void this.startRecoveredInbound(pending);
         }
         else liveJobs.push(this.resumeScheduler.run(() => this.startRecoveredInbound(pending)));
@@ -15868,8 +15894,8 @@ export class Orchestrator {
             await this.abandonDispatchSpec(spec, "bridge not ready (past max-age)");
             return;
           }
-          bindSessionLocation(this.bridgeHub, this.recordForChannel(spec.target)?.id
-            ?? makeSessionId(this.platformForChannel(spec.target), spec.target), loc);
+          bindSessionLocation(this.bridgeHub, this.recordForChannel(spec.target, spec.targetPlatform)?.id
+            ?? makeSessionId(this.platformForDispatch(spec), spec.target), loc);
           const refusal = await this.requestDispatchContinuation(spec);
           if (refusal) await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
         })());
@@ -16303,7 +16329,7 @@ export class Orchestrator {
     // Isolated ingest owns an ACP session, not a Discord thread. Its optional
     // notify thread does not decide whether the HTTP job can continue.
     if (spec.kind === "ingest" && spec.session === "isolated") return null;
-    const pre = await this.checkResumePreconditions({ platform: this.platformForChannel(spec.target), id: spec.target });
+    const pre = await this.checkResumePreconditions(this.dispatchChannel(spec));
     if (pre !== "ok") return `target thread is ${pre}; continuation cannot currently be admitted`;
     return null;
   }

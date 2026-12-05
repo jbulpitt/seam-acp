@@ -4,6 +4,7 @@ export interface GoogleChatSpace {
   spaceThreadingState?: string;
   type?: string;
   displayName?: string;
+  spaceUri?: string;
 }
 
 export interface GoogleChatAnnotation {

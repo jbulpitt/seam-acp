@@ -7,7 +7,7 @@ export function parseSpaceTarget(value: string): string | undefined {
   let url: URL;
   try { url = new URL(raw); } catch { return undefined; }
   if (url.hostname !== "chat.google.com") return undefined;
-  const path = /^(?:\/u\/\d+)?\/(?:room|space)\/([A-Za-z0-9_-]+)\/?$/.exec(url.pathname);
+  const path = /^(?:\/u\/\d+)?\/(?:room|space|app\/chat)\/([A-Za-z0-9_-]+)\/?$/.exec(url.pathname);
   const hash = /^#(?:chat\/)?(?:space|room)\/([A-Za-z0-9_-]+)(?:\/.*)?$/.exec(url.hash);
   return path?.[1] ?? hash?.[1];
 }

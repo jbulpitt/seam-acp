@@ -84,7 +84,9 @@ forward({ to: "https://chat.google.com/room/QA_ID", content: "Review this fixtur
 handoff({ worker: "spaces/QA_ID", prompt: "Check it.", returnTo: "spaces/REVIEW_ID" })
 ```
 
-The supported Space URLs are `https://chat.google.com/room/<id>`,
+The supported Space URLs include the native browser address
+`https://chat.google.com/u/<account>/app/chat/<id>`,
+`https://chat.google.com/room/<id>`,
 `https://chat.google.com/u/<account>/room/<id>`, and the corresponding
 `#chat/space/<id>` links. An already-bound bare Chat ID still works; Discord
 keeps precedence for ambiguous bare IDs. Legacy topic-bound Chat IDs retain

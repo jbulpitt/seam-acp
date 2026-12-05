@@ -30,6 +30,8 @@ export interface DeliveryNonceOptions {
   enforceNonce: true;
   /** Original inbound owner when replaying a per-prompt delivery. */
   inboundMessageId?: string;
+  /** Independent output can keep its explicit channel instead of the active inbound reply target. */
+  followBinding?: boolean;
 }
 
 export interface DeliveryChannelContext {

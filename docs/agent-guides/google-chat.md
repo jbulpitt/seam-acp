@@ -66,6 +66,49 @@ without an @mention. The existing user allowlist still applies to prompts,
 commands and card clicks. Shared-space permissions remain `always`; this
 slice does not add permission cards or change the platform default.
 
+## Space teammates
+
+In a Google Chat session, call `spaces()` to discover bound shared Space roots.
+Each entry includes the canonical `spaces/<id>` target, display name, available
+Space link, session identity, current agent/host/model, self marker and busy
+state. Deleted Spaces are `gone`; an unsuccessful access check is `unavailable`
+and includes Google's cause. Neither is presented as an idle teammate. Native
+topics share their root's entry. DMs and legacy topic bindings are not separate
+Space agents in this roster.
+
+Use the canonical target when names repeat or a bare ID could name Discord:
+
+```js
+handoff({ worker: "spaces/QA_ID", prompt: "Check the synthetic release fixture." })
+forward({ to: "https://chat.google.com/room/QA_ID", content: "Review this fixture.", reportBack: false })
+handoff({ worker: "spaces/QA_ID", prompt: "Check it.", returnTo: "spaces/REVIEW_ID" })
+```
+
+The supported Space URLs include the native browser address
+`https://chat.google.com/u/<account>/app/chat/<id>`,
+`https://chat.google.com/room/<id>`,
+`https://chat.google.com/u/<account>/room/<id>`, and the corresponding
+`#chat/space/<id>` links. An already-bound bare Chat ID still works; Discord
+keeps precedence for ambiguous bare IDs. Legacy topic-bound Chat IDs retain
+their prior routing. Discord snowflakes and named presets keep their existing
+meaning, for example `handoff({ worker: "123456789012345678", prompt: "…" })`
+and `handoff({ worker: "reviewer", prompt: "…" })`.
+
+A live handoff or forward waits behind the destination's existing turn, uses
+its existing session, and publishes progress and output there. Unless disabled
+with `reportBack: false`, one correlated result continues the originating
+session (or the explicit `returnTo`) as a live turn. Worker errors and captured
+partial output follow the same report-back rules. The persisted dispatch and
+completion retain each route's platform; moving a session Space preserves its
+stable session owner while output uses its current home.
+
+Space discovery uses the installed Chat app's access and existing session
+bindings. A Space root is its own context, without a synthetic Discord parent.
+Its stored `parentRef`, when present on an older binding, remains the current
+preset project scope; a root with no parent uses global or explicitly qualified
+presets. This does not create a cross-Space project-permission map or change
+Discord's owner-configured project channel scopes.
+
 ## Configuration
 
 - `GOOGLE_CHAT_PROJECT_ID`: the Google Cloud project ID.

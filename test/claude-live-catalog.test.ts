@@ -110,6 +110,29 @@ function directProfile(probe: () => Promise<ClaudeCatalogProbe>, over: Record<st
   });
 }
 
+describe("verified Fable 5.2 canonical selection", () => {
+  const aliasOnly = (): ClaudeCatalogProbe => ({
+    wrapperCurrentValue: "sonnet",
+    models: [probed({ advertisedId: "default" }), probed({ advertisedId: "fable", advertisedName: "Fable 5.2" })],
+  });
+
+  it("publishes the verified canonical model when live discovery supplies only an alias, without changing default", async () => {
+    const profile = directProfile(async () => aliasOnly());
+    const candidate = await profile.catalog!.fetch();
+    const row = candidate.models.find(model => model.id === "claude-fable-5-2");
+    expect(row).toMatchObject({ id: "claude-fable-5-2", runtimeId: "claude-fable-5-2",
+      default: false, context: { native: 1_000_000 }, applicationMode: "freshSession" });
+    expect(row!.bindings).toContainEqual(expect.objectContaining({ rawModel: "claude-fable-5-2" }));
+    expect(candidate.models.filter(model => model.default).map(model => model.id)).toEqual(["default"]);
+  });
+
+  it("does not borrow default-credential evidence for an alternate credential profile", () => {
+    const models = mergeClaudeCatalogModels({ probe: aliasOnly(), overlay: CLAUDE_VERIFIED_OVERLAY,
+      effortMechanism: "meta", credentialScope: "configured" });
+    expect(models.some(model => model.id === "claude-fable-5-2")).toBe(false);
+  });
+});
+
 describe("#232 canonical identity", () => {
   it("folds a [1m] window variant of a canonical id onto the canonical id", () => {
     expect(canonicalClaudeModelId("claude-fable-5-1[1m]")).toBe("claude-fable-5-1");

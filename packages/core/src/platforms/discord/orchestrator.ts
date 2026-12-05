@@ -3228,6 +3228,9 @@ export class Orchestrator {
       const voiced = await applyVoiceNoteTranscriptions({
         prompt: "",
         attachments: msg.attachments ?? [],
+        ...(channel.platform !== PLATFORM && this.adapter.downloadAttachment ? {
+          downloadFn: (_url: string, attachment: MessageAttachment) => this.adapter.downloadAttachment!(attachment),
+        } : {}),
         provider: this.config.SEAM_GEMINI_SPEECH_PROVIDER,
         apiKey: this.config.SEAM_GEMINI_API_KEY,
         vertexProjectId: this.config.SEAM_GEMINI_VERTEX_PROJECT_ID,
@@ -4354,7 +4357,7 @@ export class Orchestrator {
         : undefined;
       let downloadRejected: RejectedAttachment[] = [];
       if (msg.attachments?.length && this.adapter.downloadAttachment) {
-        const materialized = await this.materializeAttachments(msg.attachments);
+        const materialized = await this.materializeAttachments(withoutVoiceNotes(msg.attachments));
         downloadRejected = materialized.rejected;
         msg = { ...msg, attachments: materialized.attachments };
       }

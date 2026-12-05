@@ -62,7 +62,8 @@ function setup() {
   });
   const chat = new GoogleChatAdapter({ api: { request }, subscription: "projects/test/subscriptions/events",
     allowedUserIds: new Set(["users/42"]), defaultCwd: "/synthetic", mediaUser: "users/media", logger, writeIntervalMs: 0 });
-  chat.setCommandDeps({ store, router, mutation: {}, runtimeTransition: {} } as any);
+  chat.setCommandDeps({ store, router, mutation: {}, runtimeTransition: {},
+    deliveryForChannel: (channel: any, messageId?: string) => orch.deliveryForChannel(channel, messageId) } as any);
   const discord = { platform: "discord", sendMessage: vi.fn(async (channel: any) => ({ channel, id: "discord-reply" })),
     sendPanel: vi.fn(async (channel: any) => ({ channel, id: "discord-panel" })), editPanel: vi.fn(async () => {}),
     editMessage: vi.fn(async () => {}), findMessageByNonce: vi.fn(async () => ({ status: "absent" })) };

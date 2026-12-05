@@ -55,6 +55,8 @@ export const BOOT_RECOVERY_BACKOFF_MS = DEFAULT_BOOT_RECOVERY_BACKOFF_MS;
 export const DONE_ORIGIN_PROMPT_MAX = 4000;
 
 export interface DispatchWatcherOpts {
+  /** Reuse the session owner for moved or platform-qualified targets. */
+  targetKey?: (spec: DispatchSpec) => string;
   reconcileRecovery?: () => Promise<void>;
   /** `config.DATA_DIR` — the queue lives at `<dataDir>/dispatch/`. */
   dataDir: string;
@@ -144,6 +146,7 @@ export function createRuntimeDispatchWatcher(
       observeQueuedDispatch?(spec: DispatchSpec): Promise<void>;
       observeRetainedDispatch(spec: DispatchSpec, err?: DispatchSuspendedError): Promise<void>;
       recoverInterruptedTurns(): Promise<void>;
+      dispatchTargetKey?(spec: DispatchSpec): string;
       reconcileRemoteRecoveries?(): Promise<void>;
     };
   }
@@ -151,6 +154,7 @@ export function createRuntimeDispatchWatcher(
   const { runtime, ...watcherOpts } = opts;
   return new DispatchWatcher({
     ...watcherOpts,
+    targetKey: watcherOpts.targetKey ?? runtime.dispatchTargetKey?.bind(runtime),
     onDispatch: (spec, operatorResume) => operatorResume ? runtime.dispatchInjectTurn(spec, true) : runtime.dispatchInjectTurn(spec),
     onQueued: spec => runtime.observeQueuedDispatch?.(spec) ?? Promise.resolve(),
     onRetained: (spec, err) => runtime.observeRetainedDispatch(spec, err),
@@ -179,6 +183,7 @@ export interface DispatchTargetFence {
 
 export class DispatchWatcher {
   private readonly dirs: ReturnType<typeof dispatchDirs>;
+  private readonly resolveTarget?: (spec: DispatchSpec) => string;
   private readonly logger: Logger;
   private readonly onDispatch: DispatchWatcherOpts["onDispatch"];
   private readonly onQueued: DispatchWatcherOpts["onQueued"];
@@ -263,6 +268,7 @@ export class DispatchWatcher {
     this.admissionBarrierTimeoutMs = opts.admissionBarrierTimeoutMs ?? ADMISSION_BARRIER_TIMEOUT_MS;
     this.isCompleted = opts.isCompleted ?? (() => false);
     this.onResultPublished = opts.onResultPublished;
+    this.resolveTarget = opts.targetKey;
     this.recoverySleep = opts.recoverySleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.now = opts.now ?? Date.now;
     this.readDir = opts.readDir ?? readdir;
@@ -402,7 +408,7 @@ export class DispatchWatcher {
    */
   inFlightIdsForTarget(target: string): string[] {
     return [...this.inFlight.values()]
-      .filter((owner) => owner.spec.target === target)
+      .filter((owner) => this.targetKey(owner.spec) === target)
       .map((owner) => owner.spec.id)
       .sort();
   }
@@ -567,10 +573,10 @@ export class DispatchWatcher {
       const a = this.attempts.get(id);
       if (!a || a.source !== "dispatch" || a.state !== "suspended") return false;
       if (atAdmission) {
-        if (this.inFlight.has(id) || this.targetFences.has(a.spec.target) || this.globalFence) return false;
+        if (this.inFlight.has(id) || this.targetFences.has(this.targetKey(a.spec)) || this.globalFence) return false;
         const owner: ClaimOwnership = Object.freeze({ token: Symbol(id),
           spec: { ...a.spec, resume: a.promptStarted }, operatorResume,
-          targetEpoch: this.targetEpoch(a.spec.target), globalEpoch: this.globalEpoch });
+          targetEpoch: this.targetEpoch(this.targetKey(a.spec)), globalEpoch: this.globalEpoch });
         this.inFlight.set(id, owner);
         this.recoveryReady.delete(id);
         this.deferred.delete(id);
@@ -595,7 +601,7 @@ export class DispatchWatcher {
   async runNextPending(target: string, execute: DispatchWatcherOpts["onDispatch"]): Promise<void> {
     for (;;) {
       const attempt = this.attempts.list("pending")
-        .filter(attempt => attempt.source === "dispatch" && attempt.spec.target === target && attempt.spec.interrupt)
+        .filter(attempt => attempt.source === "dispatch" && this.targetKey(attempt.spec) === target && attempt.spec.interrupt)
         .sort((a, b) => a.spec.createdUtc.localeCompare(b.spec.createdUtc) || a.id.localeCompare(b.id))[0];
       if (!attempt) return;
       const claimed = this.inFlight.has(attempt.id) ? null
@@ -630,7 +636,7 @@ export class DispatchWatcher {
     this.targetFenceSequences.set(target, sequence);
     this.targetFences.set(target, token);
     this.queues.set(target, new SerialQueue());
-    const claims = [...this.inFlight.values()].filter((owner) => owner.spec.target === target);
+    const claims = [...this.inFlight.values()].filter((owner) => this.targetKey(owner.spec) === target);
     for (const owner of claims) {
       if (this.inFlight.get(owner.spec.id) === owner) this.inFlight.delete(owner.spec.id);
     }
@@ -661,7 +667,7 @@ export class DispatchWatcher {
       .map(spec => [spec.id, spec])).values()];
     const recovered: string[] = [];
     for (const spec of specs) {
-      if (spec.target !== fence.target) continue;
+      if (this.targetKey(spec) !== fence.target) continue;
       await this.withArtifact(spec.id, async () => {
         if (this.beforeRecoveryPublish) await this.beforeRecoveryPublish(spec.id);
         if (!this.fenceCurrent(fence)) return;
@@ -695,7 +701,7 @@ export class DispatchWatcher {
       const claims = targetFence?.claims ?? globalFence?.claims ?? [];
       const byId = new Map<string, DispatchSpec>();
       for (const spec of [...listed, ...claims]) {
-        if (filter?.target && spec.target !== filter.target) continue;
+        if (filter?.target && this.targetKey(spec) !== filter.target) continue;
         if (filter?.id && spec.id !== filter.id) continue;
         byId.set(spec.id, spec);
       }
@@ -908,8 +914,8 @@ export class DispatchWatcher {
       }
       let spec = recorded ? { ...recorded.spec, resume: recorded.promptStarted } : incoming;
       if (!spec) return null;
-      if ((this.targetFenceSequences.get(spec.target) ?? 0) > startedFenceSequence ||
-          this.globalEpoch !== startedGlobalEpoch || this.targetFences.has(spec.target) || this.globalFence) return null;
+      if ((this.targetFenceSequences.get(this.targetKey(spec)) ?? 0) > startedFenceSequence ||
+          this.globalEpoch !== startedGlobalEpoch || this.targetFences.has(this.targetKey(spec)) || this.globalFence) return null;
       // SQL commit precedes ingress acknowledgement. A crash anywhere after
       // this commit is recoverable with SQL alone.
       recorded = this.attempts.admit(spec);
@@ -919,13 +925,13 @@ export class DispatchWatcher {
         this.logger.warn({ id, err }, "dispatch: admitted ingress cleanup failed; SQL owns the duplicate"));
       if (recorded.state !== "pending" && !this.recoveryReady.has(id)) return null;
       const owner: ClaimOwnership = Object.freeze({
-        token, spec, targetEpoch: this.targetEpoch(spec.target), globalEpoch: this.globalEpoch,
+        token, spec, targetEpoch: this.targetEpoch(this.targetKey(spec)), globalEpoch: this.globalEpoch,
         operatorResume: this.recoveryReady.get(id) === true,
       });
       // Intake/fencing may change during best-effort ingress cleanup.
       if (!this.ready || this.globalEpoch !== startedGlobalEpoch ||
-          (this.targetFenceSequences.get(spec.target) ?? 0) > startedFenceSequence ||
-          this.targetFences.has(spec.target) || this.globalFence) return null;
+          (this.targetFenceSequences.get(this.targetKey(spec)) ?? 0) > startedFenceSequence ||
+          this.targetFences.has(this.targetKey(spec)) || this.globalFence) return null;
       this.inFlight.set(id, owner);
       this.recoveryReady.delete(id);
       // Compatibility inventory only. Failure or loss cannot change execution.
@@ -1039,6 +1045,8 @@ export class DispatchWatcher {
         // it is the ACTOR, not a report-back address.
         ...(spec.kind ? { kind: spec.kind } : {}),
         ...(spec.returnTo ? { returnTo: spec.returnTo } : {}),
+        ...(spec.targetPlatform ? { targetPlatform: spec.targetPlatform } : {}),
+        ...(spec.returnToPlatform ? { returnToPlatform: spec.returnToPlatform } : {}),
         ...(spec.reportBack !== undefined ? { reportBack: spec.reportBack } : {}),
         ...(spec.chainId ? { chainId: spec.chainId } : {}),
         ...(shouldInlineCardReportBack(spec) ? { inlinedReportBack: true } : {}),
@@ -1161,7 +1169,7 @@ export class DispatchWatcher {
       }
     };
     // Adopted and promoted live work already holds its target FIFO position.
-    await (atAdmission ? run() : this.queueFor(spec.target).run(run));
+    await (atAdmission ? run() : this.queueFor(this.targetKey(spec)).run(run));
   }
 
   /** Write the done-file (atomically, so `--wait` never reads a half-file),
@@ -1241,9 +1249,9 @@ export class DispatchWatcher {
       current?.token === owner.token &&
       current.targetEpoch === owner.targetEpoch &&
       current.globalEpoch === owner.globalEpoch &&
-      owner.targetEpoch === this.targetEpoch(owner.spec.target) &&
+      owner.targetEpoch === this.targetEpoch(this.targetKey(owner.spec)) &&
       owner.globalEpoch === this.globalEpoch &&
-      !this.targetFences.has(owner.spec.target) &&
+      !this.targetFences.has(this.targetKey(owner.spec)) &&
       !this.globalFence &&
       !this.quarantined.has(owner.spec.id)
     );
@@ -1288,6 +1296,10 @@ export class DispatchWatcher {
       status: "failed",
       error,
       target: spec.target,
+      ...(spec.targetPlatform ? { targetPlatform: spec.targetPlatform } : {}),
+      ...(spec.returnTo ? { returnTo: spec.returnTo } : {}),
+      ...(spec.returnToPlatform ? { returnToPlatform: spec.returnToPlatform } : {}),
+      ...(spec.reportBack !== undefined ? { reportBack: spec.reportBack } : {}),
       ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),
       finishedUtc: new Date().toISOString(),
     });
@@ -1311,6 +1323,10 @@ export class DispatchWatcher {
       release();
       if (this.artifactTails.get(id) === tail) this.artifactTails.delete(id);
     }
+  }
+
+  private targetKey(spec: DispatchSpec): string {
+    return this.resolveTarget?.(spec) ?? (spec.targetPlatform === "google-chat" ? `google-chat:${spec.target}` : spec.target);
   }
 
   private queueFor(target: string): SerialQueue {

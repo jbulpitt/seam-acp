@@ -234,7 +234,7 @@ describe("#232 direct Claude publishes the live list plus verified overlays", ()
     expect(record.note).toContain("credential scope default");
     // Existing verified models keep their proven native window.
     expect(opus5.context).toEqual({ native: 1_000_000, maximum: 1_000_000, effective: 1_000_000 });
-    expect(candidate.sourceVersion).toBe("overlay-v4");
+    expect(candidate.sourceVersion).toBe("overlay-v5");
   });
 
   it("merges by canonical identity without duplicating the [1m] variant", async () => {

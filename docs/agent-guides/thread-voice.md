@@ -70,6 +70,29 @@ Output-off cancels that binding's queued/current speech and applies until
 re-enabled. Text delivery remains successful if speech synthesis fails. Native
 voice-message TTS is suppressed while a binding belongs to an active console.
 
+The shared TTS model defaults to `gemini-3.8-flash-lite-tts` for both Developer
+Interactions and Vertex. `SEAM_GEMINI_TTS_MODEL` still selects an explicit
+override, including `gemini-3.8-flash-tts` and supported older TTS models.
+The 3.8 models receive transcript and delivery style separately and explicitly
+return raw 24-kHz mono PCM, preserving the existing playback and Opus pipeline.
+Vertex TTS uses the documented `v1` route for these models; STT and Live keep
+their existing routes and model settings.
+
+Before 3.8 synthesis, Markdown links keep their labels, raw URLs become site
+labels, technical paths/options become short spoken labels, and slash commands
+lose the leading slash. Remaining numbers and normalized identifier labels are
+recited as text; delivery directions stay in speech metadata. A rejected
+structured unary request returns its original provider error. Legacy unary
+recovery still uses the distinct direct read-aloud request where available;
+an already-direct request is not repeated.
+
+Google's [Developer API retirement schedule](https://aistudio.google.com/docs/deprecations)
+lists December 18, 2026 as the earliest shutdown of 3.1 Flash TTS Preview.
+That date does not establish a Vertex cutoff. See Google's
+[TTS migration guide](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/text-to-speech/migration-guide)
+for the request and output changes. A voice-preview cache hit is not evidence
+of synthesis on a newly selected model; live verification needs an uncached clip.
+
 ## Lease, recovery, and shutdown
 
 Thread Voice and Live Help share one guild voice lease. A conflict should name

@@ -124,7 +124,7 @@ function positiveInteger(value: number | undefined, fallback: number): number {
   return Number.isInteger(value) && (value ?? 0) > 0 ? value! : fallback;
 }
 
-function sanitizeMarkdownProse(text: string): string {
+export function sanitizeMarkdownProse(text: string): string {
   return text
     .replace(/\r\n?/g, "\n")
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")

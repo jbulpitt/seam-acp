@@ -287,7 +287,7 @@ describe("synthesizeSpeechWithGemini", () => {
         store: boolean;
         generation_config: { speech_config: Array<{ voice: string }> };
       };
-      expect(body.model).toBe("gemini-3.1-flash-tts-preview");
+      expect(body.model).toBe("gemini-3.8-flash-lite-tts");
       expect(body.store).toBe(false);
       expect(body.generation_config.speech_config[0]?.voice).toBe("Kore");
       return Response.json({
@@ -385,7 +385,7 @@ describe("Vertex speech synthesis", () => {
   const checkoutReply =
     "Here’s the sample checkout screen. It says **“You have been blocked”** and " +
     "**“We couldn’t load the security challenge.”** No payment went through.";
-  const vertex = { provider: "vertex" as const, vertexProjectId: "test-project", accessToken: "adc-token" };
+  const vertex = { provider: "vertex" as const, vertexProjectId: "test-project", accessToken: "adc-token", model: "gemini-3.1-flash-tts-preview" };
   const invalidArgument = {
     code: 400,
     status: "INVALID_ARGUMENT",
@@ -665,10 +665,10 @@ describe("streamSpeechWithGemini", () => {
     expect(request.headers.get("api-revision")).toBe("2026-05-20");
     expect(request.headers.get("x-goog-api-key")).toBe("test-key");
     expect(await request.clone().json()).toMatchObject({
-      model: "gemini-3.1-flash-tts-preview",
+      model: "gemini-3.8-flash-lite-tts",
       stream: true,
       store: false,
-      response_format: { type: "audio" },
+      response_format: { type: "audio", mime_type: "audio/l16", sample_rate: 24_000 },
     });
 
     streamController.enqueue(audioDelta([1, 2, 3, 4]));

@@ -7,6 +7,7 @@ import { logger } from "./lib/logger.js";
 import { DEFAULT_BRAND_ICON_BASE_URL } from "./plugins/card-visuals/agent-brand.js";
 import { DEFAULT_GIF_MANIFEST_URL } from "./plugins/card-visuals/card-gifs.js";
 import { retiredAgentConfigMessage } from "./core/retired-agents.js";
+import { DEFAULT_TTS_MODEL } from "./core/audio/gemini-tts.js";
 import { parseWarmSetHosts } from "./core/warm-set/hosts.js";
 import {
   parseAgentLocationDeny,
@@ -720,7 +721,7 @@ const Schema = z.object({
       return terms;
     }),
   /** Gemini TTS model id used for outbound spoken replies. */
-  SEAM_GEMINI_TTS_MODEL: z.string().min(1).default("gemini-3.1-flash-tts-preview"),
+  SEAM_GEMINI_TTS_MODEL: z.string().min(1).default(DEFAULT_TTS_MODEL),
   /** Prebuilt Gemini TTS voice name (Kore, Puck, …). */
   SEAM_GEMINI_TTS_VOICE: z.string().min(1).default("Kore"),
   /** #92: how long POST /ingest waits for submit_result before 202 + poll.

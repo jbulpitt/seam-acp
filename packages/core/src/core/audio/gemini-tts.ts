@@ -1,5 +1,6 @@
 /** Control-plane Gemini text-to-speech for Discord voice replies. */
 import { createHash } from "node:crypto";
+import { sanitizeMarkdownProse } from "./streaming-speech-segmenter.js";
 import {
   requireVertexConfig,
   resolveSpeechAccessToken,
@@ -200,12 +201,44 @@ function usesStructuredTts(model: string): boolean {
   return model === "gemini-3.8-flash-lite-tts" || model === "gemini-3.8-flash-tts";
 }
 
+function spokenLink(url: string): string {
+  const suffix = /[.,!?;:)\]]+$/.exec(url)?.[0] ?? "";
+  const address = url.slice(0, url.length - suffix.length);
+  try {
+    const parsed = new URL(address);
+    const host = parsed.hostname.replace(/^www\./i, "");
+    const label = /(^|\.)github\.com$/i.test(host) ? "a GitHub link"
+      : /(^|\.)google\.[a-z.]+$/i.test(host)
+        ? parsed.pathname === "/search" ? "a Google search" : "a Google link"
+        : `a link to ${host}`;
+    return label + suffix;
+  } catch {
+    return "a link" + suffix;
+  }
+}
+
+/** 3.8 recites text verbatim; content directions must be applied before synthesis. */
+function structuredTtsTranscript(text: string): string {
+  const inline = text.replace(/`([^`\n]+)`/g, (_match, code: string) => {
+    if (/^\/[a-z][\w-]*(?:\s|$)/i.test(code)) return code.slice(1);
+    return /\s/.test(code) && /(?:\s--?[a-z]|[|;&]|\S\/\S)/i.test(code) ? "a shell command" : code;
+  });
+  const prose = sanitizeMarkdownProse(inline)
+    .replace(/<?https?:\/\/[^\s<>]+>?/gi, url => spokenLink(url.replace(/^<|>$/g, "")))
+    .replace(/(?:\b[a-z]:\\|(?<![\w/])(?:~\/|\.{1,2}\/|\/(?=[\w.-]+\/)))[^\s,;!?()[\]`]+|\b(?:[\w.-]+\/)+[\w.-]+\.[a-z\d]+\b/gi,
+      file => "a file path" + (/[.:]+$/.exec(file)?.[0] ?? ""))
+    .replace(/(?<!\S)--(?=\s|$)/g, "")
+    .replace(/(?<![\w-])--?[a-z][\w-]*(?:=(?:"[^"]*"|'[^']*'|[^\s,;]+))?/gi, "a command option")
+    .replace(/(^|[\s(])\/([a-z][\w-]*)(?=\s|$|[.,!?)])/gi, "$1$2");
+  return sanitizeTtsTranscript(prose);
+}
+
 function buildInteractionTtsBody(model: string, text: string, voice: string, pace: TtsPace, style: TtsStyle) {
   const structured = usesStructuredTts(model);
   return {
     model,
     input: structured ? [{ type: "user_input", content: [{
-      type: "text", text: sanitizeTtsTranscript(text),
+      type: "text", text: structuredTtsTranscript(text),
       annotations: [{ type: "speech_metadata", style: ttsDeliveryStyle(pace, style) }],
     }] }] : buildTtsInput(text, pace, style),
     response_format: structured
@@ -422,7 +455,7 @@ function buildVertexTtsBody(text: string, voice: string, model: string, pace: Tt
   if (usesStructuredTts(model)) {
     return {
       contents: [{ role: "user", parts: [{
-        text: sanitizeTtsTranscript(text), speechMetadata: { style: ttsDeliveryStyle(pace, style) },
+        text: structuredTtsTranscript(text), speechMetadata: { style: ttsDeliveryStyle(pace, style) },
       }] }],
       generationConfig: {
         responseModalities: ["AUDIO"],
@@ -554,7 +587,10 @@ async function synthesizeVertexReplySegment(
         attempt: 1,
         requestFingerprint: ttsRequestFingerprint("vertex", model, "generateContent", body),
       });
-      if (!failure.unqualifiedInvalidArgument) return { ok: false, error: failure.error };
+      // Structured input is already verbatim; an already-direct legacy request also has no alternate.
+      if (!failure.unqualifiedInvalidArgument || usesStructuredTts(model) || direct) {
+        return { ok: false, error: failure.error };
+      }
       if (controller.signal.aborted) {
         return { ok: false, error: opts.signal?.aborted ? "TTS cancelled" : "TTS timed out" };
       }

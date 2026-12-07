@@ -78,6 +78,14 @@ return raw 24-kHz mono PCM, preserving the existing playback and Opus pipeline.
 Vertex TTS uses the documented `v1` route for these models; STT and Live keep
 their existing routes and model settings.
 
+Before 3.8 synthesis, Markdown links keep their labels, raw URLs become site
+labels, technical paths/options become short spoken labels, and slash commands
+lose the leading slash. Remaining numbers and normalized identifier labels are
+recited as text; delivery directions stay in speech metadata. A rejected
+structured unary request returns its original provider error. Legacy unary
+recovery still uses the distinct direct read-aloud request where available;
+an already-direct request is not repeated.
+
 Google's [Developer API retirement schedule](https://aistudio.google.com/docs/deprecations)
 lists December 18, 2026 as the earliest shutdown of 3.1 Flash TTS Preview.
 That date does not establish a Vertex cutoff. See Google's

@@ -80,6 +80,7 @@ describe("structured Vertex recovery", () => {
 
 describe("structured speech text", () => {
   const prose = "Read **the [guide](https://example.com/guide)** and https://github.com/example/repo?tab=readme. " +
+    "Try https://www.google.com/search?q=fixture. " +
     "Run `npm run build -- --maxWorkers=2` and open `/home/test/Projects/repo/file.ts`. " +
     "Use `/seam config tts` with --verbose. " +
     "Meet at 4827 Elm Road, Austin, TX 78704 at 11:45 a.m. Commit: 71f4d21. PID 3058646.";
@@ -100,12 +101,13 @@ describe("structured speech text", () => {
         const speech = part.text;
         expect(speech).toContain("the guide");
         expect(speech).toContain("a GitHub link");
+        expect(speech).toContain("a Google search");
         expect(speech).toContain("a file path");
         expect(speech).toContain("seam config tts");
         expect(speech).toContain("4827 Elm Road, Austin, TX 78704 at 11:45 a.m.");
         expect(speech).toContain("the commit hash");
         expect(speech).toContain("the process ID");
-        expect(speech).not.toMatch(/https?:|maxWorkers|--verbose|\/home|\/seam|71f4d21|3058646|Director's notes|TRANSCRIPT:|Read the following/);
+        expect(speech).not.toMatch(/https?:|maxWorkers|--|\/home|\/seam|71f4d21|3058646|Director's notes|TRANSCRIPT:|Read the following/);
         const delivery = provider === "vertex" ? part.speechMetadata.style : part.annotations[0].style;
         expect(delivery).toMatch(/slow/i);
         expect(delivery).toMatch(/warm/i);

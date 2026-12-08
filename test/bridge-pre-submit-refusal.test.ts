@@ -23,7 +23,7 @@ it("recovers the real pre-write arm refusal through the compiled bridge and mux 
   Object.assign(runtime, { connection: { prompt }, sessionId: "s1", promptCapabilities: {}, child: { slot: 9, remoteRung1Recovery: true } });
   runtime.onEvent(async event => { events.push(event); });
   const bind = vi.fn(async () => {});
-  const result = runtime.prompt("synthetic unsent request", undefined, {
+  const result = runtime.prompt("continue with a synthetic unsent request", undefined, {
     onRemoteRecovery: bind, onRemoteRecoveryReleased: async () => {},
   }).catch(error => error);
   try {

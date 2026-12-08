@@ -1256,6 +1256,15 @@ export class AgentRuntime {
     }
   }
 
+  private throwIfSubmissionStopped(signal: AbortSignal): void {
+    if (!signal.aborted) return;
+    const error = new Error(this.detached
+      ? "controller detached before prompt submission" : "prompt cancelled before submission", { cause: signal.reason });
+    attachErrorClassification(error, { agentId: this.profile.id,
+      errorKind: this.detached ? "connection_closed" : "cancelled", details: error.message });
+    throw error;
+  }
+
   private async armUnsentRecovery(
     send: BridgeHealthSource["sendCmd"], slot: number, sid: string,
     evidence: SubmissionEvidence, signal: AbortSignal,
@@ -1273,11 +1282,13 @@ export class AgentRuntime {
           return providerRetryBackoff("unclassified") ?? [];
         },
         run: async () => {
+          this.throwIfSubmissionStopped(signal);
           if (firstRefusal) {
             if (this.child !== child || this.sessionId !== sid || this.getSlot() !== slot) {
               throw new Error("pre-submit recovery attachment changed; input was not submitted", { cause: firstRefusal });
             }
             const listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
+            this.throwIfSubmissionStopped(signal);
             const ownerSid = listed?.health?.find(row => row.slot === slot)?.session?.acpSessionId;
             if (ownerSid && ownerSid !== sid) {
               throw new Error(`pre-submit recovery slot belongs to ACP session ${ownerSid}, expected ${sid}`, { cause: firstRefusal });
@@ -1516,6 +1527,7 @@ export class AgentRuntime {
             || snapshot.phase !== "armed") {
             throw new Error("remote rung-1 recovery acknowledgement was invalid");
           }
+          this.throwIfSubmissionStopped(recoveryAbort.signal);
           const binding: RemoteRecoveryDelegation = {
             version: 1,
             slot,
@@ -1528,26 +1540,18 @@ export class AgentRuntime {
           remoteRecoveryDelegated = true;
           remoteRecoveryBinding = binding;
           this.delegatedTurn = true;
+          this.throwIfSubmissionStopped(recoveryAbort.signal);
         } catch (error) {
+          if (this.detached) throw error;
           // No prompt RPC was invoked; the child decides whether this exact arm is still unsent.
-          await this.bridgeHealth.sendCmd("disarmRung1Recovery", {
+          const disarmed = await this.bridgeHealth.sendCmd("disarmRung1Recovery", {
             slot, submissionId: receipt.submission.id,
           }).catch(err => this.logger.warn({ err, slot }, "pre-submit recovery disarm could not be confirmed"));
+          if (disarmed?.disarmed === true && remoteRecoveryBinding) {
+            try { await opts.onRemoteRecoveryReleased(remoteRecoveryBinding); }
+            catch (err) { this.logger.warn({ err, slot }, "pre-submit recovery release could not be confirmed"); }
+          }
           throw error;
-        }
-      }
-      if (firstResumedPrompt) {
-        this.justResumed = false; // consume: only the first prompt after a resume
-        if (!this.replayLoadedDuringLoad) {
-          this.suppressResumeReplay = true;
-          this.resumeLiveSegment = true; // no replayed user echo yet ⇒ treat as live
-          this.resumeSawUserEcho = false;
-          this.resumePreEchoBuffer = [];
-          this.resumeEchoBuffer = "";
-          // Match the echoed user message against the sent text. An
-          // attachment-only prompt has no text to match — leave suppression armed
-          // but harmless: `resumeLiveSegment` stays true, so nothing is eaten.
-          this.resumePromptText = text.trim() || undefined;
         }
       }
 
@@ -1572,6 +1576,18 @@ export class AgentRuntime {
             prompt: continuing ? [{ type: "text" as const, text: this.continuationText }] : prompt,
             ...(Object.keys(meta).length ? { _meta: meta } : {}),
           };
+          if (firstResumedPrompt && this.justResumed) {
+            this.justResumed = false; // consume only when the prompt is invoked
+            if (!this.replayLoadedDuringLoad) {
+              this.suppressResumeReplay = true;
+              this.resumeLiveSegment = true; // no replayed user echo yet ⇒ treat as live
+              this.resumeSawUserEcho = false;
+              this.resumePreEchoBuffer = [];
+              this.resumeEchoBuffer = "";
+              // Attachment-only input has no user echo to match.
+              this.resumePromptText = text.trim() || undefined;
+            }
+          }
           this.submissionRequests.set(params, receipt.submission);
           conn.prompt(params).then(async result => {
             await this.sessionUpdates.idle();
@@ -1590,11 +1606,19 @@ export class AgentRuntime {
       // identity transactions; #467 owns the eventual daemon executor.
       let retryBudget = 0;
       const run = async () => {
+          this.throwIfSubmissionStopped(recoveryAbort.signal);
           const evidence = receipt.submission;
           evidence.phase = "rpc_invoked";
           evidence.rpcInvokedUtc = new Date().toISOString();
           this.receivingSubmission = evidence;
           await this.publishSubmission(evidence);
+          try {
+            this.throwIfSubmissionStopped(recoveryAbort.signal);
+          } catch (error) {
+            evidence.phase = "intent";
+            delete evidence.rpcInvokedUtc;
+            throw error;
+          }
           return this.withClassifiedErrors("session/prompt", sendPrompt);
         };
       let res: { stopReason: string };

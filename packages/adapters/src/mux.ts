@@ -175,6 +175,7 @@ interface MuxMsg {
   action?: string;
   payload?: any;
   error?: string;
+  errorCode?: string;
   v?: number;
   id?: string;
   agentId?: string;
@@ -731,7 +732,8 @@ export function makeMux(opts: {
         if (handler) {
           pendingCmds.delete(msg.cmdId);
           if (msg.error) {
-            handler.reject(new Error(msg.error));
+            handler.reject(Object.assign(new Error(msg.error),
+              typeof msg.errorCode === "string" ? { code: msg.errorCode } : {}));
           } else {
             handler.resolve(msg.payload);
           }

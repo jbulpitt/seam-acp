@@ -47,6 +47,7 @@ import {
   supportsSessionFailures,
   CodexReplyGate,
   isSessionRecoveryProgress,
+  providerRetryBackoff,
   providerRetryWindow,
   readErrorClassification,
   resolveError,
@@ -1255,6 +1256,55 @@ export class AgentRuntime {
     }
   }
 
+  private async armUnsentRecovery(
+    send: BridgeHealthSource["sendCmd"], slot: number, sid: string,
+    evidence: SubmissionEvidence, signal: AbortSignal,
+  ): Promise<unknown> {
+    const child = this.child;
+    let firstRefusal: unknown;
+    try {
+      const snapshot = await runBoundedRecovery({
+        signal,
+        windowMs: () => providerRetryWindow("unclassified"),
+        delays: error => {
+          // sessiond refused before writing any control bytes; an absent ACK is not this proof.
+          if ((error as { code?: unknown } | null)?.code !== "slot_not_alive") return [];
+          firstRefusal ??= error;
+          return providerRetryBackoff("unclassified") ?? [];
+        },
+        run: async () => {
+          if (firstRefusal) {
+            if (this.child !== child || this.sessionId !== sid || this.getSlot() !== slot) {
+              throw new Error("pre-submit recovery attachment changed; input was not submitted", { cause: firstRefusal });
+            }
+            const listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
+            const ownerSid = listed?.health?.find(row => row.slot === slot)?.session?.acpSessionId;
+            if (ownerSid && ownerSid !== sid) {
+              throw new Error(`pre-submit recovery slot belongs to ACP session ${ownerSid}, expected ${sid}`, { cause: firstRefusal });
+            }
+          }
+          return this.armRemoteRecovery(send, slot, sid, evidence.id);
+        },
+        onRetry: async (error, retry, delayMs) => {
+          evidence.outcome = "not_sent";
+          evidence.acceptance = { state: "not_accepted", scope: "provider_submission", reason: "rpc_never_invoked" };
+          await this.publishSubmission(evidence);
+          const message = `Reconnecting to the same session before submitting; retry in ${delayMs / 1000}s.\n${errorMessage(firstRefusal)}`;
+          this.logger.warn({ err: error, firstRefusal, slot, sessionId: sid, retry, delayMs }, message);
+          await this.emit({ kind: "recovery", message });
+        },
+      });
+      if (firstRefusal) {
+        evidence.outcome = "unknown";
+        evidence.acceptance = { state: "unknown", scope: "provider_submission", reason: "no_correlated_provider_ack" };
+      }
+      return snapshot;
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === "slot_not_alive") throw firstRefusal ?? error;
+      throw error;
+    }
+  }
+
   async prompt(
     text: string,
     attachments?: ReadonlyArray<MessageAttachment>,
@@ -1459,7 +1509,7 @@ export class AgentRuntime {
         && opts.onRemoteRecoveryReleased
       ) {
         try {
-          const snapshot = await this.armRemoteRecovery(this.bridgeHealth.sendCmd, slot, sid, receipt.submission.id);
+          const snapshot = await this.armUnsentRecovery(this.bridgeHealth.sendCmd, slot, sid, receipt.submission, recoveryAbort.signal);
           if (!isRemoteRecoverySnapshot(snapshot)
             || snapshot.submissionId !== receipt.submission.id
             || snapshot.acpSessionId !== sid

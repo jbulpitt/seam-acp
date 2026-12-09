@@ -82,8 +82,8 @@ export function isTtsStyle(v: string): v is TtsStyle {
   return (TTS_STYLES as readonly string[]).includes(v);
 }
 
-export function buildTtsInput(text: string, pace: TtsPace = "natural", style: TtsStyle = "neutral"): string {
-  const transcript = sanitizeTtsTranscript(text);
+export function buildTtsInput(text: string, pace: TtsPace = "natural", style: TtsStyle = "neutral", verbatim = false): string {
+  const transcript = sanitizeTtsTranscript(text, verbatim);
   const paceNote =
     pace === "slow"
       ? "Speak slowly and clearly, with unhurried pacing. Do not rush."
@@ -98,6 +98,9 @@ export function buildTtsInput(text: string, pace: TtsPace = "natural", style: Tt
       : style === "clear"
         ? "Crisp articulation, like explaining something carefully."
         : "Neutral, even delivery. No extra character.";
+  if (verbatim) return `Director's notes: ${paceNote} ${styleNote} ` +
+    `Read the transcript verbatim. Do not paraphrase, replace, abbreviate or add words. ` +
+    `Angle brackets are literal text, not speech markup. Read only the transcript, no commentary.\n\nTRANSCRIPT:\n${transcript}`;
   return (
     `Director's notes: ${paceNote} ${styleNote} ` +
     `When the transcript contains a URL, name the site or page in a few words ` +
@@ -118,7 +121,7 @@ export function buildTtsInput(text: string, pace: TtsPace = "natural", style: Tt
  * this is the final provider-boundary guard for split escape sequences and
  * Unicode direction/zero-width controls.
  */
-export function sanitizeTtsTranscript(text: string): string {
+export function sanitizeTtsTranscript(text: string, verbatim = false): string {
   const controlsRemoved = text
     // OSC (terminal title/link) and CSI (colour/cursor) escape sequences.
     .replace(/\u001B\](?:[^\u0007\u001B]|\u001B(?!\\))*(?:\u0007|\u001B\\)/g, "")
@@ -130,7 +133,7 @@ export function sanitizeTtsTranscript(text: string): string {
     .replace(/\r\n?/g, "\n")
     .normalize("NFC");
 
-  return simplifyOpaqueSpeechValues(controlsRemoved).trim();
+  return (verbatim ? controlsRemoved : simplifyOpaqueSpeechValues(controlsRemoved)).trim();
 }
 
 const CLOCK_TIME = String.raw`(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?`;
@@ -199,6 +202,8 @@ export async function synthesizeSpeechWithGemini(opts: {
   voice?: string;
   pace?: TtsPace;
   style?: TtsStyle;
+  /** Explicit excerpts retain their chosen words and numeric values. */
+  verbatim?: boolean;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
   /** Test hook; production uses a short exponential retry delay. */
@@ -217,7 +222,7 @@ export async function synthesizeSpeechWithGemini(opts: {
   const fetchFn = opts.fetchFn ?? fetch;
   const body = {
     model,
-    input: buildTtsInput(text, opts.pace ?? "natural", opts.style ?? "neutral"),
+    input: buildTtsInput(text, opts.pace ?? "natural", opts.style ?? "neutral", opts.verbatim),
     response_format: { type: "audio" },
     generation_config: { speech_config: [{ voice }] },
     store: false,
@@ -480,7 +485,7 @@ async function synthesizeSpeechWithVertex(opts: VertexTtsOptions): Promise<TtsRe
   if (text.length <= VERTEX_REPLY_SEGMENT_CHARS) return synthesizeVertexReplySegment(opts, text);
 
   // In long replies Vertex read the director's notes and sped up the speech.
-  const chunks = splitVertexReply(sanitizeTtsTranscript(text));
+  const chunks = splitVertexReply(sanitizeTtsTranscript(text, opts.verbatim));
   if (chunks.length === 0) return { ok: false, error: "empty text" };
   const results = await Promise.all(chunks.map(chunk => synthesizeVertexReplySegment(opts, chunk, true)));
   const pcm: Uint8Array[] = [];
@@ -502,11 +507,11 @@ async function synthesizeVertexReplySegment(
   const pace = opts.pace ?? "natural";
   const style = opts.style ?? "neutral";
   const directBody = () => buildVertexTtsBody(directVertexTtsInput(
-    direct ? text : sanitizeTtsTranscript(text),
+    direct ? text : sanitizeTtsTranscript(text, opts.verbatim),
     pace,
     style,
   ), voice);
-  const body = direct ? directBody() : buildVertexTtsBody(buildTtsInput(text, pace, style), voice);
+  const body = direct ? directBody() : buildVertexTtsBody(buildTtsInput(text, pace, style, opts.verbatim), voice);
   const controller = new AbortController();
   const onAbort = (): void => controller.abort();
   opts.signal?.addEventListener("abort", onAbort, { once: true });

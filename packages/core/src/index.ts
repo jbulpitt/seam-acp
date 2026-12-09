@@ -595,6 +595,10 @@ async function main(): Promise<void> {
     });
     return createSessionMovePlugin(input => move.move(input));
   } }]);
+  await plugins.loadBuiltins([{ id: "tts-attach", load: async () => {
+    const { createTtsAttachPlugin } = await import("./plugins/tts-attach/index.js");
+    return createTtsAttachPlugin((caller, input) => orchestrator.prepareReplyAudio(caller, input));
+  } }]);
   await orchestrator.loadPlugins();
   orchestrator.install();
 

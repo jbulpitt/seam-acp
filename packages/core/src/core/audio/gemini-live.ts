@@ -115,6 +115,10 @@ export class GeminiLiveSession {
     const ws = new WebSocket(liveWsUrl(opts.apiKey));
     const session = new GeminiLiveSession(ws);
     const h = opts.handlers ?? {};
+    const closeFailedConnection = (error: unknown): never => {
+      session.close();
+      throw error;
+    };
 
     let setupDone = false;
     let closed = false;
@@ -136,7 +140,7 @@ export class GeminiLiveSession {
         clearTimeout(t);
         reject(err);
       });
-    });
+    }).catch(closeFailedConnection);
 
     ws.on("message", (data) => {
       const msg = parseLiveWsData(data);
@@ -173,6 +177,7 @@ export class GeminiLiveSession {
     const started = Date.now();
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => {
+        clearInterval(iv);
         reject(
           new Error(
             `live setupComplete timed out (closed=${closed} code=${closeCode || "n/a"} reason=${closeReason || "none"})`
@@ -180,11 +185,7 @@ export class GeminiLiveSession {
         );
       }, SETUP_TIMEOUT_MS);
       const iv = setInterval(() => {
-        if (setupDone) {
-          clearTimeout(t);
-          clearInterval(iv);
-          resolve();
-        } else if (socketError) {
+        if (socketError) {
           clearTimeout(t);
           clearInterval(iv);
           reject(socketError);
@@ -196,9 +197,13 @@ export class GeminiLiveSession {
               `live setup failed (closed code=${closeCode} reason=${closeReason || "none"} after ${Date.now() - started}ms)`
             )
           );
+        } else if (setupDone && ws.readyState === WebSocket.OPEN) {
+          clearTimeout(t);
+          clearInterval(iv);
+          resolve();
         }
       }, 20);
-    });
+    }).catch(closeFailedConnection);
 
     if (opts.historySummary?.trim()) {
       ws.send(JSON.stringify(buildHistoryClientContent(opts.historySummary.trim())));

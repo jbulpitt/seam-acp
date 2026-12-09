@@ -41,10 +41,12 @@ let historyPending: boolean;
 let receipts: Array<{ accepted: boolean; cause?: string }>;
 let replyToSetup: boolean;
 let upgradeRefused: boolean;
+let received: EventEmitter;
 
 beforeEach(async () => {
   frames = []; receipts = []; route.requested = []; route.clients = [];
   historyPending = false; replyToSetup = true; upgradeRefused = false;
+  received = new EventEmitter();
   http = createServer();
   server = new WebSocketServer({ noServer: true });
   http.on("upgrade", (request, socket, head) => {
@@ -60,6 +62,7 @@ beforeEach(async () => {
     socket.on("message", (data) => {
       const message = JSON.parse(data.toString()) as Frame;
       frames.push(message);
+      received.emit("frame", message);
       if (message.setup) {
         historyPending = message.setup.historyConfig?.initialHistoryInClientContent === true;
         if (replyToSetup) socket.send(JSON.stringify({ setupComplete: {} }));
@@ -199,6 +202,58 @@ describe("production Live Help socket contract", () => {
     await vi.waitFor(() => expect(frames).toHaveLength(1));
     peer.close(1008, "fixture invalid setup");
     expect(await outcome).toMatchObject({ message: expect.stringContaining("code=1008 reason=fixture invalid setup") });
+  });
+
+  it("releases the timed-out setup socket and timers before fixture teardown", async () => {
+    replyToSetup = false;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const setupReceived = once(received, "frame");
+    let settled = false;
+    const pending = connect().then(
+      session => { settled = true; return { session, error: undefined }; },
+      error => { settled = true; return { session: undefined, error }; },
+    );
+    await setupReceived;
+    const socket = route.clients[0]!;
+    const clientClosed = new Promise<void>(resolve => socket.once("close", () => resolve()));
+    const providerClosed = new Promise<void>(resolve => peer.once("close", () => resolve()));
+    await vi.advanceTimersByTimeAsync(11_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const outcome = await pending;
+    expect(outcome.error?.message).toBe("live setupComplete timed out (closed=false code=n/a reason=none)");
+    // Only a product-initiated close may complete these promises. afterEach has
+    // not restored clocks, terminated either socket or closed the HTTP server.
+    if (socket.readyState !== WebSocket.OPEN) await Promise.all([clientClosed, providerClosed]);
+    expect({ timers: vi.getTimerCount(), client: socket.readyState, provider: peer.readyState })
+      .toEqual({ timers: 0, client: WebSocket.CLOSED, provider: WebSocket.CLOSED });
+  });
+
+  it.each(["close", "parser error"])("does not declare setup live after an ACK followed immediately by %s", async (ending) => {
+    replyToSetup = false;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const setupReceived = once(received, "frame");
+    const live = vi.fn();
+    const pending = connect({ historySummary: "must not send this seed after closure" }).then(
+      session => { live(); return { session, error: undefined }; },
+      error => ({ session: undefined, error }),
+    );
+    await setupReceived;
+    const socket = route.clients[0]!;
+    const closed = new Promise<void>(resolve => socket.once("close", () => resolve()));
+    send({ setupComplete: {} });
+    if (ending === "close") peer.close(1008, "fixture rejected after ACK");
+    else wire.write(Buffer.from([0x83, 0x00]));
+    // Let real I/O deliver ACK and terminal state while the production 20ms
+    // readiness poll is held. The next tick must observe terminal state first.
+    await closed;
+    await vi.advanceTimersByTimeAsync(20);
+    const outcome = await pending;
+    expect(live).not.toHaveBeenCalled();
+    if (ending === "close") expect(outcome.error?.message).toContain("code=1008 reason=fixture rejected after ACK");
+    else expect(outcome.error).toMatchObject({ code: "WS_ERR_INVALID_OPCODE", message: "Invalid WebSocket frame: invalid opcode 3" });
+    expect(frames.some(frame => frame.clientContent)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("propagates a real WebSocket parser error after setup", async () => {

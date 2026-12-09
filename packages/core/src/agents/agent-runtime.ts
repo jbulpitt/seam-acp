@@ -1256,13 +1256,10 @@ export class AgentRuntime {
     }
   }
 
-  private throwIfSubmissionStopped(signal: AbortSignal): void {
-    if (!signal.aborted) return;
-    const error = new Error(this.detached
-      ? "controller detached before prompt submission" : "prompt cancelled before submission", { cause: signal.reason });
-    attachErrorClassification(error, { agentId: this.profile.id,
-      errorKind: this.detached ? "connection_closed" : "cancelled", details: error.message });
-    throw error;
+  private abortRecovery(errorKind: "cancelled" | "connection_closed", message: string): void {
+    const error = new Error(message);
+    attachErrorClassification(error, { agentId: this.profile.id, errorKind, details: message });
+    this.recoveryAbort?.abort(error);
   }
 
   private async armUnsentRecovery(
@@ -1282,13 +1279,13 @@ export class AgentRuntime {
           return providerRetryBackoff("unclassified") ?? [];
         },
         run: async () => {
-          this.throwIfSubmissionStopped(signal);
+          signal.throwIfAborted();
           if (firstRefusal) {
             if (this.child !== child || this.sessionId !== sid || this.getSlot() !== slot) {
               throw new Error("pre-submit recovery attachment changed; input was not submitted", { cause: firstRefusal });
             }
             const listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
-            this.throwIfSubmissionStopped(signal);
+            signal.throwIfAborted();
             const ownerSid = listed?.health?.find(row => row.slot === slot)?.session?.acpSessionId;
             if (ownerSid && ownerSid !== sid) {
               throw new Error(`pre-submit recovery slot belongs to ACP session ${ownerSid}, expected ${sid}`, { cause: firstRefusal });
@@ -1527,7 +1524,7 @@ export class AgentRuntime {
             || snapshot.phase !== "armed") {
             throw new Error("remote rung-1 recovery acknowledgement was invalid");
           }
-          this.throwIfSubmissionStopped(recoveryAbort.signal);
+          recoveryAbort.signal.throwIfAborted();
           const binding: RemoteRecoveryDelegation = {
             version: 1,
             slot,
@@ -1540,7 +1537,7 @@ export class AgentRuntime {
           remoteRecoveryDelegated = true;
           remoteRecoveryBinding = binding;
           this.delegatedTurn = true;
-          this.throwIfSubmissionStopped(recoveryAbort.signal);
+          recoveryAbort.signal.throwIfAborted();
         } catch (error) {
           if (this.detached) throw error;
           // No prompt RPC was invoked; the child decides whether this exact arm is still unsent.
@@ -1606,14 +1603,14 @@ export class AgentRuntime {
       // identity transactions; #467 owns the eventual daemon executor.
       let retryBudget = 0;
       const run = async () => {
-          this.throwIfSubmissionStopped(recoveryAbort.signal);
+          recoveryAbort.signal.throwIfAborted();
           const evidence = receipt.submission;
           evidence.phase = "rpc_invoked";
           evidence.rpcInvokedUtc = new Date().toISOString();
           this.receivingSubmission = evidence;
           await this.publishSubmission(evidence);
           try {
-            this.throwIfSubmissionStopped(recoveryAbort.signal);
+            recoveryAbort.signal.throwIfAborted();
           } catch (error) {
             evidence.phase = "intent";
             delete evidence.rpcInvokedUtc;
@@ -2282,7 +2279,7 @@ export class AgentRuntime {
   }
 
   async cancel(): Promise<void> {
-    this.recoveryAbort?.abort();
+    this.abortRecovery("cancelled", "prompt cancelled before submission");
     await this.cancelElicitations?.(this.sessionId).catch((err) => {
       this.logger.warn({ err }, "elicitation cancellation failed");
     });
@@ -2303,7 +2300,7 @@ export class AgentRuntime {
    */
   async detach(): Promise<void> {
     this.detached = true;
-    this.recoveryAbort?.abort();
+    this.abortRecovery("connection_closed", "controller detached before prompt submission");
     const child = this.child as { detach?: () => void } | undefined;
     child?.detach?.();
     this.transportConnection?.close();

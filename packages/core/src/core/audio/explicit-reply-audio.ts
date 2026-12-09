@@ -38,7 +38,7 @@ export class ExplicitReplyAudio {
       try {
         const result = await this.synthesize(attempt.spec.target, input);
         if (!result.ok) throw new Error(result.error);
-        if (result.ogg.byteLength > REPLY_AUDIO_MAX_BYTES) throw new Error("Prepared speech exceeds the Discord 25 MiB attachment limit; shorten the excerpt.");
+        if (result.ogg.byteLength > REPLY_AUDIO_MAX_BYTES) throw new Error("Prepared speech exceeds Discord's 25 MiB request-size ceiling; shorten the excerpt.");
         const ready: ReplyAudio = { ...state, state: "prepared", file: { filename: `speech-${createHash("sha256").update(attempt.id).digest("hex").slice(0, 20)}.ogg`,
           mimeType: result.mimeType, dataBase64: Buffer.from(result.ogg).toString("base64") } };
         if (!this.store.recordReplyAudio(attempt, ready)) throw new Error("The requesting turn was cancelled or replaced; its prepared speech was discarded.");

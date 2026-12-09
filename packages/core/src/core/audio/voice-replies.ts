@@ -174,8 +174,8 @@ export async function speakReplyToOgg(opts: {
   const sizes = pcm.map(part => "silenceMs" in part
     ? Math.round(part.silenceMs * format!.sampleRate / 1000) * format!.channels * 2 : part.byteLength);
   const total = sizes.reduce((sum, size) => sum + size, 0);
-  if (!Number.isSafeInteger(total) || ((opts.verbatim || opts.ssml !== undefined) && total > REPLY_AUDIO_MAX_BYTES)) {
-    return { ok: false, error: "Speech PCM preparation exceeds 25 MiB; shorten the passage or pauses." };
+  if (!Number.isSafeInteger(total)) {
+    return { ok: false, error: "Speech PCM size cannot be represented by this runtime; shorten the passage or pauses." };
   }
   const audio = Buffer.concat(pcm.map((part, i) => "silenceMs" in part ? Buffer.alloc(sizes[i]!) : part));
   const voiceMessage = voiceMessageMetadataFromPcm(

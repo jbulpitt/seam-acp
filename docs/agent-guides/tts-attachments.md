@@ -38,9 +38,10 @@ The supported [W3C SSML](https://www.w3.org/TR/speech-synthesis11/) subset is:
 The `text` argument is always literal text, including angle brackets. Neither
 input mode applies automatic TTS's identifier substitutions or paraphrasing
 instructions. The selected passage is not clipped. The existing 4,000 spoken
-character limit applies after SSML substitutions. Explicit preparation also
-reports an error if its assembled PCM exceeds 25 MiB, or if the encoded file
-exceeds Discord's 25 MiB upload limit; shorten the passage or pauses.
+character limit applies after SSML substitutions. An encoded file exceeding
+Discord's [25 MiB request-size ceiling](https://docs.discord.com/developers/resources/message#create-message)
+returns an error; shorten the passage. Any smaller host-specific upload limit
+is reported by Discord when the attachment is delivered.
 
 The same provider, TTS model override, effective thread voice, pace and style
 resolver, Gemini synthesis service and Ogg encoder serve automatic and explicit

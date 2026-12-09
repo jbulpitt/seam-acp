@@ -79,4 +79,11 @@ describe("tts_attach speech synthesis", () => {
       .toEqual({ ok: false, error: expect.stringMatching(/incompatible PCM/) });
     expect(mocks.encode).not.toHaveBeenCalled();
   });
+
+  it("does not confuse uncompressed PCM size with the encoded Discord request ceiling", async () => {
+    const result = await speakReplyToOgg({ apiKey: "fixture", ssml: '<speak>One<break time="600s"/>Two</speak>' } as never);
+    expect(result.ok).toBe(true);
+    expect(mocks.encode.mock.calls[0]![0].pcm.byteLength).toBe(28_800_008);
+    expect(mocks.encode).toHaveBeenCalledOnce();
+  });
 });

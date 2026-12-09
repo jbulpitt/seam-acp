@@ -82,6 +82,14 @@ describe("tts_attach attempt lifecycle", () => {
     expect(f.store.get(f.attempt.id)!.state).toBe("active"); expect(f.synthesize).toHaveBeenCalledOnce();
   });
 
+  it("reports Discord's encoded request ceiling without clipping or saving an oversized file", async () => {
+    const f = fixture();
+    f.synthesize.mockResolvedValue({ ...clip, ogg: new Uint8Array(25 * 1024 * 1024 + 1) } as never);
+    await expect(f.speech.prepare(f.attempt, { text: "Hello" })).rejects.toThrow(/Discord.*25 MiB request-size ceiling/);
+    expect(f.store.get(f.attempt.id)!.replyAudio).toMatchObject({ state: "failed", error: expect.stringMatching(/25 MiB/) });
+    expect(f.store.get(f.attempt.id)!.replyAudio?.file).toBeUndefined();
+  });
+
   it("does not blindly re-synthesize an interrupted preparing operation with unknown acceptance", async () => {
     const f = fixture(); const key = (await import("node:crypto")).createHash("sha256").update(JSON.stringify({ text: "Hello" })).digest("hex");
     f.store.recordReplyAudio(f.attempt, { requestKey: key, acpSessionId: "same-acp", state: "preparing" });

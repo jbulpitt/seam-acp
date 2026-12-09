@@ -46,6 +46,19 @@ function finalReceipt(h: ReturnType<typeof recoveryArmFixture>) {
 }
 
 describe("pre-submit cancellation across reattachment", () => {
+  it.each(["cancel-first", "detach-first"] as const)("keeps the first stop cause when both occur during lookup: %s", async order => {
+    const h = await paused("lookup");
+    if (order === "cancel-first") { await h.runtime.cancel(); await h.runtime.detach(); }
+    else { await h.runtime.detach(); await h.runtime.cancel(); }
+    h.resume();
+    const result = await h.turn;
+    expect(h.prompt).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ data: { errorKind: order === "cancel-first" ? "cancelled" : "connection_closed" } });
+    expect(h.sendCmd.mock.calls.filter(([action]) => action === "disarmRung1Recovery")).toHaveLength(0);
+    expect(h.release).not.toHaveBeenCalled();
+    expect(finalReceipt(h)).toMatchObject({ phase: "intent", outcome: "not_sent" });
+  });
+
   it.each<Boundary>(["lookup", "acknowledged arm", "durable bind", "RPC evidence"])(
     "never submits after user cancellation while %s is pending", async boundary => {
       const h = await paused(boundary);

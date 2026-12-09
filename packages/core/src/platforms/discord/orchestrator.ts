@@ -9453,6 +9453,7 @@ export class Orchestrator {
       if (prior.outcome.error) throw new DispatchTurnError(prior.outcome.error,
         prior.outcome.output ?? "", prior.outcome.stopReason, prior.outcome.workerStatus,
         prior.outcome.workerError, true, prior.outcome.suppressedOnward);
+      if (prior.replyAudio?.messageId) await this.deliverReplyAudio(prior.id, this.dispatchChannel(prior.spec));
       return {
         output: prior.outcome.output ?? "",
         stopReason: prior.outcome.stopReason ?? "",
@@ -10398,7 +10399,8 @@ export class Orchestrator {
             await this.finalizeDispatchStream(target, spec, streamPanel, streamState, { ...result!, text: cardText });
             await this.deliverReplyAudio(spec.id, target, panelRef);
           } else if (statelessCard) {
-            await this.publishStatelessHandoffCard(target, spec, panelRef, header, startedAt, result!);
+            const finalCard = await this.publishStatelessHandoffCard(target, spec, panelRef, header, startedAt, result!);
+            if (finalCard) await this.deliverReplyAudio(spec.id, target, finalCard);
           } else {
             await this.postDispatchOutput(target, spec, result!.text, result!.error);
           }
@@ -12273,7 +12275,7 @@ export class Orchestrator {
     header: string,
     startedAt: number,
     result: InjectTurnResult
-  ): Promise<void> {
+  ): Promise<MessageRef | undefined> {
     let text = "";
     await this.renderCapturedAgentText(target, result.text ?? "", async (prose) => { text += prose; }, spec);
     const panel = this.dispatchStreamPanel({
@@ -12288,10 +12290,11 @@ export class Orchestrator {
       if (panelRef) {
         if (this.adapter.editPanel) await this.adapter.editPanel(panelRef, panel);
         else await this.adapter.editMessage(panelRef, serializePanelText(panel));
-        return;
+        return panelRef;
       }
-      if (this.adapter.sendPanel) await this.adapter.sendPanel(target, panel, ...this.statelessCardDelivery(target, spec, "worker-card"));
-      else await this.adapter.sendMessage(target, serializePanelText(panel), ...this.statelessCardDelivery(target, spec, "worker-card"));
+      return this.adapter.sendPanel
+        ? await this.adapter.sendPanel(target, panel, ...this.statelessCardDelivery(target, spec, "worker-card"))
+        : await this.adapter.sendMessage(target, serializePanelText(panel), ...this.statelessCardDelivery(target, spec, "worker-card"));
     } catch (err) {
       this.logger.warn({ err, dispatch: spec.id }, "dispatch: stateless card publish failed");
     }

@@ -1308,7 +1308,10 @@ export class AgentRuntime {
       }
       return snapshot;
     } catch (error) {
-      if ((error as { code?: unknown } | null)?.code === "slot_not_alive") throw firstRefusal ?? error;
+      if ((error as { code?: unknown } | null)?.code === "slot_not_alive") {
+        signal.throwIfAborted();
+        throw firstRefusal ?? error;
+      }
       throw error;
     }
   }

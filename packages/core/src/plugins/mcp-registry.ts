@@ -6,6 +6,9 @@ export interface McpInvocation {
   /** Kernel-resolved current speaker; never supplied in tool arguments. */
   actor?: Readonly<{ id: string; name: string }>;
   threadId: string;
+  platform?: string;
+  sessionId?: string;
+  acpSessionId?: string | null;
   parentId?: string;
   args: Readonly<Record<string, unknown>>;
 }
@@ -19,7 +22,7 @@ export interface McpContribution {
   access: "read-only" | "mutating";
   authorization: "user" | "config-admin";
   instruction: string;
-  available(invocation: Readonly<Pick<McpInvocation, "threadId" | "parentId">>): boolean;
+  available(invocation: Readonly<Pick<McpInvocation, "threadId" | "parentId" | "platform">>): boolean;
   handle(invocation: McpInvocation, context: PluginContext): Promise<PluginToolResult>;
 }
 type Entry = { plugin: string; contribution: McpContribution; context: PluginContext };
@@ -38,11 +41,11 @@ export class McpRegistry {
     this.validate(contributions);
     for (const contribution of contributions) this.entries.set(contribution.descriptor.name, { plugin, contribution, context });
   }
-  get(name: string, invocation: Pick<McpInvocation, "threadId" | "parentId">): McpContribution | undefined {
+  get(name: string, invocation: Pick<McpInvocation, "threadId" | "parentId" | "platform">): McpContribution | undefined {
     const entry = this.entries.get(name);
     return entry?.contribution.available(invocation) ? entry.contribution : undefined;
   }
-  list(invocation: Pick<McpInvocation, "threadId" | "parentId">): McpContribution[] {
+  list(invocation: Pick<McpInvocation, "threadId" | "parentId" | "platform">): McpContribution[] {
     return [...this.entries.values()].map(entry => entry.contribution).filter(contribution => contribution.available(invocation));
   }
   async dispatch(name: string, invocation: McpInvocation): Promise<PluginToolResult> {

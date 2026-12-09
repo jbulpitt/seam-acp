@@ -110,6 +110,8 @@ export interface ChatAdapter {
     delivery?: DeliveryNonceOptions
   ): Promise<MessageRef>;
   editMessage(message: MessageRef, text: string): Promise<void>;
+  /** Append an ordinary attachment to an existing reply, retaining its files. */
+  appendFile?(message: MessageRef, file: { data: Buffer; filename: string; mimeType: string }): Promise<void>;
 
   /** Resolve a stored message's link from its actual channel. */
   getMessageLink?(channel: ChannelRef, messageId: string | null): Promise<MessageLink>;

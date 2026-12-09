@@ -2082,7 +2082,7 @@ export class SeamMcpServer {
   private toolsForToken(token: string | undefined) {
     const base = this.hostToolsAvailableForToken(token) ? [...TOOLS, ...HOST_TOOLS] : TOOLS;
     const record = this.deps.resolveSession(token);
-    return [...base, ...(record?.platform === "google-chat" && this.deps.listSpaces ? [SPACE_TOOL] : []), ...(record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined }).map(tool => tool.descriptor) ?? [] : [])];
+    return [...base, ...(record?.platform === "google-chat" && this.deps.listSpaces ? [SPACE_TOOL] : []), ...(record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform }).map(tool => tool.descriptor) ?? [] : [])];
   }
 
   private instructionsForToken(token: string | undefined): string {
@@ -2090,7 +2090,7 @@ export class SeamMcpServer {
       ? `${INSTRUCTIONS}\n${HOST_TOOL_INSTRUCTIONS}`
       : INSTRUCTIONS;
     const record = this.deps.resolveSession(token);
-    const instructions = record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined }).map(tool => tool.instruction) ?? [] : [];
+    const instructions = record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform }).map(tool => tool.instruction) ?? [] : [];
     return [base, ...(record?.platform === "google-chat" ? ["Use spaces() to discover bound Chat session Spaces. handoff/forward accept canonical spaces/<id> or Google Chat Space links, and queue behind work in that Space. Explicit returnTo accepts the same addresses."] : []), ...instructions].join("\n");
   }
 
@@ -2147,7 +2147,7 @@ export class SeamMcpServer {
 
     try {
       const pluginSpeaker = this.deps.currentSpeakerId?.(record);
-      const invocation = { threadId: record.channelRef, parentId: record.parentRef ?? undefined,
+      const invocation = { threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform, sessionId: record.id, acpSessionId: record.acpSessionId,
         ...(pluginSpeaker ? { actor: Object.freeze({ id: pluginSpeaker, name: pluginSpeaker }) } : {}), args: Object.freeze(structuredClone(args)) };
       const pluginTool = this.deps.pluginTools?.get(name, invocation);
       if (pluginTool) {

@@ -7,6 +7,15 @@ import { compareExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
 
+export interface ReplyAudio {
+  requestKey: string;
+  acpSessionId: string;
+  state: "preparing" | "prepared" | "failed" | "delivered";
+  file?: { dataBase64: string; filename: string; mimeType: string };
+  error?: string;
+  messageId?: string;
+}
+
 /**
  * The truthful terminal reason for a completion whose onward delivery was
  * INTENTIONALLY skipped, or `null` when delivery is still owed (#419).
@@ -93,6 +102,7 @@ export interface TurnAttempt {
   deliveryNonce: string | null;
   deliveryChannel: string | null;
   deliveryPayload: DurableDeliveryPayload | null;
+  replyAudio?: ReplyAudio;
   deliveryStartedUtc: string | null;
   deliveryAbandonedReason: string | null;
   deliveryUncertainReason: string | null;
@@ -205,6 +215,7 @@ interface TurnAttemptRow {
   stalled_utc: string | null; stalled_reason: string | null;
   stall_notice_utc: string | null; stall_notice_reason: string | null;
   status_card_channel: string | null; status_card_message: string | null; status_card_state_json: string | null;
+  reply_audio_json: string | null;
 }
 
 export class TurnAttemptStore {
@@ -246,6 +257,7 @@ export class TurnAttemptStore {
       "ALTER TABLE turn_attempts ADD COLUMN status_card_channel TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN status_card_message TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN status_card_state_json TEXT",
+      "ALTER TABLE turn_attempts ADD COLUMN reply_audio_json TEXT",
     ]) {
       try { db.exec(ddl); } catch (err) {
         if (!(err instanceof Error) || !err.message.includes("duplicate column name")) throw err;
@@ -344,6 +356,7 @@ export class TurnAttemptStore {
       deliveryNonce: row.delivery_nonce,
       deliveryChannel: row.delivery_channel,
       deliveryPayload: row.delivery_payload_json ? JSON.parse(row.delivery_payload_json) : null,
+      replyAudio: row.reply_audio_json ? JSON.parse(row.reply_audio_json) : undefined,
       deliveryStartedUtc: row.delivery_started_utc,
       deliveryAbandonedReason: row.delivery_abandoned_reason,
       deliveryUncertainReason: row.delivery_uncertain_reason,
@@ -482,6 +495,24 @@ export class TurnAttemptStore {
     this.db.prepare(`UPDATE turn_attempts SET status_card_state_json=?
       WHERE id=? AND generation=? AND owner_boot=? AND status_card_message IS NOT NULL`)
       .run(JSON.stringify(state), a.id, a.generation, a.ownerBoot);
+  }
+
+  recordReplyAudio(a: TurnAttempt, audio: ReplyAudio): boolean {
+    return this.db.prepare(`UPDATE turn_attempts SET reply_audio_json=?
+      WHERE id=? AND generation=? AND owner_boot=? AND acp_session_id=? AND state IN ('active','suspended')`)
+      .run(JSON.stringify(audio), a.id, a.generation, a.ownerBoot, audio.acpSessionId).changes === 1;
+  }
+
+  markReplyAudioDelivered(id: string, requestKey: string, messageId: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET reply_audio_json=json_set(reply_audio_json,'$.state','delivered','$.messageId',?)
+      WHERE id=? AND state='completed' AND json_extract(reply_audio_json,'$.requestKey')=?`)
+      .run(messageId, id, requestKey);
+  }
+
+  bindReplyAudioMessage(id: string, requestKey: string, messageId: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET reply_audio_json=json_set(reply_audio_json,'$.messageId',?)
+      WHERE id=? AND state='completed' AND json_extract(reply_audio_json,'$.requestKey')=?`)
+      .run(messageId, id, requestKey);
   }
 
   bindRuntime(a: TurnAttempt, pid: number | undefined, providerIdentity?: string): void {
@@ -1030,7 +1061,7 @@ export class TurnAttemptStore {
       kind: attempt.spec.kind, correlationId: attempt.spec.correlationId,
       returnTo: attempt.spec.returnTo, targetPlatform: attempt.spec.targetPlatform, returnToPlatform: attempt.spec.returnToPlatform, reportBack: attempt.spec.reportBack, chainId: attempt.spec.chainId, finishedUtc,
     };
-    return this.settled(attempt.id, this.db.prepare(`UPDATE turn_attempts SET state='cancelled', outcome_json=?, updated_utc=?
+    return this.settled(attempt.id, this.db.prepare(`UPDATE turn_attempts SET state='cancelled', reply_audio_json=NULL, outcome_json=?, updated_utc=?
       WHERE id=? AND generation=? AND state='active' AND prompt_started=0 AND acp_session_id IS NULL`)
       .run(JSON.stringify(outcome), finishedUtc, attempt.id, attempt.generation).changes === 1);
   }
@@ -1048,7 +1079,7 @@ export class TurnAttemptStore {
         returnToPlatform: suppressedOnward || a.spec.returnTo ? a.spec.returnToPlatform : a.spec.originPlatform ?? a.spec.targetPlatform,
         reportBack: suppressedOnward ? a.spec.reportBack : true, chainId: a.spec.chainId, finishedUtc: new Date().toISOString(),
       };
-      return this.db.prepare(`UPDATE turn_attempts SET state='cancelled', outcome_json=?, updated_utc=?
+      return this.db.prepare(`UPDATE turn_attempts SET state='cancelled', reply_audio_json=NULL, outcome_json=?, updated_utc=?
         WHERE id=? AND state IN ('pending','active','suspended')`)
         .run(JSON.stringify(outcome), outcome.finishedUtc, id).changes === 1;
     }).immediate());

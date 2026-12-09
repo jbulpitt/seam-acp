@@ -41,6 +41,8 @@ describe("tts_attach speech synthesis", () => {
     ['<speak>Hi', /XML|closed|malformed/i],
     ['<speak><break time="1s"/></speak>', /empty.*speech/i],
     ['<p>Hi</p>', /speak.*root/i],
+    ['<speak bogus="yes">Hi</speak>', /unsupported.*bogus/i],
+    ['<speak><sub alias="Hello">Hi<break time="1s"/></sub></speak>', /unsupported.*sub/i],
   ])("rejects invalid SSML before synthesis: %s", async (ssml, reason) => {
     const result = await speakReplyToOgg({ apiKey: "fixture", ssml } as never);
     expect(result).toEqual({ ok: false, error: expect.stringMatching(reason) });
@@ -58,6 +60,23 @@ describe("tts_attach speech synthesis", () => {
     mocks.synthesize.mockResolvedValueOnce({ ok: false, error: "Vertex HTTP403: aiplatform.endpoints.predict denied" });
     expect(await speakReplyToOgg({ provider: "vertex", text: "Hello", verbatim: true } as never))
       .toEqual({ ok: false, error: "Vertex HTTP403: aiplatform.endpoints.predict denied" });
+    expect(mocks.encode).not.toHaveBeenCalled();
+  });
+
+  it("decodes XML entities and honors the returned PCM format for pause sizing", async () => {
+    mocks.synthesize.mockResolvedValue({ ok: true, audio: { pcm: new Uint8Array([1, 0, 2, 0]), sampleRate: 48_000, channels: 1 } });
+    const result = await speakReplyToOgg({ apiKey: "fixture", ssml: '<speak>A &amp; <sub alias="B &amp; C">ignored</sub><break time=".5s"/>Again</speak>' } as never);
+    expect(result.ok).toBe(true);
+    expect(mocks.synthesize.mock.calls.map(([input]) => input.text)).toEqual(["A & B & C", "Again"]);
+    expect(mocks.encode.mock.calls[0]![0]).toMatchObject({ sampleRate: 48_000, channels: 1 });
+    expect(mocks.encode.mock.calls[0]![0].pcm.byteLength).toBe(48_000 + 8);
+  });
+
+  it("refuses incompatible PCM segments instead of encoding at the wrong rate", async () => {
+    mocks.synthesize.mockResolvedValueOnce({ ok: true, audio: { pcm: new Uint8Array([1, 0]), sampleRate: 24_000, channels: 1 } })
+      .mockResolvedValueOnce({ ok: true, audio: { pcm: new Uint8Array([1, 0]), sampleRate: 48_000, channels: 1 } });
+    expect(await speakReplyToOgg({ apiKey: "fixture", ssml: '<speak>One<break time="1ms"/>Two</speak>' } as never))
+      .toEqual({ ok: false, error: expect.stringMatching(/incompatible PCM/) });
     expect(mocks.encode).not.toHaveBeenCalled();
   });
 });

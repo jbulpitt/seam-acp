@@ -1164,6 +1164,16 @@ export class DiscordAdapter implements ChatAdapter {
     return { channel, id: sent.id, ...discordMessageLink(ch.guildId, channel.id, sent.id) };
   }
 
+  async appendFile(message: MessageRef, file: { data: Buffer; filename: string; mimeType: string }): Promise<void> {
+    const channel = await this.fetchSendableChannel(message.channel.id);
+    const existing = await channel.messages.fetch(message.id);
+    if ([...existing.attachments.values()].some(attachment => attachment.name === file.filename)) return;
+    await existing.edit({
+      attachments: [...existing.attachments.values()].map(attachment => ({ id: attachment.id })),
+      files: [{ attachment: file.data, name: file.filename }],
+    });
+  }
+
   async findMessageByNonce(
     channel: ChannelRef,
     nonce: string,

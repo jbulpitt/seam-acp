@@ -5,8 +5,10 @@
 import { synthesizeSpeechWithGemini, type TtsPace, type TtsStyle } from "./gemini-tts.js";
 import type { GeminiSpeechAuth } from "./google-speech-provider.js";
 import { encodePcmToOggOpus } from "./pcm-to-opus.js";
+import { speechSegments, type SpeechInput } from "./speech-input.js";
 
 export const TTS_MAX_CHARS = 4000;
+export const REPLY_AUDIO_MAX_BYTES = 25 * 1024 * 1024;
 
 /** Keep a speakable prefix when the full reply exceeds {@link TTS_MAX_CHARS}. */
 export function clipSpokenText(text: string, max = TTS_MAX_CHARS): { text: string; clipped: boolean } {
@@ -124,7 +126,10 @@ export function voiceMessageMetadataFromPcm(
 }
 
 export async function speakReplyToOgg(opts: {
-  text: string;
+  text?: string;
+  ssml?: string;
+  verbatim?: boolean;
+  signal?: AbortSignal;
   model?: string;
   voice?: string;
   pace?: TtsPace;
@@ -132,29 +137,54 @@ export async function speakReplyToOgg(opts: {
   fetchFn?: typeof fetch;
   ffmpegPath?: string;
 } & GeminiSpeechAuth): Promise<SpokenOgg> {
-  const tts = await synthesizeSpeechWithGemini({
+  let segments;
+  try { segments = speechSegments(opts as SpeechInput); }
+  catch (err) { return { ok: false, error: err instanceof Error ? err.message : String(err) }; }
+  const chars = segments.reduce((count, part) => count + ("text" in part ? part.text.length : 0), 0);
+  if ((opts.verbatim || opts.ssml !== undefined) && chars > TTS_MAX_CHARS) {
+    return { ok: false, error: `Speech exceeds the ${TTS_MAX_CHARS} character limit; shorten the excerpt. It was not clipped.` };
+  }
+  const pcm: Array<Uint8Array | { silenceMs: number }> = [];
+  let format: { sampleRate: number; channels: number } | undefined;
+  for (const segment of segments) {
+    if ("silenceMs" in segment) { pcm.push(segment); continue; }
+    const tts = await synthesizeSpeechWithGemini({
     provider: opts.provider,
     apiKey: opts.apiKey,
     vertexProjectId: opts.vertexProjectId,
     vertexLocation: opts.vertexLocation,
     accessToken: opts.accessToken,
-    text: opts.text,
+    text: segment.text,
+    ...(opts.verbatim || opts.ssml !== undefined ? { verbatim: true } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.model ? { model: opts.model } : {}),
     ...(opts.voice ? { voice: opts.voice } : {}),
     ...(opts.pace ? { pace: opts.pace } : {}),
     ...(opts.style ? { style: opts.style } : {}),
     ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
-  });
-  if (!tts.ok) return tts;
+    });
+    if (!tts.ok) return tts;
+    if (format && (format.sampleRate !== tts.audio.sampleRate || format.channels !== tts.audio.channels)) {
+      return { ok: false, error: "TTS segments returned incompatible PCM sample rates or channel counts." };
+    }
+    format = { sampleRate: tts.audio.sampleRate, channels: tts.audio.channels };
+    pcm.push(tts.audio.pcm);
+  }
+  if (!format) return { ok: false, error: "empty speech" };
+  const sizes = pcm.map(part => "silenceMs" in part
+    ? Math.round(part.silenceMs * format!.sampleRate / 1000) * format!.channels * 2 : part.byteLength);
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  if (!Number.isSafeInteger(total) || ((opts.verbatim || opts.ssml !== undefined) && total > REPLY_AUDIO_MAX_BYTES)) {
+    return { ok: false, error: "Speech PCM preparation exceeds 25 MiB; shorten the passage or pauses." };
+  }
+  const audio = Buffer.concat(pcm.map((part, i) => "silenceMs" in part ? Buffer.alloc(sizes[i]!) : part));
   const voiceMessage = voiceMessageMetadataFromPcm(
-    tts.audio.pcm,
-    tts.audio.sampleRate,
-    tts.audio.channels
+    audio, format.sampleRate, format.channels
   );
   const ogg = await encodePcmToOggOpus({
-    pcm: tts.audio.pcm,
-    sampleRate: tts.audio.sampleRate,
-    channels: tts.audio.channels,
+    pcm: audio,
+    sampleRate: format.sampleRate,
+    channels: format.channels,
     ...(opts.ffmpegPath ? { ffmpegPath: opts.ffmpegPath } : {}),
   });
   if (!ogg.ok) return ogg;

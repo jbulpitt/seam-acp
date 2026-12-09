@@ -263,6 +263,7 @@ export async function runLiveHelpCall(opts: {
 
   let live: GeminiLiveSession | undefined;
   let reason = "ended";
+  let providerEndReason: string | undefined;
   const player = createAudioPlayer({
     behaviors: { noSubscriber: NoSubscriberBehavior.Play },
   });
@@ -590,10 +591,15 @@ export async function runLiveHelpCall(opts: {
           reason = "goaway";
         },
         onClose: (code, closeReason) => {
+          providerEndReason ??= `live provider closed (code=${code} reason=${closeReason || "none"})`;
           opts.logger.warn(
             { code, closeReason, liveId: opts.row.id },
             "live-help gemini ws closed"
           );
+        },
+        onError: (error) => {
+          providerEndReason ??= `live provider error: ${error.message}`;
+          opts.logger.warn({ err: error, liveId: opts.row.id }, "live-help gemini ws error");
         },
       },
     });
@@ -671,6 +677,10 @@ export async function runLiveHelpCall(opts: {
           return;
         }
         if (reason === "goaway") {
+          cleanup();
+          resolve();
+        } else if (providerEndReason) {
+          reason = providerEndReason;
           cleanup();
           resolve();
         }

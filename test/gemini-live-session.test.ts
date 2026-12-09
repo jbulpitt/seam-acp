@@ -1,0 +1,242 @@
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
+import type { Socket } from "node:net";
+import { Collection, ChannelType, type Client } from "discord.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocket, WebSocketServer } from "ws";
+import { GeminiLiveSession } from "../packages/core/src/core/audio/gemini-live.js";
+import { runLiveHelpCall } from "../packages/core/src/platforms/discord/live-help-call.js";
+import type { LiveHelpSession } from "../packages/core/src/core/live-help/types.js";
+import type { Logger } from "../packages/core/src/lib/logger.js";
+
+// Redirect only this fixture's production client. The real ws implementation
+// still serializes, parses and closes every frame; no Google connection occurs.
+const route = vi.hoisted(() => ({ url: "", requested: [] as string[], clients: [] as import("ws").WebSocket[] }));
+vi.mock("ws", async (original) => {
+  const actual = await original<typeof import("ws")>();
+  return { ...actual, WebSocket: class extends actual.WebSocket {
+    constructor(url: string) {
+      super(route.url);
+      route.requested.push(url);
+      route.clients.push(this);
+    }
+  } };
+});
+const voice = vi.hoisted(() => ({ connection: undefined as unknown, destroy: vi.fn(), stop: vi.fn() }));
+vi.mock("@discordjs/voice", async (original) => ({
+  ...await original<typeof import("@discordjs/voice")>(),
+  getVoiceConnection: () => undefined,
+  joinVoiceChannel: () => voice.connection,
+  entersState: async () => voice.connection,
+  createAudioPlayer: () => ({ stop: voice.stop }),
+}));
+
+type Frame = Record<string, any>;
+let http: ReturnType<typeof createServer>;
+let server: WebSocketServer;
+let peer: WebSocket;
+let wire: Socket;
+let frames: Frame[];
+let historyPending: boolean;
+let receipts: Array<{ accepted: boolean; cause?: string }>;
+let replyToSetup: boolean;
+let upgradeRefused: boolean;
+
+beforeEach(async () => {
+  frames = []; receipts = []; route.requested = []; route.clients = [];
+  historyPending = false; replyToSetup = true; upgradeRefused = false;
+  http = createServer();
+  server = new WebSocketServer({ noServer: true });
+  http.on("upgrade", (request, socket, head) => {
+    wire = socket as Socket;
+    if (upgradeRefused) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    server.handleUpgrade(request, socket, head, (socket) => server.emit("connection", socket, request));
+  });
+  server.on("connection", (socket) => {
+    peer = socket;
+    socket.on("message", (data) => {
+      const message = JSON.parse(data.toString()) as Frame;
+      frames.push(message);
+      if (message.setup) {
+        historyPending = message.setup.historyConfig?.initialHistoryInClientContent === true;
+        if (replyToSetup) socket.send(JSON.stringify({ setupComplete: {} }));
+      } else if (message.clientContent?.turnComplete) historyPending = false;
+      else if (message.realtimeInput?.activityEnd) {
+        receipts.push(historyPending
+          ? { accepted: false, cause: "initial clientContent has no turnComplete" }
+          : { accepted: true });
+        if (!historyPending) socket.send(JSON.stringify({ serverContent: {
+          modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "AQI=" } }] },
+          outputTranscription: { text: "fixture answer" }, turnComplete: true,
+        } }));
+      }
+    });
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const address = http.address();
+  if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  route.url = `ws://127.0.0.1:${address.port}`;
+});
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const socket of route.clients) socket.terminate();
+  for (const socket of server.clients) socket.terminate();
+  wire?.destroy();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await new Promise<void>((resolve) => http.close(() => resolve()));
+});
+const connect = (extra: Partial<Parameters<typeof GeminiLiveSession.connect>[0]> = {}) =>
+  GeminiLiveSession.connect({ apiKey: "fixture-key", system: "synthetic tutor", ...extra });
+const send = (message: Frame) => peer.send(JSON.stringify(message));
+
+async function utterance(session: GeminiLiveSession, pcm = Buffer.alloc(6404, 7)) {
+  session.sendActivityStart(); session.sendPcm16k(pcm); session.sendActivityEnd();
+  await vi.waitFor(() => expect(receipts).toHaveLength(1));
+  return receipts[0];
+}
+
+describe("production Live Help socket contract", () => {
+  it.each([undefined, "   "])("admits the first utterance without history (%j)", async (historySummary) => {
+    const audio: Buffer[] = [];
+    const session = await connect({ historySummary, handlers: { onAudio: pcm => audio.push(pcm) } });
+    expect(await utterance(session)).toEqual({ accepted: true });
+    await vi.waitFor(() => expect(audio).toEqual([Buffer.from([1, 2])]));
+    expect(frames.some(frame => frame.clientContent)).toBe(false);
+  });
+
+  it("sends setup then history-only seed before PCM and manual boundaries", async () => {
+    const session = await connect({ historySummary: "  prior synthetic lesson  " });
+    expect(await utterance(session)).toEqual({ accepted: true });
+    expect(route.requested).toEqual([
+      "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=fixture-key",
+    ]);
+    expect(frames[0]).toMatchObject({ setup: {
+      model: "models/gemini-3.1-flash-live-preview",
+      generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } } },
+      systemInstruction: { parts: [{ text: "synthetic tutor" }] },
+      historyConfig: { initialHistoryInClientContent: true },
+      realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
+      inputAudioTranscription: {}, outputAudioTranscription: {},
+    } });
+    expect(frames[0]!.setup.responseModalities).toBeUndefined();
+    expect(frames[0]!.setup.generationConfig.thinkingConfig).toBeUndefined();
+    expect(frames[1]).toEqual({ clientContent: { turns: [{ role: "user", parts: [{ text: "prior synthetic lesson" }] }], turnComplete: true } });
+    expect(frames[2]).toEqual({ realtimeInput: { activityStart: {} } });
+    const audio = frames.slice(3, 6).map(frame => frame.realtimeInput.audio);
+    expect(audio.map(part => part.mimeType)).toEqual(Array(3).fill("audio/pcm;rate=16000"));
+    expect(audio.map(part => Buffer.from(part.data, "base64").length)).toEqual([3200, 3200, 4]);
+    expect(Buffer.concat(audio.map(part => Buffer.from(part.data, "base64")))).toEqual(Buffer.alloc(6404, 7));
+    expect(frames[6]).toEqual({ realtimeInput: { activityEnd: {} } });
+  });
+
+  it("does not send history or audio until setupComplete", async () => {
+    replyToSetup = false;
+    const pending = connect({ historySummary: "context" });
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    expect(route.clients[0]!.readyState).toBe(WebSocket.OPEN);
+    send({ setupComplete: {} });
+    const session = await pending;
+    expect(await utterance(session)).toEqual({ accepted: true });
+    expect(frames[1]!.clientContent.turns[0].parts[0].text).toBe("context");
+  });
+
+  it("delivers every audio/transcript part before one actual turn completion", async () => {
+    const events: string[] = [];
+    await connect({ handlers: {
+      onAudio: pcm => events.push(`pcm:${pcm.toString("hex")}`),
+      onTranscript: (side, text) => events.push(`${side}:${text}`),
+      onTurnComplete: () => events.push("complete"),
+    } });
+    send({ serverContent: { modelTurn: { parts: [
+      { inlineData: { mimeType: "audio/pcm;rate=24000", data: "AQI=" } },
+      { inlineData: { mimeType: "audio/pcm;rate=24000", data: "AwQ=" } },
+    ] }, inputTranscription: { text: "question" }, outputTranscription: { text: "answer" }, turnComplete: true } });
+    await vi.waitFor(() => expect(events).toHaveLength(5));
+    expect(events).toEqual(["pcm:0102", "pcm:0304", "input:question", "output:answer", "complete"]);
+  });
+
+  it("keeps generation completion distinct, clears interruption before replacement audio, and stays duplex", async () => {
+    const events: string[] = [];
+    const session = await connect({ handlers: {
+      onAudio: () => events.push("pcm"), onInterrupted: () => events.push("interrupted"),
+      onTurnComplete: () => events.push("complete"), onGoAway: () => events.push("goaway"),
+    } });
+    send({ server_content: { generation_complete: true } });
+    send({ server_content: { interrupted: true, model_turn: { parts: [{ inline_data: { mime_type: "audio/pcm;rate=24000", data: "AQI=" } }] }, turn_complete: true } });
+    send({ go_away: { time_left: "10s" } });
+    await vi.waitFor(() => expect(events).toContain("goaway"));
+    expect(events).toEqual(["interrupted", "pcm", "complete", "goaway"]);
+    expect(session.readyState).toBe(WebSocket.OPEN);
+    // Another client activity uses the same socket; no model turn is sent as text.
+    session.sendActivityStart(); session.sendPcm16k(Buffer.from([1, 2])); session.sendActivityEnd();
+    await vi.waitFor(() => expect(receipts).toHaveLength(1));
+    expect(route.clients).toHaveLength(1);
+  });
+
+  it("preserves provider close code/reason and stops writing to the closed socket", async () => {
+    const onClose = vi.fn();
+    const session = await connect({ handlers: { onClose } });
+    peer.close(1011, "fixture quota unavailable");
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledWith(1011, "fixture quota unavailable"));
+    const before = frames.length;
+    session.sendActivityStart(); session.sendPcm16k(Buffer.from([1, 2])); session.sendActivityEnd();
+    expect(session.readyState).toBe(WebSocket.CLOSED);
+    expect(frames).toHaveLength(before);
+  });
+
+  it("rejects the real upgrade error rather than replacing it with a timeout", async () => {
+    upgradeRefused = true;
+    await expect(connect()).rejects.toThrow("Unexpected server response: 403");
+  });
+
+  it("rejects a provider close during setup with its actual cause", async () => {
+    replyToSetup = false;
+    const outcome = connect().catch(error => error);
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    peer.close(1008, "fixture invalid setup");
+    expect(await outcome).toMatchObject({ message: expect.stringContaining("code=1008 reason=fixture invalid setup") });
+  });
+
+  it("propagates a real WebSocket parser error after setup", async () => {
+    const errors: Error[] = [];
+    const handlers = { onError: (error: Error) => errors.push(error) };
+    await connect({ handlers });
+    // Invalid reserved opcode, written through the fixture's owned upgrade socket.
+    wire.write(Buffer.from([0x83, 0x00]));
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(errors[0]).toMatchObject({ code: "WS_ERR_INVALID_OPCODE", message: "Invalid WebSocket frame: invalid opcode 3" });
+  });
+});
+
+it.each(["close", "parser error", "cancel"])("ends the actual voice-call loop on %s and releases its voice connection", async (ending) => {
+  const speaking = Object.assign(new EventEmitter(), { users: new Map() });
+  voice.destroy.mockReset(); voice.stop.mockReset();
+  voice.connection = { receiver: { speaking, subscriptions: new Map() }, destroy: voice.destroy };
+  const channel = { id: "123456789012345678", type: ChannelType.GuildVoice, name: "Fixture Voice", parentId: null,
+    isVoiceBased: () => true, members: new Collection([["human", { id: "human", user: { bot: false } }]]),
+    guild: { id: "fixture-guild", voiceAdapterCreator: {}, voiceStates: { cache: new Collection() } } };
+  const client = Object.assign(new EventEmitter(), { user: { id: "bot" }, channels: { fetch: async () => channel } });
+  const abort = new AbortController();
+  const log = { info() {}, warn() {}, debug() {} } as unknown as Logger;
+  let live = false, finished = false;
+  const running = runLiveHelpCall({ client: client as unknown as Client, apiKey: "fixture-key",
+    row: { id: "lh_fixture", voiceChannelId: channel.id, system: "tutor" } as LiveHelpSession,
+    signal: abort.signal, logger: log, onLive: () => { live = true; }, onTranscript() {} });
+  void running.then(() => { finished = true; });
+  try {
+    await vi.waitFor(() => expect(live).toBe(true));
+    if (ending === "close") peer.close(1011, "fixture quota unavailable");
+    else if (ending === "parser error") wire.write(Buffer.from([0x83, 0x00]));
+    else abort.abort();
+    await vi.waitFor(() => expect(finished).toBe(true), { timeout: 1800 });
+    expect(await running).toEqual({ reason: ending === "close"
+      ? "live provider closed (code=1011 reason=fixture quota unavailable)"
+      : ending === "parser error" ? "live provider error: Invalid WebSocket frame: invalid opcode 3" : "cancelled" });
+    expect(voice.destroy).toHaveBeenCalledTimes(1);
+    expect(client.listenerCount("voiceStateUpdate")).toBe(0);
+  } finally { abort.abort(); await running; }
+});

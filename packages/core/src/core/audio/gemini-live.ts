@@ -9,9 +9,9 @@ import { WebSocket } from "ws";
 import {
   extractLiveAudioB64,
   extractLiveText,
-  isLiveTurnComplete,
   liveWsUrl,
   parseLiveWsData,
+  serverContentOf,
 } from "./gemini-live-spike.js";
 import { LIVE_HELP_MODEL } from "../live-help/types.js";
 
@@ -21,6 +21,7 @@ const CHUNK_BYTES = 3200;
 export function buildLiveHelpSetup(opts: {
   system: string;
   voiceName?: string;
+  historySummary?: string;
 }): { setup: Record<string, unknown> } {
   return {
     setup: {
@@ -36,8 +37,10 @@ export function buildLiveHelpSetup(opts: {
       systemInstruction: {
         parts: [{ text: opts.system }],
       },
-      // Seed history as context only — must not start a spoken turn.
-      historyConfig: { initialHistoryInClientContent: true },
+      // A history handshake must be followed by its clientContent terminator.
+      ...(opts.historySummary?.trim()
+        ? { historyConfig: { initialHistoryInClientContent: true } }
+        : {}),
       realtimeInputConfig: {
         automaticActivityDetection: { disabled: true },
       },
@@ -90,6 +93,7 @@ export interface GeminiLiveHandlers {
   onTurnComplete?: () => void;
   onGoAway?: () => void;
   onClose?: (code: number, reason: string) => void;
+  onError?: (error: Error) => void;
 }
 
 export class GeminiLiveSession {
@@ -111,11 +115,20 @@ export class GeminiLiveSession {
     const ws = new WebSocket(liveWsUrl(opts.apiKey));
     const session = new GeminiLiveSession(ws);
     const h = opts.handlers ?? {};
+    const closeFailedConnection = (error: unknown): never => {
+      session.close();
+      throw error;
+    };
 
     let setupDone = false;
     let closed = false;
     let closeCode = 0;
     let closeReason = "";
+    let socketError: Error | undefined;
+    ws.on("error", (error) => {
+      socketError = error;
+      h.onError?.(error);
+    });
 
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => reject(new Error("live ws open timed out")), 10_000);
@@ -127,7 +140,7 @@ export class GeminiLiveSession {
         clearTimeout(t);
         reject(err);
       });
-    });
+    }).catch(closeFailedConnection);
 
     ws.on("message", (data) => {
       const msg = parseLiveWsData(data);
@@ -135,7 +148,6 @@ export class GeminiLiveSession {
       if (isLiveSetupComplete(msg)) setupDone = true;
       if (isLiveGoAway(msg)) h.onGoAway?.();
       if (isLiveInterrupted(msg)) h.onInterrupted?.();
-      if (isLiveTurnComplete(msg)) h.onTurnComplete?.();
       for (const b64 of extractLiveAudioB64(msg)) {
         const pcm = Buffer.from(b64, "base64");
         if (pcm.byteLength > 0) h.onAudio?.(pcm);
@@ -144,6 +156,8 @@ export class GeminiLiveSession {
       if (inn) h.onTranscript?.("input", inn);
       const out = extractLiveText(msg, "output");
       if (out) h.onTranscript?.("output", out);
+      const content = serverContentOf(msg);
+      if (content?.turnComplete === true || content?.turn_complete === true) h.onTurnComplete?.();
     });
     ws.once("close", (code, reason) => {
       closed = true;
@@ -155,6 +169,7 @@ export class GeminiLiveSession {
 
     const setupMsg = buildLiveHelpSetup({
       system: opts.system,
+      historySummary: opts.historySummary,
       ...(opts.voiceName ? { voiceName: opts.voiceName } : {}),
     });
     ws.send(JSON.stringify(setupMsg));
@@ -162,6 +177,7 @@ export class GeminiLiveSession {
     const started = Date.now();
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => {
+        clearInterval(iv);
         reject(
           new Error(
             `live setupComplete timed out (closed=${closed} code=${closeCode || "n/a"} reason=${closeReason || "none"})`
@@ -169,10 +185,10 @@ export class GeminiLiveSession {
         );
       }, SETUP_TIMEOUT_MS);
       const iv = setInterval(() => {
-        if (setupDone) {
+        if (socketError) {
           clearTimeout(t);
           clearInterval(iv);
-          resolve();
+          reject(socketError);
         } else if (closed) {
           clearTimeout(t);
           clearInterval(iv);
@@ -181,9 +197,13 @@ export class GeminiLiveSession {
               `live setup failed (closed code=${closeCode} reason=${closeReason || "none"} after ${Date.now() - started}ms)`
             )
           );
+        } else if (setupDone && ws.readyState === WebSocket.OPEN) {
+          clearTimeout(t);
+          clearInterval(iv);
+          resolve();
         }
       }, 20);
-    });
+    }).catch(closeFailedConnection);
 
     if (opts.historySummary?.trim()) {
       ws.send(JSON.stringify(buildHistoryClientContent(opts.historySummary.trim())));

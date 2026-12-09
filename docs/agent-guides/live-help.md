@@ -74,6 +74,10 @@ file search, URL context, and tool calls on the Live socket are not part of v1.
 The text session stays active in parallel. To change a tutor that has gone off
 course, cancel the call and create a new one with a better `system` prompt.
 
+A provider socket close or error ends the call and releases its voice
+connection. The end reason retains the provider's close code/reason or error
+message; it does not imply the conversation completed successfully.
+
 `notifyThread` is opt-in. Set it only when the deployment's transcript policy
 allows a short transcript in that thread. Calls do not save WAV or PCM files.
 A missing notification thread must not terminate the call.

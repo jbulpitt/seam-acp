@@ -704,7 +704,10 @@ describe.sequential("R5 native production lifecycle", () => {
         injectedCause: fault ? { operation: "cleanup inspection", code: "ETIMEDOUT", syscall: "spawnSync /bin/ps" } : null,
         first, before, second, nativeLaunches: nativeRows().length, cleanupCalls: inspections.length,
         closeCalls: close.mock.calls.length,
-        sameClosePromise: close.mock.results.length >= 2 && close.mock.results[0]!.value === close.mock.results[1]!.value,
+        sameClosePromise: close.mock.results[before.closeCalls]?.value !== undefined
+          && close.mock.results[0]!.value === close.mock.results[before.closeCalls]!.value,
+        faultClearedBeforeContinuation: !fault || injected,
+        oldAliveAfterContinuation: alive(nativeRows()[0]!.pid!),
         inspections, spawnChecks, sameAcp: f.runtime.getSessionInfo()!.sessionId === sessionId,
         resumedSameConversation: nativeRows()[1]?.resumedConversation === nativeRows()[0]?.conversationId };
       console.info("AGY_CLEANUP_RELIABILITY", JSON.stringify(receipt));

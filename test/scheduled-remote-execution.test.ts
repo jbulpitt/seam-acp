@@ -47,6 +47,7 @@ function setup(location = REMOTE) {
   cleanups.push(() => store.close());
   const calls = { news: [] as any[], loads: [] as any[], prompts: [] as any[], configs: [] as any[], children: [] as any[] };
   const onPrompt = vi.fn(async () => {});
+  const onNew = vi.fn(async () => {});
   const afterText = vi.fn(async () => {});
   const fallback = { code: undefined as string | undefined };
   const logs: any[] = [];
@@ -61,7 +62,7 @@ function setup(location = REMOTE) {
       options: [MODEL, OVERRIDE_MODEL].map(value => ({ value, name: value })) }];
     agent({ name: "synthetic-466" })
       .onRequest(methods.agent.initialize, () => ({ protocolVersion: PROTOCOL_VERSION, agentCapabilities: { loadSession: true } }))
-      .onRequest(methods.agent.session.new, ({ params }) => { calls.news.push(params); return { sessionId: "scheduled-acp", configOptions }; })
+      .onRequest(methods.agent.session.new, async ({ params }) => { calls.news.push(params); await onNew(); return { sessionId: "scheduled-acp", configOptions }; })
       .onRequest(methods.agent.session.load, ({ params }) => { calls.loads.push(params); return { sessionId: params.sessionId, configOptions }; })
       .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
         calls.configs.push(params); configOptions[0]!.currentValue = String(params.value); return { configOptions };
@@ -124,8 +125,56 @@ function setup(location = REMOTE) {
     orch.setBridgeHub(hub as any);
     return orch;
   };
-  return { cwd, store, calls, onPrompt, afterText, fallback, logs, logger, localSpawn, remoteSpawn, localDelete, profile, record, row, router, mux, hub, adapter, make, globalMcp, remoteSeam };
+  return { cwd, store, calls, onNew, onPrompt, afterText, fallback, logs, logger, localSpawn, remoteSpawn, localDelete, profile, record, row, router, mux, hub, adapter, make, globalMcp, remoteSeam };
 }
+
+describe("scheduled ACP session/new failure cause", () => {
+  it.each([
+    { name: "retained ps timeout", message: "Internal error", details: "spawnSync /bin/ps ETIMEDOUT",
+      expected: "Internal error: spawnSync /bin/ps ETIMEDOUT" },
+    { name: "missing detail", message: "Internal error", details: undefined, expected: "Internal error" },
+    { name: "blank detail", message: "Internal error", details: "  ", expected: "Internal error" },
+    { name: "generic detail", message: "Internal error", details: "Internal error", expected: "Internal error" },
+    { name: "non-text detail", message: "Internal error", details: { private: "not display text" }, expected: "Internal error" },
+    { name: "descriptive provider error", message: "Workspace discovery failed: spawnSync /bin/ps ETIMEDOUT",
+      details: "additional transport detail", expected: "Workspace discovery failed: spawnSync /bin/ps ETIMEDOUT" },
+    { name: "redacted detail", message: "Internal error",
+      details: "spawnSync /bin/ps ETIMEDOUT; token=sk-secret-diagnostic-canary-1234 user=student@example.com [redacted]",
+      expected: "Internal error: spawnSync /bin/ps ETIMEDOUT; token=[redacted] user=[redacted] [redacted]" },
+  ])("settles and delivers $name once without submitting a prompt", async ({ message, details, expected }) => {
+    const h = setup(), orch = h.make();
+    h.onNew.mockRejectedValue(new RequestError(-32603, message, details === undefined ? undefined : { details }));
+    const settle = vi.spyOn(h.store.scheduledOccurrences, "settle");
+    const manager = new ScheduledPromptManager({ store: h.store, logger: h.logger,
+      resolveExecution: row => orch.scheduleExecution(row), onFire: (id, occurrence) => orch.runScheduledPrompt(id, occurrence) });
+    const key = scheduledOccurrenceKey(h.row.id, "2026-12-10T14:06:00.000Z");
+    try {
+      await manager["fire"](h.row.id, key);
+      const attempt = h.store.turnAttempts.get(key.id)!;
+      expect(attempt.outcome).toMatchObject({ status: "failed", error: expected });
+      expect(attempt).toMatchObject({ state: "completed", deliveryDone: true, promptStarted: false, acpSessionId: null });
+      expect(attempt.submissions).toBeUndefined();
+      expect(h.calls.news).toHaveLength(1);
+      expect(h.calls.prompts).toEqual([]);
+      expect(h.calls.loads).toEqual([]);
+      expect(h.store.get(h.record.id)?.acpSessionId).toBe("live-session-untouched");
+      expect(h.logs).toContainEqual(expect.objectContaining({ operation: "session/new", errorCode: -32603,
+        errorMessage: message, ...(details === undefined ? {} : { errorData: { details } }) }));
+      expect(h.adapter.sendPanel).toHaveBeenLastCalledWith(expect.objectContaining({ id: "output" }),
+        expect.objectContaining({ description: `❌ ${expected}` }), expect.anything());
+      expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe(`error: ${expected}`);
+      expect(settle).toHaveBeenCalledExactlyOnceWith(key.id);
+      expect(h.store.scheduledOccurrences.pending()).toEqual([]);
+      expect(h.calls.children.every(child => child.killed)).toBe(true);
+      const deliveryCount = h.adapter.sendPanel.mock.calls.length;
+      await manager["fire"](h.row.id, key);
+      expect(h.calls.news).toHaveLength(1);
+      expect(h.calls.prompts).toEqual([]);
+      expect(h.adapter.sendPanel).toHaveBeenCalledTimes(deliveryCount);
+      expect(settle).toHaveBeenCalledOnce();
+    } finally { manager.stop(); }
+  });
+});
 
 describe("#545 durable scheduled degradation", () => {
   it("records an isolated ingest fallback through real injectTurn and the durable attempt", async () => {

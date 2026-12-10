@@ -141,7 +141,11 @@ describe("scheduled ACP session/new failure cause", () => {
     { name: "redacted detail", message: "Internal error",
       details: "spawnSync /bin/ps ETIMEDOUT; token=sk-secret-diagnostic-canary-1234 user=student@example.com [redacted]",
       expected: "Internal error: spawnSync /bin/ps ETIMEDOUT; token=[redacted] user=[redacted] [redacted]" },
+    { name: "overlapping environment and email detail", message: "Internal error",
+      details: "spawnSync /bin/ps ETIMEDOUT; token=sk-test-diagnostic-canary-1234; student@example.test; [redacted]",
+      expected: "Internal error: spawnSync /bin/ps ETIMEDOUT; token=[redacted] [redacted]; [redacted]" },
   ])("settles and delivers $name once without submitting a prompt", async ({ message, details, expected }) => {
+    vi.stubEnv("NODE_ENV", "test");
     const h = setup(), orch = h.make();
     h.onNew.mockRejectedValue(new RequestError(-32603, message, details === undefined ? undefined : { details }));
     const settle = vi.spyOn(h.store.scheduledOccurrences, "settle");
@@ -151,6 +155,14 @@ describe("scheduled ACP session/new failure cause", () => {
     try {
       await manager["fire"](h.row.id, key);
       const attempt = h.store.turnAttempts.get(key.id)!;
+      if (typeof details === "string" && details.includes("student@")) {
+        for (const display of [attempt.outcome?.error, JSON.stringify(h.adapter.sendPanel.mock.calls)]) {
+          expect(display).toContain("spawnSync /bin/ps ETIMEDOUT");
+          expect(display).not.toContain("student");
+          expect(display).not.toContain("example");
+          expect(display).not.toContain("diagnostic-canary");
+        }
+      }
       expect(attempt.outcome).toMatchObject({ status: "failed", error: expected });
       expect(attempt).toMatchObject({ state: "completed", deliveryDone: true, promptStarted: false, acpSessionId: null });
       expect(attempt.submissions).toBeUndefined();
@@ -172,7 +184,7 @@ describe("scheduled ACP session/new failure cause", () => {
       expect(h.calls.prompts).toEqual([]);
       expect(h.adapter.sendPanel).toHaveBeenCalledTimes(deliveryCount);
       expect(settle).toHaveBeenCalledOnce();
-    } finally { manager.stop(); }
+    } finally { manager.stop(); vi.unstubAllEnvs(); }
   });
 });
 

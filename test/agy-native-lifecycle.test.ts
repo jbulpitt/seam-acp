@@ -12,6 +12,8 @@ import type { Logger } from "../packages/core/src/lib/logger.js";
 import { createOrdinaryAgyFixture } from "./helpers/agy-runtime-fixture.js";
 import { ModelCatalogService } from "../packages/core/src/core/model-catalog/service.js";
 import { ModelCatalogStore } from "../packages/core/src/core/model-catalog/store.js";
+import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
+import * as processGroup from "../packages/adapters/src/process-group.js";
 
 const fixtures = fileURLToPath(new URL("./fixtures/agy-native-capabilities/", import.meta.url));
 const logger = pino({ level: "silent" }) as unknown as Logger;
@@ -655,6 +657,75 @@ describe.sequential("R5 native production lifecycle", () => {
       await f.runtime.dispose();
       await f.runtime.dispose();
     } finally { await f.close(); }
+  }, 15_000);
+
+  it.each([false, true])("cleanup reliability: same-session continuation after transient inspection fault=%s", async fault => {
+    const f = await fixture();
+    const sessionId = f.runtime.getSessionInfo()!.sessionId;
+    const terminate = processGroup.terminateProcessGroup;
+    const inspections: Array<{ pid: number | undefined; injected: boolean; reaped?: boolean }> = [];
+    const children: Parameters<typeof terminate>[0][] = [];
+    const spawnChecks: Array<{ oldReaped: boolean; oldAlive: boolean }> = [];
+    const nativeRows = () => f.rows().filter(row => row.prompt === "capability-turn-two" || row.prompt === "continue");
+    let injected = false;
+    const reap = vi.spyOn(processGroup, "terminateProcessGroup").mockImplementation(async (child, grace) => {
+      const row = nativeRows().find(row => row.pid === child.pid);
+      if (!row) return terminate(child, grace);
+      children.push(child);
+      const inspection = { pid: child.pid, injected: fault && !injected, reaped: undefined as boolean | undefined };
+      inspections.push(inspection);
+      if (inspection.injected) {
+        injected = true;
+        throw Object.assign(new Error("synthetic cleanup inspection failure"), { code: "ETIMEDOUT", syscall: "spawnSync /bin/ps" });
+      }
+      inspection.reaped = await terminate(child, grace);
+      return inspection.reaped;
+    });
+    const close = vi.spyOn(AgyTurnLifecycle.prototype, "close");
+    const prepare = f.ordinary.runtime.prepare.bind(f.ordinary.runtime);
+    const launch = vi.spyOn(f.ordinary.runtime, "prepare").mockImplementation((args, cwd, options) => {
+      const prepared = prepare(args, cwd, options);
+      return { close: prepared.close, spawn: () => {
+        const old = nativeRows()[0];
+        if (old) spawnChecks.push({ oldReaped: inspections.some(call => call.pid === old.pid && call.reaped === true), oldAlive: alive(old.pid!) });
+        return prepared.spawn();
+      } };
+    });
+    const request = (text: string) => f.runtime.request<{ stopReason: string }>("session/prompt", {
+      sessionId, prompt: [{ type: "text", text }],
+    }).then(value => ({ ok: true as const, value }), error => ({ ok: false as const,
+      error: { message: String(error.message), code: error.code, data: error.data } }));
+    try {
+      const first = await request("capability-turn-two");
+      const before = { launches: nativeRows().length, cleanupCalls: inspections.length,
+        closeCalls: close.mock.calls.length, oldAlive: alive(nativeRows()[0]!.pid!) };
+      const second = await request("continue");
+      const receipt = { fault, injectedFaultCount: inspections.filter(call => call.injected).length,
+        first, before, second, nativeLaunches: nativeRows().length, cleanupCalls: inspections.length,
+        closeCalls: close.mock.calls.length,
+        sameClosePromise: close.mock.results.length >= 2 && close.mock.results[0]!.value === close.mock.results[1]!.value,
+        inspections, spawnChecks, sameAcp: f.runtime.getSessionInfo()!.sessionId === sessionId,
+        resumedSameConversation: nativeRows()[1]?.resumedConversation === nativeRows()[0]?.conversationId };
+      console.info("AGY_CLEANUP_RELIABILITY", JSON.stringify(receipt));
+      expect(first).toMatchObject(fault
+        ? { ok: false, error: { code: -32603, data: { code: "protocol_error", errorKind: "protocol_error" } } }
+        : { ok: true, value: { stopReason: "end_turn" } });
+      expect(before).toMatchObject({ launches: 1, cleanupCalls: 1 });
+      expect(receipt.injectedFaultCount).toBe(fault ? 1 : 0);
+      expect(inspections.filter(call => call.pid === nativeRows()[0]!.pid)).toHaveLength(fault ? 2 : 1);
+      expect(second).toMatchObject({ ok: true, value: { stopReason: "end_turn" } });
+      expect(nativeRows()).toHaveLength(2);
+      expect(receipt.sameAcp).toBe(true);
+      expect(receipt.resumedSameConversation).toBe(true);
+      expect(spawnChecks).toEqual([{ oldReaped: true, oldAlive: false }]);
+    } finally {
+      launch.mockRestore(); close.mockRestore(); reap.mockRestore();
+      for (const child of children) {
+        const reaped = await terminate(child, 1_000);
+        console.info("AGY_CLEANUP_TEST_TEARDOWN", JSON.stringify({ reaped }));
+      }
+      await f.close();
+    }
   }, 15_000);
 
   it("surfaces not_reaped and refuses replacement when group signalling fails", async () => {

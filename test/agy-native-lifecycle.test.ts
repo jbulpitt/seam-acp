@@ -701,6 +701,7 @@ describe.sequential("R5 native production lifecycle", () => {
         closeCalls: close.mock.calls.length, oldAlive: alive(nativeRows()[0]!.pid!) };
       const second = await request("continue");
       const receipt = { fault, injectedFaultCount: inspections.filter(call => call.injected).length,
+        injectedCause: fault ? { operation: "cleanup inspection", code: "ETIMEDOUT", syscall: "spawnSync /bin/ps" } : null,
         first, before, second, nativeLaunches: nativeRows().length, cleanupCalls: inspections.length,
         closeCalls: close.mock.calls.length,
         sameClosePromise: close.mock.results.length >= 2 && close.mock.results[0]!.value === close.mock.results[1]!.value,
@@ -733,6 +734,8 @@ describe.sequential("R5 native production lifecycle", () => {
     const pending = f.runtime.prompt("r5-term");
     void pending.catch(() => {});
     let killSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const reap = vi.spyOn(processGroup, "terminateProcessGroup");
+    const close = vi.spyOn(AgyTurnLifecycle.prototype, "close");
     try {
       await vi.waitFor(() => expect(f.events.some(event => event.kind === "agent-thought")).toBe(true), { timeout: 5000 });
       const row = f.rows().find(row => row.prompt === "r5-term")!;
@@ -746,6 +749,11 @@ describe.sequential("R5 native production lifecycle", () => {
       expect(alive(row.pid!)).toBe(true);
       await expect(f.runtime.prompt("capability-turn-one")).rejects.toThrow("not_reaped");
       expect(f.rows().some(row => row.prompt === "capability-turn-one")).toBe(false);
-    } finally { killSpy?.mockRestore(); await f.close(); }
+      const nativeLaunches = f.rows().filter(row => row.prompt === "r5-term" || row.prompt === "capability-turn-one").length;
+      console.info("AGY_CLEANUP_PERMANENT_CONTROL", JSON.stringify({ nativeLaunches, cleanupCalls: reap.mock.calls.length,
+        closeCalls: close.mock.calls.length, originalAlive: alive(row.pid!), replacementLaunched: false }));
+      expect(nativeLaunches).toBe(1);
+      expect(reap).toHaveBeenCalledOnce();
+    } finally { reap.mockRestore(); close.mockRestore(); killSpy?.mockRestore(); await f.close(); }
   }, 20_000);
 });

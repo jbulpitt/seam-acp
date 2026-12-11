@@ -23,20 +23,27 @@ export function controllerQuotaProfiles(config: Config, logger: Logger) {
     profiles.push({ id: codex.id, displayName: codex.displayName, accountUsage: codex.accountUsage });
   }
   let agyRuntime: ReturnType<typeof makeAgyNativeRuntime> | ReturnType<typeof makeAgyUnpinnedRuntime> | undefined;
-  try {
-    agyRuntime = !(config.AGY_ENABLED || config.AGY_OLD_ROLLBACK_ENABLED)
-      ? undefined
-      : config.AGY_PIN === "unpinned"
+  const agyEnabled = config.AGY_ENABLED || config.AGY_OLD_ROLLBACK_ENABLED;
+  if (agyEnabled) profiles.push({ id: "agy", displayName: "Antigravity", account: config.AGY_CREDENTIAL_SCOPE });
+  const resolveAgyRuntime = () => {
+    try {
+      agyRuntime ??= config.AGY_PIN === "unpinned"
         ? makeAgyUnpinnedRuntime({ credentialScope: config.AGY_CREDENTIAL_SCOPE, cwd: process.cwd(), baseEnv: process.env })
         : makeAgyNativeRuntime({
             executable: config.AGY_CLI_PATH!, runtimeRoot: config.AGY_RUNTIME_ROOT!,
             version: config.AGY_VERSION, sha256: config.AGY_SHA256,
             credentialScope: config.AGY_CREDENTIAL_SCOPE, cwd: process.cwd(), baseEnv: process.env,
           });
-  } catch (error) {
-    config.agyDisabledReason = (error as Error).message;
-    logger.error({ err: error }, "AGY quota unavailable; unrelated agents remain enabled");
-  }
-  if (agyRuntime) profiles.push({ id: "agy", displayName: "Antigravity", runtime: agyRuntime.descriptor });
-  return { profiles, agyRuntime };
+      config.disabledFeatures = config.disabledFeatures?.filter(entry => entry.feature !== "agy-quota");
+      return agyRuntime;
+    } catch (error) {
+      config.disabledFeatures = [
+        ...(config.disabledFeatures ?? []).filter(entry => entry.feature !== "agy-quota"),
+        { feature: "agy-quota", cause: error instanceof Error ? error.message : String(error) },
+      ];
+      logger.error({ err: error }, "AGY quota unavailable; unrelated agents remain enabled");
+      throw error;
+    }
+  };
+  return { profiles, agyRuntime: agyEnabled ? resolveAgyRuntime : undefined };
 }

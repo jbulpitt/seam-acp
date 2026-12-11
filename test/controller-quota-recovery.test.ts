@@ -39,8 +39,9 @@ async function register(cfg: Config) {
   vi.mocked(adapters.fetchAgyUserStatus).mockResolvedValue({ groups: [{ displayName: "Gemini Models", buckets: [
     { bucketId: "fixture", displayName: "Fixture", window: "5h", remainingFraction: 0.75 },
   ] }] });
-  vi.mocked(adapters.fetchCopilotUsage).mockResolvedValue({} as never);
-  vi.mocked(adapters.fetchClaudeUsage).mockResolvedValue({} as never);
+  vi.mocked(adapters.fetchCopilotUsage).mockResolvedValue({ plan: "fixture-plan",
+    premiumInteractions: { entitlement: 100, remaining: 75, percentRemaining: 75, unlimited: false } } as never);
+  vi.mocked(adapters.fetchClaudeUsage).mockResolvedValue({ fiveHour: { utilization: 20 }, sevenDay: null } as never);
   const profiles = controllerQuotaProfiles(cfg, logger);
   const usage = createUsageProviderPort(profiles);
   const host = new PluginHost(logger); hosts.push(host);
@@ -92,7 +93,7 @@ describe("configured controller AGY quota recovery", () => {
       const attempts = vi.mocked(adapters.makeAgyUnpinnedRuntime).mock.calls.length;
       for (let i = 0; i < 3; i++) expect(await f.row()).toMatchObject({ ok: false, error: timeoutCause });
       expect(adapters.makeAgyUnpinnedRuntime).toHaveBeenCalledTimes(attempts);
-      expect(await f.row("copilot")).toMatchObject({ agentId: "copilot", ok: true });
+      expect(await f.row("copilot")).toMatchObject({ agentId: "copilot", ok: true, plan: "fixture-plan", weekly: { usedPercent: 25 } });
       expect(adapters.fetchCopilotUsage).toHaveBeenCalled();
       failing = false;
       await f.refresh();
@@ -159,9 +160,9 @@ describe("configured controller AGY quota recovery", () => {
     const cfg = config({ AGY_PIN: "pinned", AGY_CLI_PATH: "/missing-fixture/agy", AGY_RUNTIME_ROOT: "/missing-fixture",
       AGY_VERSION: "fixture-version", AGY_SHA256: "a".repeat(64) });
     const f = await register(cfg);
-    expect(await f.row()).toMatchObject({ ok: false, error: expect.stringMatching(/ENOENT/) });
+    expect(await f.row()).toMatchObject({ ok: false, error: "AGY_RUNTIME_ROOT does not exist: /missing-fixture" });
     await f.refresh();
-    expect(await f.row()).toMatchObject({ ok: false, error: expect.stringMatching(/ENOENT/) });
+    expect(await f.row()).toMatchObject({ ok: false, error: "AGY_RUNTIME_ROOT does not exist: /missing-fixture" });
     expect(adapters.makeAgyNativeRuntime).toHaveBeenLastCalledWith({ executable: cfg.AGY_CLI_PATH,
       runtimeRoot: cfg.AGY_RUNTIME_ROOT, version: cfg.AGY_VERSION, sha256: cfg.AGY_SHA256,
       credentialScope: scope, cwd: process.cwd(), baseEnv: process.env });

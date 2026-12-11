@@ -36,7 +36,9 @@ function config(extra: Record<string, string> = {}) {
     AGY_DEFAULT_MODEL: "fixture-model", ...extra }, warn: () => {} });
 }
 async function register(cfg: Config) {
-  vi.mocked(adapters.fetchAgyUserStatus).mockResolvedValue({ groups: [] });
+  vi.mocked(adapters.fetchAgyUserStatus).mockResolvedValue({ groups: [{ displayName: "Gemini Models", buckets: [
+    { bucketId: "fixture", displayName: "Fixture", window: "5h", remainingFraction: 0.75 },
+  ] }] });
   vi.mocked(adapters.fetchCopilotUsage).mockResolvedValue({} as never);
   vi.mocked(adapters.fetchClaudeUsage).mockResolvedValue({} as never);
   const profiles = controllerQuotaProfiles(cfg, logger);
@@ -55,7 +57,14 @@ async function register(cfg: Config) {
   };
   const refresh = () => host.components.dispatch({ kind: "button", customId: "seam-quota:refresh",
     deferUpdate: async () => {}, followUpEphemeral: async () => {} } as never);
-  return { profiles, usage, host, lookup, row, refresh };
+  const slash = async () => {
+    const replies: string[] = [];
+    await host.slash.dispatch("seam", "info", "usage", { ...invocation, actor: { id: "123", name: "Fixture" },
+      string: () => null, boolean: () => null, acknowledge: async () => {},
+      reply: async text => { replies.push(text); } });
+    return replies.join("\n");
+  };
+  return { profiles, usage, host, lookup, row, refresh, slash };
 }
 
 describe("configured controller AGY quota recovery", () => {
@@ -83,7 +92,7 @@ describe("configured controller AGY quota recovery", () => {
       const attempts = vi.mocked(adapters.makeAgyUnpinnedRuntime).mock.calls.length;
       for (let i = 0; i < 3; i++) expect(await f.row()).toMatchObject({ ok: false, error: timeoutCause });
       expect(adapters.makeAgyUnpinnedRuntime).toHaveBeenCalledTimes(attempts);
-      expect((await f.row("copilot")).agentId).toBe("copilot");
+      expect(await f.row("copilot")).toMatchObject({ agentId: "copilot", ok: true });
       expect(adapters.fetchCopilotUsage).toHaveBeenCalled();
       failing = false;
       await f.refresh();
@@ -92,7 +101,7 @@ describe("configured controller AGY quota recovery", () => {
       expect(adapters.makeAgyUnpinnedRuntime).toHaveBeenCalledTimes(attempts + 1);
       expect(adapters.fetchAgyUserStatus).toHaveBeenCalledExactlyOnceWith(runtime, expect.any(AbortSignal));
       expect((await (await fetch(url)).json()).disabledFeatures).toEqual([{ feature: "other-fixture", cause: "unrelated cause" }]);
-      await f.usage.readUsage(f.usage.binding("agy"));
+      expect(await f.slash()).toContain("Gemini Models");
       expect(adapters.makeAgyUnpinnedRuntime).toHaveBeenCalledTimes(attempts + 1);
       console.info("AGY_QUOTA_RECOVERY", JSON.stringify({ sourceRetained: true, cause: timeoutCause,
         constructionAttemptsBeforeRecovery: attempts, constructionAttemptsAfterRecovery: attempts + 1,
@@ -120,6 +129,7 @@ describe("configured controller AGY quota recovery", () => {
     vi.mocked(adapters.makeAgyUnpinnedRuntime).mockImplementation(() => { throw new Error(timeoutCause); });
     const cfg = config(); const f = await register(cfg);
     expect(await f.row()).toMatchObject({ ok: false, error: timeoutCause });
+    expect(await f.slash()).toContain(timeoutCause);
     const attempts = vi.mocked(adapters.makeAgyUnpinnedRuntime).mock.calls.length;
     await f.refresh();
     expect(adapters.makeAgyUnpinnedRuntime).toHaveBeenCalledTimes(attempts + 1);
@@ -130,7 +140,7 @@ describe("configured controller AGY quota recovery", () => {
   });
 
   it.each([false, true])("preserves disabled configuration and its legitimate reason (invalid=%s)", async invalid => {
-    const cfg = config(invalid ? { AGY_PIN: "native", AGY_CLI_PATH: "", AGY_VERSION: "", AGY_SHA256: "" }
+    const cfg = config(invalid ? { AGY_PIN: "pinned", AGY_CLI_PATH: "", AGY_VERSION: "", AGY_SHA256: "" }
       : { AGY_ENABLED: "false" });
     expect(cfg.AGY_ENABLED).toBe(false);
     const disabled = configDisabledFeatures(cfg);
@@ -146,7 +156,7 @@ describe("configured controller AGY quota recovery", () => {
   it("retains the selected pinned verifier and never falls back to ordinary AGY after verification fails", async () => {
     const actual = await vi.importActual<typeof import("@seam/adapters")>("@seam/adapters");
     vi.mocked(adapters.makeAgyNativeRuntime).mockImplementation(actual.makeAgyNativeRuntime);
-    const cfg = config({ AGY_PIN: "native", AGY_CLI_PATH: "/missing-fixture/agy", AGY_RUNTIME_ROOT: "/missing-fixture",
+    const cfg = config({ AGY_PIN: "pinned", AGY_CLI_PATH: "/missing-fixture/agy", AGY_RUNTIME_ROOT: "/missing-fixture",
       AGY_VERSION: "fixture-version", AGY_SHA256: "a".repeat(64) });
     const f = await register(cfg);
     expect(await f.row()).toMatchObject({ ok: false, error: expect.stringMatching(/ENOENT/) });

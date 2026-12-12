@@ -1,7 +1,7 @@
 import { testSessionRouter } from "./helpers/session-fixture.js";
 /** #466: real scheduled runner + injectTurn + ACP, synthetic execution boundaries only. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EventEmitter, once } from "node:events";
@@ -513,7 +513,7 @@ async function nativeConfiguringSchedule(appliedInitially = true) {
   const port = (http.address() as { port: number }).port;
   let peer: WebSocket | undefined;
   const peers: WebSocket[] = [], controllers: WebSocket[] = [];
-  const frames: any[] = [], configurations: any[] = [], configured: any[] = [], input: any[] = [], causes: any[] = [];
+  const frames: any[] = [], configurations: any[] = [], configured: any[] = [], input: any[] = [], causes: any[] = [], promptBindings: any[] = [];
   const wireMux = makeMux({ id: REMOTE, turnTimeoutSeconds: 15, onDisconnect: h.disconnect,
     onHello: () => h.reconnect() });
   const slots = new SupervisedSlots({ client, localCwd: h.cwd,
@@ -550,7 +550,12 @@ async function nativeConfiguringSchedule(appliedInitially = true) {
         const reply = () => next.send(JSON.stringify({ type: "rpc_reply", id: frame.id, ok: true, result }));
         if (holdNext) heldReply = reply; else reply();
       } else if (frame.type === "data") {
-        input.push(...frame.data.trim().split("\n").map((line: string) => JSON.parse(line)));
+        const messages = frame.data.trim().split("\n").map((line: string) => JSON.parse(line));
+        input.push(...messages);
+        if (messages.some((message: any) => message.method === "session/prompt")) {
+          const active = h.store.turnAttempts.list("active");
+          promptBindings.push(active.map(row => ({ acp: row.acpSessionId, started: row.promptStarted })));
+        }
         await slots.writeInput(frame.slot, frame.data);
       } else if (frame.type === "kill") await slots.kill(frame.slot).catch(() => {});
       else if (frame.type === "cmd") {
@@ -589,7 +594,7 @@ async function nativeConfiguringSchedule(appliedInitially = true) {
   });
   await reconnectTransport();
   return { ...h, wireMux, slots, client, spawned, frames, input, configurations, configured, causes,
-    reconnectTransport, nativeRequests, refuse: () => { refuseNext = true; },
+    reconnectTransport, nativeRequests, promptBindings, refuse: () => { refuseNext = true; },
     holdReply: () => { holdNext = true; }, reply: () => heldReply?.(),
     oldReply: () => controller?.send(JSON.stringify({ type: "rpc_reply", id: configurations[0].id, ok: true, result: { projectMcpInjection: true } })),
   };
@@ -615,6 +620,10 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
       expect(h.input.filter(frame => frame.method === "initialize")).toHaveLength(1);
       expect(h.input.filter(frame => frame.method === "session/new")).toHaveLength(1);
       expect(h.input.filter(frame => frame.method === "session/prompt")).toHaveLength(1);
+      expect(h.promptBindings).toEqual([[{ acp: "scheduled-acp", started: true }]]);
+      const native = readFileSync(h.nativeRequests, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      for (const method of ["initialize", "session/new", "session/prompt"]) expect(native.filter(row => row.method === method)).toHaveLength(1);
+      expect(new Set(native.map(row => row.pid)).size).toBe(1);
       expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "completed", deliveryDone: true,
         acpSessionId: "scheduled-acp", outcome: { status: "completed", output: "resumed ok" } });
       expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(true);
@@ -627,6 +636,41 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
       h.store.turnAttempts.cancel(key.id, "synthetic test teardown");
       h.reconnect(); await turn;
     }
+  }, 30_000);
+
+  it.each(["cancel", "supersede"] as const)("stops native configuration replay on %s during reconnect", async action => {
+    const h = await nativeConfiguringSchedule();
+    const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await prepromptBoundary(h, key.id); await drainPreprompt();
+      const old = h.store.turnAttempts.get(key.id)!;
+      expect(old).toMatchObject({ state: "active", promptStarted: false });
+      if (action === "cancel") h.store.turnAttempts.cancel(key.id, "synthetic owner cancellation");
+      else {
+        h.store.turnAttempts.markStalled(key.id, "synthetic supersession");
+        h.store.turnAttempts.claim(old.spec, old.identity, old.ownerBoot, "schedule");
+      }
+      await h.reconnectTransport(); await turn;
+      expect(h.configurations).toHaveLength(1); expect(h.spawned).not.toHaveBeenCalled(); expect(h.input).toEqual([]);
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: action === "cancel" ? "cancelled" : "active",
+        generation: action === "cancel" ? old.generation : old.generation + 1, promptStarted: false, acpSessionId: null });
+      expect(h.adapter.sendPanel.mock.calls.some(([, panel]: any[]) => panel?.title === `⏰ ${h.row.name}`)).toBe(false);
+    } finally { h.store.turnAttempts.cancel(key.id, "synthetic teardown"); h.reconnect(); await turn; }
+  }, 30_000);
+
+  it("keeps the existing reconnect wait beyond 15 minutes, then cancels without native startup", async () => {
+    const h = await nativeConfiguringSchedule();
+    const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await prepromptBoundary(h, key.id); await drainPreprompt();
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      await vi.advanceTimersByTimeAsync(16 * 60_000);
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "active", promptStarted: false });
+      expect(h.input).toEqual([]); expect(h.configurations).toHaveLength(1);
+      h.store.turnAttempts.cancel(key.id, "synthetic wait cancelled"); await turn;
+      expect(h.store.turnAttempts.get(key.id)?.state).toBe("cancelled");
+      expect(h.spawned).not.toHaveBeenCalled(); expect(h.input).toEqual([]);
+    } finally { vi.useRealTimers(); h.store.turnAttempts.cancel(key.id, "synthetic teardown"); h.reconnect(); await turn; }
   }, 30_000);
 
   it("keeps a definitive configuration refusal terminal with its cause and no prompt", async () => {

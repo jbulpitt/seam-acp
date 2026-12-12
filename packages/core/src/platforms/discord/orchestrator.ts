@@ -12928,7 +12928,7 @@ export class Orchestrator {
             assertCurrent: assertCurrent!,
             waitForReconnect: async cause => {
               assertCurrent!();
-              this.logger.warn({ id: attempt!.id, cause, outcomeUnknown: cause.outcomeUnknown },
+              this.logger.warn({ id: attempt!.id, err: cause, outcomeUnknown: cause.outcomeUnknown },
                 "scheduled: slot configuration interrupted; retaining the same held slot");
               await this.waitForTurnHost(attempt!.id, location, undefined,
                 async () => { await this.adapter.sendMessage(channel, "Reconnecting to session…"); });

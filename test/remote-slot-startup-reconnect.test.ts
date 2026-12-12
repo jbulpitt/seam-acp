@@ -56,9 +56,11 @@ describe("held slot configuration reconnect", () => {
     const starting = h.start(); const old = h.first.rpc(); h.child().stdin.write("held input");
     h.params.mcpServers[0]!.args[0] = "changed"; h.params.agentId = "changed-agent";
     h.first.close(); await flush();
-    expect(h.recovery.waitForReconnect).toHaveBeenCalledWith(expect.objectContaining({ outcomeUnknown: true }));
+    expect(h.recovery.waitForReconnect).toHaveBeenCalledWith(expect.objectContaining({ outcomeUnknown: true }), expect.any(Function));
+    expect((h.recovery.waitForReconnect.mock.calls[0] as any)[1]()).toBe(false);
     expect(h.unlock).not.toHaveBeenCalled();
     const next = h.attach(); h.wait.release(); await flush();
+    expect((h.recovery.waitForReconnect.mock.calls[0] as any)[1]()).toBe(true);
     const retry = next.rpc(); expect(retry.params).toEqual(old.params); expect(retry.agentId).toBe(old.agentId); expect(retry.id).not.toBe(old.id);
     next.deliver({ type: "rpc_reply", id: old.id, ok: true, result: { cwdFallback: { requested: "/synthetic", used: "/stale" } } });
     await flush(); expect(h.unlock).not.toHaveBeenCalled(); expect(next.sent.some(frame => frame.type === "data")).toBe(false);

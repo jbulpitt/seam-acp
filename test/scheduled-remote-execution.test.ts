@@ -912,6 +912,96 @@ function scheduledGate() {
   return { promise, release };
 }
 
+describe("scheduled ownership across parent resolution", () => {
+  function missingParent() {
+    const h = offlineSchedule("isolated");
+    h.store.upsert({ ...h.record, parentRef: null });
+    h.store.upsertScheduled({ ...h.row, parentRef: null });
+    const entered = [scheduledGate(), scheduledGate()];
+    const finish = [scheduledGate(), scheduledGate()];
+    let lookups = 0;
+    const resolveChannel = vi.fn(async (channel: any) => {
+      if (channel.id !== h.record.channelRef) return channel;
+      const index = lookups++;
+      if (index < entered.length) { entered[index]!.release(); await finish[index]!.promise; }
+      return { ...channel, parentId: "parent" };
+    });
+    Object.assign(h.adapter, { resolveChannel });
+    const counts = () => ({ allocations: h.remoteSpawn.mock.calls.length,
+      configurationRpcs: h.mux.rpc.mock.calls.filter(([method]) => method === "spawn").length,
+      initializes: h.calls.initializes.length, sessions: h.calls.news.length, prompts: h.calls.prompts.length,
+      resultPanels: h.adapter.sendPanel.mock.calls.filter(([, panel]: any[]) => panel?.title === `⏰ ${h.row.name}`).length });
+    const release = () => { for (const gate of finish) gate.release(); };
+    return { ...h, entered, finish, counts, release, resolveChannel };
+  }
+
+  it("stops the original claim after parent lookup while its same-boot successor delivers once", async () => {
+    const h = missingParent();
+    const key = scheduledOccurrenceKey(h.row.id);
+    const original = h.orch.runScheduledPrompt(h.row.id, key);
+    let replacement: Promise<void> | undefined;
+    try {
+      await h.entered[0]!.promise;
+      const old = h.store.turnAttempts.get(key.id)!;
+      expect(old).toMatchObject({ state: "active", generation: 1, promptStarted: false, acpSessionId: null });
+      expect(h.counts()).toEqual({ allocations: 0, configurationRpcs: 0, initializes: 0, sessions: 0, prompts: 0, resultPanels: 0 });
+      h.store.turnAttempts.markStalled(key.id, "synthetic parent lookup supersession");
+      replacement = h.orch.runScheduledPrompt(h.row.id, key);
+      await h.entered[1]!.promise;
+      const successor = h.store.turnAttempts.get(key.id)!;
+      expect(successor).toMatchObject({ state: "active", generation: old.generation + 1,
+        ownerBoot: old.ownerBoot, promptStarted: false, acpSessionId: null });
+      const before = h.counts();
+      h.finish[0]!.release(); await original;
+      const stale = h.counts();
+      const afterOld = h.store.turnAttempts.get(key.id)!;
+      const settledAfterOld = h.store.scheduledOccurrences.get(key.id)?.settled;
+      h.finish[1]!.release(); await replacement;
+      const complete = h.store.turnAttempts.get(key.id)!;
+      console.info("1190_PARENT_OWNERSHIP", JSON.stringify({
+        before, stale, originalGeneration: old.generation, successorGeneration: successor.generation,
+        successorUnchangedAfterOld: JSON.stringify(afterOld) === JSON.stringify(successor),
+        settledAfterOld, final: h.counts(), outcome: complete.outcome,
+        state: complete.state, generation: complete.generation, acp: complete.acpSessionId,
+        deliveryDone: complete.deliveryDone, settled: h.store.scheduledOccurrences.get(key.id)?.settled,
+      }));
+      expect(stale).toEqual(before);
+      expect(afterOld).toEqual(successor);
+      expect(settledAfterOld).toBe(false);
+      expect(complete).toMatchObject({ state: "completed", generation: successor.generation,
+        deliveryDone: true, acpSessionId: "scheduled-acp", outcome: { status: "completed", output: "synthetic result" } });
+      expect(h.counts()).toEqual({ allocations: 1, configurationRpcs: 1, initializes: 1, sessions: 1, prompts: 1, resultPanels: 1 });
+      expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(true);
+    } finally { h.release(); h.reconnect(); await Promise.allSettled([original, ...(replacement ? [replacement] : [])]); }
+  });
+
+  it.each(["cancel", "shutdown"] as const)("keeps %s terminal before startup when parent resolution resumes", async action => {
+    const h = missingParent();
+    const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await h.entered[0]!.promise;
+      const old = h.store.turnAttempts.get(key.id)!;
+      if (action === "cancel") h.store.turnAttempts.cancel(key.id, "synthetic parent lookup cancellation");
+      else h.orch.suspendForRestart();
+      h.finish[0]!.release(); await turn;
+      expect(h.counts()).toEqual({ allocations: 0, configurationRpcs: 0, initializes: 0, sessions: 0, prompts: 0, resultPanels: 0 });
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ generation: old.generation, ownerBoot: old.ownerBoot,
+        state: action === "cancel" ? "cancelled" : "suspended", promptStarted: false, acpSessionId: null });
+    } finally { h.release(); h.reconnect(); await turn; }
+  });
+
+  it("lets the original current claim finish once after resolving its missing parent", async () => {
+    const h = missingParent();
+    const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await h.entered[0]!.promise; h.finish[0]!.release(); await turn;
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ generation: 1, state: "completed", deliveryDone: true,
+        outcome: { status: "completed", output: "synthetic result" } });
+      expect(h.counts()).toEqual({ allocations: 1, configurationRpcs: 1, initializes: 1, sessions: 1, prompts: 1, resultPanels: 1 });
+    } finally { h.release(); h.reconnect(); await turn; }
+  });
+});
+
 describe("same-boot scheduled generation ownership", () => {
   it.each(["active", "delivering"] as const)("keeps the newer %s owner intact when old configuration fails late", async phase => {
     const h = configuringOwnerSchedule(); h.holdReply();

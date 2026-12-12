@@ -48,12 +48,12 @@ describe("held slot configuration reconnect", () => {
   it("replays a frozen request, ignores the old RPC reply and unlocks once using current host metadata", async () => {
     const h = fixture(); h.first.deliver({ type: "hello", instanceId: "one" });
     const starting = h.start(); const old = h.first.rpc(); h.child().stdin.write("held input");
-    h.params.mcpServers[0]!.args[0] = "changed";
+    h.params.mcpServers[0]!.args[0] = "changed"; h.params.agentId = "changed-agent";
     h.first.close(); await flush();
     expect(h.recovery.waitForReconnect).toHaveBeenCalledWith(expect.objectContaining({ outcomeUnknown: true }));
     expect(h.unlock).not.toHaveBeenCalled();
     const next = h.attach(); h.wait.release(); await flush();
-    const retry = next.rpc(); expect(retry.params).toEqual(old.params); expect(retry.id).not.toBe(old.id);
+    const retry = next.rpc(); expect(retry.params).toEqual(old.params); expect(retry.agentId).toBe(old.agentId); expect(retry.id).not.toBe(old.id);
     next.deliver({ type: "rpc_reply", id: old.id, ok: true, result: { cwdFallback: { requested: "/synthetic", used: "/stale" } } });
     await flush(); expect(h.unlock).not.toHaveBeenCalled(); expect(next.sent.some(frame => frame.type === "data")).toBe(false);
     next.reply({ projectMcpInjection: true, rung1RecoveryVersion: 1, cwdFallback: { requested: "/synthetic", used: "/current" } });

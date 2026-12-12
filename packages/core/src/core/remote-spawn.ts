@@ -176,7 +176,7 @@ export async function spawnRemoteSlot(
         firstCause ??= error;
         child.remoteStartupCause = firstCause;
         assertPending();
-        await recovery.waitForReconnect(firstCause);
+        await recovery.waitForReconnect(error);
         assertPending();
       }
     }

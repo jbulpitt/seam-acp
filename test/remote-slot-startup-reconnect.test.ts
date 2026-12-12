@@ -23,7 +23,8 @@ function gate() {
 }
 const flush = async () => { for (let n = 0; n < 12; n++) await Promise.resolve(); };
 const sockets: Socket[] = [];
-afterEach(() => { for (const socket of sockets.splice(0)) socket.close(); vi.useRealTimers(); vi.restoreAllMocks(); });
+const owners: Array<() => void> = [];
+afterEach(() => { for (const stop of owners.splice(0)) stop(); for (const socket of sockets.splice(0)) socket.close(); vi.useRealTimers(); vi.restoreAllMocks(); });
 function fixture(online = true) {
   const mux = makeMux({ id: "configuration-fixture" });
   const first = new Socket(); sockets.push(first); if (online) mux.attach(first as never);
@@ -33,13 +34,18 @@ function fixture(online = true) {
   const recovery = { assertCurrent() { if (!current) throw stop; }, waitForReconnect: vi.fn(async () => wait.promise) };
   const params = { agentId: "synthetic", model: "exact-model", cwd: "/synthetic",
     mcpServers: [{ name: "fixture", command: "fixture-tool", args: ["original"], env: [] }] };
-  const start = () => spawnRemoteSlot(mux, params, recovery);
+  const start = () => {
+    const pending = spawnRemoteSlot(mux, params, recovery);
+    void pending.catch(() => {});
+    return pending;
+  };
   const child = () => spawn.mock.results.at(-1)!.value;
   const attach = (instance = "one", durable = true) => {
     const next = new Socket(); sockets.push(next); mux.attach(next as never);
     next.deliver({ type: "hello", instanceId: instance, ...(durable ? { capabilities: { durableSlots: true } } : {}) });
     return next;
   };
+  owners.push(() => { current = false; });
   return { mux, first, spawn, unlock, recovery, wait, stop, params, start, child, attach,
     cancel: () => { current = false; } };
 }

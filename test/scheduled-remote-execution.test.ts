@@ -696,6 +696,134 @@ describe("#487 production remote construction paths", () => {
   });
 });
 
+class AcquisitionSocket extends EventEmitter {
+  readyState = 1;
+  sent: any[] = [];
+  onSend?: (frame: any) => void;
+  send(raw: string) { const frame = JSON.parse(raw); this.sent.push(frame); this.onSend?.(frame); }
+  ping() {}
+  terminate() { this.close(); }
+  close() { this.readyState = 3; this.emit("close"); }
+  deliver(frame: object) { this.emit("message", Buffer.from(JSON.stringify(frame))); }
+}
+
+function configuringSchedule() {
+  const h = offlineSchedule("isolated");
+  const socket = new AcquisitionSocket();
+  const mux = makeMux({ id: REMOTE, onDisconnect: () => h.disconnect() });
+  mux.attach(socket as never);
+  cleanups.push(() => socket.close());
+  const applied: Array<{ slot: number; config: unknown }> = [];
+  const client = { listSlots: vi.fn(async () => ({ slots: [], health: [] })) };
+  const slots = new SupervisedSlots({ client: client as any, localCwd: h.cwd,
+    copilotCmd: "/unused/synthetic", onFrame() {}, onStderr() {} });
+  const causes: unknown[] = [];
+  const subsequentRpc = h.mux.rpc.getMockImplementation()!;
+  let firstConfiguration = true;
+  h.mux.rpc.mockImplementation(async (method, params, opts) => {
+    if (!firstConfiguration) return subsequentRpc(method, params, opts);
+    firstConfiguration = false;
+    try { return await mux.rpc(method, params, opts as any); }
+    catch (error) { causes.push(error); throw error; }
+  });
+  let paused = false, configured!: () => void, release!: () => void;
+  const configuration = new Promise<void>(resolve => { configured = resolve; });
+  const reply = new Promise<void>(resolve => { release = resolve; });
+  socket.onSend = frame => {
+    if (frame.type !== "rpc") return;
+    void dispatchBridgeRpc(frame.method, frame.params, frame.agentId, {
+      adapters: new Map([["agy", h.profile]]), workspaceRoot: h.cwd, cwd: h.cwd,
+      configureSlot(slot, config) {
+        slots.configure(slot, config); applied.push({ slot, config }); configured();
+      },
+    }).then(async () => { if (paused) await reply; socket.close(); }, error => socket.deliver({ type: "rpc_reply", id: frame.id,
+      ok: false, error: error.message }));
+  };
+  return { ...h, socket, wireMux: mux, slots, client, applied, causes,
+    configuration,
+    holdReply: () => { paused = true; }, releaseReply: release };
+}
+
+function scheduledGate() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+describe("same-boot scheduled generation ownership", () => {
+  it.each(["active", "delivering"] as const)("keeps the newer %s owner intact when old configuration fails late", async phase => {
+    const h = configuringSchedule(); h.holdReply();
+    await h.orch.loadPlugins();
+    const reached = scheduledGate(), finish = scheduledGate();
+    if (phase === "active") h.onPrompt.mockImplementation(async () => { reached.release(); await finish.promise; });
+    else h.adapter.sendPanel.mockImplementation(async (channel, panel: any) => {
+      if (panel?.title === `⏰ ${h.row.name}`) { reached.release(); await finish.promise; }
+      return { channel, id: "panel" };
+    });
+    const key = scheduledOccurrenceKey(h.row.id);
+    const oldRun = h.orch.runScheduledPrompt(h.row.id, key);
+    let replacement: Promise<void> | undefined;
+    try {
+      await h.configuration;
+      const old = h.store.turnAttempts.get(key.id)!;
+      expect(old).toMatchObject({ state: "active", promptStarted: false, acpSessionId: null });
+      expect(h.calls.initializes).toEqual([]); expect(h.calls.prompts).toEqual([]);
+      h.store.turnAttempts.markStalled(key.id, "synthetic newer acquisition");
+      replacement = h.orch.runScheduledPrompt(h.row.id, key);
+      await reached.promise;
+      const newer = h.store.turnAttempts.get(key.id)!;
+      expect(newer).toMatchObject({ generation: old.generation + 1, ownerBoot: old.ownerBoot,
+        state: phase === "active" ? "active" : "completed", promptStarted: true, deliveryDone: false });
+      const status = h.store.getScheduled(h.row.id)!.lastStatus;
+      const panelCount = h.adapter.sendPanel.mock.calls.length;
+      const messageCount = h.adapter.sendMessage.mock.calls.length;
+      expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(false);
+      h.releaseReply(); await oldRun; h.reconnect(); await drainPreprompt();
+      const current = h.store.turnAttempts.get(key.id)!;
+      console.info("1188_LATE_OWNER_RECEIPT", JSON.stringify({ phase, oldGeneration: old.generation,
+        generation: current.generation, state: current.state, settled: h.store.scheduledOccurrences.get(key.id)?.settled,
+        deliveryDone: current.deliveryDone, promptCalls: h.calls.prompts.length }));
+      expect(current).toEqual(newer);
+      expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(false);
+      expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe(status);
+      expect(h.adapter.sendPanel.mock.calls).toHaveLength(panelCount);
+      expect(h.adapter.sendMessage.mock.calls).toHaveLength(messageCount);
+      expect(h.causes[0]).toMatchObject({ outcomeUnknown: true });
+      finish.release(); await replacement;
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ generation: newer.generation,
+        state: "completed", deliveryDone: true, outcome: { status: "completed", output: "synthetic result" } });
+      expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(true);
+      expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe("ok");
+      expect(h.calls.initializes).toHaveLength(1); expect(h.calls.news).toHaveLength(1);
+      expect(h.calls.prompts).toHaveLength(1);
+      expect(h.adapter.sendPanel.mock.calls.filter(([, panel]: any[]) => panel?.title === `⏰ ${h.row.name}`)).toHaveLength(1);
+      expect(h.adapter.sendPanel.mock.calls.some(([, panel]: any[]) => panel?.title?.endsWith("— failed"))).toBe(false);
+    } finally {
+      h.releaseReply(); h.reconnect(); finish.release();
+      await Promise.allSettled([oldRun, ...(replacement ? [replacement] : [])]);
+    }
+  });
+
+  it("keeps current-owner cancellation terminal when configuration fails late", async () => {
+    const h = configuringSchedule(); h.holdReply();
+    await h.orch.loadPlugins();
+    const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await h.configuration;
+      const before = h.store.turnAttempts.get(key.id)!;
+      expect(h.store.turnAttempts.cancel(key.id, "synthetic operator cancellation")).toBe(true);
+      const cancelled = h.store.turnAttempts.get(key.id)!;
+      h.releaseReply(); await turn; h.reconnect(); await drainPreprompt();
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ generation: before.generation,
+        state: "cancelled", promptStarted: false, acpSessionId: null, deliveryDone: false });
+      expect(h.store.turnAttempts.get(key.id)).toEqual(cancelled);
+      expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(true);
+      expect(h.calls.initializes).toEqual([]); expect(h.calls.prompts).toEqual([]);
+      expect(h.adapter.sendPanel.mock.calls.some(([, panel]: any[]) => panel?.title?.endsWith("— failed"))).toBe(false);
+    } finally { h.releaseReply(); h.reconnect(); await turn; }
+  });
+});
+
 describe("#466 scheduled execution boundary", () => {
   it("runs the issue reproduction through the real isolated job and injectTurn", async () => {
     const h = setup();

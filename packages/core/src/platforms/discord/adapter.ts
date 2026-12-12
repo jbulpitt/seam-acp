@@ -956,7 +956,9 @@ export class DiscordAdapter implements ChatAdapter {
             apiKey: this.config.SEAM_GEMINI_API_KEY,
             vertexProjectId: this.config.SEAM_GEMINI_VERTEX_PROJECT_ID,
             vertexLocation: this.config.SEAM_GEMINI_VERTEX_LOCATION,
-            liveModel: this.config.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL,
+            liveModel: this.config.SEAM_GEMINI_SPEECH_PROVIDER === "vertex"
+              ? this.config.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL
+              : this.config.SEAM_GEMINI_LIVE_STT_MODEL,
             unaryModel: this.config.SEAM_GEMINI_SPEECH_PROVIDER === "vertex"
               ? this.config.SEAM_GEMINI_VERTEX_STT_MODEL
               : this.config.SEAM_GEMINI_STT_MODEL,
@@ -1010,7 +1012,9 @@ export class DiscordAdapter implements ChatAdapter {
       apiKey: this.config.SEAM_GEMINI_API_KEY,
       vertexProjectId: this.config.SEAM_GEMINI_VERTEX_PROJECT_ID,
       vertexLocation: this.config.SEAM_GEMINI_VERTEX_LOCATION,
-      liveModel: this.config.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL,
+      liveModel: this.config.SEAM_GEMINI_SPEECH_PROVIDER === "vertex"
+        ? this.config.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL
+        : this.config.SEAM_GEMINI_LIVE_STT_MODEL,
       unaryModel: this.config.SEAM_GEMINI_SPEECH_PROVIDER === "vertex"
         ? this.config.SEAM_GEMINI_VERTEX_STT_MODEL
         : this.config.SEAM_GEMINI_STT_MODEL,

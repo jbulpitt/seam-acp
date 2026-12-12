@@ -39,10 +39,14 @@ export async function transcribeAudioWithGemini(opts: {
   const mime = normalizeAudioMime(opts.mimeType);
   const fetchFn = opts.fetchFn ?? fetch;
   if (isDedicatedTranscribeModel(model)) {
+    // The new unary API requires a declared rate for raw little-endian PCM.
+    const pcmRate = model === "gemini-transcribe-1"
+      ? /^audio\/(?:pcm|l16)\s*;\s*rate=(\d+)$/i.exec(opts.mimeType.trim())?.[1]
+      : undefined;
     const primary = await transcribeWithInteractions({
       apiKey,
       bytes: opts.bytes,
-      mime,
+      mime: pcmRate ? `audio/l16;rate=${pcmRate}` : mime,
       model,
       customVocabulary: normalizeCustomVocabulary(opts.customVocabulary ?? []),
       fetchFn,
@@ -158,7 +162,8 @@ function errorText(err: unknown, fallback: string): string {
 }
 
 function isDedicatedTranscribeModel(model: string): boolean {
-  return model.startsWith("gemini-3.5-transcribe") && !model.endsWith("-live");
+  return model === "gemini-transcribe-1"
+    || (model.startsWith("gemini-3.5-transcribe") && !model.endsWith("-live"));
 }
 
 export function normalizeCustomVocabulary(terms: ReadonlyArray<string>): string[] {

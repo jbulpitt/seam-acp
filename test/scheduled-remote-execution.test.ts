@@ -8,7 +8,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
-import { BridgeUnreachableError, classifyAgyError, manifestCatalogSource, readErrorClassification, SEAM_AGY_STDOUT_FALLBACK_META, type AgentAdapter } from "@seam/adapters";
+import { BridgeUnreachableError, makeMux, classifyAgyError, manifestCatalogSource, readErrorClassification, SEAM_AGY_STDOUT_FALLBACK_META, type AgentAdapter } from "@seam/adapters";
 import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
@@ -22,6 +22,8 @@ import { scheduledOccurrenceKey } from "../packages/core/src/core/scheduled-prom
 import { ScheduledPromptManager } from "../packages/core/src/core/scheduled-prompts/manager.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { DEFAULT_REMOTE_RUNG1_POLICY } from "../packages/core/src/core/remote-spawn.js";
+import { dispatchBridgeRpc } from "../packages/bridge/src/rpc.js";
+import { SupervisedSlots } from "../packages/bridge/src/supervised-slots.js";
 import { fastProviderRetryClock } from "./helpers/provider-retry-clock.js";
 
 const REMOTE = "remote-synthetic";
@@ -443,6 +445,117 @@ describe("pre-prompt bridge reconnect on the scheduled execution paths", () => {
       outcome: { status: "failed", error: cause } });
     expect(h.calls.prompts).toEqual([]);
     expect(h.events.listenerCount("ready")).toBe(0);
+  });
+});
+
+class AcquisitionSocket extends EventEmitter {
+  readyState = 1;
+  sent: any[] = [];
+  onSend?: (frame: any) => void;
+  send(raw: string) { const frame = JSON.parse(raw); this.sent.push(frame); this.onSend?.(frame); }
+  ping() {}
+  terminate() { this.close(); }
+  close() { this.readyState = 3; this.emit("close"); }
+  deliver(frame: object) { this.emit("message", Buffer.from(JSON.stringify(frame))); }
+}
+
+function configuringSchedule() {
+  const h = offlineSchedule("isolated");
+  const socket = new AcquisitionSocket();
+  const mux = makeMux({ id: REMOTE, onDisconnect: () => h.disconnect() });
+  mux.attach(socket as never);
+  cleanups.push(() => socket.close());
+  const applied: Array<{ slot: number; config: unknown }> = [];
+  const client = { listSlots: vi.fn(async () => ({ slots: [], health: [] })) };
+  const slots = new SupervisedSlots({ client: client as any, localCwd: h.cwd,
+    copilotCmd: "/unused/synthetic", onFrame() {}, onStderr() {} });
+  const causes: unknown[] = [];
+  h.mux.rpc.mockImplementation(async (method, params, opts) => {
+    try { return await mux.rpc(method, params, opts as any); }
+    catch (error) { causes.push(error); throw error; }
+  });
+  let replyMode: "lost" | "refused" = "lost";
+  socket.onSend = frame => {
+    if (frame.type !== "rpc") return;
+    void dispatchBridgeRpc(frame.method, frame.params, frame.agentId, {
+      adapters: new Map([["agy", h.profile]]), workspaceRoot: h.cwd, cwd: h.cwd,
+      configureSlot(slot, config) {
+        if (replyMode === "refused") throw new Error("synthetic configuration refused");
+        slots.configure(slot, config); applied.push({ slot, config });
+      },
+    }).then(() => socket.close(), error => socket.deliver({ type: "rpc_reply", id: frame.id,
+      ok: false, error: error.message }));
+  };
+  return { ...h, socket, wireMux: mux, slots, client, applied, causes,
+    refuse: () => { replyMode = "refused"; } };
+}
+
+describe("#1187 isolated scheduled configuration acknowledgement", () => {
+  it("retains the same occurrence when applied configuration loses its reply before initialize", async () => {
+    const h = configuringSchedule();
+    const key = scheduledOccurrenceKey(h.row.id);
+    const turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await prepromptBoundary(h, key.id);
+      await drainPreprompt();
+      const attempt = h.store.turnAttempts.get(key.id)!;
+      const occurrence = h.store.scheduledOccurrences.get(key.id)!;
+      console.info("1187_INITIAL_RECEIPT", JSON.stringify({
+        attempt: { id: attempt.id, generation: attempt.generation, state: attempt.state,
+          outcome: attempt.outcome, promptStarted: attempt.promptStarted,
+          acpSessionId: attempt.acpSessionId, submissions: attempt.submissions,
+          deliveryDone: attempt.deliveryDone }, settled: occurrence.settled,
+        appliedSlots: h.applied.map(row => row.slot), initializeCalls: h.calls.news.length,
+        promptCalls: h.calls.prompts.length, configRpcs: h.socket.sent.filter(frame => frame.type === "rpc").length,
+        cause: h.causes.map(error => ({ message: (error as Error).message,
+          outcomeUnknown: (error as BridgeUnreachableError).outcomeUnknown })),
+      }));
+      expect(h.causes[0]).toBeInstanceOf(BridgeUnreachableError);
+      expect(h.causes[0]).toMatchObject({ outcomeUnknown: true,
+        message: "Remote bridge connection closed before the reply arrived." });
+      expect(h.applied).toHaveLength(1);
+      expect(h.calls.news).toEqual([]);
+      expect(h.calls.prompts).toEqual([]);
+      expect(attempt).toMatchObject({ state: "active", promptStarted: false, acpSessionId: null, deliveryDone: false });
+      expect(occurrence.settled).toBe(false);
+    } finally { h.reconnect(); await turn; }
+  });
+
+  it("keeps a definitive configuration refusal terminal with its cause and no prompt", async () => {
+    const h = configuringSchedule(); h.refuse();
+    const key = scheduledOccurrenceKey(h.row.id);
+    await h.orch.runScheduledPrompt(h.row.id, key);
+    expect(h.causes[0]).not.toBeInstanceOf(BridgeUnreachableError);
+    expect(h.causes[0]).toMatchObject({ message: "synthetic configuration refused" });
+    expect(h.applied).toEqual([]);
+    expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "completed", promptStarted: false,
+      deliveryDone: true, outcome: { status: "failed", error: "synthetic configuration refused" } });
+    expect(h.calls.news).toEqual([]); expect(h.calls.prompts).toEqual([]);
+    expect(h.socket.sent.filter(frame => frame.type === "rpc")).toHaveLength(1);
+  });
+
+  it("cannot distinguish accepted unstarted, foreign, and absent configurations through existing inventory", async () => {
+    const h = configuringSchedule();
+    const dispatch = (model: string) => dispatchBridgeRpc("spawn", { slot: 1187, agentId: "agy", cwd: h.cwd,
+      model, mcpServers: [], threadIdentity: { threadId: "synthetic-thread" } }, "agy", {
+      adapters: new Map([["agy", h.profile]]), workspaceRoot: h.cwd, cwd: h.cwd,
+      configureSlot: (slot, config) => h.slots.configure(slot, config),
+    });
+    const absent = await h.slots.listSlots();
+    const ownAck = await dispatch(MODEL);
+    const accepted = await h.slots.listSlots();
+    const foreignAck = await dispatch("foreign-synthetic-model");
+    const foreign = await h.slots.listSlots();
+    expect(ownAck).toMatchObject({ ok: true, slot: 1187 });
+    expect(foreignAck).toMatchObject({ ok: true, slot: 1187 });
+    expect(accepted).toEqual(absent); expect(foreign).toEqual(absent);
+    expect(absent).toEqual({ slots: [], health: [] });
+    // Inventory is public; this internal read establishes why it is inconclusive.
+    const retained = (h.slots as unknown as { configs: Map<number, { model: string }> }).configs.get(1187);
+    expect(retained?.model).toBe("foreign-synthetic-model");
+    console.info("1187_CONTRACT_RECEIPT", JSON.stringify({ absent, accepted, foreign,
+      ownAck, foreignAck, retainedModel: retained?.model, promptCalls: h.calls.prompts.length }));
+    expect(h.calls.prompts).toEqual([]);
   });
 });
 

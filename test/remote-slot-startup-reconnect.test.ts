@@ -23,7 +23,8 @@ function gate() {
 }
 const flush = async () => { for (let n = 0; n < 12; n++) await Promise.resolve(); };
 const sockets: Socket[] = [];
-afterEach(() => { for (const socket of sockets.splice(0)) socket.close(); vi.useRealTimers(); vi.restoreAllMocks(); });
+const owners: Array<() => void> = [];
+afterEach(() => { for (const stop of owners.splice(0)) stop(); for (const socket of sockets.splice(0)) socket.close(); vi.useRealTimers(); vi.restoreAllMocks(); });
 function fixture(online = true) {
   const mux = makeMux({ id: "configuration-fixture" });
   const first = new Socket(); sockets.push(first); if (online) mux.attach(first as never);
@@ -44,6 +45,7 @@ function fixture(online = true) {
     next.deliver({ type: "hello", instanceId: instance, ...(durable ? { capabilities: { durableSlots: true } } : {}) });
     return next;
   };
+  owners.push(() => { current = false; });
   return { mux, first, spawn, unlock, recovery, wait, stop, params, start, child, attach,
     cancel: () => { current = false; } };
 }

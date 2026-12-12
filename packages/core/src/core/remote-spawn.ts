@@ -142,12 +142,13 @@ export async function spawnRemoteSlot(
   recovery?: RemoteSlotStartupRecovery,
 ): Promise<MuxSpawnedProcess> {
   recovery?.assertCurrent();
+  const agentId = params.agentId;
   const child = mux.spawn({ holdStdinUntilReady: true, ...(recovery ? { reconnectOwned: true } : {}) });
   const slot = child.slot;
   const rpcParams: Record<string, unknown> = {
     slot,
     mcpServers: params.mcpServers,
-    agentId: params.agentId,
+    agentId,
   };
   if (params.model !== undefined) rpcParams.model = params.model;
   if (params.modelFallbacks !== undefined) rpcParams.modelFallbacks = params.modelFallbacks;
@@ -168,7 +169,7 @@ export async function spawnRemoteSlot(
     for (;;) {
       if (recovery) assertPending();
       try {
-        result = await mux.rpc("spawn", structuredClone(request), { agentId: params.agentId });
+        result = await mux.rpc("spawn", structuredClone(request), { agentId });
         break;
       } catch (error) {
         if (!recovery || !(error instanceof BridgeUnreachableError)) throw error;
@@ -187,7 +188,7 @@ export async function spawnRemoteSlot(
       // Old bridges cannot load remote project MCP. Keep the agent available
       // and make the compatibility gap loud until that host is rolled out.
       console.warn(
-        `[remote-spawn] bridge for ${params.agentId} predates host-owned project MCP; ` +
+        `[remote-spawn] bridge for ${agentId} predates host-owned project MCP; ` +
         "continuing without remote project .mcp.json"
       );
     }

@@ -33,7 +33,11 @@ function fixture(online = true) {
   const recovery = { assertCurrent() { if (!current) throw stop; }, waitForReconnect: vi.fn(async () => wait.promise) };
   const params = { agentId: "synthetic", model: "exact-model", cwd: "/synthetic",
     mcpServers: [{ name: "fixture", command: "fixture-tool", args: ["original"], env: [] }] };
-  const start = () => spawnRemoteSlot(mux, params, recovery);
+  const start = () => {
+    const pending = spawnRemoteSlot(mux, params, recovery);
+    void pending.catch(() => {});
+    return pending;
+  };
   const child = () => spawn.mock.results.at(-1)!.value;
   const attach = (instance = "one", durable = true) => {
     const next = new Socket(); sockets.push(next); mux.attach(next as never);

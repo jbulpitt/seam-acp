@@ -113,6 +113,25 @@ describe("held slot configuration reconnect", () => {
     child.kill();
   });
 
+  it("does not replay an old inventory consumer's output into a replacement binding", async () => {
+    const h = fixture(); const old = h.mux.spawn();
+    h.first.deliver({ type: "hello", instanceId: "one" });
+    const inventory = h.first.sent.find(frame => frame.action === "listSlots")!;
+    h.first.deliver({ type: "cmd_reply", cmdId: inventory.cmdId, payload: { slots: [old.slot] } });
+    await flush();
+    const replay = h.first.sent.find(frame => frame.action === "replayOutput")!;
+    old.detach(); const replacement = h.mux.adopt(old.slot, { allowAppTraffic: true });
+    const received: string[] = []; replacement.stdout.on("data", chunk => received.push(chunk.toString()));
+    h.first.deliver({ type: "cmd_reply", cmdId: replay.cmdId,
+      payload: { frames: [{ type: "data", seq: 1, data: "stale consumer output" }] } });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(received).toEqual([]);
+    for (const command of h.first.sent.filter(frame => frame.action === "replayOutput" && frame.cmdId !== replay.cmdId)) {
+      h.first.deliver({ type: "cmd_reply", cmdId: command.cmdId, payload: { frames: [] } });
+    }
+    replacement.detach();
+  });
+
   it("keeps held startup through a legacy instance change while reconciling started entries", async () => {
     const h = fixture(); h.first.deliver({ type: "hello", instanceId: "old" }); const started = h.mux.spawn();
     const exits = vi.fn(); started.on("exit", exits);

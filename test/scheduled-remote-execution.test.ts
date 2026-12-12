@@ -475,19 +475,23 @@ function configuringSchedule() {
     catch (error) { causes.push(error); throw error; }
   });
   let replyMode: "lost" | "refused" = "lost";
+  let paused = false, configured!: () => void, release!: () => void;
+  const configuration = new Promise<void>(resolve => { configured = resolve; });
+  const reply = new Promise<void>(resolve => { release = resolve; });
   socket.onSend = frame => {
     if (frame.type !== "rpc") return;
     void dispatchBridgeRpc(frame.method, frame.params, frame.agentId, {
       adapters: new Map([["agy", h.profile]]), workspaceRoot: h.cwd, cwd: h.cwd,
       configureSlot(slot, config) {
         if (replyMode === "refused") throw new Error("synthetic configuration refused");
-        slots.configure(slot, config); applied.push({ slot, config });
+        slots.configure(slot, config); applied.push({ slot, config }); configured();
       },
-    }).then(() => socket.close(), error => socket.deliver({ type: "rpc_reply", id: frame.id,
+    }).then(async () => { if (paused) await reply; socket.close(); }, error => socket.deliver({ type: "rpc_reply", id: frame.id,
       ok: false, error: error.message }));
   };
   return { ...h, socket, wireMux: mux, slots, client, applied, causes,
-    refuse: () => { replyMode = "refused"; } };
+    refuse: () => { replyMode = "refused"; }, configuration,
+    holdReply: () => { paused = true; }, releaseReply: release };
 }
 
 describe("#1187 isolated scheduled configuration acknowledgement", () => {
@@ -533,6 +537,31 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
       deliveryDone: true, outcome: { status: "failed", error: "synthetic configuration refused" } });
     expect(h.calls.initializes).toEqual([]); expect(h.calls.news).toEqual([]); expect(h.calls.prompts).toEqual([]);
     expect(h.socket.sent.filter(frame => frame.type === "rpc")).toHaveLength(1);
+  });
+
+  it.each(["cancel", "supersede"] as const)("does not submit after %s while the configuration reply is outstanding", async action => {
+    const h = configuringSchedule(); h.holdReply();
+    const key = scheduledOccurrenceKey(h.row.id);
+    const turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await h.configuration;
+      const old = h.store.turnAttempts.get(key.id)!;
+      expect(old).toMatchObject({ state: "active", promptStarted: false, acpSessionId: null });
+      expect(h.calls.initializes).toEqual([]); expect(h.calls.prompts).toEqual([]);
+      if (action === "cancel") expect(h.store.turnAttempts.cancel(key.id, "synthetic operator cancellation")).toBe(true);
+      else {
+        h.store.turnAttempts.markStalled(key.id, "synthetic newer acquisition");
+        const next = h.store.turnAttempts.claim(old.spec, old.identity, old.ownerBoot, "schedule");
+        expect(next.generation).toBe(old.generation + 1);
+      }
+      h.releaseReply(); await turn; h.reconnect(); await drainPreprompt();
+      const current = h.store.turnAttempts.get(key.id)!;
+      expect(current).toMatchObject({ state: action === "cancel" ? "cancelled" : "active",
+        generation: old.generation + (action === "supersede" ? 1 : 0), promptStarted: false, acpSessionId: null });
+      expect(h.calls.initializes).toEqual([]); expect(h.calls.news).toEqual([]); expect(h.calls.prompts).toEqual([]);
+      expect(h.causes[0]).toMatchObject({ outcomeUnknown: true });
+      expect(h.socket.sent.filter(frame => frame.type === "rpc")).toHaveLength(1);
+    } finally { h.releaseReply(); h.reconnect(); await turn; }
   });
 
   it("cannot distinguish accepted unstarted, foreign, and absent configurations through existing inventory", async () => {

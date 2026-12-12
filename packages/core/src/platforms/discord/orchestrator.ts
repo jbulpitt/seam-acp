@@ -12377,15 +12377,7 @@ export class Orchestrator {
       });
       await this.runDurableScheduledPrompt(row, key, manualResume, queueFence);
     } finally {
-      try {
-        const terminal = this.store.turnAttempts.get(key.id);
-        if (terminal?.state === "cancelled") {
-          const occurrence = this.store.scheduledOccurrences.get(key.id);
-          if (occurrence && !occurrence.settled) await this.settleScheduleCancellation(occurrence);
-        } else if (terminal?.state === "completed") this.store.scheduledOccurrences.settle(key.id);
-      } finally {
-        try { endActivity(); } finally { endTurn(); }
-      }
+      try { endActivity(); } finally { endTurn(); }
     }
   }
 
@@ -12488,7 +12480,7 @@ export class Orchestrator {
             const parked = this.store.turnAttempts.get(attempt.id);
             if (parked) await this.notifyParkedTurn(parked);
           } else {
-            this.store.turnAttempts.suspend(attempt.id, this.attemptBoot);
+            this.store.turnAttempts.suspend(attempt.id, attempt.ownerBoot, attempt.generation);
             this.logger.debug({ id: attempt.id, suspension: err.suspension, reason: err.reason },
               "scheduled: occurrence handed off without operator action");
           }
@@ -12500,6 +12492,14 @@ export class Orchestrator {
             status: "failed", error: "scheduled execution failed", finishedUtc: new Date().toISOString() });
         }
         throw err;
+      } finally {
+        const terminal = this.store.turnAttempts.get(attempt.id);
+        if (terminal?.generation === attempt.generation && terminal.ownerBoot === attempt.ownerBoot) {
+          if (terminal.state === "cancelled") {
+            const occurrence = this.store.scheduledOccurrences.get(attempt.id);
+            if (occurrence && !occurrence.settled) await this.settleScheduleCancellation(occurrence);
+          } else if (terminal.state === "completed") this.store.scheduledOccurrences.settle(attempt.id);
+        }
       }
     } catch (err) {
       if (!(err instanceof DispatchSuspendedError)) throw err;

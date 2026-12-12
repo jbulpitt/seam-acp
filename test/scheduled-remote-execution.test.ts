@@ -514,6 +514,15 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
         cause: h.causes.map(error => ({ message: (error as Error).message,
           outcomeUnknown: (error as BridgeUnreachableError).outcomeUnknown })),
       }));
+      h.reconnect(); await turn; await drainPreprompt();
+      console.info("1187_AFTER_RECONNECT", JSON.stringify({
+        state: h.store.turnAttempts.get(key.id)?.state,
+        settled: h.store.scheduledOccurrences.get(key.id)?.settled,
+        occurrenceCount: h.store.turnAttempts.list("completed").length,
+        configRpcs: h.socket.sent.filter(frame => frame.type === "rpc").length,
+        promptCalls: h.calls.prompts.length,
+        failurePanels: h.adapter.sendPanel.mock.calls.filter(([, panel]: any[]) => panel?.title?.endsWith("— failed")).length,
+      }));
       expect(h.causes[0]).toBeInstanceOf(BridgeUnreachableError);
       expect(h.causes[0]).toMatchObject({ outcomeUnknown: true,
         message: "Remote bridge connection closed before the reply arrived." });
@@ -556,6 +565,9 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
       }
       h.releaseReply(); await turn; h.reconnect(); await drainPreprompt();
       const current = h.store.turnAttempts.get(key.id)!;
+      console.info("1187_OWNERSHIP_RECEIPT", JSON.stringify({ action, oldGeneration: old.generation,
+        generation: current.generation, state: current.state, promptCalls: h.calls.prompts.length,
+        initializeCalls: h.calls.initializes.length, outcomeUnknown: (h.causes[0] as BridgeUnreachableError).outcomeUnknown }));
       expect(current).toMatchObject({ state: action === "cancel" ? "cancelled" : "active",
         generation: old.generation + (action === "supersede" ? 1 : 0), promptStarted: false, acpSessionId: null });
       expect(h.calls.initializes).toEqual([]); expect(h.calls.news).toEqual([]); expect(h.calls.prompts).toEqual([]);
@@ -567,7 +579,7 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
   it("cannot distinguish accepted unstarted, foreign, and absent configurations through existing inventory", async () => {
     const h = configuringSchedule();
     const dispatch = (model: string) => dispatchBridgeRpc("spawn", { slot: 1187, agentId: "agy", cwd: h.cwd,
-      model, mcpServers: [], threadIdentity: { threadId: "synthetic-thread" } }, "agy", {
+      model, mcpServers: [], threadIdentity: { threadId: "synthetic-thread", channelId: "synthetic-channel", agentId: "agy" } }, "agy", {
       adapters: new Map([["agy", h.profile]]), workspaceRoot: h.cwd, cwd: h.cwd,
       configureSlot: (slot, config) => h.slots.configure(slot, config),
     });

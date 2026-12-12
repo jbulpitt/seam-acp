@@ -952,21 +952,29 @@ describe("scheduled ownership across parent resolution", () => {
       expect(successor).toMatchObject({ state: "active", generation: old.generation + 1,
         ownerBoot: old.ownerBoot, promptStarted: false, acpSessionId: null });
       const before = h.counts();
+      const scheduleStatus = h.store.getScheduled(h.row.id)?.lastStatus;
+      const occurrenceBefore = h.store.scheduledOccurrences.get(key.id);
       h.finish[0]!.release(); await original;
       const stale = h.counts();
       const afterOld = h.store.turnAttempts.get(key.id)!;
-      const settledAfterOld = h.store.scheduledOccurrences.get(key.id)?.settled;
+      const occurrenceAfterOld = h.store.scheduledOccurrences.get(key.id);
+      const settledAfterOld = occurrenceAfterOld?.settled;
+      const statusAfterOld = h.store.getScheduled(h.row.id)?.lastStatus;
       h.finish[1]!.release(); await replacement;
       const complete = h.store.turnAttempts.get(key.id)!;
       console.info("1190_PARENT_OWNERSHIP", JSON.stringify({
         before, stale, originalGeneration: old.generation, successorGeneration: successor.generation,
         successorUnchangedAfterOld: JSON.stringify(afterOld) === JSON.stringify(successor),
+        occurrenceUnchangedAfterOld: JSON.stringify(occurrenceAfterOld) === JSON.stringify(occurrenceBefore),
+        scheduleStatusUnchangedAfterOld: statusAfterOld === scheduleStatus,
         settledAfterOld, final: h.counts(), outcome: complete.outcome,
         state: complete.state, generation: complete.generation, acp: complete.acpSessionId,
         deliveryDone: complete.deliveryDone, settled: h.store.scheduledOccurrences.get(key.id)?.settled,
       }));
       expect(stale).toEqual(before);
       expect(afterOld).toEqual(successor);
+      expect(occurrenceAfterOld).toEqual(occurrenceBefore);
+      expect(statusAfterOld).toBe(scheduleStatus);
       expect(settledAfterOld).toBe(false);
       expect(complete).toMatchObject({ state: "completed", generation: successor.generation,
         deliveryDone: true, acpSessionId: "scheduled-acp", outcome: { status: "completed", output: "synthetic result" } });

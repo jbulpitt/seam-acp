@@ -6924,8 +6924,8 @@ export class Orchestrator {
     }
   }
 
-  private runtimeAcquisitionFence(attemptId: string): () => void {
-    const owner = this.store.turnAttempts.get(attemptId);
+  private runtimeAcquisitionFence(attemptId: string,
+    owner: TurnAttempt | null = this.store.turnAttempts.get(attemptId)): () => void {
     return (): void => {
       if (this.restartCutoff) {
         throw DispatchSuspendedError.shutdown(attemptId, "shutdown interrupted provider acquisition; the next boot owns the turn");
@@ -12903,13 +12903,15 @@ export class Orchestrator {
     };
   }): Promise<InjectTurnResult> {
     const { profile, cwd, model, effort, channel, promptText } = args;
+    const owned = args.owned;
+    const attempt = owned?.attempt;
+    const assertCurrent = attempt ? this.runtimeAcquisitionFence(attempt.id, attempt) : undefined;
+    assertCurrent?.();
     const record = args.record.parentRef ? args.record : await this.bindThreadRecord({
       platform: args.record.platform, id: args.record.channelRef,
     });
-    const owned = args.owned;
-    const attempt = owned?.attempt;
+    assertCurrent?.();
     const resume = attempt?.promptStarted === true;
-    const assertCurrent = attempt ? this.runtimeAcquisitionFence(attempt.id) : undefined;
     const location = owned?.occurrence.execution.location
       ?? this.router.describeConfig(record).location.value;
     let submitted = false;

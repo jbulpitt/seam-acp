@@ -949,10 +949,11 @@ export class TurnAttemptStore {
       WHERE owner_boot=? AND state='active'`).run(new Date().toISOString(), ownerBoot).changes;
   }
 
-  /** Operator queue recovery fences one local attempt before retiring its runtime. */
-  suspend(id: string, ownerBoot: string): boolean {
-    return this.db.prepare("UPDATE turn_attempts SET state='suspended', updated_utc=? WHERE id=? AND owner_boot=? AND state='active'")
-      .run(new Date().toISOString(), id, ownerBoot).changes === 1;
+  /** Match executing claims by generation; keep boot-based operator recovery. */
+  suspend(id: string, ownerBoot: string, generation?: number): boolean {
+    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?
+      WHERE id=? AND owner_boot=? AND state='active' AND (? IS NULL OR generation=?)`)
+      .run(new Date().toISOString(), id, ownerBoot, generation ?? null, generation ?? null).changes === 1;
   }
 
   /** Settle only live-queue claims proven superseded by a later completion.

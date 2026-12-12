@@ -7,7 +7,7 @@ import type { AgentAdapter, ThreadIdentity } from "@seam/adapters";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import type { BridgeHub } from "./bridge-hub.js";
 import { LOCAL_LOCATION, normalizeLocation } from "./location.js";
-import { DEFAULT_REMOTE_RUNG1_POLICY, spawnRemoteSlot } from "./remote-spawn.js";
+import { DEFAULT_REMOTE_RUNG1_POLICY, spawnRemoteSlot, type RemoteSlotStartupRecovery } from "./remote-spawn.js";
 
 /** Bind `sessionId` to its execution bridge, including the local bridge. */
 export function bindSessionLocation(
@@ -25,6 +25,7 @@ export function isolatedBindSessionId(dispatchId: string): string {
 
 export function planIsolatedBridgeSpawn(opts: {
   threadIdentity?: () => Promise<ThreadIdentity>;
+  startupRecovery?: RemoteSlotStartupRecovery;
   hub: BridgeHub;
   sessionId: string;
   location: string;
@@ -63,7 +64,7 @@ export function planIsolatedBridgeSpawn(opts: {
         effort: effortOverride ?? opts.effort,
         cwd: opts.cwd,
         rung1Recovery: DEFAULT_REMOTE_RUNG1_POLICY,
-      }),
+      }, opts.startupRecovery),
   };
 }
 

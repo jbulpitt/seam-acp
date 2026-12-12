@@ -153,11 +153,12 @@ describe("held slot configuration reconnect", () => {
 
   it("does not kill or reconfigure when the held-input proof has already been lost", async () => {
     const h = fixture(), starting = h.start().catch(error => error), child = h.child();
+    const kill = vi.spyOn(child, "kill");
     h.mux.releaseStdin(child.slot); child.stdin.write("already released input");
     h.first.close(); await flush();
     const next = h.attach(); h.wait.release(); await flush();
     expect((await starting).message).toBe("slot configuration lost its held local owner");
-    expect(h.recovery.waitForReconnect).not.toHaveBeenCalled();
+    expect(h.recovery.waitForReconnect).not.toHaveBeenCalled(); expect(kill).not.toHaveBeenCalled();
     expect([...h.first.sent, ...next.sent].filter(frame => frame.type === "kill")).toEqual([]);
     expect(next.sent.some(frame => frame.type === "rpc")).toBe(false);
   });

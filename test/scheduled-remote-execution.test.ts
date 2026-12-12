@@ -500,7 +500,7 @@ function configuringSchedule() {
     holdReply: () => { paused = true; }, releaseReply: release };
 }
 
-async function nativeConfiguringSchedule(appliedInitially = true) {
+async function nativeConfiguringSchedule(appliedInitially = true, losses = 1) {
   const h = offlineSchedule("isolated", false, REMOTE, "copilot");
   h.store.upsertScheduled({ ...h.row, promptText: "continue synthetic scheduled startup" });
   const nativeRequests = path.join(h.cwd, "native-requests.ndjson");
@@ -541,8 +541,8 @@ async function nativeConfiguringSchedule(appliedInitially = true) {
       const frame = JSON.parse(raw.toString());
       if (frame.type === "rpc") {
         configurations.push(frame);
-        if (configurations.length === 1) {
-          if (appliedInitially) await accept(frame);
+        if (configurations.length <= losses) {
+          if (appliedInitially || configurations.length > 1) await accept(frame);
           next.close(); return;
         }
         if (refuseNext) { next.send(JSON.stringify({ type: "rpc_reply", id: frame.id, ok: false, error: "synthetic configuration refused" })); return; }
@@ -596,13 +596,14 @@ async function nativeConfiguringSchedule(appliedInitially = true) {
   return { ...h, wireMux, slots, client, spawned, frames, input, configurations, configured, causes,
     reconnectTransport, nativeRequests, promptBindings, refuse: () => { refuseNext = true; },
     holdReply: () => { holdNext = true; }, reply: () => heldReply?.(),
-    oldReply: () => controller?.send(JSON.stringify({ type: "rpc_reply", id: configurations[0].id, ok: true, result: { projectMcpInjection: true } })),
+    oldReply: () => peer?.send(JSON.stringify({ type: "rpc_reply", id: configurations[0].id, ok: true, result: { projectMcpInjection: true } })),
   };
 }
 
 describe("#1187 isolated scheduled configuration acknowledgement", () => {
-  it.each([true, false])("reattaches the same native startup and delivers once (initialApplied=%s)", async applied => {
-    const h = await nativeConfiguringSchedule(applied);
+  it.each([{ applied: true, losses: 1 }, { applied: false, losses: 1 }, { applied: true, losses: 2 }])
+  ("reattaches the same native startup and delivers once (initialApplied=$applied, losses=$losses)", async ({ applied, losses }) => {
+    const h = await nativeConfiguringSchedule(applied, losses);
     const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
     try {
       await prepromptBoundary(h, key.id); await drainPreprompt();
@@ -611,11 +612,18 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
       expect(h.input).toEqual([]); expect(h.spawned).not.toHaveBeenCalled();
       expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "active", promptStarted: false, acpSessionId: null, deliveryDone: false });
       expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(false);
-      await h.reconnectTransport(applied ? "1187-same" : "1187-replaced", applied);
+      for (let reconnect = 1; reconnect <= losses; reconnect++) {
+        await h.reconnectTransport(applied ? "1187-same" : "1187-replaced", applied);
+        if (reconnect < losses) {
+          await prepromptBoundary(h, key.id); expect(h.input).toEqual([]); expect(h.spawned).not.toHaveBeenCalled();
+        }
+      }
       await turn;
-      expect(h.configurations).toHaveLength(2);
-      expect(h.configurations[1].params).toEqual(h.configurations[0].params);
-      expect(h.configurations[1].id).not.toBe(h.configurations[0].id);
+      expect(h.configurations).toHaveLength(losses + 1);
+      for (const configuration of h.configurations.slice(1)) {
+        expect(configuration.params).toEqual(h.configurations[0].params);
+        expect(configuration.id).not.toBe(h.configurations[0].id);
+      }
       expect(h.remoteSpawn).toHaveBeenCalledTimes(1); expect(h.spawned).toHaveBeenCalledTimes(1);
       expect(h.input.filter(frame => frame.method === "initialize")).toHaveLength(1);
       expect(h.input.filter(frame => frame.method === "session/new")).toHaveLength(1);
@@ -629,7 +637,8 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
       expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(true);
       expect(h.adapter.sendPanel.mock.calls.filter(([, panel]: any[]) => panel?.title === `⏰ ${h.row.name}`)).toHaveLength(1);
       expect(h.calls.children[0].remoteStartupCause).toBe(h.causes[0]);
-      console.info("1187_NATIVE_RECOVERY", JSON.stringify({ applied, slots: h.configurations.map(frame => frame.params.slot),
+      console.info("1187_NATIVE_RECOVERY", JSON.stringify({ applied, losses, nativePidCount: new Set(native.map(row => row.pid)).size,
+        nativeMethods: native.map(row => row.method), slots: h.configurations.map(frame => frame.params.slot),
         initialOutcomeUnknown: h.causes[0].outcomeUnknown, spawns: h.spawned.mock.calls.length,
         methods: h.input.map(frame => frame.method), result: h.store.turnAttempts.get(key.id)?.outcome, deliveryDone: true }));
     } finally {

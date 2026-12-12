@@ -4,7 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { WebSocket, WebSocketServer } from "ws";
+import { SessiondServer } from "../packages/bridge/src/sessiond-server.js";
+import { SessiondClient } from "../packages/bridge/src/sessiond-client.js";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
@@ -38,7 +43,7 @@ afterEach(async () => {
   vi.useRealTimers(); vi.restoreAllMocks();
 });
 
-function setup(location = REMOTE) {
+function setup(location = REMOTE, agentId = "agy") {
   const cwd = mkdtempSync(path.join(tmpdir(), "seam-466-"));
   cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
   // This path exists on the controller too. Its project config is NOT the remote config.
@@ -56,7 +61,7 @@ function setup(location = REMOTE) {
   function spawn() {
     const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
     const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr, slot: calls.children.length,
-      pid: undefined, detached: false, killed: false, exitCode: null, signalCode: null,
+      pid: undefined, detached: false, killed: false, pending: true, exitCode: null, signalCode: null,
       kill() { if (!this.killed) { this.killed = true; this.emit("exit", null, "SIGTERM"); } return true; } });
     calls.children.push(child);
     const configOptions = [{ id: "model", name: "Model", type: "select" as const, currentValue: MODEL,
@@ -81,7 +86,7 @@ function setup(location = REMOTE) {
     return child as any;
   }
   const localSpawn = vi.fn(spawn), remoteSpawn = vi.fn(spawn), localDelete = vi.fn(async () => {});
-  const profile = { id: "agy", displayName: "Synthetic", defaultModel: MODEL,
+  const profile = { id: agentId, displayName: "Synthetic", defaultModel: MODEL,
     catalog: manifestCatalogSource({ provider: "synthetic", backend: "fixture", credentialProfile: "test",
       defaultModel: MODEL, source: "fixture", adapterVersion: 1,
       models: () => [MODEL, OVERRIDE_MODEL].map(modelId => ({ modelId, name: modelId })) }),
@@ -107,7 +112,8 @@ function setup(location = REMOTE) {
     revokeMcpSession: vi.fn(),
     describeConfig: () => ({ agent: { value: profile.id }, model: { value: MODEL }, effort: { value: "high" },
       cwd: { value: cwd }, location: { value: location }, fastMode: { value: false } }) });
-  const mux = { spawn: remoteSpawn, rpc: vi.fn(async (_method: string, _params: unknown, _opts?: unknown) => ({ projectMcpInjection: true })), releaseStdin: vi.fn(),
+  const mux = { spawn: remoteSpawn, rpc: vi.fn(async (_method: string, _params: unknown, _opts?: unknown) => ({ projectMcpInjection: true })), releaseStdin: vi.fn((slot: number) => { const child = calls.children.find(child => child.slot === slot); if (child) child.pending = false; }),
+    isPendingSpawn: (slot: number, child: any) => calls.children.includes(child) && child.slot === slot && child.pending && !child.killed,
     sendCmd: vi.fn(async (_action: string, _payload: unknown) => ({ health: calls.children.map(child => ({ slot: child.slot, alive: !child.killed })) })) };
   const hub = { markSessionBridge: vi.fn(), get: vi.fn(() => ({ mux })),
     isBridgeReady: vi.fn(() => true),
@@ -166,8 +172,8 @@ describe("#545 durable scheduled degradation", () => {
   });
 });
 
-function offlineSchedule(mode: "live" | "isolated", cached = false, location = REMOTE) {
-  const h = setup(location);
+function offlineSchedule(mode: "live" | "isolated", cached = false, location = REMOTE, agentId = "agy") {
+  const h = setup(location, agentId);
   const events = new EventEmitter();
   let ready = true;
   h.store.upsertScheduled({ ...h.row, sessionMode: mode, targetChannel: null });
@@ -494,46 +500,134 @@ function configuringSchedule() {
     holdReply: () => { paused = true; }, releaseReply: release };
 }
 
-describe("#1187 isolated scheduled configuration acknowledgement", () => {
-  it("retains the same occurrence when applied configuration loses its reply before initialize", async () => {
-    const h = configuringSchedule();
-    const key = scheduledOccurrenceKey(h.row.id);
-    const turn = h.orch.runScheduledPrompt(h.row.id, key);
-    try {
-      await prepromptBoundary(h, key.id);
-      await drainPreprompt();
-      const attempt = h.store.turnAttempts.get(key.id)!;
-      const occurrence = h.store.scheduledOccurrences.get(key.id)!;
-      console.info("1187_INITIAL_RECEIPT", JSON.stringify({
-        attempt: { id: attempt.id, generation: attempt.generation, state: attempt.state,
-          outcome: attempt.outcome, promptStarted: attempt.promptStarted,
-          acpSessionId: attempt.acpSessionId, submissions: attempt.submissions,
-          deliveryDone: attempt.deliveryDone }, settled: occurrence.settled,
-        appliedSlots: h.applied.map(row => row.slot), initializeCalls: h.calls.initializes.length, newSessionCalls: h.calls.news.length,
-        promptCalls: h.calls.prompts.length, configRpcs: h.socket.sent.filter(frame => frame.type === "rpc").length,
-        cause: h.causes.map(error => ({ message: (error as Error).message,
-          outcomeUnknown: (error as BridgeUnreachableError).outcomeUnknown })),
-      }));
-      h.reconnect(); await turn; await drainPreprompt();
-      console.info("1187_AFTER_RECONNECT", JSON.stringify({
-        state: h.store.turnAttempts.get(key.id)?.state,
-        settled: h.store.scheduledOccurrences.get(key.id)?.settled,
-        occurrenceCount: h.store.turnAttempts.list("completed").length,
-        configRpcs: h.socket.sent.filter(frame => frame.type === "rpc").length,
-        promptCalls: h.calls.prompts.length,
-        failurePanels: h.adapter.sendPanel.mock.calls.filter(([, panel]: any[]) => panel?.title?.endsWith("— failed")).length,
-      }));
-      expect(h.causes[0]).toBeInstanceOf(BridgeUnreachableError);
-      expect(h.causes[0]).toMatchObject({ outcomeUnknown: true,
-        message: "Remote bridge connection closed before the reply arrived." });
-      expect(h.applied).toHaveLength(1);
-      expect(h.calls.initializes).toEqual([]);
-      expect(h.calls.news).toEqual([]);
-      expect(h.calls.prompts).toEqual([]);
-      expect(attempt).toMatchObject({ state: "active", promptStarted: false, acpSessionId: null, deliveryDone: false });
-      expect(occurrence.settled).toBe(false);
-    } finally { h.reconnect(); await turn; }
+async function nativeConfiguringSchedule(appliedInitially = true) {
+  const h = offlineSchedule("isolated", false, REMOTE, "copilot");
+  h.store.upsertScheduled({ ...h.row, promptText: "continue synthetic scheduled startup" });
+  const nativeRequests = path.join(h.cwd, "native-requests.ndjson");
+  const server = new SessiondServer({ socketPath: path.join(h.cwd, "sessiond.sock"), statePath: path.join(h.cwd, "slots.json") });
+  await server.start();
+  const client = await SessiondClient.connect(path.join(h.cwd, "sessiond.sock"));
+  const spawned = vi.spyOn(client, "spawn");
+  const http = createServer(), wss = new WebSocketServer({ server: http });
+  await new Promise<void>(resolve => http.listen(0, "127.0.0.1", resolve));
+  const port = (http.address() as { port: number }).port;
+  let peer: WebSocket | undefined;
+  const peers: WebSocket[] = [], controllers: WebSocket[] = [];
+  const frames: any[] = [], configurations: any[] = [], configured: any[] = [], input: any[] = [], causes: any[] = [];
+  const wireMux = makeMux({ id: REMOTE, turnTimeoutSeconds: 15, onDisconnect: h.disconnect,
+    onHello: () => h.reconnect() });
+  const slots = new SupervisedSlots({ client, localCwd: h.cwd,
+    copilotCmd: fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url)),
+    adapterChildPath: fileURLToPath(new URL("./helpers/adapter-child-source.mjs", import.meta.url)),
+    environment: { HOME: h.cwd, PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      FAKE_AGENT_REQUESTS: nativeRequests, FAKE_AGENT_NEW_SESSION_ID: "scheduled-acp" },
+    onFrame: frame => { frames.push(frame); if (peer?.readyState === WebSocket.OPEN) peer.send(JSON.stringify(frame)); },
+    onStderr() {},
   });
+  let refuseNext = false, holdNext = false;
+  let heldReply: (() => void) | undefined;
+  let controller: WebSocket | undefined;
+  const accept = async (frame: any) => dispatchBridgeRpc(frame.method, frame.params, frame.agentId, {
+    adapters: new Map([["copilot", h.profile]]), cwd: h.cwd, workspaceRoot: h.cwd,
+    configureSlot(slot, config) { slots.configure(slot, config); configured.push({ slot, config }); },
+  });
+  const reconnectTransport = async (instanceId = "1187-same", durable = true) => {
+    const incoming = once(wss, "connection");
+    const next = new WebSocket(`ws://127.0.0.1:${port}`); next.on("error", () => {}); peers.push(next);
+    const [accepted] = await incoming; controller = accepted; controllers.push(accepted);
+    accepted.on("error", () => {}); wireMux.attach(accepted);
+    peer = next;
+    next.on("message", raw => { void (async () => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === "rpc") {
+        configurations.push(frame);
+        if (configurations.length === 1) {
+          if (appliedInitially) await accept(frame);
+          next.close(); return;
+        }
+        if (refuseNext) { next.send(JSON.stringify({ type: "rpc_reply", id: frame.id, ok: false, error: "synthetic configuration refused" })); return; }
+        const result = await accept(frame);
+        const reply = () => next.send(JSON.stringify({ type: "rpc_reply", id: frame.id, ok: true, result }));
+        if (holdNext) heldReply = reply; else reply();
+      } else if (frame.type === "data") {
+        input.push(...frame.data.trim().split("\n").map((line: string) => JSON.parse(line)));
+        await slots.writeInput(frame.slot, frame.data);
+      } else if (frame.type === "kill") await slots.kill(frame.slot).catch(() => {});
+      else if (frame.type === "cmd") {
+        let payload: unknown;
+        if (frame.action === "listSlots") payload = await slots.listSlots();
+        else if (frame.action === "armRung1Recovery") payload = await slots.armRecovery(frame.payload.slot, frame.payload);
+        else if (frame.action === "disarmRung1Recovery") payload = await slots.disarmRecovery(frame.payload.slot, frame.payload.submissionId);
+        else if (frame.action === "replayOutput") {
+          const replay = await slots.replay(frame.payload.slot, frame.payload.afterSeq);
+          next.send(JSON.stringify({ type: "cmd_reply", cmdId: frame.cmdId, payload: replay.result })); replay.activate(); return;
+        } else if (frame.action === "ackOutput") payload = await slots.ack(frame.payload.slot, frame.payload.throughSeq);
+        else throw new Error(`unexpected test command ${frame.action}`);
+        next.send(JSON.stringify({ type: "cmd_reply", cmdId: frame.cmdId, payload }));
+      }
+    })().catch(error => { if (next.readyState === WebSocket.OPEN) next.send(JSON.stringify({ type: "cmd_reply", error: String(error) })); }); });
+    await once(next, "open");
+    next.send(JSON.stringify({ type: "hello", instanceId, ...(durable ? { capabilities: { durableSlots: true } } : {}) }));
+    await drainPreprompt();
+  };
+  h.remoteSpawn.mockImplementation(opts => {
+    const child = wireMux.spawn(opts); h.calls.children.push(child); return child;
+  });
+  h.mux.rpc.mockImplementation(async (method, params, opts) => {
+    try { return await wireMux.rpc(method, params, opts as any); }
+    catch (error) { causes.push(error); throw error; }
+  });
+  h.mux.releaseStdin.mockImplementation(slot => wireMux.releaseStdin(slot));
+  h.mux.isPendingSpawn = (slot, child) => wireMux.isPendingSpawn(slot, child);
+  h.mux.sendCmd.mockImplementation((action, payload) => wireMux.sendCmd(action, payload));
+  cleanups.push(async () => {
+    heldReply?.();
+    for (const socket of [...peers, ...controllers]) socket.terminate();
+    await new Promise<void>(resolve => wss.close(() => resolve()));
+    await new Promise<void>(resolve => http.close(() => resolve()));
+    client.close(); await server.close({ terminateChildren: true });
+  });
+  await reconnectTransport();
+  return { ...h, wireMux, slots, client, spawned, frames, input, configurations, configured, causes,
+    reconnectTransport, nativeRequests, refuse: () => { refuseNext = true; },
+    holdReply: () => { holdNext = true; }, reply: () => heldReply?.(),
+    oldReply: () => controller?.send(JSON.stringify({ type: "rpc_reply", id: configurations[0].id, ok: true, result: { projectMcpInjection: true } })),
+  };
+}
+
+describe("#1187 isolated scheduled configuration acknowledgement", () => {
+  it.each([true, false])("reattaches the same native startup and delivers once (initialApplied=%s)", async applied => {
+    const h = await nativeConfiguringSchedule(applied);
+    const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await prepromptBoundary(h, key.id); await drainPreprompt();
+      expect(h.causes[0]).toMatchObject({ outcomeUnknown: true, message: "Remote bridge connection closed before the reply arrived." });
+      expect(h.configurations).toHaveLength(1); expect(h.configured).toHaveLength(applied ? 1 : 0);
+      expect(h.input).toEqual([]); expect(h.spawned).not.toHaveBeenCalled();
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "active", promptStarted: false, acpSessionId: null, deliveryDone: false });
+      expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(false);
+      await h.reconnectTransport(applied ? "1187-same" : "1187-replaced", applied);
+      await turn;
+      expect(h.configurations).toHaveLength(2);
+      expect(h.configurations[1].params).toEqual(h.configurations[0].params);
+      expect(h.configurations[1].id).not.toBe(h.configurations[0].id);
+      expect(h.remoteSpawn).toHaveBeenCalledTimes(1); expect(h.spawned).toHaveBeenCalledTimes(1);
+      expect(h.input.filter(frame => frame.method === "initialize")).toHaveLength(1);
+      expect(h.input.filter(frame => frame.method === "session/new")).toHaveLength(1);
+      expect(h.input.filter(frame => frame.method === "session/prompt")).toHaveLength(1);
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "completed", deliveryDone: true,
+        acpSessionId: "scheduled-acp", outcome: { status: "completed", output: "resumed ok" } });
+      expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(true);
+      expect(h.adapter.sendPanel.mock.calls.filter(([, panel]: any[]) => panel?.title === `⏰ ${h.row.name}`)).toHaveLength(1);
+      expect(h.calls.children[0].remoteStartupCause).toBe(h.causes[0]);
+      console.info("1187_NATIVE_RECOVERY", JSON.stringify({ applied, slots: h.configurations.map(frame => frame.params.slot),
+        initialOutcomeUnknown: h.causes[0].outcomeUnknown, spawns: h.spawned.mock.calls.length,
+        methods: h.input.map(frame => frame.method), result: h.store.turnAttempts.get(key.id)?.outcome, deliveryDone: true }));
+    } finally {
+      h.store.turnAttempts.cancel(key.id, "synthetic test teardown");
+      h.reconnect(); await turn;
+    }
+  }, 30_000);
 
   it("keeps a definitive configuration refusal terminal with its cause and no prompt", async () => {
     const h = configuringSchedule(); h.refuse();
@@ -707,7 +801,7 @@ class AcquisitionSocket extends EventEmitter {
   deliver(frame: object) { this.emit("message", Buffer.from(JSON.stringify(frame))); }
 }
 
-function configuringSchedule() {
+function configuringOwnerSchedule() {
   const h = offlineSchedule("isolated");
   const socket = new AcquisitionSocket();
   const mux = makeMux({ id: REMOTE, onDisconnect: () => h.disconnect() });
@@ -752,7 +846,7 @@ function scheduledGate() {
 
 describe("same-boot scheduled generation ownership", () => {
   it.each(["active", "delivering"] as const)("keeps the newer %s owner intact when old configuration fails late", async phase => {
-    const h = configuringSchedule(); h.holdReply();
+    const h = configuringOwnerSchedule(); h.holdReply();
     await h.orch.loadPlugins();
     const reached = scheduledGate(), finish = scheduledGate();
     if (phase === "active") h.onPrompt.mockImplementation(async () => { reached.release(); await finish.promise; });
@@ -805,7 +899,7 @@ describe("same-boot scheduled generation ownership", () => {
   });
 
   it("keeps current-owner cancellation terminal when configuration fails late", async () => {
-    const h = configuringSchedule(); h.holdReply();
+    const h = configuringOwnerSchedule(); h.holdReply();
     await h.orch.loadPlugins();
     const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
     try {

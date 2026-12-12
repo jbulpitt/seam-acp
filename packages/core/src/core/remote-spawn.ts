@@ -52,6 +52,7 @@ export type MuxSpawnedProcess = ChildProcessByStdio<Writable, Readable, Readable
   readonly slot: number;
   remoteRung1Recovery?: boolean;
   remoteStartupCause?: BridgeUnreachableError;
+  detach?(): void;
   /** One line for the thread about a substitution the host made at spawn. */
   hostNotice?: string;
   /** Host-selected cwd when the requested path is absent there. */
@@ -202,7 +203,10 @@ export async function spawnRemoteSlot(
     mux.releaseStdin(slot);
     return child;
   } catch (err) {
-    try { child.kill(); } catch { /* already dead */ }
+    try {
+      if (recovery && !mux.isPendingSpawn?.(slot, child)) child.detach?.();
+      else child.kill();
+    } catch { /* already detached */ }
     if (firstCause && err !== firstCause && err instanceof Error && !err.cause) {
       Object.defineProperty(err, "cause", { value: firstCause, configurable: true });
     }

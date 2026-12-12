@@ -790,17 +790,6 @@ describe("#487 production remote construction paths", () => {
   });
 });
 
-class AcquisitionSocket extends EventEmitter {
-  readyState = 1;
-  sent: any[] = [];
-  onSend?: (frame: any) => void;
-  send(raw: string) { const frame = JSON.parse(raw); this.sent.push(frame); this.onSend?.(frame); }
-  ping() {}
-  terminate() { this.close(); }
-  close() { this.readyState = 3; this.emit("close"); }
-  deliver(frame: object) { this.emit("message", Buffer.from(JSON.stringify(frame))); }
-}
-
 function configuringOwnerSchedule() {
   const h = offlineSchedule("isolated");
   const socket = new AcquisitionSocket();

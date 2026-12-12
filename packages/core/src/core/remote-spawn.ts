@@ -12,7 +12,7 @@ import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import type { RemoteRung1Policy, ThreadIdentity } from "@seam/adapters";
-import { providerRetryBackoff } from "@seam/adapters";
+import { BridgeUnreachableError, providerRetryBackoff } from "@seam/adapters";
 import { buildSeamMcpServerEntry } from "./mcp/seam-mcp-server.js";
 import { resolveReachableMcpUrl } from "./mcp-url.js";
 import type { SeamTokenRegistry } from "./mcp/token-registry.js";
@@ -51,6 +51,7 @@ export const DEFAULT_REMOTE_RUNG1_POLICY: RemoteRung1Policy = Object.freeze<Remo
 export type MuxSpawnedProcess = ChildProcessByStdio<Writable, Readable, Readable> & {
   readonly slot: number;
   remoteRung1Recovery?: boolean;
+  remoteStartupCause?: BridgeUnreachableError;
   /** One line for the thread about a substitution the host made at spawn. */
   hostNotice?: string;
   /** Host-selected cwd when the requested path is absent there. */
@@ -63,7 +64,9 @@ export interface MuxHandle {
   isBound?: (slot: number) => boolean;
   spawn(opts?: {
     holdStdinUntilReady?: boolean;
+    reconnectOwned?: boolean;
   }): MuxSpawnedProcess;
+  isPendingSpawn?(slot: number, child: MuxSpawnedProcess): boolean;
   rpc(
     method: string,
     params: unknown,
@@ -112,6 +115,11 @@ export function planSeamMcpInjection(opts: {
   };
 }
 
+export interface RemoteSlotStartupRecovery {
+  assertCurrent(): void;
+  waitForReconnect(cause: BridgeUnreachableError): Promise<void>;
+}
+
 export interface RemoteSlotSpawnParams {
   threadIdentity?: ThreadIdentity;
   mcpServers: McpServer[];
@@ -129,9 +137,11 @@ export interface RemoteSlotSpawnParams {
  */
 export async function spawnRemoteSlot(
   mux: MuxHandle,
-  params: RemoteSlotSpawnParams
+  params: RemoteSlotSpawnParams,
+  recovery?: RemoteSlotStartupRecovery,
 ): Promise<MuxSpawnedProcess> {
-  const child = mux.spawn({ holdStdinUntilReady: true });
+  recovery?.assertCurrent();
+  const child = mux.spawn({ holdStdinUntilReady: true, ...(recovery ? { reconnectOwned: true } : {}) });
   const slot = child.slot;
   const rpcParams: Record<string, unknown> = {
     slot,
@@ -144,8 +154,31 @@ export async function spawnRemoteSlot(
   if (params.cwd !== undefined) rpcParams.cwd = params.cwd;
   if (params.rung1Recovery !== undefined) rpcParams.rung1Recovery = params.rung1Recovery;
   if (params.threadIdentity !== undefined) rpcParams.threadIdentity = params.threadIdentity;
+  const request = structuredClone(rpcParams);
+  let firstCause: BridgeUnreachableError | undefined;
+  const assertPending = () => {
+    recovery!.assertCurrent();
+    if (!mux.isPendingSpawn?.(slot, child)) {
+      throw new Error("slot configuration lost its held local owner", { cause: firstCause });
+    }
+  };
   try {
-    const result = await mux.rpc("spawn", rpcParams, { agentId: params.agentId });
+    let result: unknown;
+    for (;;) {
+      if (recovery) assertPending();
+      try {
+        result = await mux.rpc("spawn", structuredClone(request), { agentId: params.agentId });
+        break;
+      } catch (error) {
+        if (!recovery || !(error instanceof BridgeUnreachableError)) throw error;
+        firstCause ??= error;
+        child.remoteStartupCause = firstCause;
+        assertPending();
+        await recovery.waitForReconnect(firstCause);
+        assertPending();
+      }
+    }
+    if (recovery) assertPending();
     const projectMcpInjection = result && typeof result === "object"
       ? (result as { projectMcpInjection?: unknown }).projectMcpInjection
       : undefined;
@@ -166,15 +199,13 @@ export async function spawnRemoteSlot(
       child.cwdFallback = { requested: cwdFallback.requested, used: cwdFallback.used };
       child.hostNotice = `📁 \`${cwdFallback.requested}\` isn't on this host, so this session works in \`${cwdFallback.used}\`.`;
     }
+    mux.releaseStdin(slot);
+    return child;
   } catch (err) {
-    try {
-      child.kill();
-    } catch {
-      /* already dead */
+    try { child.kill(); } catch { /* already dead */ }
+    if (firstCause && err !== firstCause && err instanceof Error && !err.cause) {
+      Object.defineProperty(err, "cause", { value: firstCause, configurable: true });
     }
     throw err;
-  } finally {
-    mux.releaseStdin(slot);
   }
-  return child;
 }

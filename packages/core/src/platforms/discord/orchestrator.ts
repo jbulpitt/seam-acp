@@ -5759,6 +5759,7 @@ export class Orchestrator {
             profile,
             location,
             cwd,
+            startupRecovery: opts.lifecycle?.startupRecovery,
             model: selection.raw.model,
             ...(selection.raw.effort ? { effort: selection.raw.effort } : {}),
             mcpServers,
@@ -6489,6 +6490,7 @@ export class Orchestrator {
    */
   private launchForLocation(args: {
     profile: AgentAdapter;
+    startupRecovery?: NonNullable<InjectTurnOptions["lifecycle"]>["startupRecovery"];
     location: string;
     cwd: string;
     model?: string;
@@ -6507,6 +6509,7 @@ export class Orchestrator {
     const planned = planIsolatedBridgeSpawn({
       ...(record ? { threadIdentity: () => this.router.threadIdentity(record, { agentId: args.profile.id, location: args.location }) } : {}),
       hub: this.bridgeHub,
+      startupRecovery: args.startupRecovery,
       sessionId: args.sessionId,
       location: args.location,
       agentId: args.profile.id,
@@ -12901,6 +12904,7 @@ export class Orchestrator {
     const owned = args.owned;
     const attempt = owned?.attempt;
     const resume = attempt?.promptStarted === true;
+    const assertCurrent = attempt ? this.runtimeAcquisitionFence(attempt.id) : undefined;
     const location = owned?.occurrence.execution.location
       ?? this.router.describeConfig(record).location.value;
     let submitted = false;
@@ -12920,6 +12924,17 @@ export class Orchestrator {
         onSession: (sessionId: string) => this.store.turnAttempts.bind(attempt!, sessionId),
         lifecycle: {
           isCurrent: () => !this.restartCutoff && this.store.turnAttempts.isCurrent(attempt!),
+          startupRecovery: {
+            assertCurrent: assertCurrent!,
+            waitForReconnect: async cause => {
+              assertCurrent!();
+              this.logger.warn({ id: attempt!.id, cause, outcomeUnknown: cause.outcomeUnknown },
+                "scheduled: slot configuration interrupted; retaining the same held slot");
+              await this.waitForTurnHost(attempt!.id, location, undefined,
+                async () => { await this.adapter.sendMessage(channel, "Reconnecting to session…"); });
+              assertCurrent!();
+            },
+          },
           onStdoutFallback: (code: string) => this.recordStdoutFallback(attempt!, code),
           onSubmissionEvidence: (evidence: SubmissionEvidence) => this.recordSubmissionEvidence(attempt!, evidence),
           onRemoteRecovery: (binding) => {

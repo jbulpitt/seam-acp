@@ -209,6 +209,8 @@ export interface MuxSpawnOpts {
    * `rpc("spawn", …)` can fill `slotConfigs` before the first ACP `data` frame.
    */
   holdStdinUntilReady?: boolean;
+  /** The held configuration caller owns the reconnect wait. */
+  reconnectOwned?: boolean;
 }
 
 /** Fake child returned by `mux.spawn()`. `slot` is the mux slot id. */
@@ -587,7 +589,7 @@ export function makeMux(opts: {
 
         if (isNewInstance && !canReattach) {
           for (const [slot, entry] of slots) {
-            if (!entry.killed) {
+            if (!entry.killed && !entry.holdStdin) {
               // Legacy bridge: preserve the controller-side eviction exactly.
               // The old kill frame was provably dead — a fresh bridge owned an
               // empty slots map — so #574 deletes it rather than carrying a
@@ -595,20 +597,22 @@ export function makeMux(opts: {
               entry.killed = true;
               entry.stdout.push(null);
               entry.fake.emit("exit", 1, null);
+              slots.delete(slot);
             }
           }
-          slots.clear();
         }
         lastBridgeInstanceId = newId;
 
         // Same-instance reconnects and supervisor-backed new instances both
         // reconcile by slot. Any slot the child owner no longer knows about
         // completed (or was lost) while disconnected and is evicted promptly.
-        if ((!isNewInstance || canReattach) && slots.size > 0) {
+        const reconciliation = [...slots].filter(([, entry]) => !entry.killed && !entry.holdStdin);
+        if ((!isNewInstance || canReattach) && reconciliation.length > 0) {
           void sendCmd("listSlots", {}).then((reply: {
             slots: number[];
             health?: BridgeSlotHealth[];
           }) => {
+            if (bridgeWs !== newWs) return;
             // #442: an older bridge sends no `health`, which means "no
             // opinion" — never "unhealthy". Eviction still keys on the slot
             // list exactly as before, so a mixed-version fleet behaves today's
@@ -629,8 +633,8 @@ export function makeMux(opts: {
             // `replayOutput` as an unknown action, and that rejection means
             // "no replay available" — the same behaviour as today, which is
             // what keeps a mixed-version fleet safe.
-            for (const [slot, entry] of [...slots]) {
-              if (entry.killed || !liveOnBridge.has(slot)) continue;
+            for (const [slot, entry] of reconciliation) {
+              if (slots.get(slot) !== entry || entry.killed || entry.holdStdin || !liveOnBridge.has(slot)) continue;
               const afterSeq = outputCursor.get(slot) ?? 0;
               void sendCmd("replayOutput", { slot, afterSeq }).then((reply: {
                 slot?: number;
@@ -682,8 +686,8 @@ export function makeMux(opts: {
                 if (through) void sendCmd("ackOutput", { slot, throughSeq: through }).catch(() => {});
               }).catch(() => { /* old bridge: no replay, behave as today */ });
             }
-            for (const [slot, entry] of [...slots]) {
-              if (!entry.killed && !liveOnBridge.has(slot)) {
+            for (const [slot, entry] of reconciliation) {
+              if (slots.get(slot) === entry && !entry.killed && !entry.holdStdin && !liveOnBridge.has(slot)) {
                 send({ slot, type: "kill" });
                 entry.killed = true;
                 entry.stdout.push(null);
@@ -815,9 +819,11 @@ export function makeMux(opts: {
         if (killed) return;
         killed = true;
         const entry = slots.get(slot);
-        if (entry) entry.killed = true;
-        slots.delete(slot);
-        send({ slot, type: "kill" });
+        if (entry?.fake === fake) {
+          entry.killed = true;
+          slots.delete(slot);
+          send({ slot, type: "kill" });
+        }
         stdinPT.destroy();
         stdoutPT.push(null);
       },
@@ -825,8 +831,10 @@ export function makeMux(opts: {
         if (killed) return;
         killed = true;
         const entry = slots.get(slot);
-        if (entry) entry.killed = true;
-        slots.delete(slot);
+        if (entry?.fake === fake) {
+          entry.killed = true;
+          slots.delete(slot);
+        }
         stdinPT.destroy();
         stdoutPT.push(null);
       },
@@ -863,7 +871,7 @@ export function makeMux(opts: {
     });
 
     // If bridge isn't online yet, start a connect timeout.
-    if (waitForBridge && (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN)) {
+    if (waitForBridge && !spawnOpts?.reconnectOwned && (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN)) {
       const timeout = setTimeout(() => {
         const idx = bridgeWaiters.findIndex((w) => w.slot === slot);
         if (idx >= 0) bridgeWaiters.splice(idx, 1);
@@ -1059,5 +1067,10 @@ export function makeMux(opts: {
     return slots.has(slot);
   }
 
-  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound };
+  function isPendingSpawn(slot: number, child: MuxChild): boolean {
+    const entry = slots.get(slot);
+    return entry?.fake === child && !entry.killed && entry.holdStdin;
+  }
+
+  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn };
 }

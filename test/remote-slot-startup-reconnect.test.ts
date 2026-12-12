@@ -34,7 +34,7 @@ function fixture(online = true) {
   const params = { agentId: "synthetic", model: "exact-model", cwd: "/synthetic",
     mcpServers: [{ name: "fixture", command: "fixture-tool", args: ["original"], env: [] }] };
   const start = () => spawnRemoteSlot(mux, params, recovery);
-  const child = () => spawn.mock.results[0]!.value;
+  const child = () => spawn.mock.results.at(-1)!.value;
   const attach = (instance = "one", durable = true) => {
     const next = new Socket(); sockets.push(next); mux.attach(next as never);
     next.deliver({ type: "hello", instanceId: instance, ...(durable ? { capabilities: { durableSlots: true } } : {}) });

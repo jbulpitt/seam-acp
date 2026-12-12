@@ -15,6 +15,7 @@
  */
 
 import type { AgentAdapter } from "@seam/adapters";
+import type { RemoteSlotStartupRecovery } from "./remote-spawn.js";
 import type { SubmissionEvidence } from "../agents/submission-evidence.js";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import type { AgentEventHandler, RemoteRecoveryDelegation } from "../agents/agent-runtime.js";
@@ -120,6 +121,7 @@ export interface InjectTurnOptions {
    * An obsolete/suspended owner may neither forward files nor delete history. */
   lifecycle?: {
     isCurrent(): boolean;
+    startupRecovery?: RemoteSlotStartupRecovery;
     /** Attribute only runtime/session acquisition to this dispatch's phase. */
     acquire?<T>(operation: () => Promise<T>): Promise<T>;
     onRuntime?(pid: number | undefined, providerIdentity?: string): void;

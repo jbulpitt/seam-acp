@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -13,9 +13,12 @@ if (process.argv.includes("--native")) {
     stdio: "ignore",
   });
   tool.once("spawn", () => {
-    writeFileSync(path.join(root, `${process.env.SEAM_NATIVE_TREE_SLOT}.json`), JSON.stringify({
+    const destination = path.join(root, `${process.env.SEAM_NATIVE_TREE_SLOT}.json`);
+    const temporary = `${destination}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify({
       wrapper: process.ppid, native: process.pid, tool: tool.pid,
     }));
+    renameSync(temporary, destination);
   });
   setInterval(() => {}, 1000);
 } else {

@@ -72,6 +72,18 @@ describe("held slot configuration reconnect", () => {
     child.kill();
   });
 
+  it("preserves the first cause while reporting a later lost acknowledgement as unknown", async () => {
+    const h = fixture(false), first = gate(), second = gate();
+    h.recovery.waitForReconnect.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+    const starting = h.start().catch(error => error);
+    try {
+      await flush(); expect(h.recovery.waitForReconnect.mock.calls[0]![0]).toMatchObject({ outcomeUnknown: false });
+      const next = h.attach(); first.release(); await flush(); next.close(); await flush();
+      expect(h.child().remoteStartupCause).toBe(h.recovery.waitForReconnect.mock.calls[0]![0]);
+      expect(h.recovery.waitForReconnect.mock.calls[1]![0]).toMatchObject({ outcomeUnknown: true });
+    } finally { h.cancel(); first.release(); second.release(); await starting; }
+  });
+
   it("keeps the real refusal and the preceding unknown acceptance without releasing input", async () => {
     const h = fixture(), starting = h.start().catch(error => error);
     h.first.close(); await flush(); const firstCause = h.recovery.waitForReconnect.mock.calls[0]![0];

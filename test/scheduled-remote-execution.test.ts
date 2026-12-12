@@ -47,7 +47,7 @@ function setup(location = REMOTE) {
   } }));
   const store = new SessionStore(path.join(cwd, "test.db"));
   cleanups.push(() => store.close());
-  const calls = { news: [] as any[], loads: [] as any[], prompts: [] as any[], configs: [] as any[], children: [] as any[] };
+  const calls = { initializes: [] as any[], news: [] as any[], loads: [] as any[], prompts: [] as any[], configs: [] as any[], children: [] as any[] };
   const onPrompt = vi.fn(async () => {});
   const afterText = vi.fn(async () => {});
   const fallback = { code: undefined as string | undefined };
@@ -62,7 +62,7 @@ function setup(location = REMOTE) {
     const configOptions = [{ id: "model", name: "Model", type: "select" as const, currentValue: MODEL,
       options: [MODEL, OVERRIDE_MODEL].map(value => ({ value, name: value })) }];
     agent({ name: "synthetic-466" })
-      .onRequest(methods.agent.initialize, () => ({ protocolVersion: PROTOCOL_VERSION, agentCapabilities: { loadSession: true } }))
+      .onRequest(methods.agent.initialize, ({ params }) => { calls.initializes.push(params); return { protocolVersion: PROTOCOL_VERSION, agentCapabilities: { loadSession: true } }; })
       .onRequest(methods.agent.session.new, ({ params }) => { calls.news.push(params); return { sessionId: "scheduled-acp", configOptions }; })
       .onRequest(methods.agent.session.load, ({ params }) => { calls.loads.push(params); return { sessionId: params.sessionId, configOptions }; })
       .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
@@ -505,7 +505,7 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
           outcome: attempt.outcome, promptStarted: attempt.promptStarted,
           acpSessionId: attempt.acpSessionId, submissions: attempt.submissions,
           deliveryDone: attempt.deliveryDone }, settled: occurrence.settled,
-        appliedSlots: h.applied.map(row => row.slot), initializeCalls: h.calls.news.length,
+        appliedSlots: h.applied.map(row => row.slot), initializeCalls: h.calls.initializes.length, newSessionCalls: h.calls.news.length,
         promptCalls: h.calls.prompts.length, configRpcs: h.socket.sent.filter(frame => frame.type === "rpc").length,
         cause: h.causes.map(error => ({ message: (error as Error).message,
           outcomeUnknown: (error as BridgeUnreachableError).outcomeUnknown })),
@@ -514,6 +514,7 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
       expect(h.causes[0]).toMatchObject({ outcomeUnknown: true,
         message: "Remote bridge connection closed before the reply arrived." });
       expect(h.applied).toHaveLength(1);
+      expect(h.calls.initializes).toEqual([]);
       expect(h.calls.news).toEqual([]);
       expect(h.calls.prompts).toEqual([]);
       expect(attempt).toMatchObject({ state: "active", promptStarted: false, acpSessionId: null, deliveryDone: false });
@@ -530,7 +531,7 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
     expect(h.applied).toEqual([]);
     expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "completed", promptStarted: false,
       deliveryDone: true, outcome: { status: "failed", error: "synthetic configuration refused" } });
-    expect(h.calls.news).toEqual([]); expect(h.calls.prompts).toEqual([]);
+    expect(h.calls.initializes).toEqual([]); expect(h.calls.news).toEqual([]); expect(h.calls.prompts).toEqual([]);
     expect(h.socket.sent.filter(frame => frame.type === "rpc")).toHaveLength(1);
   });
 

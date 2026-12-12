@@ -652,7 +652,7 @@ export function makeMux(opts: {
                 gap?: { afterSeq: number; firstAvailableSeq: number; droppedFrames: number };
               }) => {
                 const live = slots.get(slot);
-                if (!live || live.killed) return;
+                if (live !== entry || live.killed) return;
                 // The gap is reported BEFORE the frames it precedes, so a
                 // consumer sees the discontinuity in the right order rather
                 // than discovering it after acting on what followed.

@@ -63,6 +63,7 @@ export type MuxSpawnedProcess = ChildProcessByStdio<Writable, Readable, Readable
 export interface MuxHandle {
   adopt?: (slot: number, options: { allowAppTraffic: boolean; afterSeq?: number }) => MuxSpawnedProcess & { detach(): void };
   isBound?: (slot: number) => boolean;
+  connected?: () => boolean;
   spawn(opts?: {
     holdStdinUntilReady?: boolean;
     reconnectOwned?: boolean;
@@ -118,7 +119,7 @@ export function planSeamMcpInjection(opts: {
 
 export interface RemoteSlotStartupRecovery {
   assertCurrent(): void;
-  waitForReconnect(cause: BridgeUnreachableError): Promise<void>;
+  waitForReconnect(cause: BridgeUnreachableError, transportReady: () => boolean): Promise<void>;
 }
 
 export interface RemoteSlotSpawnParams {
@@ -176,7 +177,7 @@ export async function spawnRemoteSlot(
         firstCause ??= error;
         child.remoteStartupCause = firstCause;
         assertPending();
-        await recovery.waitForReconnect(error);
+        await recovery.waitForReconnect(error, () => mux.connected?.() ?? true);
         assertPending();
       }
     }

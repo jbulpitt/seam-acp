@@ -586,6 +586,7 @@ async function nativeConfiguringSchedule(appliedInitially = true, losses = 1) {
   });
   h.mux.releaseStdin.mockImplementation(slot => wireMux.releaseStdin(slot));
   h.mux.isPendingSpawn = (slot, child) => wireMux.isPendingSpawn(slot, child);
+  Object.assign(h.mux, { connected: () => wireMux.connected() });
   h.mux.sendCmd.mockImplementation((action, payload) => wireMux.sendCmd(action, payload));
   cleanups.push(async () => {
     heldReply?.();

@@ -6883,9 +6883,14 @@ export class Orchestrator {
   }
 
   private async waitForTurnHost(attemptId: string, location: string, acquisition?: DispatchAcquisitionPhase,
-    onWaiting?: () => Promise<void>): Promise<void> {
+    onWaiting?: () => Promise<void>, transportReady?: () => boolean): Promise<void> {
     const hub = this.bridgeHub;
-    if (!hub || hub.isBridgeReady(location)) return;
+    if (!hub) return;
+    const readiness = transportReady ? {
+      isBridgeReady: (id: string) => hub.isBridgeReady(id) && transportReady(),
+      onBridgeReady: (listener: (id: string) => void) => hub.onBridgeReady(listener),
+    } : hub;
+    if (readiness.isBridgeReady(location)) return;
     if (location !== LOCAL_LOCATION && !this.config.bridgePresets?.has(location)) {
       throw new Error(`Unknown bridge location "${location}"`);
     }
@@ -6904,13 +6909,13 @@ export class Orchestrator {
         if (this.restartCutoff) throw DispatchSuspendedError.shutdown(attemptId, "shutdown interrupted the bridge wait");
         await onWaiting?.();
         assertCurrent?.();
-        const result = await waitUntilBridgeReady(hub, location, { deadlineMs: 15 * 60_000, signal });
+        const result = await waitUntilBridgeReady(readiness, location, { deadlineMs: 15 * 60_000, signal });
         if (result === "timeout") {
           // Optional analysis has no durable attempt and retains its fallback.
           if (!owner) throw DispatchSuspendedError.defect(attemptId,
             `bridge "${location}" did not reconnect within 15 minutes`);
           this.logger.warn({ id: attemptId, location }, "bridge still offline after 15 minutes; continuing to wait");
-          await waitUntilBridgeReady(hub, location, { deadlineMs: Number.POSITIVE_INFINITY, signal });
+          await waitUntilBridgeReady(readiness, location, { deadlineMs: Number.POSITIVE_INFINITY, signal });
         }
       });
     } finally {
@@ -12926,12 +12931,12 @@ export class Orchestrator {
           isCurrent: () => !this.restartCutoff && this.store.turnAttempts.isCurrent(attempt!),
           startupRecovery: {
             assertCurrent: assertCurrent!,
-            waitForReconnect: async cause => {
+            waitForReconnect: async (cause, transportReady) => {
               assertCurrent!();
               this.logger.warn({ id: attempt!.id, err: cause, outcomeUnknown: cause.outcomeUnknown },
                 "scheduled: slot configuration interrupted; retaining the same held slot");
               await this.waitForTurnHost(attempt!.id, location, undefined,
-                async () => { await this.adapter.sendMessage(channel, "Reconnecting to session…"); });
+                async () => { await this.adapter.sendMessage(channel, "Reconnecting to session…"); }, transportReady);
               assertCurrent!();
             },
           },

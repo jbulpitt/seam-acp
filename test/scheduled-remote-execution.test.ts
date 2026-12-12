@@ -575,7 +575,9 @@ async function nativeConfiguringSchedule(appliedInitially = true, losses = 1) {
     next.send(JSON.stringify({ type: "hello", instanceId, ...(durable ? { capabilities: { durableSlots: true } } : {}) }));
     await drainPreprompt();
   };
+  let closeAtAllocation = false;
   h.remoteSpawn.mockImplementation(opts => {
+    if (closeAtAllocation) { closeAtAllocation = false; controller!.close(); }
     const child = wireMux.spawn(opts); h.calls.children.push(child); return child;
   });
   h.mux.rpc.mockImplementation(async (method, params, opts) => {
@@ -594,7 +596,7 @@ async function nativeConfiguringSchedule(appliedInitially = true, losses = 1) {
   });
   await reconnectTransport();
   return { ...h, wireMux, slots, client, spawned, frames, input, configurations, configured, causes,
-    reconnectTransport, nativeRequests, promptBindings, refuse: () => { refuseNext = true; },
+    reconnectTransport, nativeRequests, promptBindings, closeOnAllocation: () => { closeAtAllocation = true; }, refuse: () => { refuseNext = true; },
     holdReply: () => { holdNext = true; }, reply: () => heldReply?.(),
     oldReply: () => peer?.send(JSON.stringify({ type: "rpc_reply", id: configurations[0].id, ok: true, result: { projectMcpInjection: true } })),
   };
@@ -645,6 +647,29 @@ describe("#1187 isolated scheduled configuration acknowledgement", () => {
       h.store.turnAttempts.cancel(key.id, "synthetic test teardown");
       h.reconnect(); await turn;
     }
+  }, 30_000);
+
+  it("waits for an eligible reconnect when the actual socket enters CLOSING during allocation", async () => {
+    const h = await nativeConfiguringSchedule(true, 0); h.closeOnAllocation();
+    const wait = h.orch["waitForTurnHost"].bind(h.orch);
+    let waits = 0;
+    vi.spyOn(h.orch as any, "waitForTurnHost").mockImplementation(async (...args: any[]) => {
+      // Stop a regression's microtask spin so the test can report its state.
+      if (++waits > 5) throw new Error("synthetic observer stopped repeated retries on the same closing transport");
+      return (wait as any)(...args);
+    });
+    const key = scheduledOccurrenceKey(h.row.id), turn = h.orch.runScheduledPrompt(h.row.id, key);
+    try {
+      await prepromptBoundary(h, key.id); await drainPreprompt();
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "active", promptStarted: false });
+      expect(h.causes[0]).toMatchObject({ outcomeUnknown: false });
+      expect(waits).toBeLessThanOrEqual(2); expect(h.configurations).toEqual([]); expect(h.spawned).not.toHaveBeenCalled();
+      await h.reconnectTransport(); await turn;
+      expect(h.configurations).toHaveLength(1); expect(h.spawned).toHaveBeenCalledTimes(1);
+      expect(h.input.filter(frame => frame.method === "session/prompt")).toHaveLength(1);
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "completed", deliveryDone: true,
+        outcome: { status: "completed", output: "resumed ok" } });
+    } finally { h.store.turnAttempts.cancel(key.id, "synthetic teardown"); h.reconnect(); await turn; }
   }, 30_000);
 
   it.each(["cancel", "supersede"] as const)("stops native configuration replay on %s during reconnect", async action => {

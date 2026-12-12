@@ -916,7 +916,10 @@ describe("scheduled ownership across parent resolution", () => {
   function missingParent() {
     const h = offlineSchedule("isolated");
     h.store.upsert({ ...h.record, parentRef: null });
+    h.store.deleteScheduled(h.row.id);
     h.store.upsertScheduled({ ...h.row, parentRef: null });
+    expect(h.store.get(h.record.id)?.parentRef).toBeNull();
+    expect(h.store.getScheduled(h.row.id)?.parentRef).toBeNull();
     const entered = [scheduledGate(), scheduledGate()];
     const finish = [scheduledGate(), scheduledGate()];
     let lookups = 0;

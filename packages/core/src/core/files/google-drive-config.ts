@@ -1,12 +1,20 @@
+import { z } from "zod";
+
 export type GoogleDriveSharingPolicy =
   | { kind: "members-only" }
   | { kind: "domain-readable"; domain: string };
+
+const spaceFolders = z.record(z.string().regex(/^spaces\/[^/]+$/), z.object({
+  folderId: z.string().min(1),
+  permissionId: z.string().min(1),
+}));
 
 export interface GoogleDriveUploadConfig {
   credentialsFile: string;
   /** Shared Drive root or a folder within that drive. */
   folderId: string;
   sharing: GoogleDriveSharingPolicy;
+  spaceFolders?: z.infer<typeof spaceFolders>;
 }
 
 /** No destination means uploads are disabled. This does not change bot boot config. */
@@ -28,7 +36,9 @@ export function loadGoogleDriveUploadConfig(
     default:
       throw new Error("GOOGLE_CHAT_DRIVE_SHARING_POLICY must be members-only or domain-readable");
   }
-  return { credentialsFile, folderId, sharing };
+  const configured = env.GOOGLE_CHAT_DRIVE_SPACE_FOLDERS?.trim();
+  return { credentialsFile, folderId, sharing,
+    ...(configured && { spaceFolders: spaceFolders.parse(JSON.parse(configured)) }) };
 }
 
 function required(env: NodeJS.ProcessEnv, key: string): string {

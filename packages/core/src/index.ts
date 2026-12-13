@@ -518,6 +518,7 @@ async function main(): Promise<void> {
           GOOGLE_CHAT_DRIVE_FOLDER_ID: config.GOOGLE_CHAT_DRIVE_FOLDER_ID,
           GOOGLE_CHAT_DRIVE_SHARING_POLICY: config.GOOGLE_CHAT_DRIVE_SHARING_POLICY,
           GOOGLE_CHAT_DRIVE_DOMAIN: config.GOOGLE_CHAT_DRIVE_DOMAIN,
+          GOOGLE_CHAT_DRIVE_SPACE_FOLDERS: config.GOOGLE_CHAT_DRIVE_SPACE_FOLDERS,
         });
         return drive ? new GoogleDriveUploader(drive) : undefined;
       })(),

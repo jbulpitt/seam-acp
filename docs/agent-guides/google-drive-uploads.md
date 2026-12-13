@@ -1,8 +1,8 @@
 # Shared Drive uploads
 
-The Google Chat adapter uses `GoogleDriveUploader.upload(file, readers)` to
+The Google Chat adapter uses `GoogleDriveUploader.uploadForSpace` to
 upload bytes and grant the destination conversation's current participants
-viewer access before posting the Drive link. See [Google Chat attachment
+viewer access before posting the Drive link. A configured space folder uses Google's space-wide viewer grant. See [Google Chat attachment
 delivery](google-chat.md#attachment-delivery) for roster consent and native
 Chat delivery.
 
@@ -25,6 +25,38 @@ Configure the drive/folder without broader inherited sharing if only members
 should have access. The create request bypasses the domain's default file
 visibility. `domain-readable` additionally grants `type=domain`, `role=reader`
 to the configured domain. A posted link does not itself grant access.
+
+## Space folder setup
+
+For a space with a Google Group or an unreadable roster, a space manager or
+other account with sharing rights can provision a folder once:
+
+1. Create a dedicated folder directly under the configured upload root.
+2. In the destination Chat space, insert that folder from Drive. In Google's
+   access dialog select **Share with the space** and **Viewer**, then send.
+3. Read the folder's Drive `permissions.list` before and after sharing
+   (include `supportsAllDrives=true` and fields `permissions(id,type,role,permissionDetails)`).
+   Record the ID of the group permission just granted to this exact space.
+   Use a separate folder for each space.
+4. Set `GOOGLE_CHAT_DRIVE_SPACE_FOLDERS` to a JSON object keyed by the Chat
+   space resource, then apply the controller configuration. For example:
+
+   ```json
+   {"spaces/SPACE_ID":{"folderId":"DRIVE_FOLDER_ID","permissionId":"SPACE_GRANT_ID"}}
+   ```
+
+Uploads for a mapped space use its folder even when the roster is visible.
+Seam reads the new file's permission to confirm it inherited the recorded
+grant from that folder before it posts the link. Membership changes are
+managed by Google. Other spaces use the paginated recipient list. If the
+roster is inaccessible in a bot DM, Seam can resolve its one human's
+canonical Google ID to a joined member with the same ID in a mutual Chat
+space. It reads only that member's profile. If it cannot verify the complete
+audience, delivery stops before upload.
+A policy or inherited-permission failure after upload leaves the original in
+Drive and withholds the Chat link.
+
+[Google's space-folder sharing instructions](https://support.google.com/drive/answer/7166529)
 
 ## Shared Drive setup
 

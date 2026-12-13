@@ -86,6 +86,7 @@ function setup(presets: Record<string, unknown> = {}) {
     if (req.method === "GET" && req.url.endsWith("/members")) return { memberships: [
       { state: "JOINED", member: { type: "HUMAN", email: "viewer@example.org" } },
     ] };
+    if (req.params?.fields === "membershipCount") return { membershipCount: { joinedDirectHumanUserCount: 1 } };
     if (req.responseType === "arraybuffer") return Buffer.from("CHAT949_INCOMING_BYTES");
     if (req.method === "POST" && req.url.endsWith("/spaces")) return { name: "spaces/session-new", displayName: req.data.displayName,
       spaceType: "SPACE", spaceThreadingState: "THREADED_MESSAGES", spaceUri: "https://chat.google.com/room/session-new" };

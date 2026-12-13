@@ -247,7 +247,7 @@ this is separate from the bot service-account key. Set `GOOGLE_CHAT_MEDIA_USER`
 to that user's canonical `users/<id>` resource. Using the canonical id lets Space
 creation recognize when the requester and upload user are the same person.
 
-With both settings, images upload as native Chat attachments in named Spaces
+Without configured Drive storage, images upload as native Chat attachments in named Spaces
 where the upload user is a joined member. They follow the triggering prompt's
 thread or top-level target, sharing the app's per-space write queue and reply-cap
 continuation. New session Spaces add the upload user as a member; when they are
@@ -259,14 +259,17 @@ For Drive links, grant the media OAuth user the additional
 every page of the destination conversation's roster, including Google Group
 memberships. When all joined people have email addresses, Seam grants each
 one reader access to the new Drive file before posting its link. This also
-covers external participants. Drive grants reflect membership at upload time.
+covers external participants. Seam compares the recipients with Google's
+membership counts. For a private bot DM it can match the one human's Google ID
+to their email in a mutual space. Drive grants reflect membership at upload time.
 
-When the roster is unavailable, includes a Google Group, or lacks an email,
-Seam uploads the bytes into the destination Chat conversation. Chat manages
-access to that attachment through membership. Existing media tokens can use
-this path without renewed consent. With the explicit `domain-readable`
-policy the message also includes the configured domain's Drive copy. Without
-a configured Drive, the file goes directly to Chat. Native uploads use the
+With Drive configured, images and other files use Drive originals. For a
+Google Group, a hidden roster, or a missing email, configure a folder
+shared with that Chat space. Seam checks the space grant on each uploaded
+original before posting. Without a usable roster or configured space folder,
+the delivery reports the missing setup. See [space folder setup](google-drive-uploads.md#space-folder-setup).
+
+Without configured Drive storage, files go directly to Chat. Native uploads use the
 joined media user when available. App-auth uploads require a private Chat app
 and an internal conversation that disallows external users. Google limits native
 uploads to 200 MB and excludes certain file types.
@@ -282,7 +285,7 @@ the user's other messages remain prompts. History and reconstruction mark the
 recorded posts as Seam output without changing their real sender identity.
 The readonly app history scope still handles uncertain-delivery lookup.
 
-Images remain in Chat's native Space storage and use its membership access;
+Native images remain in Chat's Space storage and use its membership access;
 there is no public image URL, proxy route, or new public origin configuration.
 The chosen upload user can access every new session Space they are added to.
 

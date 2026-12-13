@@ -49,6 +49,27 @@ function fakeDrive() {
 beforeEach(() => vi.clearAllMocks());
 
 describe("Shared Drive file upload", () => {
+  it("withholds a space link when its recorded permission is no longer inherited from its folder", async () => {
+    const drive = fakeDrive();
+    const folder = { folderId: "room", permissionId: "space-grant" };
+    drive.request.mockResolvedValueOnce({ data: { parents: [members.folderId], mimeType: "application/vnd.google-apps.folder" },
+      headers: new Headers() } as any)
+      .mockResolvedValueOnce({ data: undefined, headers: new Headers({ location: uploadUrl }) })
+      .mockResolvedValueOnce({ data: { id: "file-id", webViewLink: link }, headers: new Headers() })
+      .mockResolvedValueOnce({ data: { type: "group", permissionDetails: [{ inheritedFrom: "another-folder" }] }, headers: new Headers() } as any);
+    const uploader = new GoogleDriveUploader({ ...members, spaceFolders: { "spaces/test": folder } }, drive.client);
+    await expect(uploader.uploadForSpace(file, "spaces/test", vi.fn())).rejects.toThrow("missing the Chat space permission");
+  });
+
+  it("rejects a room folder outside the configured destination before transferring bytes", async () => {
+    const drive = fakeDrive();
+    drive.request.mockResolvedValueOnce({ data: { parents: ["another-root"], mimeType: "application/vnd.google-apps.folder" },
+      headers: new Headers() } as any);
+    const uploader = new GoogleDriveUploader({ ...members, spaceFolders: { "spaces/test": { folderId: "room", permissionId: "space-grant" } } }, drive.client);
+    await expect(uploader.uploadForSpace(file, "spaces/test", vi.fn())).rejects.toThrow("configured Shared Drive");
+    expect(drive.request).toHaveBeenCalledTimes(1);
+  });
+
   it("downloads a Drive attachment's original bytes with the existing configured Drive identity", async () => {
     const request = vi.fn(async (_r: DriveRequest) => ({ data: file.data, headers: new Headers() }));
     const uploader = new GoogleDriveUploader(members, { request } as any);

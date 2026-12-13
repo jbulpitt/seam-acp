@@ -103,7 +103,7 @@ export class GoogleChatAdapter implements ChatAdapter {
   constructor(private readonly opts: { api: GoogleApi; subscription: string; allowedUserIds: ReadonlySet<string>;
     allowedSpaceIds?: ReadonlySet<string>; defaultCwd: string; defaultLocation?: string; logger: Logger;
     spaceEvents?: Pick<GoogleChatSpaceEvents, "start" | "stop" | "handle" | "space" | "appUser" | "recordAppUser"> & Partial<Pick<GoogleChatSpaceEvents, "register">>;
-    writeIntervalMs?: number; driveUploader?: Pick<GoogleDriveUploader, "upload"> & Partial<Pick<GoogleDriveUploader, "download" | "domainReadable">>;
+    writeIntervalMs?: number; driveUploader?: Pick<GoogleDriveUploader, "uploadForSpace"> & Partial<Pick<GoogleDriveUploader, "download">>;
     mediaUser?: string; nativeImages?: boolean;
     historyReader?: Pick<GoogleChatHistoryReader, "readRawPage" | "getMessage"> & Partial<Pick<GoogleChatHistoryReader, "normalizeMessage">> }) {
     this.writes = new SpaceWriteQueue({ logger: opts.logger, intervalMs: opts.writeIntervalMs });
@@ -603,30 +603,22 @@ export class GoogleChatAdapter implements ChatAdapter {
     const route = this.deliveryRoute(channel, delivery);
     const { space } = names(route.channel);
     const mimeType = imageMimeType(file);
-    let mediaJoined: boolean | undefined;
+    if (this.opts.driveUploader) {
+      const link = await this.opts.driveUploader.uploadForSpace(mimeType ? { ...file, mimeType } : file, space,
+        () => chatFileReaders(this.opts.api, space));
+      return this.sendText(route.channel, [file.caption, `[${file.filename}](${link})`].filter(Boolean).join("\n\n"),
+        delivery, undefined, route);
+    }
     if (mimeType && this.opts.nativeImages && this.opts.mediaUser) {
       try {
-        mediaJoined = await this.mediaUserJoined(route.channel, this.opts.mediaUser);
+        const mediaJoined = await this.mediaUserJoined(route.channel, this.opts.mediaUser);
         if (mediaJoined) return await this.postFileAttachment(file, mimeType, route, delivery, "media");
       } catch (err) {
         this.opts.logger.error({ err, channel, filename: file.filename }, "Google Chat native image delivery failed");
         throw err;
       }
     }
-    if (this.opts.driveUploader) {
-      const readers = this.opts.mediaUser && this.opts.nativeImages && mediaJoined !== false
-        ? await chatFileReaders(this.opts.api, space) : undefined;
-      if (readers) {
-        const link = await this.opts.driveUploader.upload(file, readers);
-        return this.sendText(route.channel, [file.caption, `[${file.filename}](${link})`].filter(Boolean).join("\n\n"),
-          delivery, undefined, route);
-      }
-      if (this.opts.driveUploader.domainReadable) {
-        const link = await this.opts.driveUploader.upload(file);
-        file = { ...file, caption: [file.caption ?? file.filename, `<${link}|Domain Drive copy>`].join("\n") };
-      }
-    }
-    mediaJoined ??= Boolean(this.opts.nativeImages && this.opts.mediaUser
+    const mediaJoined = Boolean(!mimeType && this.opts.nativeImages && this.opts.mediaUser
       && await this.mediaUserJoined(route.channel, this.opts.mediaUser));
     return this.postFileAttachment(file, mimeType ?? file.mimeType, route, delivery, mediaJoined ? "media" : "chat");
   }

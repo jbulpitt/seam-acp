@@ -18,7 +18,7 @@ const panel: StructuredPanel = { color: 0, title: "Working", description: "## Re
   fields: [{ name: "Model", value: "`model-id`" }], footer: "*Running*" };
 const choice: ChoiceCardPost = { panel, choiceId: "pick", options: [{ label: "Continue", kind: "prompt" }] };
 
-function setup(driveUploader?: Pick<GoogleDriveUploader, "upload"> & Partial<Pick<GoogleDriveUploader, "domainReadable">>, interval = 0) {
+function setup(driveUploader?: Pick<GoogleDriveUploader, "uploadForSpace">, interval = 0) {
   let sequence = 0;
   const request = vi.fn(async (_scope: string, r: any): Promise<any> => r.url.endsWith("/attachments:upload")
     ? { attachmentDataRef: { attachmentUploadToken: "upload-test" } } : ({
@@ -157,7 +157,7 @@ describe("Google Chat merged surface wiring", () => {
     request.mockResolvedValueOnce({ memberships: [entries("a@example.org"), entries("A@example.org"),
       { state: "JOINED", member: { type: "BOT" } }], nextPageToken: "page2" });
     request.mockResolvedValueOnce({ memberships: [entries("b@external.example"),
-      { ...entries("invited@example.org"), state: "INVITED" }] });
+      { ...entries("invited@example.org"), state: "INVITED" }] }).mockResolvedValueOnce({ membershipCount: { joinedDirectHumanUserCount: 2 } });
     const data = Buffer.from("pdf bytes");
     await adapter.sendFile!(channel, { data, filename: "report.pdf", mimeType: "application/pdf", caption: "**Report**" },
       { nonce: "attachment", enforceNonce: true });
@@ -171,58 +171,102 @@ describe("Google Chat merged surface wiring", () => {
       { type: "user", role: "reader", emailAddress: "a@example.org" },
       { type: "user", role: "reader", emailAddress: "b@external.example" },
     ]);
-    expect(request.mock.calls[2]![1].data).toMatchObject({ text: "*Report*\n\n<https://drive.google.com/file/d/file1/view|report.pdf>",
+    expect(request.mock.calls[3]![1].data).toMatchObject({ text: "*Report*\n\n<https://drive.google.com/file/d/file1/view|report.pdf>",
       thread: { name: "spaces/dm/threads/thread" } });
-    expect(request.mock.calls[2]![1].params.messageId).toMatch(/^client-/);
+    expect(request.mock.calls[3]![1].params.messageId).toMatch(/^client-/);
   });
 
   it("pins the recipients and the eventual post to the same delivery space during an upload", async () => {
     const first = { platform: "google-chat", id: "first.reply" };
     const resolve = vi.fn().mockReturnValueOnce({ channel: first }).mockReturnValue({ channel: { ...first, id: "other" } });
     const upload = vi.fn(async () => "https://drive.example/file");
-    const { adapter, request } = setup({ upload });
+    const { adapter, request } = setup({ uploadForSpace: async (_file, _space, readers) => { await readers(); return upload(); } });
     adapter.setCommandDeps({ store: { getByChannel: () => undefined }, deliveryForChannel: resolve } as any);
-    request.mockResolvedValueOnce({ memberships: [{ state: "JOINED", member: { type: "HUMAN", email: "first@example.org" } }] });
+    request.mockResolvedValueOnce({ memberships: [{ state: "JOINED", member: { type: "HUMAN", email: "first@example.org" } }] }).mockResolvedValueOnce({ membershipCount: { joinedDirectHumanUserCount: 1 } });
     await adapter.sendFile(channel, { data: Buffer.from("data"), filename: "notes.pdf", mimeType: "application/pdf" });
     expect(request.mock.calls.map(([, r]) => r.url)).toEqual([
-      "https://chat.googleapis.com/v1/spaces/first/members", "https://chat.googleapis.com/v1/spaces/first/messages",
+      "https://chat.googleapis.com/v1/spaces/first/members", "https://chat.googleapis.com/v1/spaces/first", "https://chat.googleapis.com/v1/spaces/first/messages",
     ]);
     expect(resolve).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[1]![1].data.thread.name).toBe("spaces/first/threads/reply");
+    expect(request.mock.calls[2]![1].data.thread.name).toBe("spaces/first/threads/reply");
   });
 
   it.each([
     { state: "JOINED", groupMember: { name: "groups/test" } },
     { state: "JOINED", member: { type: "HUMAN" } },
-  ])("uses Chat membership access when one reader cannot be individually addressed (%j)", async member => {
+  ])("requires a space-shared folder when one reader cannot be individually addressed (%j)", async member => {
     const upload = vi.fn(async () => "https://drive.example/file");
-    const { adapter, request } = setup({ upload });
+    const { adapter, request } = setup({ uploadForSpace: async (_file, _space, readers) => { await readers(); return upload(); } });
     request.mockResolvedValueOnce({ memberships: [
       { state: "JOINED", member: { type: "HUMAN", email: "viewer@example.org" } }, member,
-    ] }).mockResolvedValueOnce({ spaceType: "DIRECT_MESSAGE" });
-    await adapter.sendFile(channel, { data: Buffer.from("data"), filename: "notes.pdf", mimeType: "application/pdf" });
+    ] });
+    await expect(adapter.sendFile(channel, { data: Buffer.from("data"), filename: "notes.pdf", mimeType: "application/pdf" }))
+      .rejects.toThrow("GOOGLE_CHAT_DRIVE_SPACE_FOLDERS");
     expect(upload).not.toHaveBeenCalled();
-    expect(request.mock.calls.at(-1)?.[1].data.attachment).toEqual([{ attachmentDataRef: { attachmentUploadToken: "upload-test" } }]);
+    expect(request.mock.calls.some(([, r]) => r.method === "POST")).toBe(false);
   });
 
-  it("includes a native attachment alongside the configured domain copy when roster access is denied", async () => {
-    const upload = vi.fn(async () => "https://drive.example/domain-copy");
-    const { adapter, request } = setup({ upload, domainReadable: true });
-    request.mockRejectedValueOnce(Object.assign(new Error("Insufficient scope"), { response: { status: 403 } }))
-      .mockResolvedValueOnce({ spaceType: "DIRECT_MESSAGE" });
-    await adapter.sendFile(channel, { data: Buffer.from("data"), filename: "notes.pdf", mimeType: "application/pdf" });
-    expect(upload).toHaveBeenCalledOnce();
-    expect(request.mock.calls.at(-1)?.[1].data).toMatchObject({
-      attachment: [{ attachmentDataRef: { attachmentUploadToken: "upload-test" } }],
-      text: "notes.pdf\n<https://drive.example/domain-copy|Domain Drive copy>",
+  it.each([{ joinedDirectHumanUserCount: 2 }, { joinedDirectHumanUserCount: 1, joinedGroupCount: 1 }])(
+    "withholds the link when Google's membership count includes undisclosed participants %j", async membershipCount => {
+      const { adapter, request } = setup({ uploadForSpace: async (_file, _space, readers) => { await readers(); return "unused"; } });
+      request.mockResolvedValueOnce({ memberships: [{ state: "JOINED", member: { type: "HUMAN", email: "visible@example.org" } }] })
+        .mockResolvedValueOnce({ membershipCount });
+      await expect(adapter.sendFile(channel, { data: Buffer.from("data"), filename: "file.txt", mimeType: "text/plain" }))
+        .rejects.toThrow("full membership");
+      expect(request.mock.calls.every(([, r]) => r.method === "GET")).toBe(true);
     });
+
+  it("preserves the hidden-roster cause and withholds delivery, even for images", async () => {
+    const upload = vi.fn(async () => "https://drive.example/file");
+    const { adapter, request } = setup({ uploadForSpace: async (_file, _space, readers) => { await readers(); return upload(); } });
+    const cause = Object.assign(new Error("Insufficient scope"), { response: { status: 403 } });
+    request.mockRejectedValueOnce(cause);
+    await expect(adapter.sendFile(channel, { data: Buffer.from("data"), filename: "image.png", mimeType: "image/png" }))
+      .rejects.toMatchObject({ cause, message: expect.stringContaining("Insufficient scope") });
+    expect(upload).not.toHaveBeenCalled();
+    expect(request.mock.calls.some(([, r]) => r.method === "POST")).toBe(false);
+  });
+
+  it("resolves a hidden bot DM only against the same joined Google user in a mutual space", async () => {
+    const grant = vi.fn();
+    const { adapter, request } = setup({ uploadForSpace: async (_file, _space, readers) => { grant(await readers()); return "https://drive.example/dm"; } });
+    request.mockRejectedValueOnce(Object.assign(new Error("Not a member"), { response: { status: 403 } }))
+      .mockResolvedValueOnce({ spaceType: "DIRECT_MESSAGE", membershipCount: { joinedDirectHumanUserCount: 1 } })
+      .mockResolvedValueOnce({ memberships: [{ state: "JOINED", member: { type: "HUMAN", name: "users/42" } }] })
+      .mockResolvedValueOnce({ spaces: [{ name: "spaces/first" }], nextPageToken: "next" })
+      .mockResolvedValueOnce({ state: "JOINED", member: { name: "users/55", type: "HUMAN", email: "wrong@example.org" } })
+      .mockResolvedValueOnce({ spaces: [{ name: "spaces/mutual" }] })
+      .mockResolvedValueOnce({ state: "JOINED", member: { name: "users/42", type: "HUMAN", email: "right@example.org" } });
+    await adapter.sendFile(channel, { data: Buffer.from("data"), filename: "file.txt", mimeType: "text/plain" });
+    expect(grant).toHaveBeenCalledWith(["right@example.org"]);
+    expect(request.mock.calls[4]![1].url).toContain("/spaces/first/members/42");
+    expect(request.mock.calls[5]![1].params.pageToken).toBe("next");
+    expect(request.mock.calls[6]![1].url).toContain("/spaces/mutual/members/42");
+  });
+
+  it("uploads an image original to the bound space folder and posts its Drive link", async () => {
+    const folder = "space-folder", root = "drive-root";
+    const drive = vi.fn(async (r: any): Promise<any> => {
+      if (r.url.endsWith("/" + folder)) return { data: { parents: [root], mimeType: "application/vnd.google-apps.folder" } };
+      if (r.url.endsWith("/permissions/space-viewer")) return { data: { type: "group", permissionDetails: [{ inheritedFrom: folder }] } };
+      if (r.method === "POST") return { headers: new Headers({ location: "https://upload.example/session" }) };
+      return { data: { id: "image-file", webViewLink: "https://drive.example/image-file" } };
+    });
+    const { adapter, request } = setup(new GoogleDriveUploader({ credentialsFile: "/fake", folderId: root,
+      sharing: { kind: "members-only" }, spaceFolders: { "spaces/dm": { folderId: folder, permissionId: "space-viewer" } } }, { request: drive }));
+    const bytes = Buffer.from([0, 1, 2]);
+    await adapter.sendFile(channel, { data: bytes, filename: "photo.png", mimeType: "application/octet-stream" });
+    expect(drive.mock.calls[1]![0].data).toEqual({ parents: [folder], name: "photo.png", mimeType: "image/png" });
+    expect(drive.mock.calls[2]![0].data).toBe(bytes);
+    expect(drive.mock.calls[3]![0].url).toContain("/files/image-file/permissions/space-viewer");
+    expect(request.mock.calls.map(([, r]) => [r.method, r.data.text])).toEqual([["POST", "<https://drive.example/image-file|photo.png>"]]);
   });
 
   it("preserves the real upload failure without posting a pretend upload or changing settings", async () => {
     const cause = Object.assign(new Error("Drive folder access denied"), { response: { status: 403 } });
     const upload = vi.fn(async () => { throw cause; });
-    const { adapter, request } = setup({ upload });
-    request.mockResolvedValueOnce({ memberships: [{ state: "JOINED", member: { type: "HUMAN", email: "reader@example.org" } }] });
+    const { adapter, request } = setup({ uploadForSpace: async (_file, _space, readers) => { await readers(); return upload(); } });
+    request.mockResolvedValueOnce({ memberships: [{ state: "JOINED", member: { type: "HUMAN", email: "reader@example.org" } }] }).mockResolvedValueOnce({ membershipCount: { joinedDirectHumanUserCount: 1 } });
     await expect(adapter.sendFile!(channel, { data: Buffer.from("body"), filename: "note.txt", mimeType: "text/plain" }))
       .rejects.toBe(cause);
     expect(upload).toHaveBeenCalledOnce();

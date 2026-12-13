@@ -34,6 +34,10 @@ export class GoogleDriveUploader {
     });
   }
 
+  get domainReadable(): boolean {
+    return this.config.sharing.kind === "domain-readable";
+  }
+
   async download(fileId: string): Promise<Buffer> {
     try {
       const { data } = await this.client.request<ArrayBuffer>({ method: "GET",
@@ -43,7 +47,7 @@ export class GoogleDriveUploader {
     } catch (error) { throw googleDownloadError(error); }
   }
 
-  async upload(file: DriveUploadFile): Promise<string> {
+  async upload(file: DriveUploadFile, readers: readonly string[] = []): Promise<string> {
     const query = new URLSearchParams({
       uploadType: "resumable",
       supportsAllDrives: "true",
@@ -82,6 +86,14 @@ export class GoogleDriveUploader {
         method: "POST",
         data: { type: "domain", role: "reader", domain: this.config.sharing.domain },
         retry: false,
+      });
+    }
+    // Drive requires permission updates on a single file to run sequentially.
+    for (const emailAddress of new Set(readers)) {
+      await this.client.request({
+        method: "POST", url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(uploaded.id)}/permissions`,
+        params: { supportsAllDrives: "true", sendNotificationEmail: "false" },
+        data: { type: "user", role: "reader", emailAddress }, retry: false,
       });
     }
     return uploaded.webViewLink;

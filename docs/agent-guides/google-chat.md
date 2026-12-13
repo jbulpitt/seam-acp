@@ -237,7 +237,7 @@ The standalone Shared Drive uploader also defines
 (`members-only` or `domain-readable`). The latter additionally requires
 `GOOGLE_CHAT_DRIVE_DOMAIN`. The adapter uses these settings for Drive output.
 
-### Native images
+### Attachment delivery
 
 Set `GOOGLE_CHAT_MEDIA_TOKEN_FILE` to an OAuth `authorized_user` JSON file
 containing `type`, `client_id`, `client_secret` and `refresh_token`. Obtain offline
@@ -254,14 +254,28 @@ continuation. New session Spaces add the upload user as a member; when they are
 the requester, their existing manager membership is reused. A creation receipt
 retains that setup effect across restart.
 
-DMs, Spaces without that member, non-images and deployments without native media
-configuration retain Drive-link delivery under the configured sharing policy.
+For Drive links, grant the media OAuth user the additional
+`https://www.googleapis.com/auth/chat.memberships.readonly` scope. Seam reads
+every page of the destination conversation's roster, including Google Group
+memberships. When all joined people have email addresses, Seam grants each
+one reader access to the new Drive file before posting its link. This also
+covers external participants. Drive grants reflect membership at upload time.
+
+When the roster is unavailable, includes a Google Group, or lacks an email,
+Seam uploads the bytes into the destination Chat conversation. Chat manages
+access to that attachment through membership. Existing media tokens can use
+this path without renewed consent. With the explicit `domain-readable`
+policy the message also includes the configured domain's Drive copy. Without
+a configured Drive, the file goes directly to Chat. Native uploads use the
+joined media user when available. App-auth uploads require a private Chat app
+and an internal conversation that disallows external users. Google limits native
+uploads to 200 MB and excludes certain file types.
 A configured native upload or create failure reports Google's real cause; it
 does not silently switch delivery methods. Google's
 [attachment upload guide](https://developers.google.com/workspace/chat/upload-media-attachments)
 describes the user-auth upload and message-create operations.
 
-Messages appear as the OAuth user, not the bot. Before create, Seam durably
+User-authored media messages appear as the OAuth user. Before create, Seam durably
 reserves a `client-seam-…` alias, then records Google's canonical message name.
 Only those exact recorded identities are dropped on both inbound event paths;
 the user's other messages remain prompts. History and reconstruction mark the
@@ -362,9 +376,7 @@ from this origin-card flow.
 
 The live adapter supports formatted text turns, cardsV2 status and interaction
 cards, threaded replies, inbound attachment downloads and `/new`, `/cancel`,
-`/agent`, `/model`, `/repo`, `/effort`, and private `/schedules` lists. Configured native images post as Chat
-attachments in named Spaces. Other files and image fallback use Shared Drive
-links; without Drive configuration, fallback uses text or a binary placeholder.
+`/agent`, `/model`, `/repo`, `/effort`, and private `/schedules` lists. Outbound files use native Chat attachments or Drive links shared with the destination participants.
 
 Named-space history reads, reconstruction, search and restart-safe output
 delivery deduplication use the administrator-approved readonly scope. DM

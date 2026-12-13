@@ -1,9 +1,10 @@
 # Shared Drive uploads
 
-`core/files/google-drive-upload.ts` is a standalone upload module. It is not
-wired into a chat adapter yet. `GoogleDriveUploader.upload({ data, filename,
-mimeType })` uploads the supplied Buffer and returns Drive's `webViewLink` only
-after the configured sharing step succeeds.
+The Google Chat adapter uses `GoogleDriveUploader.upload(file, readers)` to
+upload bytes and grant the destination conversation's current participants
+viewer access before posting the Drive link. See [Google Chat attachment
+delivery](google-chat.md#attachment-delivery) for roster consent and native
+Chat delivery.
 
 ## Configuration
 
@@ -17,7 +18,9 @@ after the configured sharing step succeeds.
   `domain-readable`; there is no implicit policy.
 - `GOOGLE_CHAT_DRIVE_DOMAIN`: required for `domain-readable`.
 
-`members-only` adds no permission: access is inherited from the parent.
+The file inherits its parent's permissions. Under `members-only` the uploader
+adds only the supplied readers. Standalone uploads with no readers inherit
+the folder's access.
 Configure the drive/folder without broader inherited sharing if only members
 should have access. The create request bypasses the domain's default file
 visibility. `domain-readable` additionally grants `type=domain`, `role=reader`
@@ -28,8 +31,8 @@ to the configured domain. A posted link does not itself grant access.
 Enable the Drive API, create a Shared Drive (and optionally an output folder),
 and add the service-account email as Content manager. Service accounts are
 outside the Workspace domain, so the drive must permit that membership.
-For domain-readable links, also permit sharing files with nonmembers. For
-members-only links, add the intended recipients as drive members. Record the
+Permit per-file sharing with the intended recipients, including shared-drive
+nonmembers who participate in the chat. Record the
 root/folder ID and choose the policy in deployment config.
 
 The module uses the existing Google auth library with the `drive` scope and

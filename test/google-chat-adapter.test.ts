@@ -87,12 +87,12 @@ describe("Google Chat DM adapter", () => {
       data: expect.objectContaining({ text: "done" }) })]);
   });
 
-  it("has no thread-session creation port and retains the text-file fallback", async () => {
+  it("sends the text file as a space attachment without a Drive configuration", async () => {
     const { adapter, request } = await setup();
     expect(adapter.createThread).toBeUndefined();
     await adapter.sendFile(channel, { data: Buffer.from("file body"), filename: "note.txt", mimeType: "text/plain" });
-    expect(request.mock.calls[0]![1].data.text).toContain("file body");
-    expect(request.mock.calls[0]![1].url).not.toContain("upload");
+    expect(request.mock.calls[0]![1].url).toContain("/spaces/DM_1/attachments:upload");
+    expect(Buffer.from(request.mock.calls[0]![1].data).toString()).toContain("file body");
   });
 
   it("downloads an inbound attachment through media.download using app authentication", async () => {

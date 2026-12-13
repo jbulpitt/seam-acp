@@ -149,6 +149,21 @@ describe("Shared Drive file upload", () => {
     await expect(upload).resolves.toBe(link);
   });
 
+  it("withholds the link if a later chat reader grant fails", async () => {
+    const drive = fakeDrive();
+    const normal = drive.request.getMockImplementation()!;
+    const cause = new Error("External sharing is disabled");
+    drive.request.mockImplementationOnce(normal).mockImplementationOnce(normal).mockImplementationOnce(normal)
+      .mockRejectedValueOnce(cause);
+    await expect(new GoogleDriveUploader(members, drive.client).upload(file, ["first@example.org", "other@external.example"]))
+      .rejects.toBe(cause);
+    expect(drive.request.mock.calls.slice(2).map(([r]) => [r.params, r.data])).toEqual(
+      ["first@example.org", "other@external.example"].map(emailAddress => [
+        { supportsAllDrives: "true", sendNotificationEmail: "false" }, { type: "user", role: "reader", emailAddress },
+      ]),
+    );
+  });
+
   it.each([0, 6 * 1024 * 1024])("uploads %i bytes without a multipart size restriction", async (size) => {
     const drive = fakeDrive();
     const data = Buffer.alloc(size);

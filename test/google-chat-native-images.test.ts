@@ -205,7 +205,7 @@ describe("Google Chat native images", () => {
     expect(h.request.mock.calls.filter(([, r]) => r.url.endsWith("/messages"))).toHaveLength(2);
   });
 
-  it("keeps Drive delivery in a DM and for an upload user who is not a Space member", async () => {
+  it("posts a space-scoped app attachment in a DM and when the media user is absent", async () => {
     for (const membership of ["DM", "absent", "INVITED"]) {
       const h = fixture();
       const original = h.request.getMockImplementation()!;
@@ -218,17 +218,18 @@ describe("Google Chat native images", () => {
         return original(scope, r);
       });
       await h.adapter.sendFile(channel, image);
-      expect(h.drive.upload).toHaveBeenCalledOnce();
+      expect(h.drive.upload).not.toHaveBeenCalled();
+      expect(h.request.mock.calls.some(([scope, r]) => scope === "chat" && r.url.includes("/attachments:upload"))).toBe(true);
       expect(h.request.mock.calls.some(([scope]) => scope === "media")).toBe(false);
     }
   });
 
-  it("leaves non-images and unconfigured native images on the existing Drive path", async () => {
+  it("uses native files when Drive recipients cannot be resolved", async () => {
     const h = fixture();
     await h.adapter.sendFile(channel, { ...image, filename: "notes.pdf", mimeType: "application/pdf" });
     await h.make(false).sendFile(channel, image);
-    expect(h.drive.upload).toHaveBeenCalledTimes(2);
-    expect(h.request.mock.calls.some(([scope]) => scope === "media")).toBe(false);
+    expect(h.drive.upload).not.toHaveBeenCalled();
+    expect(h.request.mock.calls.filter(([, r]) => r.url.includes("/attachments:upload")).map(([scope]) => scope)).toEqual(["media", "chat"]);
   });
 
   it.each(["membership", "upload", "create"])("surfaces a configured native %s failure with its real cause instead of silently using Drive", async step => {

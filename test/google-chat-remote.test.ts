@@ -83,6 +83,9 @@ function setup(presets: Record<string, unknown> = {}) {
     executionBridge: wiring as any, seamMcp: wiring });
   cleanups.push(() => router.disposeAll());
   const request = vi.fn(async (_scope: string, req: any): Promise<any> => {
+    if (req.method === "GET" && req.url.endsWith("/members")) return { memberships: [
+      { state: "JOINED", member: { type: "HUMAN", email: "viewer@example.org" } },
+    ] };
     if (req.responseType === "arraybuffer") return Buffer.from("CHAT949_INCOMING_BYTES");
     if (req.method === "POST" && req.url.endsWith("/spaces")) return { name: "spaces/session-new", displayName: req.data.displayName,
       spaceType: "SPACE", spaceThreadingState: "THREADED_MESSAGES", spaceUri: "https://chat.google.com/room/session-new" };
@@ -98,7 +101,7 @@ function setup(presets: Record<string, unknown> = {}) {
     sharing: { kind: "members-only" } }, { request: driveRequest });
   const chat = new GoogleChatAdapter({ api: { request }, subscription: "projects/test/subscriptions/events",
     allowedUserIds: new Set(["users/42"]), defaultCwd: remoteCwd, defaultLocation: remote,
-    logger, writeIntervalMs: 0, driveUploader: drive, spaceEvents: { start: vi.fn(), stop: vi.fn(), handle: vi.fn(),
+    logger, writeIntervalMs: 0, driveUploader: drive, nativeImages: true, mediaUser: "users/42", spaceEvents: { start: vi.fn(), stop: vi.fn(), handle: vi.fn(),
       space: () => undefined, appUser: () => "users/seam", recordAppUser: vi.fn(), register: vi.fn() } } as any);
   const discord = { platform: "discord", onMessage() {}, sendMessage: vi.fn() } as any;
   const adapter = multiplexChatAdapters([discord, chat]);
@@ -243,6 +246,9 @@ describe("Google Chat sessions use the existing host binding", () => {
     h.output("```seam-attach\nout.bin\n```");
     await h.deliver();
     expect(h.hub.readAttachmentForSession).toHaveBeenCalledExactlyOnceWith(h.record().id, remoteCwd, "out.bin");
+    expect(h.driveRequest).toHaveBeenCalledWith(expect.objectContaining({ data: {
+      type: "user", role: "reader", emailAddress: "viewer@example.org",
+    } }));
     expect(h.driveRequest.mock.calls.find(([req]) => req.method === "PUT")?.[0].data).toEqual(Buffer.from("CHAT949_REMOTE_OUTPUT"));
     expect(h.request.mock.calls.some(([, req]) => req.data?.text?.includes("https://drive.example/remote-file")
       && req.data.thread?.name === "spaces/dm/threads/thread")).toBe(true);

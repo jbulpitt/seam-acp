@@ -18,15 +18,16 @@ const panel: StructuredPanel = { color: 0, title: "Working", description: "## Re
   fields: [{ name: "Model", value: "`model-id`" }], footer: "*Running*" };
 const choice: ChoiceCardPost = { panel, choiceId: "pick", options: [{ label: "Continue", kind: "prompt" }] };
 
-function setup(driveUploader?: Pick<GoogleDriveUploader, "upload">, interval = 0) {
+function setup(driveUploader?: Pick<GoogleDriveUploader, "upload"> & Partial<Pick<GoogleDriveUploader, "domainReadable">>, interval = 0) {
   let sequence = 0;
-  const request = vi.fn(async (_scope: string, r: any): Promise<any> => ({
+  const request = vi.fn(async (_scope: string, r: any): Promise<any> => r.url.endsWith("/attachments:upload")
+    ? { attachmentDataRef: { attachmentUploadToken: "upload-test" } } : ({
     name: r.method === "PATCH" ? r.url.split("/v1/")[1] : `spaces/dm/messages/app-${++sequence}`,
     thread: r.data?.thread ?? { name: "spaces/dm/threads/thread" },
   }));
   const adapter = new GoogleChatAdapter({ api: { request }, subscription: "projects/test/subscriptions/events",
     allowedUserIds: new Set(["users/42"]), defaultCwd: "/projects", logger: pino({ level: "silent" }),
-    writeIntervalMs: interval, driveUploader } as any) as ChatAdapter & GoogleChatAdapter;
+    writeIntervalMs: interval, driveUploader, ...(driveUploader && { mediaUser: "users/poster", nativeImages: true }) } as any) as ChatAdapter & GoogleChatAdapter;
   return { adapter, request };
 }
 
@@ -152,34 +153,90 @@ describe("Google Chat merged surface wiring", () => {
     const uploader = new GoogleDriveUploader({ credentialsFile: "/fake/key", folderId: "shared-folder",
       sharing: { kind: "members-only" } }, { request: drive });
     const { adapter, request } = setup(uploader);
+    const entries = (email: string) => ({ state: "JOINED", member: { type: "HUMAN", email } });
+    request.mockResolvedValueOnce({ memberships: [entries("a@example.org"), entries("A@example.org"),
+      { state: "JOINED", member: { type: "BOT" } }], nextPageToken: "page2" });
+    request.mockResolvedValueOnce({ memberships: [entries("b@external.example"),
+      { ...entries("invited@example.org"), state: "INVITED" }] });
     const data = Buffer.from("pdf bytes");
     await adapter.sendFile!(channel, { data, filename: "report.pdf", mimeType: "application/pdf", caption: "**Report**" },
       { nonce: "attachment", enforceNonce: true });
     expect(drive.mock.calls[0]![0]).toMatchObject({ data: { parents: ["shared-folder"], name: "report.pdf" } });
     expect(drive.mock.calls[0]![0].url).toContain("supportsAllDrives=true");
     expect(drive.mock.calls[1]![0].data).toBe(data);
-    expect(drive).toHaveBeenCalledTimes(2);
-    expect(request.mock.calls[0]![1].data).toMatchObject({ text: "*Report*\n\n<https://drive.google.com/file/d/file1/view|report.pdf>",
+    expect(request.mock.calls.slice(0, 2).map(([, r]) => [r.url, r.params.showGroups, r.params.pageToken])).toEqual([
+      ["https://chat.googleapis.com/v1/spaces/dm/members", "true", undefined], ["https://chat.googleapis.com/v1/spaces/dm/members", "true", "page2"],
+    ]);
+    expect(drive.mock.calls.slice(2).map(([r]) => r.data)).toEqual([
+      { type: "user", role: "reader", emailAddress: "a@example.org" },
+      { type: "user", role: "reader", emailAddress: "b@external.example" },
+    ]);
+    expect(request.mock.calls[2]![1].data).toMatchObject({ text: "*Report*\n\n<https://drive.google.com/file/d/file1/view|report.pdf>",
       thread: { name: "spaces/dm/threads/thread" } });
-    expect(request.mock.calls[0]![1].params.messageId).toMatch(/^client-/);
+    expect(request.mock.calls[2]![1].params.messageId).toMatch(/^client-/);
+  });
+
+  it("pins the recipients and the eventual post to the same delivery space during an upload", async () => {
+    const first = { platform: "google-chat", id: "first.reply" };
+    const resolve = vi.fn().mockReturnValueOnce({ channel: first }).mockReturnValue({ channel: { ...first, id: "other" } });
+    const upload = vi.fn(async () => "https://drive.example/file");
+    const { adapter, request } = setup({ upload });
+    adapter.setCommandDeps({ store: { getByChannel: () => undefined }, deliveryForChannel: resolve } as any);
+    request.mockResolvedValueOnce({ memberships: [{ state: "JOINED", member: { type: "HUMAN", email: "first@example.org" } }] });
+    await adapter.sendFile(channel, { data: Buffer.from("data"), filename: "notes.pdf", mimeType: "application/pdf" });
+    expect(request.mock.calls.map(([, r]) => r.url)).toEqual([
+      "https://chat.googleapis.com/v1/spaces/first/members", "https://chat.googleapis.com/v1/spaces/first/messages",
+    ]);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[1]![1].data.thread.name).toBe("spaces/first/threads/reply");
+  });
+
+  it.each([
+    { state: "JOINED", groupMember: { name: "groups/test" } },
+    { state: "JOINED", member: { type: "HUMAN" } },
+  ])("uses Chat membership access when one reader cannot be individually addressed (%j)", async member => {
+    const upload = vi.fn(async () => "https://drive.example/file");
+    const { adapter, request } = setup({ upload });
+    request.mockResolvedValueOnce({ memberships: [
+      { state: "JOINED", member: { type: "HUMAN", email: "viewer@example.org" } }, member,
+    ] }).mockResolvedValueOnce({ spaceType: "DIRECT_MESSAGE" });
+    await adapter.sendFile(channel, { data: Buffer.from("data"), filename: "notes.pdf", mimeType: "application/pdf" });
+    expect(upload).not.toHaveBeenCalled();
+    expect(request.mock.calls.at(-1)?.[1].data.attachment).toEqual([{ attachmentDataRef: { attachmentUploadToken: "upload-test" } }]);
+  });
+
+  it("includes a native attachment alongside the configured domain copy when roster access is denied", async () => {
+    const upload = vi.fn(async () => "https://drive.example/domain-copy");
+    const { adapter, request } = setup({ upload, domainReadable: true });
+    request.mockRejectedValueOnce(Object.assign(new Error("Insufficient scope"), { response: { status: 403 } }))
+      .mockResolvedValueOnce({ spaceType: "DIRECT_MESSAGE" });
+    await adapter.sendFile(channel, { data: Buffer.from("data"), filename: "notes.pdf", mimeType: "application/pdf" });
+    expect(upload).toHaveBeenCalledOnce();
+    expect(request.mock.calls.at(-1)?.[1].data).toMatchObject({
+      attachment: [{ attachmentDataRef: { attachmentUploadToken: "upload-test" } }],
+      text: "notes.pdf\n<https://drive.example/domain-copy|Domain Drive copy>",
+    });
   });
 
   it("preserves the real upload failure without posting a pretend upload or changing settings", async () => {
     const cause = Object.assign(new Error("Drive folder access denied"), { response: { status: 403 } });
     const upload = vi.fn(async () => { throw cause; });
     const { adapter, request } = setup({ upload });
+    request.mockResolvedValueOnce({ memberships: [{ state: "JOINED", member: { type: "HUMAN", email: "reader@example.org" } }] });
     await expect(adapter.sendFile!(channel, { data: Buffer.from("body"), filename: "note.txt", mimeType: "text/plain" }))
       .rejects.toBe(cause);
     expect(upload).toHaveBeenCalledOnce();
-    expect(request).not.toHaveBeenCalled();
+    expect(request.mock.calls.some(([, r]) => r.method === "POST")).toBe(false);
   });
 
-  it("retains text/binary fallbacks when Drive is not configured", async () => {
+  it("posts real text and binary attachments when Drive is not configured", async () => {
     const { adapter, request } = setup();
     await adapter.sendFile!(channel, { data: Buffer.from("hello"), filename: "note.txt", mimeType: "text/plain" });
     await adapter.sendFile!(channel, { data: Buffer.from([1, 2]), filename: "file.pdf", mimeType: "application/pdf" });
-    expect(request.mock.calls[0]![1].data.text).toContain("hello");
-    expect(request.mock.calls[1]![1].data.text).toContain("2 bytes");
+    const uploads = request.mock.calls.filter(([, r]) => r.url.includes("/attachments:upload"));
+    expect(uploads).toHaveLength(2);
+    expect(uploads[0]![1].data.includes(Buffer.from("hello"))).toBe(true);
+    expect(uploads[1]![1].data.includes(Buffer.from([1, 2]))).toBe(true);
     expect(request.mock.calls.every(call => call[1].url.startsWith("https://chat.googleapis.com/"))).toBe(true);
   });
 

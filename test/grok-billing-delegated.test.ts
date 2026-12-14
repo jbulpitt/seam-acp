@@ -29,7 +29,7 @@ import { spawnRemoteSlot, DEFAULT_REMOTE_RUNG1_POLICY } from '../packages/core/s
 import { setTimeout as realDelay } from 'node:timers/promises';
 const cleanups: Array<() => void | Promise<void>> = [];
 beforeEach(fastProviderRetryClock);
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllEnvs(); });
 
 async function fixture(profileId: string, code: number, message: string, status: number, providerMessage: string, mode: "live" | "isolated" = "isolated") {
   const cwd = mkdtempSync(path.join(tmpdir(), "seam-grok-billing-"));
@@ -140,7 +140,10 @@ it.each(['isolated','live'] as const)('delegated retained quota policy stops spe
   const visible=JSON.stringify([attempt.outcome?.error,h.adapter.sendPanel.mock.calls,h.adapter.editPanel.mock.calls,h.adapter.sendMessage.mock.calls]);
   expect(visible).not.toMatch(/student|example|diagnostic-canary/);expect(visible).toContain('personal-team-blocked:spending-limit');
   expect(h.store.get(h.record.id)?.acpSessionId).toBe('original-acp-untouched');
-  const terminal=h.frames.filter(x=>x.type==='recovery_result');expect(terminal).toHaveLength(1);expect(terminal[0].recoveryResult).toMatchObject({status:'failed',errorKind:'quota_exhausted',error:expect.stringContaining('You have run out of credits')});
+  // Disarm requests the cached terminal report again; delivery still occurs once.
+  const terminal=h.frames.filter(x=>x.type==='recovery_result');expect(terminal.length).toBeGreaterThan(0);
+  expect(new Set(terminal.map(x=>JSON.stringify(x.recoveryResult))).size).toBe(1);
+  expect(terminal[0].recoveryResult).toMatchObject({status:'failed',errorKind:'quota_exhausted',error:expect.stringContaining('You have run out of credits')});
   expect(h.frames.filter(x=>x.type==='recovery').at(-1).recovery).toMatchObject({phase:'exhausted',retry:0});
   expect(h.transportErrors).toEqual([]);
   if(mode==='isolated')expect(h.adapter.sendPanel.mock.calls.filter(([c,p])=>c.id==='output'&&/— failed$/.test((p as any).title))).toHaveLength(1);

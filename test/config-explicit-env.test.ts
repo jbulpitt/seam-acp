@@ -23,6 +23,23 @@ describe("#495 explicit config inputs", () => {
     expect(Object.keys(fixture)).toHaveLength(3);
   });
 
+  it("keeps speech defaults and independent provider model overrides", () => {
+    const defaults = loadConfig({ env: fixture });
+    expect(defaults.SEAM_GEMINI_STT_MODEL).toBe("gemini-3.5-transcribe");
+    expect(defaults.SEAM_GEMINI_LIVE_STT_MODEL).toBe("gemini-3.5-transcribe-live");
+    expect(defaults.SEAM_GEMINI_VERTEX_STT_MODEL).toBe("gemini-3.5-transcribe-preview");
+    expect(defaults.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL).toBe("gemini-3.5-transcribe-live-preview");
+    expect(defaults.SEAM_GEMINI_VERTEX_LOCATION).toBe("global");
+    const configured = loadConfig({ env: { ...fixture,
+      SEAM_GEMINI_STT_MODEL: "gemini-transcribe-1", SEAM_GEMINI_LIVE_STT_MODEL: "developer-custom-live",
+      SEAM_GEMINI_VERTEX_LIVE_STT_MODEL: "vertex-custom-live", SEAM_GEMINI_VERTEX_LOCATION: "eu",
+    } });
+    expect(configured.SEAM_GEMINI_STT_MODEL).toBe("gemini-transcribe-1");
+    expect(configured.SEAM_GEMINI_LIVE_STT_MODEL).toBe("developer-custom-live");
+    expect(configured.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL).toBe("vertex-custom-live");
+    expect(configured.SEAM_GEMINI_VERTEX_LOCATION).toBe("eu");
+  });
+
   it("preserves explicit Copilot and Codex model overrides", () => {
     const config = loadConfig({ env: {
       ...fixture,

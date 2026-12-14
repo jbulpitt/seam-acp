@@ -149,6 +149,38 @@ describe("Gemini Live Transcribe setup", () => {
 });
 
 describe("GeminiLiveTranscribeClient", () => {
+
+  it("forwards vocabulary to the selected Transcribe 1 unary fallback without late live duplication", async () => {
+    const harness = socketHarness();
+    const requests: Request[] = [];
+    const finals: string[] = [];
+    const connecting = GeminiLiveTranscribeClient.connect({
+      apiKey: "test-key", unaryModel: "gemini-transcribe-1",
+      customVocabulary: [" Seam ", "seam", "Speaker"], webSocketFactory: harness.factory,
+      finalizationTimeoutMs: 1, handlers: { onFinal: result => finals.push(result.text) },
+      fetchFn: (async (input, init) => {
+        requests.push(new Request(input, init));
+        return Response.json({ output_text: "fallback transcript" });
+      }) as typeof fetch,
+    });
+    const socket = harness.sockets[0]!;
+    socket.open(); socket.server({ setupComplete: {} });
+    const client = await connecting;
+    try {
+      await client.startUtterance();
+      client.sendPcm16k(new Uint8Array([1, 2]));
+      const result = await client.finalizeUtterance(new Uint8Array([1, 2]));
+      expect(requests.map(req => req.url)).toEqual(["https://generativelanguage.googleapis.com/v1beta/interactions"]);
+      const body = await requests[0]!.json();
+      expect(body.model).toBe("gemini-transcribe-1");
+      expect(body.input[0].mime_type).toBe("audio/l16;rate=16000");
+      expect(body.generation_config.transcription_config.custom_vocabulary).toEqual(["Seam", "Speaker"]);
+      expect(result).toEqual({ ok: true, text: "fallback transcript", source: "unary" });
+      socket.server({ serverContent: { inputTranscription: { text: "late live text" } } });
+      expect(finals).toEqual(["fallback transcript"]);
+    } finally { client.close(); }
+  });
+
   it("brackets PCM with manual activity events, reports forwarded bytes, and commits live final once", async () => {
     const harness = socketHarness();
     const interims: string[] = [];

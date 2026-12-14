@@ -340,6 +340,105 @@ describe("applyVoiceNoteTranscriptions", () => {
   });
 });
 
+describe("explicit Transcribe 1 compatibility", () => {
+  it("transports configured and speaker vocabulary on the ordinary voice-note path", async () => {
+    const requests: Request[] = [];
+    const out = await applyVoiceNoteTranscriptions({
+      prompt: "original prompt", attachments: [voice()], apiKey: "test-key",
+      model: "gemini-transcribe-1", speakerLabel: " Alex Morgan ",
+      customVocabulary: [" Seam ", "seam", "", "Kubernetes"],
+      fetchFn: geminiFetch(req => {
+        requests.push(req);
+        if (req.url.startsWith("https://cdn.example/")) return new Response(new Uint8Array([1, 2, 3]));
+        return req.url === INTERACTIONS_URL
+          ? Response.json({ steps: [{ type: "model_output", content: [{ type: "text", text: "  dedicated transcript  " }] }] })
+          : Response.json({ candidates: [{ content: { parts: [{ text: "generic transcript" }] } }] });
+      }),
+    });
+    expect(requests.map(req => req.url)).toEqual([voice().url, INTERACTIONS_URL]);
+    const request = requests[1]!;
+    expect(request.headers.get("x-goog-api-key")).toBe("test-key");
+    expect(await request.json()).toEqual({
+      model: "gemini-transcribe-1",
+      input: [{ type: "audio", data: "AQID", mime_type: "audio/ogg" }],
+      generation_config: { transcription_config: {
+        language_codes: [], mode: "smart", custom_vocabulary: ["Seam", "Kubernetes", "Alex Morgan"],
+      } },
+    });
+    expect(out.notes[0]).toEqual({ filename: "voice-message.ogg", transcript: "dedicated transcript", sourceUrl: voice().url });
+    expect(out.prompt).toContain('original prompt');
+    expect(out.prompt).toContain('"dedicated transcript"');
+    expect(out.prompt).toContain(voice().url);
+  });
+
+  it.each([400, 503])("preserves dedicated error/fallback reporting for HTTP %s", async status => {
+    const requests: Request[] = [];
+    const events: unknown[] = [];
+    const result = await transcribeAudioWithGemini({
+      apiKey: "test-key", bytes: new Uint8Array([1]), mimeType: "audio/ogg", model: "gemini-transcribe-1",
+      customVocabulary: ["Seam"], onFallback: event => events.push(event),
+      fetchFn: geminiFetch(req => {
+        requests.push(req);
+        return req.url === INTERACTIONS_URL
+          ? Response.json({ error: { message: "dedicated rejection" } }, { status })
+          : Response.json({ candidates: [{ content: { parts: [{ text: "generic fallback" }] } }] });
+      }),
+    });
+    expect(requests.map(req => req.url)).toEqual(status === 400 ? [INTERACTIONS_URL] : [INTERACTIONS_URL, GEMINI_URL]);
+    expect(result).toEqual(status === 400 ? { ok: false, error: "dedicated rejection" } : { ok: true, text: "generic fallback" });
+    expect(events).toEqual(status === 400 ? [] : [{ fromModel: "gemini-transcribe-1", toModel: "gemini-3.7-flash", reason: "dedicated rejection" }]);
+    if (status === 503) {
+      const fallback = await requests[1]!.json();
+      expect(fallback.generationConfig).toBeUndefined();
+      expect(fallback.contents[0].parts).toHaveLength(2);
+    }
+  });
+
+  it("keeps both primary and fallback failures visible", async () => {
+    const result = await transcribeAudioWithGemini({
+      apiKey: "test-key", bytes: new Uint8Array([1]), mimeType: "audio/ogg", model: "gemini-transcribe-1",
+      fetchFn: geminiFetch(req => Response.json({ error: { message: req.url === INTERACTIONS_URL ? "primary failed" : "fallback failed" } }, { status: 503 })),
+    });
+    expect(result).toEqual({ ok: false, error: "primary failed; fallback gemini-3.7-flash failed: fallback failed" });
+  });
+
+  it.each(["owner-custom-model", "gemini-transcribe-1-custom", "gemini-transcribe-live-1"])("keeps custom/generic model %s on generateContent", async model => {
+    const requests: Request[] = [];
+    const result = await transcribeAudioWithGemini({
+      apiKey: "test-key", bytes: new Uint8Array([1]), mimeType: "audio/ogg", model,
+      customVocabulary: ["Seam"],
+      fetchFn: geminiFetch(req => { requests.push(req); return Response.json({ candidates: [{ content: { parts: [{ text: "custom transcript" }] } }] }); }),
+    });
+    expect(requests.map(req => req.url)).toEqual([`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`]);
+    expect(result).toEqual({ ok: true, text: "custom transcript" });
+  });
+
+  it.each(["audio/pcm;rate=16000", "audio/l16;rate=8000"])("retains a declared raw PCM rate for %s only on the new dedicated request", async mimeType => {
+    const requests: Request[] = [];
+    await transcribeAudioWithGemini({
+      apiKey: "test-key", bytes: new Uint8Array([1, 2]), mimeType, model: "gemini-transcribe-1",
+      fetchFn: geminiFetch(req => { requests.push(req); return req.url === INTERACTIONS_URL
+        ? Response.json({ error: { message: "transient" } }, { status: 503 })
+        : Response.json({ candidates: [{ content: { parts: [{ text: "fallback" }] } }] }); }),
+    });
+    const primary = await requests[0]!.json();
+    expect(primary.input[0].mime_type).toBe(mimeType.replace("audio/pcm", "audio/l16"));
+    const fallback = await requests[1]!.json();
+    expect(fallback.contents[0].parts[1].inline_data.mime_type).toBe(mimeType.split(";")[0]);
+  });
+
+  it("retains the 100-term cap through voice-note transport", async () => {
+    let body: any;
+    const terms = Array.from({ length: 105 }, (_, i) => `term-${i}`);
+    await applyVoiceNoteTranscriptions({
+      prompt: "", attachments: [voice()], apiKey: "test-key", model: "gemini-transcribe-1", speakerLabel: "Speaker",
+      customVocabulary: [" ", ...terms], downloadFn: async () => new Uint8Array([1]),
+      fetchFn: geminiFetch(async req => { body = await req.json(); return Response.json({ output_text: "text" }); }),
+    });
+    expect(body.generation_config.transcription_config.custom_vocabulary).toEqual(terms.slice(0, 100));
+  });
+});
+
 describe("formatHeardMessage", () => {
   it("shows the user what the model heard", () => {
     expect(formatHeardMessage([{ filename: "v.ogg", transcript: "hello" }])).toBe(

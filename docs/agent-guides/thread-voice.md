@@ -1,5 +1,8 @@
 # Thread Voice V2 — Shared Voice Console
 
+For provider-specific STT models, unary opt-in and vocabulary, see
+[inbound transcription](transcription.md).
+
 Thread Voice connects one Discord voice channel to as many as ten ACP thread
 bindings. Authorized speakers route each mute-to-unmute utterance to the selected
 binding (or an explicitly armed fan-out set), and the visible agent prose from

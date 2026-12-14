@@ -1,12 +1,13 @@
 /** Control-plane Gemini text-to-speech for Discord voice replies. */
 import { createHash } from "node:crypto";
+import { sanitizeMarkdownProse } from "./streaming-speech-segmenter.js";
 import {
   requireVertexConfig,
   resolveSpeechAccessToken,
   vertexModelUrl,
   type GeminiSpeechAuth,
 } from "./google-speech-provider.js";
-const DEFAULT_TTS_MODEL = "gemini-3.1-flash-tts-preview";
+export const DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const DEFAULT_TTS_VOICE = "Kore";
 /** Long replies (up to TTS_MAX_CHARS) can take >90s to synthesize. */
 const TTS_TIMEOUT_MS = 180_000;
@@ -82,8 +83,7 @@ export function isTtsStyle(v: string): v is TtsStyle {
   return (TTS_STYLES as readonly string[]).includes(v);
 }
 
-export function buildTtsInput(text: string, pace: TtsPace = "natural", style: TtsStyle = "neutral"): string {
-  const transcript = sanitizeTtsTranscript(text);
+function ttsDeliveryStyle(pace: TtsPace, style: TtsStyle): string {
   const paceNote =
     pace === "slow"
       ? "Speak slowly and clearly, with unhurried pacing. Do not rush."
@@ -98,8 +98,13 @@ export function buildTtsInput(text: string, pace: TtsPace = "natural", style: Tt
       : style === "clear"
         ? "Crisp articulation, like explaining something carefully."
         : "Neutral, even delivery. No extra character.";
+  return `${paceNote} ${styleNote}`;
+}
+
+export function buildTtsInput(text: string, pace: TtsPace = "natural", style: TtsStyle = "neutral"): string {
+  const transcript = sanitizeTtsTranscript(text);
   return (
-    `Director's notes: ${paceNote} ${styleNote} ` +
+    `Director's notes: ${ttsDeliveryStyle(pace, style)} ` +
     `When the transcript contains a URL, name the site or page in a few words ` +
     `(e.g. "a Google search", "a GitHub link") — do not read the web address, path, or query string. ` +
     `Paraphrase highly technical content (long shell commands, flags, file paths) in a few words. ` +
@@ -192,6 +197,58 @@ export type StreamingTtsResult =
   | { ok: true; streamed: false; audio: TtsPcm }
   | { ok: false; error: string };
 
+function usesStructuredTts(model: string): boolean {
+  return model === "gemini-3.8-flash-lite-tts" || model === "gemini-3.8-flash-tts";
+}
+
+function spokenLink(url: string): string {
+  const suffix = /[.,!?;:)\]]+$/.exec(url)?.[0] ?? "";
+  const address = url.slice(0, url.length - suffix.length);
+  try {
+    const parsed = new URL(address);
+    const host = parsed.hostname.replace(/^www\./i, "");
+    const label = /(^|\.)github\.com$/i.test(host) ? "a GitHub link"
+      : /(^|\.)google\.[a-z.]+$/i.test(host)
+        ? parsed.pathname === "/search" ? "a Google search" : "a Google link"
+        : `a link to ${host}`;
+    return label + suffix;
+  } catch {
+    return "a link" + suffix;
+  }
+}
+
+/** 3.8 recites text verbatim; content directions must be applied before synthesis. */
+function structuredTtsTranscript(text: string): string {
+  const inline = text.replace(/`([^`\n]+)`/g, (_match, code: string) => {
+    if (/^\/[a-z][\w-]*(?:\s|$)/i.test(code)) return code.slice(1);
+    return /\s/.test(code) && /(?:\s--?[a-z]|[|;&]|\S\/\S)/i.test(code) ? "a shell command" : code;
+  });
+  const prose = sanitizeMarkdownProse(inline)
+    .replace(/<?https?:\/\/[^\s<>]+>?/gi, url => spokenLink(url.replace(/^<|>$/g, "")))
+    .replace(/(?:\b[a-z]:\\|(?<![\w/])(?:~\/|\.{1,2}\/|\/(?=[\w.-]+\/)))[^\s,;!?()[\]`]+|\b(?:[\w.-]+\/)+[\w.-]+\.[a-z\d]+\b/gi,
+      file => "a file path" + (/[.:]+$/.exec(file)?.[0] ?? ""))
+    .replace(/(?<!\S)--(?=\s|$)/g, "")
+    .replace(/(?<![\w-])--?[a-z][\w-]*(?:=(?:"[^"]*"|'[^']*'|[^\s,;]+))?/gi, "a command option")
+    .replace(/(^|[\s(])\/([a-z][\w-]*)(?=\s|$|[.,!?)])/gi, "$1$2");
+  return sanitizeTtsTranscript(prose);
+}
+
+function buildInteractionTtsBody(model: string, text: string, voice: string, pace: TtsPace, style: TtsStyle) {
+  const structured = usesStructuredTts(model);
+  return {
+    model,
+    input: structured ? [{ type: "user_input", content: [{
+      type: "text", text: structuredTtsTranscript(text),
+      annotations: [{ type: "speech_metadata", style: ttsDeliveryStyle(pace, style) }],
+    }] }] : buildTtsInput(text, pace, style),
+    response_format: structured
+      ? { type: "audio", mime_type: "audio/l16", sample_rate: 24_000 }
+      : { type: "audio" },
+    generation_config: { speech_config: [{ voice }] },
+    store: false,
+  };
+}
+
 export async function synthesizeSpeechWithGemini(opts: {
   apiKey?: string;
   text: string;
@@ -215,13 +272,7 @@ export async function synthesizeSpeechWithGemini(opts: {
   const model = (opts.model ?? DEFAULT_TTS_MODEL).trim() || DEFAULT_TTS_MODEL;
   const voice = (opts.voice ?? DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE;
   const fetchFn = opts.fetchFn ?? fetch;
-  const body = {
-    model,
-    input: buildTtsInput(text, opts.pace ?? "natural", opts.style ?? "neutral"),
-    response_format: { type: "audio" },
-    generation_config: { speech_config: [{ voice }] },
-    store: false,
-  };
+  const body = buildInteractionTtsBody(model, text, voice, opts.pace ?? "natural", opts.style ?? "neutral");
 
   const retryDelayMs = opts.retryDelayMs ?? TTS_RETRY_DELAY_MS;
   for (let attempt = 1; attempt <= TTS_MAX_ATTEMPTS; attempt++) {
@@ -335,12 +386,8 @@ export async function streamSpeechWithGemini(opts: {
   const fetchFn = opts.fetchFn ?? fetch;
   const retryDelayMs = opts.retryDelayMs ?? TTS_RETRY_DELAY_MS;
   const body = {
-    model,
-    input: buildTtsInput(text, opts.pace ?? "natural", opts.style ?? "neutral"),
-    response_format: { type: "audio" },
-    generation_config: { speech_config: [{ voice }] },
+    ...buildInteractionTtsBody(model, text, voice, opts.pace ?? "natural", opts.style ?? "neutral"),
     stream: true,
-    store: false,
   };
 
   for (let attempt = 1; attempt <= TTS_MAX_ATTEMPTS; attempt++) {
@@ -404,7 +451,23 @@ function directVertexTtsInput(transcript: string, pace: TtsPace, style: TtsStyle
   return `${links}Read the following text aloud verbatim in a ${manner} voice:\n${transcript}`;
 }
 
-function buildVertexTtsBody(input: string, voice: string): object {
+function buildVertexTtsBody(text: string, voice: string, model: string, pace: TtsPace, style: TtsStyle, direct = false): object {
+  if (usesStructuredTts(model)) {
+    return {
+      contents: [{ role: "user", parts: [{
+        text: structuredTtsTranscript(text), speechMetadata: { style: ttsDeliveryStyle(pace, style) },
+      }] }],
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        // Unary defaults to WAV; every downstream segment consumer expects raw PCM.
+        responseFormat: [{ audio: { mimeType: "AUDIO_L16" } }],
+        speechConfig: { languageCode: "en-US", voiceConfig: { voice } },
+      },
+    };
+  }
+  const input = direct
+    ? directVertexTtsInput(sanitizeTtsTranscript(text), pace, style)
+    : buildTtsInput(text, pace, style);
   return {
     contents: {
       role: "user",
@@ -435,6 +498,7 @@ async function vertexTtsRequest(opts: GeminiSpeechAuth & {
     model: opts.model,
     method: opts.method,
     sse: opts.sse,
+    apiVersion: usesStructuredTts(opts.model) ? "v1" : "v1beta1",
   }), {
     method: "POST",
     headers: {
@@ -501,12 +565,8 @@ async function synthesizeVertexReplySegment(
   const voice = opts.voice?.trim() || DEFAULT_TTS_VOICE;
   const pace = opts.pace ?? "natural";
   const style = opts.style ?? "neutral";
-  const directBody = () => buildVertexTtsBody(directVertexTtsInput(
-    direct ? text : sanitizeTtsTranscript(text),
-    pace,
-    style,
-  ), voice);
-  const body = direct ? directBody() : buildVertexTtsBody(buildTtsInput(text, pace, style), voice);
+  const directBody = () => buildVertexTtsBody(text, voice, model, pace, style, true);
+  const body = buildVertexTtsBody(text, voice, model, pace, style, direct);
   const controller = new AbortController();
   const onAbort = (): void => controller.abort();
   opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -527,7 +587,10 @@ async function synthesizeVertexReplySegment(
         attempt: 1,
         requestFingerprint: ttsRequestFingerprint("vertex", model, "generateContent", body),
       });
-      if (!failure.unqualifiedInvalidArgument) return { ok: false, error: failure.error };
+      // Structured input is already verbatim; an already-direct legacy request also has no alternate.
+      if (!failure.unqualifiedInvalidArgument || usesStructuredTts(model) || direct) {
+        return { ok: false, error: failure.error };
+      }
       if (controller.signal.aborted) {
         return { ok: false, error: opts.signal?.aborted ? "TTS cancelled" : "TTS timed out" };
       }
@@ -560,7 +623,7 @@ async function streamSpeechWithVertex(opts: Parameters<typeof streamSpeechWithGe
   if (opts.signal?.aborted) return { ok: false, error: "TTS cancelled" };
   const model = opts.model?.trim() || DEFAULT_TTS_MODEL;
   const voice = opts.voice?.trim() || DEFAULT_TTS_VOICE;
-  const body = buildVertexTtsBody(buildTtsInput(text, opts.pace ?? "natural", opts.style ?? "neutral"), voice);
+  const body = buildVertexTtsBody(text, voice, model, opts.pace ?? "natural", opts.style ?? "neutral");
   const requestFingerprint = ttsRequestFingerprint("vertex", model, "streamGenerateContent", body);
   const retryDelayMs = opts.retryDelayMs ?? TTS_RETRY_DELAY_MS;
   for (let attempt = 1; attempt <= TTS_MAX_ATTEMPTS; attempt++) {

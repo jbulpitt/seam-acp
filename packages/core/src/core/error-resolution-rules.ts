@@ -32,16 +32,26 @@ const POLICY: Record<Exclude<AdapterErrorKind, "unclassified">,
 };
 
 export const DEFAULT_ERROR_RULES: readonly ErrorRule[] = Object.freeze(
-  Object.entries(POLICY).map(([errorKind, policy]) => Object.freeze({
-    id: errorKind,
-    when: Object.freeze({ errorKind: errorKind as Exclude<AdapterErrorKind, "unclassified"> }),
-    then: Object.freeze({
-      ...policy,
-      charged: "unknown" as const,
-      sideEffects: "unknown" as const,
-      sessionUsable: errorKind === "session_gone" ? "no" as const : "unknown" as const,
-      // Cancellation and a local output limit cannot clear through retries.
-      action: errorKind === "cancelled" || errorKind === "output_overflow" ? "stop" as const : "recover" as const,
+  Object.entries(POLICY).flatMap(([errorKind, policy]) => [
+    ...(errorKind === "quota_exhausted" ? [Object.freeze({
+      id: "grok_spending_limit",
+      when: Object.freeze({ errorKind: "quota_exhausted" as const, sourceKind: "personal-team-blocked:spending-limit" }),
+      then: Object.freeze({
+        ...policy, startRung: 5 as const, action: "stop" as const,
+        charged: "unknown" as const, sideEffects: "unknown" as const, sessionUsable: "unknown" as const,
+      }),
+    })] : []),
+    Object.freeze({
+      id: errorKind,
+      when: Object.freeze({ errorKind: errorKind as Exclude<AdapterErrorKind, "unclassified"> }),
+      then: Object.freeze({
+        ...policy,
+        charged: "unknown" as const,
+        sideEffects: "unknown" as const,
+        sessionUsable: errorKind === "session_gone" ? "no" as const : "unknown" as const,
+        // Cancellation and a local output limit cannot clear through retries.
+        action: errorKind === "cancelled" || errorKind === "output_overflow" ? "stop" as const : "recover" as const,
+      }),
     }),
-  })),
+  ]),
 );

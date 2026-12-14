@@ -6,7 +6,8 @@ import { DEFAULT_REMOTE_RUNG1_POLICY } from "../../packages/core/src/core/remote
 import type { Logger } from "../../packages/core/src/lib/logger.js";
 
 export function recoveryArmFixture(options: {
-  fail?: "timeout" | "invalid-ack";
+  fail?: "timeout" | "invalid-ack" | "refused";
+  afterRefusal?: "timeout" | "competing" | "changed-session";
   existingOwner?: "armed" | "executing";
   observedInput?: "partial" | "prompt";
   disarmUnavailable?: boolean;
@@ -28,18 +29,34 @@ export function recoveryArmFixture(options: {
   const timeout = Object.assign(new Error("armRung1Recovery timed out after 15000ms"), {
     code: "ETIMEDOUT", cause: new Error("synthetic lost controller reply"),
   });
+  const refusal = Object.assign(new Error("write refused: slot has no attached live process"), { code: "slot_not_alive" });
   let faulted = false;
   let armWaiting!: () => void;
   const armPending = new Promise<void>(resolve => { armWaiting = resolve; });
   let disarmUnavailable = options.disarmUnavailable;
   const sendCmd = vi.fn(async (action: string, payload: any) => {
-    if (action === "listSlots") return { health: [{ slot, alive: true, attached: true, recovery: owner.snapshot(slot) }] };
+    if (action === "listSlots") return { health: [{ slot, alive: true, attached: true,
+      session: { acpSessionId: faulted && options.afterRefusal === "changed-session" ? "different-session" : sid },
+      recovery: owner.snapshot(slot) }] };
     if (action === "disarmRung1Recovery") {
       if (disarmUnavailable) throw new Error("synthetic disarm reply unavailable");
       return { disarmed: owner.disarm(slot, payload.submissionId) };
     }
     if (action !== "armRung1Recovery") throw new Error(`unexpected control: ${action}`);
+    if (!faulted && options.fail === "refused") {
+      faulted = true;
+      armWaiting();
+      throw refusal;
+    }
+    if (faulted && options.afterRefusal === "competing" && !owner.snapshot(slot)) {
+      owner.arm(slot, { submissionId: "other-submission", acpSessionId: sid, continuation: "continue" });
+      owner.observeInput(slot, JSON.stringify({ id: "other-request", method: "session/prompt", params: { sessionId: sid, prompt: [] } }));
+    }
     const snapshot = owner.arm(slot, payload);
+    if (faulted && options.afterRefusal === "timeout") {
+      owner.observeInputBytes(slot);
+      throw timeout;
+    }
     if (!faulted && options.fail) {
       faulted = true;
       if (options.observedInput === "partial") owner.observeInputBytes(slot);
@@ -71,7 +88,7 @@ export function recoveryArmFixture(options: {
   const evidence: AgentEvent[] = [];
   runtime.onEvent(async event => { evidence.push(event); });
   const bind = vi.fn(async () => {}), release = vi.fn(async () => {});
-  return { runtime, child, owner, slot, sid, timeout, prompt, sendCmd, evidence, bind, release, armPending,
+  return { runtime, child, owner, slot, sid, timeout, refusal, prompt, sendCmd, evidence, bind, release, armPending,
     restoreDisarm() { disarmUnavailable = false; },
     opts: { onRemoteRecovery: bind, onRemoteRecoveryReleased: release } };
 }

@@ -17,12 +17,13 @@ import {
   type CatalogModelEvidence,
   type CatalogScope,
 } from "../model-catalog.js";
-import { ProbeError, runBoundedProbe } from "../probe-process.js";
+import { ProbeError, redactProbeText, runBoundedProbe } from "../probe-process.js";
 import type { ContextUsage, ISessionManager, SessionSummary } from "../session-manager.js";
 import {
   classifyAndAttach,
   classifyWith,
   classified,
+  httpStatusOf,
   parseExitCause,
   type AdapterErrorClassification,
   type AdapterErrorKind,
@@ -35,6 +36,13 @@ export function classifyGrokError(error: unknown, agentId = "grok"): AdapterErro
 
 function matchGrokError(ctx: ClassifyContext): AdapterErrorClassification | AdapterErrorKind | null {
   const { haystack, agentId, message, exit } = ctx;
+  const providerMessage = ctx.data?.message;
+  if (httpStatusOf(ctx) === 402 && typeof providerMessage === "string"
+    && providerMessage.includes("personal-team-blocked:spending-limit")) {
+    return classified(agentId, "quota_exhausted", {
+      sourceKind: "personal-team-blocked:spending-limit", details: redactProbeText(providerMessage, process.env),
+    });
+  }
   if (/\bgrok exited before billing\b/.test(haystack) ||
       /\bgrok acp initialize exited\b/.test(haystack)) {
     return classified(agentId, "agent_exit", {

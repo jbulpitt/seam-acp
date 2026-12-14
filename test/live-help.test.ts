@@ -74,7 +74,7 @@ describe("live-help setup shape (D10)", () => {
     expect(msg.setup.realtimeInputConfig).toEqual({
       automaticActivityDetection: { disabled: true },
     });
-    expect(msg.setup.historyConfig).toEqual({ initialHistoryInClientContent: true });
+    expect(msg.setup.historyConfig).toBeUndefined();
     expect(msg.setup.systemInstruction).toEqual({
       parts: [{ text: "tutor fractions" }],
     });
@@ -89,7 +89,7 @@ describe("live-help setup shape (D10)", () => {
   });
 
   it("seeds history without starting a spoken turn (3.1 initialHistoryInClientContent)", () => {
-    const setup = buildLiveHelpSetup({ system: "tutor" });
+    const setup = buildLiveHelpSetup({ system: "tutor", historySummary: "prior lesson" });
     const hist = setup.setup.historyConfig as { initialHistoryInClientContent?: boolean };
     expect(hist.initialHistoryInClientContent).toBe(true);
   });

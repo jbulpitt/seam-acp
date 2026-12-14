@@ -122,7 +122,7 @@ else if(r.method==='session/cancel')return;else result={};send({id:r.id,result})
     config: { DATA_DIR: cwd, REPOS_ROOT: cwd, TURN_TIMEOUT_SECONDS: 15, REPO_EMOJIS: new Map(),
       channelPresets: new Map(), threadPresets: new Map() } as any });
   orch.setBridgeHub({ markSessionBridge() {}, get:()=>({mux}), isBridgeReady:()=>true,
-    mcpServersForBridgeSpawn:()=>[], rpc:(_l:string,m:string,p:unknown,a:string)=>mux.rpc(m,p,{agentId:a}) } as any);
+    mcpServersForBridgeSpawn:()=>undefined, rpc:(_l:string,m:string,p:unknown,a:string)=>mux.rpc(m,p,{agentId:a}) } as any);
   cleanups.push(async () => { await liveRuntime?.dispose(); for (const connection of connections) connection.close(); for (const stream of streams) stream.destroy();  });
   return { store, calls, logs, adapter, record, frames, requests, transportErrors, run: () => orch.runScheduledPrompt("billing-schedule") };
 }

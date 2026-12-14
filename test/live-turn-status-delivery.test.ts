@@ -155,6 +155,38 @@ function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-
 }
 
 describe("live-turn status and answer delivery", () => {
+  it.each(["streamed", "final", "audio-only"] as const)("binds explicit speech to the actual %s inbound response", async mode => {
+    const h = setup("fast", undefined, "discord");
+    const appended = vi.fn(async () => {});
+    Object.assign(h.adapter, { appendFile: appended });
+    h.adapter.findMessageByNonce.mockImplementation(async (channel, nonce) => {
+      const index = h.adapter.sendMessage.mock.calls.findIndex(call => call[2]?.nonce === nonce);
+      if (mode === "audio-only") return { status: "found", message: { channel, id: "audio-only" } };
+      return index < 0 ? { status: "absent" } : { status: "found", message: { channel, id: `message-${index + 1}` } };
+    });
+    const auto = vi.spyOn(h.orch as any, "maybeSpeakTurn").mockResolvedValue(undefined);
+    h.prompt.mockImplementationOnce(async () => {
+      const attempt = h.store.turnAttempts.get("inbound-1")!;
+      expect(h.store.turnAttempts.recordReplyAudio(attempt, {
+        requestKey: "speech", acpSessionId: "fixture-acp", state: "prepared",
+        file: { filename: "speech.ogg", mimeType: "audio/ogg", dataBase64: Buffer.from("OggS").toString("base64") },
+      })).toBe(true);
+      if (mode !== "audio-only") {
+        await h.feed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: ANSWER } });
+        if (mode === "streamed") await vi.advanceTimersByTimeAsync(4_001);
+      }
+      return { stopReason: "end_turn" };
+    });
+    await h.run();
+    expect(h.messages).toEqual(mode === "audio-only" ? [] : [ANSWER]);
+    expect(appended).toHaveBeenCalledExactlyOnceWith(
+      { channel: { platform: "discord", id: "100" }, id: mode === "audio-only" ? "audio-only" : "message-1" },
+      { data: Buffer.from("OggS"), filename: "speech.ogg", mimeType: "audio/ogg" });
+    expect(h.store.turnAttempts.get("inbound-1")?.replyAudio?.state).toBe("delivered");
+    expect(auto).toHaveBeenCalledWith(expect.objectContaining({ alreadyHadAudio: true }));
+    if (mode === "audio-only") expect(h.adapter.sendFile).toHaveBeenCalledOnce();
+  });
+
   it.each([1_048_576, 128_000])("uses the latest AGY window %i for end-of-turn compaction", async size => {
     const h = setup("fast", undefined, "google-chat", "agy");
     const compact = vi.spyOn(h.orch as any, "runAgyAutoCompact").mockResolvedValue(undefined);

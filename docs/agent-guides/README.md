@@ -171,6 +171,8 @@ permissions, not the workspace root. These tools are absent in other channels.
 
 ### Voice
 
+- A spoken excerpt attached to your final Discord reply: `tts_attach({text})`
+  or `tts_attach({ssml})`. See [spoken excerpts](tts-attachments.md).
 - Gemini joins a voice channel for a parallel audio conversation:
   `create_live_help` / `cancel_live_help`.
 - The admin-operated Shared Voice Console that routes speech among ACP threads

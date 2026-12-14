@@ -26,7 +26,8 @@ export class GoogleRestApi implements GoogleApi {
       spaces: new GoogleAuth({ keyFile, projectId, scopes: ["https://www.googleapis.com/auth/chat.app.spaces"] }),
       memberships: new GoogleAuth({ keyFile, projectId, scopes: ["https://www.googleapis.com/auth/chat.app.memberships"] }),
       media: mediaTokenFile ? new GoogleAuth({ keyFile: mediaTokenFile,
-        scopes: ["https://www.googleapis.com/auth/chat.messages.create", "https://www.googleapis.com/auth/chat.messages.readonly"] }) : undefined,
+        scopes: ["https://www.googleapis.com/auth/chat.messages.create", "https://www.googleapis.com/auth/chat.messages.readonly",
+          "https://www.googleapis.com/auth/chat.memberships.readonly"] }) : undefined,
     };
   }
 

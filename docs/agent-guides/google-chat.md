@@ -237,7 +237,7 @@ The standalone Shared Drive uploader also defines
 (`members-only` or `domain-readable`). The latter additionally requires
 `GOOGLE_CHAT_DRIVE_DOMAIN`. The adapter uses these settings for Drive output.
 
-### Native images
+### Attachment delivery
 
 Set `GOOGLE_CHAT_MEDIA_TOKEN_FILE` to an OAuth `authorized_user` JSON file
 containing `type`, `client_id`, `client_secret` and `refresh_token`. Obtain offline
@@ -247,28 +247,45 @@ this is separate from the bot service-account key. Set `GOOGLE_CHAT_MEDIA_USER`
 to that user's canonical `users/<id>` resource. Using the canonical id lets Space
 creation recognize when the requester and upload user are the same person.
 
-With both settings, images upload as native Chat attachments in named Spaces
+Without configured Drive storage, images upload as native Chat attachments in named Spaces
 where the upload user is a joined member. They follow the triggering prompt's
 thread or top-level target, sharing the app's per-space write queue and reply-cap
 continuation. New session Spaces add the upload user as a member; when they are
 the requester, their existing manager membership is reused. A creation receipt
 retains that setup effect across restart.
 
-DMs, Spaces without that member, non-images and deployments without native media
-configuration retain Drive-link delivery under the configured sharing policy.
+For Drive links, grant the media OAuth user the additional
+`https://www.googleapis.com/auth/chat.memberships.readonly` scope. Seam reads
+every page of the destination conversation's roster, including Google Group
+memberships. When all joined people have email addresses, Seam grants each
+one reader access to the new Drive file before posting its link. This also
+covers external participants. Seam compares the recipients with Google's
+membership counts. For a private bot DM it can match the one human's Google ID
+to their email in a mutual space. Drive grants reflect membership at upload time.
+
+With Drive configured, images and other files use Drive originals. For a
+Google Group, a hidden roster, or a missing email, configure a folder
+shared with that Chat space. Seam checks the space grant on each uploaded
+original before posting. Without a usable roster or configured space folder,
+the delivery reports the missing setup. See [space folder setup](google-drive-uploads.md#space-folder-setup).
+
+Without configured Drive storage, files go directly to Chat. Native uploads use the
+joined media user when available. App-auth uploads require a private Chat app
+and an internal conversation that disallows external users. Google limits native
+uploads to 200 MB and excludes certain file types.
 A configured native upload or create failure reports Google's real cause; it
 does not silently switch delivery methods. Google's
 [attachment upload guide](https://developers.google.com/workspace/chat/upload-media-attachments)
 describes the user-auth upload and message-create operations.
 
-Messages appear as the OAuth user, not the bot. Before create, Seam durably
+User-authored media messages appear as the OAuth user. Before create, Seam durably
 reserves a `client-seam-…` alias, then records Google's canonical message name.
 Only those exact recorded identities are dropped on both inbound event paths;
 the user's other messages remain prompts. History and reconstruction mark the
 recorded posts as Seam output without changing their real sender identity.
 The readonly app history scope still handles uncertain-delivery lookup.
 
-Images remain in Chat's native Space storage and use its membership access;
+Native images remain in Chat's Space storage and use its membership access;
 there is no public image URL, proxy route, or new public origin configuration.
 The chosen upload user can access every new session Space they are added to.
 
@@ -362,9 +379,7 @@ from this origin-card flow.
 
 The live adapter supports formatted text turns, cardsV2 status and interaction
 cards, threaded replies, inbound attachment downloads and `/new`, `/cancel`,
-`/agent`, `/model`, `/repo`, `/effort`, and private `/schedules` lists. Configured native images post as Chat
-attachments in named Spaces. Other files and image fallback use Shared Drive
-links; without Drive configuration, fallback uses text or a binary placeholder.
+`/agent`, `/model`, `/repo`, `/effort`, and private `/schedules` lists. Outbound files use native Chat attachments or Drive links shared with the destination participants.
 
 Named-space history reads, reconstruction, search and restart-safe output
 delivery deduplication use the administrator-approved readonly scope. DM

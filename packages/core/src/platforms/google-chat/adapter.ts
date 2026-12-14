@@ -18,7 +18,8 @@ import type { ComponentAcknowledgement } from "../interaction-response.js";
 import type { GoogleApi } from "./api.js";
 import { googleErrorStatus, isGoogleChatCreateCollision, isGoogleChatThreadReplyLimit } from "./api.js";
 import { googleChatClientMessageId } from "./message-id.js";
-import { imageMimeType, uploadChatImage } from "./media-upload.js";
+import { imageMimeType, uploadChatFile, type ChatMediaFile } from "./media-upload.js";
+import { chatFileReaders } from "./file-readers.js";
 import { PubSubPullTransport } from "./transport.js";
 import { SpaceWriteQueue } from "./write-queue.js";
 import { formatGoogleChatText, GOOGLE_CHAT_TEXT_MARKUP_SYNTAX } from "./text-format.js";
@@ -102,7 +103,7 @@ export class GoogleChatAdapter implements ChatAdapter {
   constructor(private readonly opts: { api: GoogleApi; subscription: string; allowedUserIds: ReadonlySet<string>;
     allowedSpaceIds?: ReadonlySet<string>; defaultCwd: string; defaultLocation?: string; logger: Logger;
     spaceEvents?: Pick<GoogleChatSpaceEvents, "start" | "stop" | "handle" | "space" | "appUser" | "recordAppUser"> & Partial<Pick<GoogleChatSpaceEvents, "register">>;
-    writeIntervalMs?: number; driveUploader?: Pick<GoogleDriveUploader, "upload"> & Partial<Pick<GoogleDriveUploader, "download">>;
+    writeIntervalMs?: number; driveUploader?: Pick<GoogleDriveUploader, "uploadForSpace"> & Partial<Pick<GoogleDriveUploader, "download">>;
     mediaUser?: string; nativeImages?: boolean;
     historyReader?: Pick<GoogleChatHistoryReader, "readRawPage" | "getMessage"> & Partial<Pick<GoogleChatHistoryReader, "normalizeMessage">> }) {
     this.writes = new SpaceWriteQueue({ logger: opts.logger, intervalMs: opts.writeIntervalMs });
@@ -428,8 +429,14 @@ export class GoogleChatAdapter implements ChatAdapter {
       undefined, undefined, undefined, false);
   }
 
-  private async sendText(channel: ChannelRef, text: string, delivery?: DeliveryNonceOptions, privateUser?: string): Promise<MessageRef> {
-    const target = privateUser ? channel : this.commandDeps?.deliveryForChannel?.(channel, delivery?.inboundMessageId)?.channel ?? channel;
+  private deliveryRoute(channel: ChannelRef, delivery?: DeliveryNonceOptions): DeliveryChannelContext {
+    if (delivery?.followBinding === false) return { channel };
+    return this.commandDeps?.deliveryForChannel?.(channel, delivery?.inboundMessageId) ?? { channel };
+  }
+
+  private async sendText(channel: ChannelRef, text: string, delivery?: DeliveryNonceOptions, privateUser?: string,
+    fileRoute?: DeliveryChannelContext): Promise<MessageRef> {
+    const target = fileRoute?.channel ?? (privateUser ? channel : this.deliveryRoute(channel, delivery).channel);
     const { thread } = names(target);
     const extra = { ...(thread ? { thread: { name: thread } } : {}),
       ...(privateUser ? { privateMessageViewer: { name: privateUser } } : {}) };
@@ -439,19 +446,21 @@ export class GoogleChatAdapter implements ChatAdapter {
     for (const [part, value] of (parts.length ? parts : [""]).entries()) {
       ref = await this.postMessage(channel, { text: value, markupSyntax: GOOGLE_CHAT_TEXT_MARKUP_SYNTAX,
         ...(privateUser ? { privateMessageViewer: { name: privateUser } } : {}) }, delivery
-        ? { ...delivery, nonce: part ? `${delivery.nonce}-${part}` : delivery.nonce } : undefined);
+        ? { ...delivery, nonce: part ? `${delivery.nonce}-${part}` : delivery.nonce } : undefined,
+        undefined, undefined, fileRoute);
+      if (fileRoute) fileRoute = { ...fileRoute, channel: ref.channel };
     }
     return ref!;
   }
 
   private async postMessage(channel: ChannelRef, body: Record<string, unknown>, delivery?: DeliveryNonceOptions, contextText?: string,
-    mediaClientId?: string, followBinding = true): Promise<MessageRef> {
-    const route = !followBinding || delivery?.followBinding === false || body.privateMessageViewer ? undefined : this.commandDeps?.deliveryForChannel?.(channel, delivery?.inboundMessageId);
+    mediaClientId?: string, routing?: DeliveryChannelContext | false): Promise<MessageRef> {
+    const route = routing === false || body.privateMessageViewer ? undefined : routing ?? this.deliveryRoute(channel, delivery);
     channel = route?.channel ?? channel;
     const { space } = names(channel);
     const home = this.sessionRoot(space);
     const store = this.commandDeps?.store;
-    const bound = followBinding ? store?.getByChannel(this.platform, channel.id) ?? store?.get?.(makeSessionId(this.platform, channel.id)) : undefined;
+    const bound = routing !== false ? store?.getByChannel(this.platform, channel.id) ?? store?.get?.(makeSessionId(this.platform, channel.id)) : undefined;
     const requestId = randomUUID();
     const clientId = mediaClientId ?? (delivery ? googleChatClientMessageId(delivery.nonce) : undefined);
     if (mediaClientId) store!.googleChatSpaces.recordOwnMessage(`${space}/messages/${mediaClientId}`);
@@ -459,7 +468,8 @@ export class GoogleChatAdapter implements ChatAdapter {
     let content = body;
     const message = await this.writes.enqueue(space, async nextWrite => {
       const current = bound ? store!.get?.(bound.id) ?? bound : undefined;
-      thread = continued ? undefined : names(current && !home ? { ...channel, id: current.channelRef } : channel).thread;
+      const currentTarget = current && !home ? names({ ...channel, id: current.channelRef }) : undefined;
+      thread = continued ? undefined : (currentTarget?.space === space ? currentTarget : names(channel)).thread;
       const create = async () => {
         try {
           return await this.opts.api.request<ChatMessage>(mediaClientId ? "media" : "chat", { method: "POST", url: `${root}/${space}/messages`,
@@ -588,39 +598,52 @@ export class GoogleChatAdapter implements ChatAdapter {
 
   readonly createThread = undefined;
 
-  async sendFile(channel: ChannelRef, file: { data: Buffer; filename: string; mimeType: string; caption?: string },
+  async sendFile(channel: ChannelRef, file: ChatMediaFile,
     delivery?: DeliveryNonceOptions): Promise<MessageRef> {
+    const route = this.deliveryRoute(channel, delivery);
+    const { space } = names(route.channel);
     const mimeType = imageMimeType(file);
+    if (this.opts.driveUploader) {
+      const link = await this.opts.driveUploader.uploadForSpace(mimeType ? { ...file, mimeType } : file, space,
+        () => chatFileReaders(this.opts.api, space));
+      return this.sendText(route.channel, [file.caption, `[${file.filename}](${link})`].filter(Boolean).join("\n\n"),
+        delivery, undefined, route);
+    }
     if (mimeType && this.opts.nativeImages && this.opts.mediaUser) {
       try {
-        const target = this.commandDeps?.deliveryForChannel?.(channel, delivery?.inboundMessageId)?.channel ?? channel;
-        const { space, spaceType } = await this.historyTarget(target);
-        if (spaceType !== "DIRECT_MESSAGE") {
-          let member: { state?: string } | undefined;
-          try {
-            member = await this.opts.api.request("memberships", { method: "GET",
-              url: `${root}/${space}/members/${encodeURIComponent(this.opts.mediaUser.replace(/^users\//, ""))}` });
-          } catch (err) { if (googleErrorStatus(err) !== 404) throw err; }
-          if (member?.state === "JOINED") {
-            if (!this.commandDeps) throw new Error("Google Chat native images require durable session storage");
-            const attachment = await this.writes.enqueue(space, () => uploadChatImage(this.opts.api, space, file, mimeType));
-            return await this.postMessage(channel, { text: file.caption ?? file.filename, attachment: [attachment] }, delivery,
-              undefined, googleChatClientMessageId(delivery?.nonce ?? randomUUID(), "client-seam-"));
-          }
-        }
+        const mediaJoined = await this.mediaUserJoined(route.channel, this.opts.mediaUser);
+        if (mediaJoined) return await this.postFileAttachment(file, mimeType, route, delivery, "media");
       } catch (err) {
         this.opts.logger.error({ err, channel, filename: file.filename }, "Google Chat native image delivery failed");
         throw err;
       }
     }
-    if (this.opts.driveUploader) {
-      const link = await this.opts.driveUploader.upload(file);
-      return this.sendMessage(channel, [file.caption, `[${file.filename}](${link})`].filter(Boolean).join("\n\n"), delivery);
+    const mediaJoined = Boolean(!mimeType && this.opts.nativeImages && this.opts.mediaUser
+      && await this.mediaUserJoined(route.channel, this.opts.mediaUser));
+    return this.postFileAttachment(file, mimeType ?? file.mimeType, route, delivery, mediaJoined ? "media" : "chat");
+  }
+
+  private async mediaUserJoined(channel: ChannelRef, user: string): Promise<boolean> {
+    const { space, spaceType } = await this.historyTarget(channel);
+    if (spaceType === "DIRECT_MESSAGE") return false;
+    try {
+      const member = await this.opts.api.request<{ state?: string }>("memberships", { method: "GET",
+        url: `${root}/${space}/members/${encodeURIComponent(user.replace(/^users\//, ""))}` });
+      return member.state === "JOINED";
+    } catch (error) {
+      if (googleErrorStatus(error) === 404) return false;
+      throw error;
     }
-    const textFile = /^text\//.test(file.mimeType) || /json|javascript|xml/.test(file.mimeType);
-    const body = textFile ? file.data.toString("utf8") : `[${file.data.length} bytes; Drive upload is not configured]`;
-    const text = [file.caption, file.filename, body].filter(Boolean).join("\n\n");
-    return this.sendMessage(channel, text, delivery);
+  }
+
+  private async postFileAttachment(file: ChatMediaFile,
+    mimeType: string, route: DeliveryChannelContext, delivery: DeliveryNonceOptions | undefined, scope: "media" | "chat"): Promise<MessageRef> {
+    if (scope === "media" && !this.commandDeps) throw new Error("Google Chat user-authored attachments require durable session storage");
+    const { space } = names(route.channel);
+    const attachment = await this.writes.enqueue(space, () => uploadChatFile(this.opts.api, space, file, mimeType, scope));
+    const mediaId = scope === "media" ? googleChatClientMessageId(delivery?.nonce ?? randomUUID(), "client-seam-") : undefined;
+    return this.postMessage(route.channel, { text: file.caption ?? file.filename, attachment: [attachment] },
+      delivery, undefined, mediaId, route);
   }
 
   private async receiveCardClick(event: ChatEvent, interactionId?: string): Promise<void> {

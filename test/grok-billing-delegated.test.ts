@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { PassThrough, Readable, Writable } from "node:stream";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
@@ -132,6 +132,7 @@ it.each(['isolated','live'] as const)('delegated retained quota policy stops spe
   const secret='; student@example.test token=sk-test-diagnostic-canary-1234';
   const h=await fixture('grok',-32603,'Internal error',402,spendingLimit+secret,mode);
   await h.run(); await realDelay(160);
+  expect(existsSync(h.requests),JSON.stringify({attempts:h.store.turnAttempts.list('completed'),logs:h.logs,transportErrors:h.transportErrors.map(String)})).toBe(true);
   const rows=readFileSync(h.requests,'utf8').trim().split('\n').map(x=>JSON.parse(x));
   const prompts=rows.filter(x=>x.method==='session/prompt');const attempt=h.store.turnAttempts.list('completed')[0]!;
   console.info('DELEGATED_BILLING',JSON.stringify({mode,nativePrompts:prompts.length,nativePids:[...new Set(prompts.map(x=>x.pid))],submissions:attempt?.submissions?.length,deliveryDone:attempt?.deliveryDone,outcome:attempt?.outcome,phases:h.frames.filter(x=>x.type==='recovery').map(x=>({phase:x.recovery.phase,retry:x.recovery.retry})),transportErrors:h.transportErrors.map(String)}));
@@ -150,6 +151,7 @@ it.each(['isolated','live'] as const)('delegated retained quota policy stops spe
 it.each(['isolated','live'] as const)('delegated ordinary quota retains its selected retry and same native session / %s',async mode=>{
   const h=await fixture('grok',-32603,'Ordinary quota exhausted',429,'Ordinary quota exhausted',mode);
   await h.run();await realDelay(160);
+  expect(existsSync(h.requests),JSON.stringify({attempts:h.store.turnAttempts.list('completed'),logs:h.logs,transportErrors:h.transportErrors.map(String)})).toBe(true);
   const rows=readFileSync(h.requests,'utf8').trim().split('\n').map(x=>JSON.parse(x));const prompts=rows.filter(x=>x.method==='session/prompt');
   expect(prompts).toHaveLength(2);expect(new Set(prompts.map(x=>x.pid)).size).toBe(1);expect(new Set(prompts.map(x=>x.sessionId)).size).toBe(1);expect(prompts[1].prompt).toEqual([{type:'text',text:'continue'}]);
   expect(h.store.turnAttempts.list('completed')[0]).toMatchObject({state:'completed',deliveryDone:true,outcome:{status:'completed'}});expect(h.store.get(h.record.id)?.acpSessionId).toBe('original-acp-untouched');expect(h.transportErrors).toEqual([]);

@@ -59,6 +59,14 @@ survives a controller restart. ACP permission requests and config proposals use
 persistent component routes backed by durable action-card records (#775); the
 registry routes clicks, and the records own storage and expiry.
 
+## Spoken reply attachments
+
+The built-in `tts-attach` plugin exposes `tts_attach({text})` or
+`tts_attach({ssml})` for one prepared spoken excerpt on the calling turn's final
+Discord reply. It shares automatic TTS's core settings, synthesis and encoding;
+the kernel owns the attempt binding and delivery. See
+[spoken excerpts](tts-attachments.md) for examples, SSML grammar and receipts.
+
 ## Phone notifications
 
 Set `SEAM_NTFY_TOPIC_PREFIX` to the controller's ntfy publisher prefix once

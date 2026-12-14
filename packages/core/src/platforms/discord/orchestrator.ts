@@ -475,6 +475,10 @@ import {
 import { ATTACH_FENCE_LANG, WAKE_FENCE_LANG, WATCH_FENCE_LANG, CHOICE_FENCE_LANG, RESULT_FENCE_LANG, sanitizeSpeakerName, sessionHasSeamMcp, withHarnessPreamble } from "../../core/agent-conventions.js";
 
 import { PluginHost } from "../../plugins/host.js";
+import type { McpInvocation } from "../../plugins/mcp-registry.js";
+import { ExplicitReplyAudio } from "../../core/audio/explicit-reply-audio.js";
+import type { SpeechInput } from "../../core/audio/speech-input.js";
+import { replyTtsSettings } from "../../core/audio/reply-tts-settings.js";
 import { installThreadNaming } from "../../core/thread-identity.js";
 import type { SlashDispatchInvocation } from "../../plugins/slash-registry.js";
 import {
@@ -824,6 +828,8 @@ export class Orchestrator {
   private readonly adapter: ChatAdapter;
   private readonly router: SessionRouter;
   private readonly store: SessionStore;
+  private readonly replyAudio: ExplicitReplyAudio;
+  private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
   private readonly dispatchAcquisitions = new Set<DispatchAcquisitionPhase>();
@@ -1023,6 +1029,8 @@ export class Orchestrator {
     this.adapter = opts.adapter;
     this.router = opts.router;
     this.store = opts.store;
+    this.replyAudio = new ExplicitReplyAudio(this.store.turnAttempts, (threadId, input) =>
+      speakReplyToOgg({ ...replyTtsSettings(this.config, threadId), ...input, verbatim: true }));
     this.renderer = opts.renderer;
     this.fences = opts.fences ?? new FenceRegistry(this.logger);
     this.recoverySleep = opts.recoverySleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -4428,7 +4436,7 @@ export class Orchestrator {
         hostTools: areHostToolsEnabled(this.config, record.parentRef ?? undefined),
         seamFences,
         fenceInstructions: this.fences.instructions,
-        pluginToolInstructions: this.plugins.mcp.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined }).map(tool => tool.instruction),
+        pluginToolInstructions: this.plugins.mcp.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform }).map(tool => tool.instruction),
         localTime: formatLocalTime(nowMs),
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         ...(Number.isFinite(lastTurnMs) && nowMs - lastTurnMs > 1000
@@ -4661,6 +4669,11 @@ export class Orchestrator {
 
       const turnOk =
         result !== "timeout" && !(result as { cancelled?: boolean }).cancelled;
+      if (turnOk && humanAttempt && this.preparedReplyAudio(humanAttempt.id)) {
+        const recorded = this.store.turnAttempts.get(humanAttempt.id)?.deliveryPayload;
+        await this.sendTerminalAttemptDelivery(humanAttempt.id, channel, recorded ?? { kind: "message", text: "" });
+        textSent = true;
+      }
       if (turnOk && shouldAttachCompletedTurnVoice(voiceConsoleBound)) {
         await this.maybeSpeakTurn({
           channel,
@@ -4670,7 +4683,7 @@ export class Orchestrator {
             afterLastTool: spokenAfterLastTool,
             sawTool,
           }),
-          alreadyHadAudio: agentAudioSent,
+          alreadyHadAudio: agentAudioSent || Boolean(humanAttempt && this.preparedReplyAudio(humanAttempt.id)),
         });
       }
 
@@ -9440,6 +9453,7 @@ export class Orchestrator {
       if (prior.outcome.error) throw new DispatchTurnError(prior.outcome.error,
         prior.outcome.output ?? "", prior.outcome.stopReason, prior.outcome.workerStatus,
         prior.outcome.workerError, true, prior.outcome.suppressedOnward);
+      if (prior.replyAudio?.messageId) await this.deliverReplyAudio(prior.id, this.dispatchChannel(prior.spec));
       return {
         output: prior.outcome.output ?? "",
         stopReason: prior.outcome.stopReason ?? "",
@@ -9706,7 +9720,7 @@ export class Orchestrator {
           hostTools: areHostToolsEnabled(this.config, record.parentRef ?? undefined),
           seamFences: true,
           fenceInstructions: this.fences.instructions,
-          pluginToolInstructions: this.plugins.mcp.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined }).map(tool => tool.instruction),
+          pluginToolInstructions: this.plugins.mcp.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform }).map(tool => tool.instruction),
           ...(runtimePrompt.provenance ? { provenance: runtimePrompt.provenance } : {}),
         });
 
@@ -10383,8 +10397,10 @@ export class Orchestrator {
           } else if (streamPanel && panelRef) {
             await cardRenderer!.finalize();
             await this.finalizeDispatchStream(target, spec, streamPanel, streamState, { ...result!, text: cardText });
+            await this.deliverReplyAudio(spec.id, target, panelRef);
           } else if (statelessCard) {
-            await this.publishStatelessHandoffCard(target, spec, panelRef, header, startedAt, result!);
+            const finalCard = await this.publishStatelessHandoffCard(target, spec, panelRef, header, startedAt, result!);
+            if (finalCard) await this.deliverReplyAudio(spec.id, target, finalCard);
           } else {
             await this.postDispatchOutput(target, spec, result!.text, result!.error);
           }
@@ -10426,7 +10442,8 @@ export class Orchestrator {
       }
 
       if (outputPresentation.status === "delivered") {
-        await this.maybeSpeakCapturedTurn(target, result);
+        if (this.preparedReplyAudio(spec.id)) result.audioSent = true;
+        await this.maybeSpeakCapturedTurn(target, result, spec.id);
       }
 
       if (result.error) {
@@ -11555,6 +11572,10 @@ export class Orchestrator {
     text: string,
     error?: string
   ): Promise<void> {
+    if (!error && this.preparedReplyAudio(spec.id)) {
+      await this.sendTerminalAttemptDelivery(spec.id, channel, { kind: "message", text });
+      return;
+    }
     if (error) await this.postDispatchProse(channel, spec, "", error);
     await this.renderCapturedAgentText(channel, text,
       (prose) => prose.trim() || !error
@@ -12021,6 +12042,11 @@ export class Orchestrator {
   ): Promise<void> {
     // Drain every remaining buffered message (and any unclosed trailing fence).
     await renderer.finalize();
+    const requestedAudio = !result.error && !result.cancelled && this.preparedReplyAudio(spec.id);
+    if (requestedAudio) {
+      const recorded = this.store.turnAttempts.get(spec.id)?.deliveryPayload;
+      await this.sendTerminalAttemptDelivery(spec.id, target, recorded ?? { kind: "message", text: "" });
+    }
     // The streamed body may be partial or empty, so surface the outcome as its
     // own visible plain line — same UX the quiet postDispatchOutput path gives.
     if (result.error) {
@@ -12029,7 +12055,7 @@ export class Orchestrator {
       } catch (err) {
         this.logger.warn({ err, dispatch: spec.id }, "dispatch: stream error line failed");
       }
-    } else if (renderer.sentCount === 0) {
+    } else if (renderer.sentCount === 0 && !requestedAudio) {
       try {
         await this.adapter.sendMessage(target, "✅ Done — no output.");
       } catch (err) {
@@ -12249,7 +12275,7 @@ export class Orchestrator {
     header: string,
     startedAt: number,
     result: InjectTurnResult
-  ): Promise<void> {
+  ): Promise<MessageRef | undefined> {
     let text = "";
     await this.renderCapturedAgentText(target, result.text ?? "", async (prose) => { text += prose; }, spec);
     const panel = this.dispatchStreamPanel({
@@ -12264,10 +12290,11 @@ export class Orchestrator {
       if (panelRef) {
         if (this.adapter.editPanel) await this.adapter.editPanel(panelRef, panel);
         else await this.adapter.editMessage(panelRef, serializePanelText(panel));
-        return;
+        return panelRef;
       }
-      if (this.adapter.sendPanel) await this.adapter.sendPanel(target, panel, ...this.statelessCardDelivery(target, spec, "worker-card"));
-      else await this.adapter.sendMessage(target, serializePanelText(panel), ...this.statelessCardDelivery(target, spec, "worker-card"));
+      return this.adapter.sendPanel
+        ? await this.adapter.sendPanel(target, panel, ...this.statelessCardDelivery(target, spec, "worker-card"))
+        : await this.adapter.sendMessage(target, serializePanelText(panel), ...this.statelessCardDelivery(target, spec, "worker-card"));
     } catch (err) {
       this.logger.warn({ err, dispatch: spec.id }, "dispatch: stateless card publish failed");
     }
@@ -12837,7 +12864,7 @@ export class Orchestrator {
       await this.postScheduledVisibleResult(target, id, row.name, result.text, row.outputType, identityFields, owned?.occurrence.id);
     }
     if (owned) this.store.turnAttempts.markDeliveryDone(owned.attempt.id);
-    await this.maybeSpeakCapturedTurn(target, result);
+    await this.maybeSpeakCapturedTurn(target, result, owned?.attempt.id);
   }
 
   /** Non-streamed scheduled output still participates in the one shared
@@ -15577,6 +15604,7 @@ export class Orchestrator {
           const record = this.store.getByChannel(target.platform, target.id);
           if (record) this.store.upsert({ ...record, updatedUtc: new Date().toISOString() });
         }
+        await this.deliverReplyAudio(prior.id, target);
         this.store.turnAttempts.markDeliveryDone(prior.id);
       } catch (err) {
         const permanent = permanentDiscordDeliveryCause(err);
@@ -16012,6 +16040,11 @@ export class Orchestrator {
     payload: DurableDeliveryPayload
   ): Promise<void> {
     const attempt = this.store.turnAttempts.get(attemptId);
+    const audio = this.preparedReplyAudio(attemptId);
+    if (audio?.file && payload.kind === "message" && (!payload.text.trim()
+      || (!attempt?.outcome?.output?.trim() && payload.text === "✅ Done — no output."))) {
+      payload = { kind: "file", file: audio.file };
+    }
     const messageId = attempt?.source === "inbound" && attemptId.startsWith("inbound-") ? attemptId.slice("inbound-".length) : undefined;
     const target = this.deliveryForChannel(channel, messageId).channel;
     const receipt = this.store.turnAttempts.prepareDelivery(attemptId, target.id, payload);
@@ -16023,7 +16056,44 @@ export class Orchestrator {
       }
       return;
     }
-    return this.sendDeliveryPayload(target, payload, receipt.nonce, this.store.turnAttempts.get(attemptId)?.spec);
+    await this.sendDeliveryPayload(target, payload, receipt.nonce, this.store.turnAttempts.get(attemptId)?.spec);
+    if (await this.deliverReplyAudio(attemptId, target)) this.store.turnAttempts.markDeliveryDone(attemptId);
+  }
+
+  private preparedReplyAudio(attemptId: string) {
+    const attempt = this.store.turnAttempts.get(attemptId);
+    const audio = attempt?.replyAudio;
+    return audio?.file && (audio.state === "prepared" || audio.state === "delivered")
+      && audio.acpSessionId === attempt?.acpSessionId ? audio : undefined;
+  }
+
+  private async deliverReplyAudio(attemptId: string, channel: ChannelRef, reference?: MessageRef): Promise<boolean> {
+    const audio = this.preparedReplyAudio(attemptId);
+    if (!audio?.file) return false;
+    if (audio.state === "delivered") return true;
+    const running = this.replyAudioDeliveries.get(attemptId);
+    if (running) return running;
+    const job = (async () => {
+      const attempt = this.store.turnAttempts.get(attemptId)!;
+      if (attempt.state !== "completed" || attempt.outcome?.status !== "completed") return false;
+      if (!this.adapter.appendFile) throw new Error("Discord cannot append the prepared speech to its written reply.");
+      let message = reference ?? (audio.messageId ? { channel, id: audio.messageId } : undefined);
+      if (!message && attempt.deliveryPayload && attempt.deliveryNonce && attempt.deliveryStartedUtc) {
+        const parts = await this.deliveryParts(attempt.deliveryPayload, attempt.deliveryNonce);
+        const last = parts.at(-1);
+        if (!last || !this.adapter.findMessageByNonce) throw new Error("The final reply has no nonce-backed attachment destination.");
+        const found = await this.adapter.findMessageByNonce(channel, last.nonce, Date.parse(attempt.deliveryStartedUtc) - 300_000);
+        if (found.status !== "found") throw new Error(found.status === "indeterminate" ? found.reason : "The final Discord reply was not found for its speech attachment.");
+        message = found.message;
+      }
+      if (!message) throw new Error("Prepared speech has no recorded final Discord reply.");
+      this.store.turnAttempts.bindReplyAudioMessage(attemptId, audio.requestKey, message.id);
+      await this.adapter.appendFile(message, { data: Buffer.from(audio.file!.dataBase64, "base64"), filename: audio.file!.filename, mimeType: audio.file!.mimeType });
+      this.store.turnAttempts.markReplyAudioDelivered(attemptId, audio.requestKey, message.id);
+      return true;
+    })().finally(() => this.replyAudioDeliveries.delete(attemptId));
+    this.replyAudioDeliveries.set(attemptId, job);
+    return job;
   }
 
   private async recoverRecordedDelivery(
@@ -16112,6 +16182,7 @@ export class Orchestrator {
         return "deferred";
       }
     }
+    await this.deliverReplyAudio(attempt.id, channel);
     this.store.turnAttempts.markDeliveryDone(attempt.id);
     return "delivered";
   }
@@ -18792,7 +18863,8 @@ export class Orchestrator {
     });
   }
 
-  private async maybeSpeakCapturedTurn(channel: ChannelRef, result: InjectTurnResult): Promise<void> {
+  private async maybeSpeakCapturedTurn(channel: ChannelRef, result: InjectTurnResult, attemptId?: string): Promise<void> {
+    if (attemptId && this.preparedReplyAudio(attemptId)) return;
     if (result.error || result.timedOut || result.cancelled
       || !isThreadTtsEnabled(this.config, channel.id)
       || !shouldAttachCompletedTurnVoice(this.voiceConsole?.hasActiveBinding(channel.id) ?? false)) return;
@@ -18850,17 +18922,8 @@ export class Orchestrator {
     }
     try {
       const spoken = await speakReplyToOgg({
-        provider: this.config.SEAM_GEMINI_SPEECH_PROVIDER,
-        apiKey: this.config.SEAM_GEMINI_API_KEY,
-        vertexProjectId: this.config.SEAM_GEMINI_VERTEX_PROJECT_ID,
-        vertexLocation: this.config.SEAM_GEMINI_VERTEX_LOCATION,
+        ...replyTtsSettings(this.config, opts.threadId),
         text: decision.text,
-        model: this.config.SEAM_GEMINI_TTS_MODEL,
-        voice:
-          resolveThreadTtsVoice(this.config, opts.threadId) ??
-          this.config.SEAM_GEMINI_TTS_VOICE,
-        pace: resolveThreadTtsPace(this.config, opts.threadId),
-        style: resolveThreadTtsStyle(this.config, opts.threadId),
       });
       if (!spoken.ok) {
         this.logger.warn(
@@ -19161,6 +19224,24 @@ export class Orchestrator {
     return this.store.turnAttempts.list("suspended").find(attempt =>
       attempt.spec.session === "live" && attempt.spec.target === record.channelRef
       && attempt.remoteRecovery?.acpSessionId === record.acpSessionId)?.spec;
+  }
+
+  async prepareReplyAudio(caller: McpInvocation, input: SpeechInput) {
+    if (caller.platform !== "discord" || !caller.sessionId || !caller.acpSessionId) {
+      throw new Error("tts_attach requires a Discord turn with a bound ACP session.");
+    }
+    const explicit = caller.sessionId.startsWith("dispatch:") ? caller.sessionId.slice("dispatch:".length)
+      : this.activeLiveDispatch.get(caller.threadId);
+    const matches = explicit ? [this.store.turnAttempts.get(explicit)].filter((a): a is TurnAttempt => Boolean(a))
+      : [...this.store.turnAttempts.list("active"), ...this.store.turnAttempts.list("suspended")].filter(a =>
+        a.spec.target === caller.threadId && a.acpSessionId === caller.acpSessionId && a.promptStarted);
+    if (matches.length !== 1 || matches[0]!.acpSessionId !== caller.acpSessionId
+      || matches[0]!.spec.target !== caller.threadId) {
+      throw new Error("Cannot bind speech to exactly one active requesting turn; no synthesis started.");
+    }
+    const cause = threadTtsDisabledReason(this.config, caller.threadId);
+    if (cause) throw new Error(cause);
+    return this.replyAudio.prepare(matches[0]!, input);
   }
 
   /** Snapshot only the requesting conversation's trusted human. No inference

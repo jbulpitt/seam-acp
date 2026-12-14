@@ -41,6 +41,7 @@ import {
   attachErrorClassification,
   errorData,
   errorMessage,
+  redactProbeText,
   SESSION_FAILURE_CAPABILITIES,
   readSessionFailure,
   sessionFailureError,
@@ -1372,11 +1373,10 @@ export class AgentRuntime {
       }
       this.logger.warn({ agentId: this.profile.id, errorKind: classification.errorKind, operation, ...cause },
         "adapter error classified");
-      // A bare JSON-RPC "Internal error" hides the sign-in cause the adapter found.
-      if (classification.errorKind === "auth_required" && error instanceof Error
-        && error.message === "Internal error" && classification.details
-        && classification.details !== error.message) {
-        error.message = `Internal error: ${classification.details}`;
+      // Preserve the ACP cause before classification replaces a generic detail.
+      const detail = (typeof data?.details === "string" ? data.details.trim() : "") || classification.details;
+      if (error instanceof Error && error.message === "Internal error" && detail && detail !== error.message) {
+        error.message = `Internal error: ${redactProbeText(detail, process.env)}`;
       }
       throw error;
     }

@@ -15,7 +15,7 @@ it.each(["default", "retained"])("the %s quota policy stops only classified spen
   expect(policy.retryableErrorKinds).toContain("quota_exhausted");
   const writes: string[] = [], results: any[] = [];
   const recovery = createRung1Recovery({ agentId: "grok", policyFor: () => policy,
-    classify: (_slot, error) => classifyGrokError(error) as any,
+    classify: (_slot, error) => classifyGrokError(error),
     write: (_slot, value) => { writes.push(value); return true; },
     publishSnapshot() {}, publishResult: (_slot, result) => results.push(result), now: Date.now });
   recovery.arm(1, { submissionId: "owned", acpSessionId: "same-session", continuation: "continue" });
@@ -35,7 +35,7 @@ it.each([false, true])("ordinary quota retains the five-minute retry with a kind
   vi.useFakeTimers();
   const writes: string[] = [], results: any[] = [];
   const recovery = createRung1Recovery({ agentId: "grok", policyFor: () => DEFAULT_REMOTE_RUNG1_POLICY,
-    classify: (_slot, error) => (kindOnly ? "quota_exhausted" : classifyGrokError(error)) as any,
+    classify: (_slot, error) => kindOnly ? "quota_exhausted" : classifyGrokError(error),
     write: (_slot, value) => { writes.push(value); return true; },
     publishSnapshot() {}, publishResult: (_slot, result) => results.push(result), now: Date.now });
   recovery.arm(1, { submissionId: "owned", acpSessionId: "same-session", continuation: "continue" });

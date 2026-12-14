@@ -1,4 +1,4 @@
-import type { AdapterErrorKind, ErrorRule } from "@seam/adapters";
+import { GROK_SPENDING_LIMIT_RULE, type AdapterErrorKind, type ErrorRule } from "@seam/adapters";
 
 /** Upstream policy DATA for the frozen resolver (#441). Ship these rows with
  * work; do not teach a rarely updated daemon provider semantics. Unknown
@@ -33,14 +33,7 @@ const POLICY: Record<Exclude<AdapterErrorKind, "unclassified">,
 
 export const DEFAULT_ERROR_RULES: readonly ErrorRule[] = Object.freeze(
   Object.entries(POLICY).flatMap(([errorKind, policy]) => [
-    ...(errorKind === "quota_exhausted" ? [Object.freeze({
-      id: "grok_spending_limit",
-      when: Object.freeze({ errorKind: "quota_exhausted" as const, sourceKind: "personal-team-blocked:spending-limit" }),
-      then: Object.freeze({
-        ...policy, startRung: 5 as const, action: "stop" as const,
-        charged: "unknown" as const, sideEffects: "unknown" as const, sessionUsable: "unknown" as const,
-      }),
-    })] : []),
+    ...(errorKind === "quota_exhausted" ? [GROK_SPENDING_LIMIT_RULE] : []),
     Object.freeze({
       id: errorKind,
       when: Object.freeze({ errorKind: errorKind as Exclude<AdapterErrorKind, "unclassified"> }),

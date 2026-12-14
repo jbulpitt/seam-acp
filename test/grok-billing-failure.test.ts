@@ -135,6 +135,27 @@ it("keeps a genuine invalid request out of quota handling", async () => {
 });
 
 it.each([
+  ["isolated", "test"], ["live", "test"], ["isolated", "com"], ["live", "com"],
+] as const)("redacts overlapping Grok diagnostic spans in the scheduled %s result / .%s", async (mode, domain) => {
+  vi.stubEnv("NODE_ENV", "test");
+  try {
+    const h = fixture("grok", -32603, "Internal error", 402,
+      `${spendingLimit}; student@example.${domain} token=sk-test-diagnostic-canary-1234`, mode);
+    await h.run();
+    const attempt = h.store.turnAttempts.list("completed")[0]!;
+    expect(h.calls.prompts).toBe(1);
+    expect(attempt).toMatchObject({ state: "completed", deliveryDone: true, outcome: { status: "failed" } });
+    expect(attempt.submissions).toHaveLength(1);
+    const visible = JSON.stringify([attempt.outcome?.error, h.adapter.sendPanel.mock.calls,
+      h.adapter.editPanel.mock.calls, h.adapter.sendMessage.mock.calls]);
+    expect(visible).toContain("personal-team-blocked:spending-limit");
+    expect(visible).toContain("Add credits");
+    expect(visible).not.toMatch(/student|example|diagnostic-canary/);
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("original-acp-untouched");
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each([
   [402, "Another payment refusal"], [400, spendingLimit], [403, spendingLimit],
 ])("does not infer spending-limit quota from an unrelated status/message combination: %s", (status, message) => {
   expect(classifyGrokError(new RequestError(-32603, "Internal error", { http_status: status, message })).errorKind)

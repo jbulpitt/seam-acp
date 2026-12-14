@@ -12531,7 +12531,7 @@ export class Orchestrator {
         this.patchScheduledStatus(
           row.id,
           resolution === "delivered"
-            ? "ok"
+            ? this.scheduledOutcomeStatus(attempt.outcome)
             : `${resolution === "uncertain" ? "retained" : "abandoned"}: ${reason ?? "delivery unresolved"}`
         );
         this.store.scheduledOccurrences.settle(occurrence.id);
@@ -12604,7 +12604,7 @@ export class Orchestrator {
       } else await this.postScheduledVisibleResult(target, row.id, row.name, result.output ?? "", row.outputType,
         row.sessionMode === "isolated" ? this.isolatedScheduleIdentityFields(occurrence.execution) : [], occurrence.id);
       this.store.turnAttempts.markDeliveryDone(attempt.id);
-      this.patchScheduledStatus(row.id, result.status === "failed" ? "error: scheduled execution failed" : "ok");
+      this.patchScheduledStatus(row.id, this.scheduledOutcomeStatus(result));
     }
     this.store.scheduledOccurrences.settle(occurrence.id);
     if (occurrence.row.sessionMode === "live") await finishLiveTurn(this.config.DATA_DIR, {
@@ -12728,8 +12728,7 @@ export class Orchestrator {
         };
         await (owned?.queueFence ? run(owned.queueFence) : this.queueOnChannel(this.queueChannelRef(row.channelRef, row.platform), run));
         // D4: record the abort; do NOT auto-retry (it would fight the user).
-        // D5: otherwise we can only record "ok" — the inner path owns its own
-        // turn-level error reporting and does not surface it here.
+        // The inner path records the owned outcome before returning.
         if (owned) {
           // The inner finalizer can return after shutdown detached its runtime.
           if (this.restartCutoff) throw DispatchSuspendedError.shutdown(owned.attempt.id,
@@ -12748,7 +12747,7 @@ export class Orchestrator {
               "the scheduled turn returned without settling its attempt");
           }
           this.patchScheduledStatus(id, done.state === "cancelled" ? "aborted: user turn"
-            : done.outcome?.status === "failed" ? "error: live turn failed" : "ok");
+            : this.scheduledOutcomeStatus(done.outcome, "live turn failed"));
         } else this.patchScheduledStatus(id, aborted ? "aborted: user turn" : "ok");
       } catch (err) {
         if (owned && err instanceof DispatchSuspendedError) throw err;
@@ -13349,6 +13348,10 @@ export class Orchestrator {
         }
       }
     }
+  }
+
+  private scheduledOutcomeStatus(outcome: DispatchResult | null | undefined, fallback = "scheduled execution failed"): string {
+    return outcome?.status === "failed" ? `error: ${(outcome.error ?? fallback).slice(0, 200)}` : "ok";
   }
 
   /** Update last_run/last_status, preserving next_run (manager-owned). */

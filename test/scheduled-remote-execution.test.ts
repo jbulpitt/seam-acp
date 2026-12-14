@@ -22,6 +22,8 @@ import { scheduledOccurrenceKey } from "../packages/core/src/core/scheduled-prom
 import { ScheduledPromptManager } from "../packages/core/src/core/scheduled-prompts/manager.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { DEFAULT_REMOTE_RUNG1_POLICY } from "../packages/core/src/core/remote-spawn.js";
+import { ScheduleUi } from "../packages/core/src/plugins/schedule-ui/index.js";
+import { scheduleUiPorts } from "../packages/core/src/core/schedule-ui.js";
 import { fastProviderRetryClock } from "./helpers/provider-retry-clock.js";
 
 const REMOTE = "remote-synthetic";
@@ -671,5 +673,88 @@ describe("#466 scheduled execution boundary", () => {
     expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "completed", generation: 2, deliveryDone: true });
     expect(h.store.scheduledOccurrences.get(key.id)).toMatchObject({ settled: true, execution: { location: REMOTE } });
     expect(h.hub.rpc).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe("settled scheduled outcome reporting", () => {
+  const cause = "Invalid params: SYNTHETIC request rejected; credential [redacted]";
+
+  async function runNow(h: ReturnType<typeof offlineSchedule>) {
+    await h.orch.loadPlugins();
+    const manager = new ScheduledPromptManager({ store: h.store, logger: h.logger,
+      resolveExecution: row => h.orch.scheduleExecution(row),
+      onFire: (id, key) => h.orch.runScheduledPrompt(id, key) });
+    cleanups.push(() => manager.stop());
+    const ui = new ScheduleUi(scheduleUiPorts({ store: h.store, logger: h.logger, router: h.router,
+      modelCatalog: fixtureModelCatalog([h.profile]), config: { REPOS_ROOT: h.cwd } as any,
+      manager: () => manager, runNow: id => h.orch.runScheduledPrompt(id) },
+      () => { throw new Error("unused slash"); }, () => { throw new Error("unused component wrapper"); }));
+    const followUp = vi.fn(async (_view: any) => {}), editReply = vi.fn(async (_view: any) => {});
+    await ui.handleListClick({ channelRef: { platform: "discord", id: "author" },
+      messageButtons: [], messageId: "list", customId: `sl:run:${h.row.id}`,
+      mutationRefusal: () => undefined, followUp, editReply } as any);
+    return { followUp, editReply };
+  }
+
+  it.each(["live", "isolated"] as const)("Run now reports the settled %s failure and safe cause without another submission", async mode => {
+    const h = offlineSchedule(mode, true);
+    h.onPrompt.mockRejectedValue(new RequestError(-32602, cause));
+    const ui = await runNow(h);
+    const done = h.store.turnAttempts.list("completed")[0]!;
+    expect(done).toMatchObject({ state: "completed", deliveryDone: true,
+      outcome: { status: "failed", error: cause } });
+    expect(done.submissions).toHaveLength(1);
+    expect(h.store.scheduledOccurrences.get(done.id)?.settled).toBe(true);
+    expect(h.calls.prompts).toHaveLength(1);
+    const visible = JSON.stringify([h.adapter.sendPanel.mock.calls, h.adapter.editPanel.mock.calls, h.adapter.sendMessage.mock.calls]);
+    expect(visible).toContain(cause);
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe(h.record.acpSessionId);
+    expect(h.adapter.sendPanel.mock.calls.filter(([channel, panel]: any[]) => mode === "live"
+      ? channel.id === "author" : panel.title.endsWith("— failed"))).toHaveLength(1);
+    expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe(`error: ${cause}`);
+    expect(JSON.stringify(ui.followUp.mock.calls)).toContain(`error: ${cause}`);
+    expect(JSON.stringify(ui.editReply.mock.calls)).toContain(`error: ${cause}`);
+  });
+
+  it.each(["live", "isolated"] as const)("keeps successful %s Run now reporting and one delivery", async mode => {
+    const h = offlineSchedule(mode, true);
+    const ui = await runNow(h);
+    const done = h.store.turnAttempts.list("completed")[0]!;
+    expect(done).toMatchObject({ deliveryDone: true, outcome: { status: "completed", output: "synthetic result" } });
+    expect(done.submissions).toHaveLength(1);
+    expect(h.calls.prompts).toHaveLength(1);
+    expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe("ok");
+    expect(h.adapter.sendPanel.mock.calls.filter(([channel, panel]: any[]) => mode === "live"
+      ? channel.id === "author" : panel.title === `⏰ ${h.row.name}`)).toHaveLength(1);
+    expect(JSON.stringify(ui.followUp.mock.calls)).toContain("finished — last: `ok`");
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe(h.record.acpSessionId);
+  });
+
+  it.each(["failed", "completed"] as const)("keeps the %s isolated outcome when a delivered terminal nonce is reconciled", async status => {
+    const h = offlineSchedule("isolated", true);
+    if (status === "failed") h.onPrompt.mockRejectedValue(new RequestError(-32602, cause));
+    const delivered: any[] = [];
+    h.adapter.sendPanel.mockImplementation(async (channel, panel: any) => {
+      if (!panel.title.startsWith("⏰ Running scheduled:")) {
+        delivered.push({ channel, id: "accepted-terminal", panel });
+        throw new Error("SYNTHETIC terminal acknowledgement lost");
+      }
+      return { channel, id: "announce" };
+    });
+    await runNow(h);
+    const done = h.store.turnAttempts.list("completed")[0]!;
+    expect(done).toMatchObject({ deliveryDone: false, outcome: status === "failed"
+      ? { status, error: cause } : { status, output: "synthetic result" } });
+    expect(done.deliveryNonce).toBeTruthy();
+    expect(delivered).toHaveLength(1);
+    h.adapter.findMessageByNonce.mockResolvedValue({ status: "found", message: delivered[0] } as any);
+    // The regular durable recovery entry reuses the occurrence, never Run now's new key.
+    await h.orch.runScheduledPrompt(h.row.id, { id: done.id, scheduledFor: null });
+    const settled = h.store.turnAttempts.get(done.id)!;
+    expect(settled).toMatchObject({ generation: done.generation, deliveryDone: true, outcome: done.outcome });
+    expect(h.calls.prompts).toHaveLength(1);
+    expect(delivered).toHaveLength(1);
+    expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe(status === "failed" ? `error: ${cause}` : "ok");
   });
 });

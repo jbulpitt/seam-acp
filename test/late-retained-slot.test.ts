@@ -44,12 +44,16 @@ it.each([true, false])("a scheduled continuation uses a retained slot arriving a
     const key = scheduledOccurrenceKey(row.id);
     await manager["fire"](row.id, key);
     const attempt = h.store.turnAttempts.get(key.id);
+    const requests = await h.requests();
+    console.info(JSON.stringify({ late, outcome: attempt?.outcome?.status, error: attempt?.outcome?.error,
+      submissions: attempt?.submissions?.map(({ phase, outcome, acceptance }) => ({ phase, outcome, acceptance })),
+      nativePromptCalls: requests.filter(row => row.method === "session/prompt").length,
+      deliveryDone: attempt?.deliveryDone, sameNativePid: (await h.client.listSlots()).health.find(row => row.slot === slot)?.pid === before.pid }));
     expect(attempt, JSON.stringify(attempt?.outcome)).toMatchObject({ state: "completed", deliveryDone: true,
       generation: 1, outcome: { status: "completed" } });
     expect(attempt?.submissions).toHaveLength(1);
     expect(attempt?.submissions?.[0]?.phase).toBe("local_write_completed");
     expect(h.store.getScheduled(row.id)?.lastStatus).toBe("ok");
-    const requests = await h.requests();
     expect(requests.filter(row => row.method === "initialize")).toHaveLength(1);
     expect(requests.filter(row => row.method === "session/load")).toHaveLength(1);
     expect(requests.filter(row => row.method === "session/prompt")).toHaveLength(1);

@@ -1,3 +1,4 @@
+import { pino } from "pino";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
@@ -21,7 +22,7 @@ it.each([true, false])("a scheduled continuation uses a retained slot arriving a
     const runtime = await router.getOrStartRuntime(h.record);
     const slot = runtime.getSlot()!;
     const before = (await h.client.listSlots()).health.find(row => row.slot === slot)!;
-    const spawn = vi.spyOn(h.server as any, "spawn");
+    const configurations = h.commands.filter(row => row.type === "rpc" && row.method === "spawn").length;
     const list = (h.server as any).listSlots.bind(h.server);
     const inventory = vi.spyOn(h.server as any, "listSlots");
     if (late) inventory.mockImplementationOnce(async (...args: unknown[]) => ({ ...await list(...args), slots: [], health: [] }));
@@ -37,7 +38,7 @@ it.each([true, false])("a scheduled continuation uses a retained slot arriving a
       nextRunUtc: null, pinnedSessionId: null };
     h.store.upsertScheduled(row);
     await orch.loadPlugins();
-    manager = new ScheduledPromptManager({ store: h.store, logger: (router as any).logger,
+    manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }),
       resolveExecution: record => orch.scheduleExecution(record),
       onFire: (id, occurrence) => orch.runScheduledPrompt(id, occurrence) });
     const key = scheduledOccurrenceKey(row.id);
@@ -57,7 +58,7 @@ it.each([true, false])("a scheduled continuation uses a retained slot arriving a
     expect(router.getRuntime(h.record.id)).toBe(runtime);
     expect((await h.client.listSlots()).health.find(row => row.slot === slot)).toMatchObject({
       pid: before.pid, alive: true, attached: true });
-    expect(spawn).not.toHaveBeenCalled();
+    expect(h.commands.filter(row => row.type === "rpc" && row.method === "spawn")).toHaveLength(configurations);
     expect(h.commands.filter(row => row.type === "kill")).toEqual([]);
   } finally { manager?.stop(); await h.close(); }
 }, 25_000);

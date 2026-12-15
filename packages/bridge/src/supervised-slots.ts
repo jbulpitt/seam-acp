@@ -365,7 +365,8 @@ export class SupervisedSlots {
       try {
         await this.options.client.kill({ slot });
       } finally {
-        this.bindings.delete(slot);
+        const binding = this.bindings.get(slot);
+        if (binding) { binding.dead = true; binding.mode = "idle"; }
         this.configs.delete(slot);
         this.recoveries.delete(slot);
       }

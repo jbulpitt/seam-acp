@@ -177,7 +177,7 @@ export class SupervisedSlots {
     const listed = await this.options.client.listSlots(params);
     for (const health of listed.health) {
       // A surviving holder can become visible after the bridge's boot inventory.
-      if (!this.bindings.has(health.slot) && !this.configs.has(health.slot)) {
+      if (health.alive && !this.bindings.has(health.slot) && !this.configs.has(health.slot)) {
         await this.bindRetainedSlot(health);
       }
     }

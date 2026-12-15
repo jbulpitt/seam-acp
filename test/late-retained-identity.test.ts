@@ -50,10 +50,19 @@ it.each([1, 3])("refreshes expired late identity before %s cold inventory reader
       return write(id, bytes);
     });
     const subscribe = vi.spyOn(h.client, "subscribe");
+    const listed = deferred(), rawList = h.client.listSlots.bind(h.client);
+    let inventoryReplies = 0;
+    vi.spyOn(h.client, "listSlots").mockImplementation(async params => {
+      const reply = await rawList(params);
+      if (++inventoryReplies === readers) listed.resolve();
+      return reply;
+    });
     const published: any[] = [];
     const inventories = Array.from({ length: readers }, () => h.mux.sendCmd("listSlots", {})
       .then(row => { published.push(row); return row; }));
     await Promise.race([entered.promise, Promise.all(inventories)]);
+    await listed.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(published, JSON.stringify(published)).toHaveLength(0);
     expect(reports).toBe(1);
     expect(subscribe).toHaveBeenCalledTimes(1);

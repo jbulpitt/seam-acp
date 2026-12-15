@@ -31,7 +31,7 @@ it.each([true, false])("a scheduled continuation uses a retained slot arriving a
     await h.mux.sendCmd("listSlots", {});
     const now = new Date().toISOString();
     const row: ScheduledPrompt = { id: "owned-schedule", platform: "discord", channelRef: h.record.channelRef,
-      parentRef: null, name: "Synthetic retained continuation", promptText: "synthetic continuation",
+      parentRef: null, name: "Synthetic retained continuation", promptText: "continue synthetic request",
       cron: "0 0 1 1 *", timezone: "UTC", model: null, cwd: null, targetChannel: null,
       outputType: "card", sessionMode: "live", catchupSeconds: 0, enabled: true, legacyAttachmentCount: 0,
       createdBy: "fixture-user", createdUtc: now, updatedUtc: now, lastRunUtc: null, lastStatus: null,
@@ -54,7 +54,7 @@ it.each([true, false])("a scheduled continuation uses a retained slot arriving a
     expect(requests.filter(row => row.method === "session/load")).toHaveLength(1);
     expect(requests.filter(row => row.method === "session/prompt")).toHaveLength(1);
     expect(requests.find(row => row.method === "session/prompt")?.params.sessionId).toBe(SAVED_SESSION);
-    expect(h.notices.filter(row => row.text.includes("fixture response"))).toHaveLength(1);
+    expect(h.notices.filter(row => row.text.includes("resumed ok"))).toHaveLength(1);
     expect(router.getRuntime(h.record.id)).toBe(runtime);
     expect((await h.client.listSlots()).health.find(row => row.slot === slot)).toMatchObject({
       pid: before.pid, alive: true, attached: true });

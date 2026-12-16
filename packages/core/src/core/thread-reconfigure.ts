@@ -57,7 +57,8 @@ export class ThreadReconfiguration implements BulkPorts {
         && snapshot.preset.projectRef === (request.presetScope ?? null)));
   }
   private async prepare(record: SessionRecord, before: BulkSnapshot, request: BulkRequest): Promise<BulkRow> {
-    const input = { model: request.targetModel, ...(request.targetAgent ? { agent: request.targetAgent } : {}) };
+    const input = { model: request.targetModel, effort: request.targetEffort,
+      ...(request.targetAgent ? { agent: request.targetAgent } : {}) };
     const p = await this.deps.runtime().prepareSelection(record, input);
     if (!p.ok) return { before, status: "failed", reason: p.error };
     const after = { ...p.plannedIdentity, location: before.identity.location };
@@ -71,8 +72,10 @@ export class ThreadReconfiguration implements BulkPorts {
     if (!["all", "guild", "channel"].includes(request.scope) || request.scope !== "all" && !request.scopeId) {
       throw new Error("Choose all, guild + scope-id, or channel + scope-id.");
     }
-    if (!request.targetModel?.trim() || request.targetAgent !== undefined && (!request.targetAgent.trim() || request.targetAgent.includes("@"))) {
-      throw new Error("Provide a target model and, optionally, a bare agent id; each thread keeps its host.");
+    if (request.targetModel === undefined && request.targetEffort === undefined
+      || request.targetModel !== undefined && !request.targetModel.trim()
+      || request.targetAgent !== undefined && (!request.targetAgent.trim() || request.targetAgent.includes("@"))) {
+      throw new Error("Provide a target model or effort and, optionally, a bare agent id; each thread keeps its host.");
     }
     if (!this.deps.adapter.configParentChannels || !this.deps.adapter.configurationThread) throw new Error("Thread configuration metadata is unavailable on this platform.");
     const parents = (await this.deps.adapter.configParentChannels()).filter(p => this.permitted(actor, p.id)
@@ -135,8 +138,9 @@ export class ThreadReconfiguration implements BulkPorts {
         saved = undefined; // A throwing write can have partially committed.
         const changed = this.deps.plan().applyTargetIdentity(fresh, {
           ...(after.agent !== before.identity.agent ? { agent: after.agent } : {}),
-          ...(after.model !== before.identity.model || after.agent !== before.identity.agent ? { model: after.model,
-            effort: after.effort === "auto" ? null : after.effort } : {}),
+          ...(after.model !== before.identity.model || after.agent !== before.identity.agent ? { model: after.model } : {}),
+          ...(after.effort !== before.identity.effort || after.model !== before.identity.model || after.agent !== before.identity.agent
+            ? { effort: after.effort === "auto" ? null : after.effort } : {}),
           ...(after.fastMode !== before.identity.fastMode ? { fastMode: after.fastMode } : {}),
         }, actor);
         if (!changed.ok) throw new Error(changed.error);

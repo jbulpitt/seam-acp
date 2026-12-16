@@ -361,6 +361,7 @@ import {
   deleteSimpleCardGifMessage,
   isSimpleCardGifTerminal,
   postSimpleCardGifMessage,
+  simpleCardGifPanel,
 } from "../../core/simple-card-gif.js";
 import { createConfigFacades, type ConfigApplyPlan, type ConfigSetFieldName, type ConfigSetRequest, type PreparedConfigSet } from "../../core/config-apply-plan.js";
 import type { RuntimeTransition } from "../../core/runtime-transition.js";
@@ -19038,6 +19039,10 @@ export class Orchestrator {
 
     if (await this.fences.render({ fence, counter, notice: opts.notice, output: {
       sendText: async text => { await this.adapter.sendMessage(channel, text); },
+      ...(this.adapter.sendPanel ? { sendImage: async (url: string) => {
+        await this.adapter.sendPanel!(channel, simpleCardGifPanel(url), opts.delivery
+          ? { ...opts.delivery, nonce: deliveryNonce(`${opts.delivery.nonce}-image-${counter}`) } : undefined);
+      } } : {}),
       ...(this.adapter.sendFile ? { sendFile: async (file: { data: Buffer; filename: string; mimeType: string }) => {
         await this.adapter.sendFile!(channel, file);
       } } : {}),

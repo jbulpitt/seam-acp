@@ -218,7 +218,8 @@ at boot; changes are validated in the existing audited `ConfigMutationService`.
 Session > thread > channel > default precedence stays in the router.
 
 The card-visuals built-in owns brand icon resolution, full/simple selection,
-the GIF catalog and `/seam config card|gif`. Its internal facade reads effective
+the GIF catalog, [reply GIF tools](reply-gifs.md), the `seam-gif` fence and
+`/seam config card|gif`. Its internal facade reads effective
 visual settings and writes the two keys through the mutation service; it never
 receives sessions or the router. The GIF manifest refresh is an after-admission
 job, and rendering reads only its cache. `SIMPLE_CARD_GIF_MANIFEST_URL` and

@@ -169,6 +169,10 @@ permissions, not the workspace root. These tools are absent in other channels.
   `cancel_ingest`. Ingest-triggered agents return declared JSON with
   `submit_result`.
 
+### GIFs in replies
+
+Use `gif_pick` for a [reply GIF](reply-gifs.md) or `gif_search` to compare matches.
+
 ### Voice
 
 - A spoken excerpt attached to your final Discord reply: `tts_attach({text})`

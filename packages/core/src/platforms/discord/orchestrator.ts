@@ -42,6 +42,7 @@ import {
   isThreadTtsEnabled,
   resolveThreadTtsVoice,
   threadTtsDisabledReason,
+  threadPresetKey,
   resolveThreadTtsPace,
   resolveThreadTtsStyle,
   isRestrictedParticipant,
@@ -15973,7 +15974,7 @@ export class Orchestrator {
     payload: Exclude<DurableDeliveryPayload, { kind: "messages" }>,
     nonce: string,
     turnOrigin?: DispatchSpec
-  ): Promise<void> {
+  ): Promise<MessageRef | undefined> {
     const messageId = turnOrigin?.id.startsWith("inbound-") ? turnOrigin.id.slice("inbound-".length) : undefined;
     const admission = messageId ? this.store.getInbound(messageId) : null;
     const authoring = admission ? this.inboundMessage(admission).channel : channel;
@@ -15999,7 +16000,7 @@ export class Orchestrator {
       return;
     }
     if (!this.adapter.sendFile) throw new Error("platform cannot replay the recorded delivery file");
-    await this.adapter.sendFile(
+    return this.adapter.sendFile(
       channel,
       {
         data: Buffer.from(payload.file.dataBase64, "base64"),
@@ -16016,11 +16017,13 @@ export class Orchestrator {
     payload: DurableDeliveryPayload,
     nonce: string,
     turnOrigin?: DispatchSpec
-  ): Promise<void> {
+  ): Promise<MessageRef | undefined> {
     const parts = await this.deliveryParts(payload, nonce);
+    let file: MessageRef | undefined;
     for (const part of parts) {
-      await this.sendDeliveryPart(channel, part.payload, part.nonce, turnOrigin);
+      file = await this.sendDeliveryPart(channel, part.payload, part.nonce, turnOrigin);
     }
+    return file;
   }
 
   private async sendStreamAttemptText(attempt: TurnAttempt, channel: ChannelRef, text: string, index: number): Promise<void> {
@@ -16060,8 +16063,8 @@ export class Orchestrator {
       }
       return;
     }
-    await this.sendDeliveryPayload(target, payload, receipt.nonce, this.store.turnAttempts.get(attemptId)?.spec);
-    if (await this.deliverReplyAudio(attemptId, target)) this.store.turnAttempts.markDeliveryDone(attemptId);
+    const file = await this.sendDeliveryPayload(target, payload, receipt.nonce, attempt?.spec);
+    if (await this.deliverReplyAudio(attemptId, target, file)) this.store.turnAttempts.markDeliveryDone(attemptId);
   }
 
   private preparedReplyAudio(attemptId: string) {
@@ -16071,7 +16074,9 @@ export class Orchestrator {
       && audio.acpSessionId === attempt?.acpSessionId ? audio : undefined;
   }
 
-  private async deliverReplyAudio(attemptId: string, channel: ChannelRef, reference?: MessageRef): Promise<boolean> {
+  private async deliverReplyAudio(
+    attemptId: string, channel: ChannelRef, reference?: MessageRef, recoverySinceMs?: number,
+  ): Promise<boolean> {
     const audio = this.preparedReplyAudio(attemptId);
     if (!audio?.file) return false;
     if (audio.state === "delivered") return true;
@@ -16080,6 +16085,27 @@ export class Orchestrator {
     const job = (async () => {
       const attempt = this.store.turnAttempts.get(attemptId)!;
       if (attempt.state !== "completed" || attempt.outcome?.status !== "completed") return false;
+      const file = { data: Buffer.from(audio.file!.dataBase64, "base64"), filename: audio.file!.filename, mimeType: audio.file!.mimeType };
+      if (channel.platform === "google-chat") {
+        // A speech-only payload already went through sendFile. Written replies get one companion post.
+        let posted = reference;
+        if (attempt.deliveryPayload?.kind !== "file" || attempt.deliveryPayload.file.filename !== file.filename) {
+          if (!this.adapter.sendFile) throw new Error("Google Chat cannot send the prepared speech file.");
+          const inboundMessageId = attempt.source === "inbound" ? attempt.id.slice("inbound-".length) : undefined;
+          const target = this.deliveryForChannel(channel, inboundMessageId).channel;
+          const nonce = deliveryNonce(`reply-audio-${attemptId}`);
+          // Reconcile an accepted post before creating another Drive file on recovery.
+          const prior = recoverySinceMs === undefined ? undefined
+            : await this.adapter.findMessageByNonce?.(target, nonce, recoverySinceMs);
+          if (prior?.status === "indeterminate") throw new Error(prior.reason);
+          if (reference) this.store.turnAttempts.bindReplyAudioMessage(attemptId, audio.requestKey, reference.id);
+          posted = prior?.status === "found" ? prior.message
+            : await this.adapter.sendFile(target, file, { nonce, enforceNonce: true, inboundMessageId });
+        }
+        if (!posted) throw new Error("Missing Google Chat speech delivery receipt.");
+        this.store.turnAttempts.markReplyAudioDelivered(attemptId, audio.requestKey, posted.id);
+        return true;
+      }
       if (!this.adapter.appendFile) throw new Error("Discord cannot append the prepared speech to its written reply.");
       let message = reference ?? (audio.messageId ? { channel, id: audio.messageId } : undefined);
       if (!message && attempt.deliveryPayload && attempt.deliveryNonce && attempt.deliveryStartedUtc) {
@@ -16092,7 +16118,7 @@ export class Orchestrator {
       }
       if (!message) throw new Error("Prepared speech has no recorded final Discord reply.");
       this.store.turnAttempts.bindReplyAudioMessage(attemptId, audio.requestKey, message.id);
-      await this.adapter.appendFile(message, { data: Buffer.from(audio.file!.dataBase64, "base64"), filename: audio.file!.filename, mimeType: audio.file!.mimeType });
+      await this.adapter.appendFile(message, file);
       this.store.turnAttempts.markReplyAudioDelivered(attemptId, audio.requestKey, message.id);
       return true;
     })().finally(() => this.replyAudioDeliveries.delete(attemptId));
@@ -16148,6 +16174,7 @@ export class Orchestrator {
       return "abandoned";
     }
 
+    let file: MessageRef | undefined;
     for (const [index, part] of parts.entries()) {
       if (index < delivered) continue;
       let observed;
@@ -16164,7 +16191,10 @@ export class Orchestrator {
         this.logger.warn({ err, id: attempt.id, platform: channel.platform }, "platform nonce lookup deferred");
         return "deferred";
       }
-      if (observed.status === "found") continue;
+      if (observed.status === "found") {
+        if (part.payload.kind === "file") file = observed.message;
+        continue;
+      }
       if (observed.status === "indeterminate") {
         // An incomplete history scan leaves delivery uncertain, not abandoned.
         this.store.turnAttempts.markDeliveryUncertain(attempt.id, observed.reason);
@@ -16173,7 +16203,7 @@ export class Orchestrator {
       try {
         // The same enforced nonce closes the lookup/send race at Discord: if a
         // concurrent create won, Discord returns it rather than creating another.
-        await this.sendDeliveryPart(channel, part.payload, part.nonce, attempt.spec);
+        file = await this.sendDeliveryPart(channel, part.payload, part.nonce, attempt.spec);
       } catch (err) {
         if (propagateError) throw err;
         const permanent = permanentDiscordDeliveryCause(err);
@@ -16186,7 +16216,7 @@ export class Orchestrator {
         return "deferred";
       }
     }
-    await this.deliverReplyAudio(attempt.id, channel);
+    await this.deliverReplyAudio(attempt.id, channel, file, propagateError ? undefined : sinceMs);
     this.store.turnAttempts.markDeliveryDone(attempt.id);
     return "delivered";
   }
@@ -19235,8 +19265,8 @@ export class Orchestrator {
   }
 
   async prepareReplyAudio(caller: McpInvocation, input: SpeechInput) {
-    if (caller.platform !== "discord" || !caller.sessionId || !caller.acpSessionId) {
-      throw new Error("tts_attach requires a Discord turn with a bound ACP session.");
+    if (!caller.platform || !caller.sessionId || !caller.acpSessionId) {
+      throw new Error("tts_attach requires a turn with a bound ACP session.");
     }
     const explicit = caller.sessionId.startsWith("dispatch:") ? caller.sessionId.slice("dispatch:".length)
       : this.activeLiveDispatch.get(caller.threadId);
@@ -19247,9 +19277,10 @@ export class Orchestrator {
       || matches[0]!.spec.target !== caller.threadId) {
       throw new Error("Cannot bind speech to exactly one active requesting turn; no synthesis started.");
     }
-    const cause = threadTtsDisabledReason(this.config, caller.threadId);
+    const presetKey = threadPresetKey(caller.platform, caller.threadId);
+    const cause = threadTtsDisabledReason(this.config, presetKey);
     if (cause) throw new Error(cause);
-    return this.replyAudio.prepare(matches[0]!, input);
+    return this.replyAudio.prepare(matches[0]!, input, presetKey);
   }
 
   /** Snapshot only the requesting conversation's trusted human. No inference

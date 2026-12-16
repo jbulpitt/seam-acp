@@ -62,9 +62,9 @@ registry routes clicks, and the records own storage and expiry.
 ## Spoken reply attachments
 
 The built-in `tts-attach` plugin exposes `tts_attach({text})` or
-`tts_attach({ssml})` for one prepared spoken excerpt on the calling turn's final
-Discord reply. It shares automatic TTS's core settings, synthesis and encoding;
-the kernel owns the attempt binding and delivery. See
+`tts_attach({ssml})` for one prepared spoken excerpt with the calling turn’s final
+Discord or Google Chat reply. It shares automatic TTS settings, synthesis and
+encoding. The kernel owns the attempt binding and delivery. See
 [spoken excerpts](tts-attachments.md) for examples, SSML grammar and receipts.
 
 ## Phone notifications

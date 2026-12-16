@@ -164,3 +164,27 @@ describe("tts_attach final Discord response delivery", () => {
     expect(message.edit).toHaveBeenCalledOnce();
   });
 });
+
+describe("Google Chat speech recovery", () => {
+  it.each(["Written answer", ""])("recovers a lost Google Chat acknowledgement without another upload (text=%j)", async text => {
+    const f = fixture();
+    const receipt = await f.speech.prepare(f.attempt, { text: "Spoken excerpt" });
+    f.complete(f.attempt, text);
+    const d = delivery(f);
+    const chat = { platform: "google-chat", id: "thread" };
+    const upload = d.adapter.sendFile.getMockImplementation()!;
+    d.adapter.sendFile.mockImplementationOnce(async (...args) => {
+      await upload(...args);
+      throw new Error("connection lost after Google Chat accepted file");
+    });
+    await expect(d.host.sendTerminalAttemptDelivery(f.attempt.id, chat, { kind: "message", text })).rejects.toThrow(/connection lost/);
+    expect(f.store.isDeliveryProven(f.attempt.id)).toBe(false);
+    expect(await d.makeHost().recoverRecordedDelivery(f.store.get(f.attempt.id)!, chat)).toBe("delivered");
+    expect(d.adapter.sendFile).toHaveBeenCalledOnce();
+    expect(d.messages.flatMap(m => m.files)).toEqual([receipt.filename]);
+    expect(d.messages).toHaveLength(text ? 2 : 1);
+    expect(d.append).not.toHaveBeenCalled();
+    expect(f.store.get(f.attempt.id)!.replyAudio).toMatchObject({ state: "delivered", messageId: d.messages.at(-1)!.id });
+    expect(f.synthesize).toHaveBeenCalledOnce();
+  });
+});

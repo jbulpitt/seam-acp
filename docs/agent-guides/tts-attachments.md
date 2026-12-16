@@ -1,7 +1,7 @@
-# Spoken excerpts on Discord replies
+# Spoken excerpts on Discord and Google Chat
 
 Use the built-in MCP tool `tts_attach` to prepare one spoken passage for your
-current turn's final Discord reply. Automatic TTS can be off. Choose the spoken
+current turn’s final reply. Automatic TTS can be off. Choose the spoken
 excerpt independently of the written explanation:
 
 ```js
@@ -12,7 +12,7 @@ Write your final reply normally after the tool returns. Do not copy a file path
 or emit an attachment fence. The tool returns a receipt with `prepared: true`,
 `delivered: false`, the turn id, filename and byte count. Preparation means the
 clip has been encoded and saved for this response; it does not claim that
-Discord has received or played it.
+the chat platform has received or played it.
 
 For spoken substitutions and measured pauses, use the SSML argument instead:
 
@@ -41,7 +41,7 @@ instructions. The selected passage is not clipped. The existing 4,000 spoken
 character limit applies after SSML substitutions. An encoded file exceeding
 Discord's [25 MiB request-size ceiling](https://docs.discord.com/developers/resources/message#create-message)
 returns an error; shorten the passage. Any smaller host-specific upload limit
-is reported by Discord when the attachment is delivered.
+is reported by the platform when the attachment is delivered.
 
 The same provider, TTS model override, effective thread voice, pace and style
 resolver, Gemini synthesis service and Ogg encoder serve automatic and explicit
@@ -60,10 +60,15 @@ It does not enable TTS or change subsequent turns' settings. Cancellation
 discards pending output. Prepared output is bound to the requesting attempt and
 ACP session; it cannot move to the next response.
 
-The clip is an ordinary playable `.ogg` attachment on the final written reply,
+In Google Chat, the clip follows the written answer in the same space or topic.
+It uses the space’s standard file delivery route, either a Drive link or a
+native Chat attachment. Audio-only replies send just the file. Clients control
+playback. A delivery retry checks for the existing post using its message ID.
+
+In Discord, the clip is an ordinary playable `.ogg` attachment on the final written reply,
 including the last streamed or split message. Audio-only completion is also
 supported. Existing reply attachments are retained and delivery retries do not
 append a second copy. Discord's [native voice-message
 format](https://docs.discord.com/developers/resources/message#voice-messages)
 allows only the audio attachment, so combined text and audio use an ordinary
-message. The tool is not advertised on Google Chat.
+message.

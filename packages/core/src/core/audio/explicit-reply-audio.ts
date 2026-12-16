@@ -16,7 +16,7 @@ export class ExplicitReplyAudio {
   constructor(private readonly store: TurnAttemptStore,
     private readonly synthesize: (threadId: string, input: SpeechInput) => Promise<SpokenOgg>) {}
 
-  async prepare(attempt: TurnAttempt, input: SpeechInput): Promise<ReplyAudioReceipt> {
+  async prepare(attempt: TurnAttempt, input: SpeechInput, presetKey = attempt.spec.target): Promise<ReplyAudioReceipt> {
     const parts = speechSegments(input);
     const chars = parts.reduce((sum, part) => sum + ("text" in part ? part.text.length : 0), 0);
     if (chars > TTS_MAX_CHARS) throw new Error(`Speech exceeds the ${TTS_MAX_CHARS} character limit; shorten the excerpt. It was not clipped.`);
@@ -36,7 +36,7 @@ export class ExplicitReplyAudio {
     if (!this.store.recordReplyAudio(attempt, state)) throw new Error("The requesting turn changed before speech preparation; no synthesis started.");
     const job = (async () => {
       try {
-        const result = await this.synthesize(attempt.spec.target, input);
+        const result = await this.synthesize(presetKey, input);
         if (!result.ok) throw new Error(result.error);
         if (result.ogg.byteLength > REPLY_AUDIO_MAX_BYTES) throw new Error("Prepared speech exceeds Discord's 25 MiB request-size ceiling; shorten the excerpt.");
         const ready: ReplyAudio = { ...state, state: "prepared", file: { filename: `speech-${createHash("sha256").update(attempt.id).digest("hex").slice(0, 20)}.ogg`,

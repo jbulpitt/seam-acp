@@ -61,9 +61,10 @@ discards pending output. Prepared output is bound to the requesting attempt and
 ACP session; it cannot move to the next response.
 
 In Google Chat, the clip follows the written answer in the same space or topic.
-It uses the space’s standard file delivery route, either a Drive link or a
-native Chat attachment. Audio-only replies send just the file. Clients control
-playback. A delivery retry checks for the existing post using its message ID.
+Seam uploads the Ogg Opus clip directly under the joined media account even
+when other files use Drive. Without a joined media account, the regular file
+route applies. Audio-only replies send just the file. Chat controls playback.
+A delivery retry checks for the existing post using its message ID.
 
 In Discord, the clip is an ordinary playable `.ogg` attachment on the final written reply,
 including the last streamed or split message. Audio-only completion is also

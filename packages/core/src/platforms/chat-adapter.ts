@@ -135,6 +135,8 @@ export interface ChatAdapter {
       filename: string;
       mimeType: string;
       caption?: string;
+      /** Synthesized reply audio, including speech-only deliveries. */
+      speech?: boolean;
       /** Render this audio attachment as a native platform voice message. */
       voiceMessage?: {
         durationSeconds: number;

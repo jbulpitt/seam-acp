@@ -16007,6 +16007,7 @@ export class Orchestrator {
         filename: payload.file.filename,
         mimeType: payload.file.mimeType,
         ...(payload.file.caption ? { caption: payload.file.caption } : {}),
+        ...(payload.file.speech ? { speech: true } : {}),
       },
       delivery
     );
@@ -16050,7 +16051,7 @@ export class Orchestrator {
     const audio = this.preparedReplyAudio(attemptId);
     if (audio?.file && payload.kind === "message" && (!payload.text.trim()
       || (!attempt?.outcome?.output?.trim() && payload.text === "✅ Done — no output."))) {
-      payload = { kind: "file", file: audio.file };
+      payload = { kind: "file", file: { ...audio.file, speech: true } };
     }
     const messageId = attempt?.source === "inbound" && attemptId.startsWith("inbound-") ? attemptId.slice("inbound-".length) : undefined;
     const target = this.deliveryForChannel(channel, messageId).channel;
@@ -16094,13 +16095,13 @@ export class Orchestrator {
           const inboundMessageId = attempt.source === "inbound" ? attempt.id.slice("inbound-".length) : undefined;
           const target = this.deliveryForChannel(channel, inboundMessageId).channel;
           const nonce = deliveryNonce(`reply-audio-${attemptId}`);
-          // Reconcile an accepted post before creating another Drive file on recovery.
+          // Reconcile an accepted post before uploading the clip again.
           const prior = recoverySinceMs === undefined ? undefined
             : await this.adapter.findMessageByNonce?.(target, nonce, recoverySinceMs);
           if (prior?.status === "indeterminate") throw new Error(prior.reason);
           if (reference) this.store.turnAttempts.bindReplyAudioMessage(attemptId, audio.requestKey, reference.id);
           posted = prior?.status === "found" ? prior.message
-            : await this.adapter.sendFile(target, file, { nonce, enforceNonce: true, inboundMessageId });
+            : await this.adapter.sendFile(target, { ...file, speech: true }, { nonce, enforceNonce: true, inboundMessageId });
         }
         if (!posted) throw new Error("Missing Google Chat speech delivery receipt.");
         this.store.turnAttempts.markReplyAudioDelivered(attemptId, audio.requestKey, posted.id);
@@ -18974,6 +18975,7 @@ export class Orchestrator {
         data: Buffer.from(spoken.ogg),
         filename: spoken.filename,
         mimeType: spoken.mimeType,
+        speech: true,
         voiceMessage: spoken.voiceMessage,
       });
     } catch (err) {

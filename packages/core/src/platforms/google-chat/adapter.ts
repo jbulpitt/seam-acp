@@ -603,24 +603,23 @@ export class GoogleChatAdapter implements ChatAdapter {
     const route = this.deliveryRoute(channel, delivery);
     const { space } = names(route.channel);
     const mimeType = imageMimeType(file);
+    if ((file.speech || !this.opts.driveUploader) && this.opts.nativeImages && this.opts.mediaUser) {
+      try {
+        if (await this.mediaUserJoined(route.channel, this.opts.mediaUser)) {
+          return await this.postFileAttachment(file, mimeType ?? file.mimeType, route, delivery, "media");
+        }
+      } catch (err) {
+        this.opts.logger.error({ err, channel, filename: file.filename }, "Google Chat native attachment delivery failed");
+        throw err;
+      }
+    }
     if (this.opts.driveUploader) {
       const link = await this.opts.driveUploader.uploadForSpace(mimeType ? { ...file, mimeType } : file, space,
         () => chatFileReaders(this.opts.api, space));
       return this.sendText(route.channel, [file.caption, `[${file.filename}](${link})`].filter(Boolean).join("\n\n"),
         delivery, undefined, route);
     }
-    if (mimeType && this.opts.nativeImages && this.opts.mediaUser) {
-      try {
-        const mediaJoined = await this.mediaUserJoined(route.channel, this.opts.mediaUser);
-        if (mediaJoined) return await this.postFileAttachment(file, mimeType, route, delivery, "media");
-      } catch (err) {
-        this.opts.logger.error({ err, channel, filename: file.filename }, "Google Chat native image delivery failed");
-        throw err;
-      }
-    }
-    const mediaJoined = Boolean(!mimeType && this.opts.nativeImages && this.opts.mediaUser
-      && await this.mediaUserJoined(route.channel, this.opts.mediaUser));
-    return this.postFileAttachment(file, mimeType ?? file.mimeType, route, delivery, mediaJoined ? "media" : "chat");
+    return this.postFileAttachment(file, mimeType ?? file.mimeType, route, delivery, "chat");
   }
 
   private async mediaUserJoined(channel: ChannelRef, user: string): Promise<boolean> {
@@ -642,7 +641,7 @@ export class GoogleChatAdapter implements ChatAdapter {
     const { space } = names(route.channel);
     const attachment = await this.writes.enqueue(space, () => uploadChatFile(this.opts.api, space, file, mimeType, scope));
     const mediaId = scope === "media" ? googleChatClientMessageId(delivery?.nonce ?? randomUUID(), "client-seam-") : undefined;
-    return this.postMessage(route.channel, { text: file.caption ?? file.filename, attachment: [attachment] },
+    return this.postMessage(route.channel, { text: file.caption ?? (file.speech ? "" : file.filename), attachment: [attachment] },
       delivery, undefined, mediaId, route);
   }
 

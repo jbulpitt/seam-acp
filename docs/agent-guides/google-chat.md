@@ -263,6 +263,12 @@ covers external participants. Seam compares the recipients with Google's
 membership counts. For a private bot DM it can match the one human's Google ID
 to their email in a mutual space. Drive grants reflect membership at upload time.
 
+Seam sends generated speech (including `tts_attach`) as a native Ogg Opus
+attachment when the configured media user belongs to the Space, even with Drive
+enabled. The post appears under the media account. Playback controls depend on
+the Chat client. Without a joined media account, speech follows the regular file
+route.
+
 With Drive configured, images and other files use Drive originals. For a
 Google Group, a hidden roster, or a missing email, configure a folder
 shared with that Chat space. Seam checks the space grant on each uploaded

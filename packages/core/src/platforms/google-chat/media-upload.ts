@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
 import type { GoogleApi } from "./api.js";
 
-export type ChatMediaFile = { data: Buffer; filename: string; mimeType: string; caption?: string };
+export type ChatMediaFile = { data: Buffer; filename: string; mimeType: string; caption?: string; speech?: boolean };
 export type ChatMediaAttachment = { attachmentDataRef: { attachmentUploadToken: string } };
 
 export function imageMimeType(file: ChatMediaFile): string | undefined {

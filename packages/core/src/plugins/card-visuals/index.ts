@@ -6,6 +6,8 @@ import type { ConfigKeyContribution } from "../config-key-registry.js";
 import type { StatusCardStyle } from "../../core/types.js";
 import { brandIconUrl, resolveAgentBrand } from "./agent-brand.js";
 import { CardGifCatalog, DEFAULT_GIF_REFRESH_MS } from "./card-gifs.js";
+import { ReplyGifLibrary } from "./gif-library.js";
+import { replyGifFence, replyGifTools } from "./reply-gifs.js";
 import type { ChannelRef } from "../../platforms/chat-adapter.js";
 import { configTarget, formatOverrideCounts, type OverrideCounts } from "../../core/config-target.js";
 
@@ -31,6 +33,7 @@ const scopeOption = { type: Option.String as const, name: "scope", description: 
 /** Built-in-only config facade. It never receives sessions or the router. */
 export function createCardVisualsPlugin(port: CardVisualsPort): Plugin {
   let catalog: CardGifCatalog | undefined;
+  let replies: ReplyGifLibrary | undefined;
   let baseUrl: string | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let pending: Promise<void> | undefined;
@@ -73,11 +76,16 @@ export function createCardVisualsPlugin(port: CardVisualsPort): Plugin {
     activate: context => {
       const config = schema.parse(context.config);
       baseUrl = config.BRAND_ICON_BASE_URL;
-      if (config.SIMPLE_CARD_GIF_MANIFEST_URL) catalog = new CardGifCatalog({ url: config.SIMPLE_CARD_GIF_MANIFEST_URL, logger: context.logger });
+      if (config.SIMPLE_CARD_GIF_MANIFEST_URL) {
+        catalog = new CardGifCatalog({ url: config.SIMPLE_CARD_GIF_MANIFEST_URL, logger: context.logger });
+        replies = new ReplyGifLibrary(catalog);
+      }
     },
     dispose: async () => { stop(); await pending; },
     contributions: {
       configKeys: CARD_VISUAL_KEYS,
+      mcp: replyGifTools(() => replies),
+      fences: [replyGifFence(() => replies)],
       slash: [command("card"), command("gif")],
       statusCards: [{ name: "visuals", decorate: facts => ({
         style: facts.style,

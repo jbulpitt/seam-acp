@@ -31,7 +31,7 @@ export interface CardGifCatalogOpts {
 }
 
 export class CardGifCatalog {
-  private readonly url: string;
+  readonly url: string;
   private readonly logger: Pick<Logger, "warn">;
   private readonly fetchImpl: FetchLike;
   private readonly random: () => number;
@@ -43,6 +43,9 @@ export class CardGifCatalog {
     this.fetchImpl = opts.fetchImpl ?? defaultFetch;
     this.random = opts.random ?? Math.random;
   }
+
+  /** Shared immutable snapshot. Keep the reference across identical refreshes. */
+  get manifest(): readonly string[] { return this.urls; }
 
   /** One HTTPS GIF URL, or null if the catalog is empty / never loaded. */
   randomGif(): string | null {
@@ -67,7 +70,9 @@ export class CardGifCatalog {
         this.urls = [];
         return;
       }
-      this.urls = parsed;
+      if (parsed.length !== this.urls.length || parsed.some((url, i) => url !== this.urls[i])) {
+        this.urls = parsed;
+      }
     } catch (err) {
       this.logger.warn({ err, url: this.url }, "card-gif manifest fetch/parse failed");
     }

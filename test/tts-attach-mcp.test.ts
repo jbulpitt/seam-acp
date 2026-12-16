@@ -71,9 +71,19 @@ describe("tts_attach built-in MCP path", () => {
     expect(f.synthesize).not.toHaveBeenCalled();
   });
 
-  it("does not advertise a Discord-only attachment capability in Google Chat", async () => {
-    const f = await fixture(); f.record.platform = "google-chat";
-    expect((await f.rpc("tools/list")).result.tools.some((tool: any) => tool.name === "tts_attach")).toBe(false);
+  it("offers Google Chat speech with automatic TTS off and uses the qualified space preset", async () => {
+    const f = await fixture();
+    Object.assign(f.record, { platform: "google-chat", id: "google-chat:thread" });
+    f.host.config.threadPresets = new Map([["google-chat:thread", { tts: false, ttsVoice: "Aoede" }]]);
+    f.host.config.disabledFeatures = new Map([["tts-default-voice", "missing default"]]);
+    const tools = (await f.rpc("tools/list")).result.tools;
+    expect(tools.find((tool: any) => tool.name === "tts_attach").description).toContain("Google Chat");
+    const args = { ssml: "<speak>One<break time='1s'/>two</speak>" };
+    for (let n = 0; n < 2; n++) {
+      const response = await f.rpc("tools/call", { name: "tts_attach", arguments: args });
+      expect(response.result.structuredContent).toMatchObject({ prepared: true, delivered: false, turnId: "turn-tts" });
+    }
+    expect(f.synthesize).toHaveBeenCalledExactlyOnceWith("google-chat:thread", args);
   });
 
   it("uses the same effective provider/model/voice/pace/style resolver as automatic speech", async () => {

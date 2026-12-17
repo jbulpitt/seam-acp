@@ -163,15 +163,17 @@ describe("bulk thread configuration production facade", () => {
     const handler = (event: unknown) => events.push(event); runtime.onEvent = handler as never;
     const running = runtime.prompt("fixture");
     const original = h.store.get(h.row().id);
-    expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "skipped", reason: "busy or changed during preparation" });
-    expect(h.store.get(h.row().id)).toEqual(original); expect(h.router.getRuntime(h.row().id)).toBe(runtime);
-    expect(runtime.onEvent).toBe(handler); expect((runtime as any).disposed).toBe(false);
-    (runtime as any).finishPrompt(); expect(await running).toMatchObject({ cancelled: false, stopReason: "end_turn" });
+    try {
+      expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "skipped", saved: false, reason: "busy or changed during preparation" });
+      expect(h.store.get(h.row().id)).toEqual(original); expect(h.router.getRuntime(h.row().id)).toBe(runtime);
+      expect(runtime.onEvent).toBe(handler); expect((runtime as any).disposed).toBe(false);
+    } finally { (runtime as any).finishPrompt?.(); await running; }
+    expect(await running).toMatchObject({ cancelled: false, stopReason: "end_turn" });
     expect(events).toEqual([{ type: "agent-text", text: "before" }, { type: "tool-start", title: "read fixture" }, { type: "agent-text", text: "after" }]);
   });
   it("does not revisit preview-busy rows after they become idle", async () => {
     const h = await fixture(1); h.occupied.add("1000"); const p = await h.preview();
-    h.occupied.clear(); expect((await h.service.apply(actor, p))[0].status).toBe("skipped");
+    h.occupied.clear(); expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "skipped", saved: false });
     expect(h.router.describeConfig(h.row()).model.value).toBe("old"); expect(h.store.listConfigMutations()).toEqual([]);
   });
   it("uses D10 when a prompt starts immediately after the audited save, then resets agent context only on next acquisition", async () => {
@@ -215,7 +217,13 @@ describe("bulk thread configuration production facade", () => {
   it("skips stale previews and per-target policy changes at commit", async () => {
     const h = await fixture(2); const p = await h.preview();
     h.meta.get("1000")!.name = "Renamed"; h.denied.add("201");
-    expect((await h.service.apply(actor, p)).map(r => r.status)).toEqual(["skipped", "skipped"]);
+    expect((await h.service.apply(actor, p)).every(r => r.status === "skipped" && r.saved === false)).toBe(true);
+    expect(h.store.listConfigMutations()).toEqual([]);
+  });
+  it("reports a discovery failure before the write with its real cause and no saved change", async () => {
+    const h = await fixture(1); const p = await h.preview();
+    h.adapter.configurationThread.mockRejectedValueOnce(new Error("Discord read failed"));
+    expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "failed", saved: false, reason: "Discord read failed" });
     expect(h.store.listConfigMutations()).toEqual([]);
   });
   it("records exact last named-preset application at the shared successful boundary; later edits preserve history", async () => {

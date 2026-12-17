@@ -95,6 +95,11 @@ describe("Copilot post-turn context probe receipt ownership", () => {
     // Verify restoration before rebinding the next ordinary turn.
     await h.feed({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "restored event" } });
     expect(h.events.filter(event => event.kind === "agent-thought")).toHaveLength(2);
+    await h.feed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Restored ordinary text" } });
+    expect(h.events.filter(event => event.kind === "agent-text")).toEqual([
+      { kind: "agent-text", text: "Reply: ordinary-before" },
+      { kind: "agent-text", text: "Restored ordinary text" },
+    ]);
     const after = h.primary("primary-after");
     const afterEvidence = newSubmissionEvidence("fixture-acp");
     h.runtime.onEvent(after.handler);
@@ -104,6 +109,7 @@ describe("Copilot post-turn context probe receipt ownership", () => {
     ]);
     expect(h.events.filter(event => event.kind === "agent-text")).toEqual([
       { kind: "agent-text", text: "Reply: ordinary-before" },
+      { kind: "agent-text", text: "Restored ordinary text" },
       { kind: "agent-text", text: "Reply: ordinary-after" },
     ]);
     // Exercise the real receipt-captured callback after the probe wrapper is restored away.

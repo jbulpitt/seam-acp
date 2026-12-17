@@ -72,4 +72,8 @@ describe.each(["Discord", "MCP"] as const)("%s bulk preview/result wording", tra
     expect(text).toContain("Started/unconfirmed"); expect(text).toContain("reset unconfirmed");
     expect(text).toContain("saved UNKNOWN; runtime UNKNOWN"); expect(text).not.toContain("— context resets");
   });
+  it("does not infer a completed reset from a legacy result without a runtime outcome", async () => {
+    const text = await render(transport, { ...planned, status: "changed", saved: true });
+    expect(text).toContain("reset unconfirmed"); expect(text).toContain("saved true; runtime unverified");
+  });
 });

@@ -44,8 +44,9 @@ export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
         : unconfirmed ? " — planned reset; reset unconfirmed"
         : !plan.result ? r.status === "eligible" ? " — would reset context" : ""
         : noWrite ? ""
-        : r.status !== "changed" || r.saved !== true || r.runtime === "unverified" ? " — reset unconfirmed"
-        : r.runtime === "pending" ? " — context reset pending" : " — context reset";
+        : r.status !== "changed" || r.saved !== true ? " — reset unconfirmed"
+        : r.runtime === "pending" ? " — context reset pending"
+        : r.runtime === "applied" || r.runtime === "next-acquisition" ? " — context reset" : " — reset unconfirmed";
       const saved = unconfirmed ? "UNKNOWN" : !plan.result ? "not attempted" : noWrite ? false : r.saved ?? "unknown";
       const runtime = unconfirmed ? "UNKNOWN" : !plan.result || noWrite ? "not applied" : r.runtime ?? "unverified";
       return `${r.status}: ${r.reason ?? (plan.result && noWrite ? "no change" : r.consequence ?? "no change")}${reset}; verification ${r.verification ?? "not evaluated"}; saved ${saved}; runtime ${runtime}`;

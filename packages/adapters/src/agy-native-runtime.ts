@@ -43,7 +43,15 @@ export interface AgyNativeSpawnOptions {
   ];
 }
 
+export interface AgyLaunchProvenance {
+  mode: "descriptor" | "immutable-path" | "ordinary-path";
+  version: string | null;
+  sha256: string | null;
+}
+
 export interface AgyNativePreparedLaunch {
+  /** Facts bound to this prepared launch, not a catalog or registration label. */
+  readonly provenance?: AgyLaunchProvenance;
   spawn(): ChildProcess;
   close(): void;
 }
@@ -543,6 +551,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
       }
       let consumed = false;
       return {
+        provenance: { mode: snapshot.provenance, version: this.expectedVersion, sha256: snapshot.digest },
         spawn(): ChildProcess {
           if (consumed) throw new Error("native AGY prepared launch was already consumed");
           consumed = true;

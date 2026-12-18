@@ -101,7 +101,7 @@ export class AgyTurnLifecycle {
   private exit!: Promise<void>;
   private onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
   private resolveClose?: () => void;
-  private pendingExit?: { code: number | null; signal: NodeJS.Signals | null };
+  private pendingExit?: { code: number | null; signal: NodeJS.Signals | null; nativeExit: AgyNativeExitEvidence };
   private onError = (): void => this.fail("spawn_failed");
   private onStderr = (chunk: Buffer): void => {
     // A noisy child must not exhaust host memory/IO before cancellation runs.
@@ -145,7 +145,7 @@ export class AgyTurnLifecycle {
   }
   fail(code: ProbeErrorCode): void { if (!this.abort.signal.aborted) this.abort.abort(agyFailure(code)); }
   cancel(): void { this.userCancelled = true; this.fail("cancelled"); }
-  private classifyExit(code: number | null, signal: NodeJS.Signals | null): ProbeError {
+  private classifyExit(code: number | null, signal: NodeJS.Signals | null, nativeExit: AgyNativeExitEvidence): ProbeError {
     // Classify only an already-redacted copy. Even if a future matcher throws,
     // this one nested turn still fails safely as `unclassified`; the adapter,
     // other sessions, and every other provider remain available.
@@ -158,7 +158,7 @@ export class AgyTurnLifecycle {
     try {
       if (safeDiagnostic) errorKind = this.classifyDiagnostic?.(safeDiagnostic) ?? "unclassified";
     } catch { /* The closed fallback is safer than surfacing classifier text. */ }
-    return agyFailure("exited_early", errorKind, { exitCode: code, signal, nativeExit: this.nativeExitEvidence });
+    return agyFailure("exited_early", errorKind, { exitCode: code, signal, nativeExit });
   }
   get nativeExitEvidence(): AgyNativeExitEvidence {
     return {
@@ -184,7 +184,7 @@ export class AgyTurnLifecycle {
     // stderr bytes have drained at close, and the last line is often the cause.
     this.onExit = (code, signal) => {
       if (code !== 0 || signal !== null || !this.streaming) {
-        this.pendingExit = { code, signal };
+        this.pendingExit = { code, signal, nativeExit: this.nativeExitEvidence };
       }
     };
     proc.once("exit", this.onExit);
@@ -202,7 +202,7 @@ export class AgyTurnLifecycle {
   }
   private onClose = (): void => {
     if (this.pendingExit) {
-      this.abortWith(this.classifyExit(this.pendingExit.code, this.pendingExit.signal));
+      this.abortWith(this.classifyExit(this.pendingExit.code, this.pendingExit.signal, this.pendingExit.nativeExit));
     }
     this.resolveClose?.();
   };

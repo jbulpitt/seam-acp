@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { pino } from "pino";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
 import { classifyCodexError } from "../../packages/adapters/src/profiles/codex.js";
+import { classifyClaudeError } from "../../packages/adapters/src/profiles/claude.js";
 import { SessiondServer } from "../../packages/bridge/src/sessiond-server.js";
 import { SessiondClient } from "../../packages/bridge/src/sessiond-client.js";
 import { SupervisedSlots, forwardInput } from "../../packages/bridge/src/supervised-slots.js";
@@ -32,6 +33,7 @@ export async function savedSessionHost(options: {
   legacy?: boolean;
   oldAuthDisarm?: boolean;
   authFailure?: boolean;
+  authExpired?: boolean;
   /** Emit one session/update before the auth rejection. */
   authOutputFirst?: boolean;
   connectionFailure?: boolean;
@@ -119,6 +121,9 @@ export async function savedSessionHost(options: {
       ...(options.loadGate ? { FAKE_AGENT_LOAD_GATE: path.join(root, "load.release") } : {}),
       ...(options.newGate ? { FAKE_AGENT_NEW_GATE: path.join(root, "new.release") } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
+      ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
+        message: "Failed to authenticate: OAuth session expired and could not be refreshed",
+        data: classifyClaudeError(new Error("Failed to authenticate: OAuth session expired and could not be refreshed"), "codex") }) } : {}),
       ...(options.authOutputFirst ? { FAKE_AGENT_AUTH_OUTPUT_FIRST: "1" } : {}),
       ...(options.connectionFailure ? { FAKE_AGENT_CONNECTION_FAILURE: connectionFailure } : {}),
       ...(options.writerLock ? { FAKE_AGENT_WRITER_LOCK: path.join(root, "session.writer") } : {}),

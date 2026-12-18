@@ -187,7 +187,7 @@ function matchAgyError(ctx: ClassifyContext): AdapterErrorClassification | Adapt
   return null;
 }
 import { type AgyLaunchRuntime } from "../agy-native-runtime.js";
-import { AgyTurnLifecycle, agyFailure, agyWait } from "../agy-lifecycle.js";
+import { AgyTurnLifecycle, AgyNativeExitFailure, agyFailure, agyWait } from "../agy-lifecycle.js";
 import { runBoundedProbe, type ProbeHandle, ProbeError } from "../probe-process.js";
 import {
   manifestCatalogScope,
@@ -1706,6 +1706,7 @@ class AgyAgent implements Agent {
       const errorKind = classification?.errorKind ?? agyKindFromCode(failure.code);
       const safeEvidence = {
         code: failure.code,
+        ...(failure instanceof AgyNativeExitFailure ? { nativeExit: failure.nativeExit } : {}),
         ...(failure.overflow ? { overflow: failure.overflow } : {}),
         ...(classification?.exitCode !== undefined ? { exitCode: classification.exitCode } : {}),
         ...(classification?.signal !== undefined ? { signal: classification.signal } : {}),
@@ -1717,10 +1718,15 @@ class AgyAgent implements Agent {
       const childExit = classification?.exitCode !== undefined || classification?.signal !== undefined
         ? ` (child exit code=${classification.exitCode ?? "none"}, signal=${classification.signal ?? "none"})`
         : "";
+      const nativeExit = failure instanceof AgyNativeExitFailure ? failure.nativeExit : undefined;
+      const launch = nativeExit?.launch;
+      const exitContext = nativeExit
+        ? ` [phase=${nativeExit.phase ?? "unknown"}, launch=${launch?.mode ?? "unknown"}, version=${launch?.version ?? "unknown"}]`
+        : "";
       const overflow = failure.overflow;
       const message = overflow
         ? `native AGY ${cause}: ${overflow.limit} ${(overflow.observedBytes / 1_048_576).toFixed(1)} MiB exceeds ${(overflow.limitBytes / 1_048_576).toFixed(1)} MiB limit`
-        : `native AGY ${cause}${childExit}`;
+        : `native AGY ${cause}${childExit}${exitContext}`;
       throw RequestError.internalError(
         agyData(errorKind, safeEvidence),
         message,
@@ -1822,18 +1828,19 @@ class AgyAgent implements Agent {
       console.error(`[agy] spawning verified native runtime useStdin=${useStdin} argvCount=${args.length}`);
     }
     runRef.abort.signal.throwIfAborted();
-    const proc = this.runtime.prepare(args, sess.cwd, {
+    const prepared = this.runtime.prepare(args, sess.cwd, {
       mcpHome: sess.mcpHome,
       detached: true,
       stdio: [useStdin ? "pipe" : "ignore", "pipe", "pipe"],
-    }).spawn();
+    });
+    const proc = prepared.spawn();
     runRef.attach(proc, !!jsonSchema, useStdin, [
       sess.cwd,
       sess.mcpHome ?? "",
       agyLogPath,
       schemaFile ?? "",
       csrfToken ?? "",
-    ]);
+    ], prepared.provenance);
 
     if (useStdin && proc.stdin) {
       proc.stdin.write(promptText);
@@ -2115,6 +2122,7 @@ class AgyAgent implements Agent {
         : agyFailure("exited_early", "unclassified", {
           exitCode: proc.exitCode,
           signal: proc.signalCode,
+          nativeExit: runRef.nativeExitEvidence,
         });
     }
     return { stopReason: "end_turn" };

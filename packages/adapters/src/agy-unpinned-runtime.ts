@@ -95,6 +95,7 @@ export class AgyUnpinnedRuntime implements AgyLaunchRuntime {
     const executable = resolveOrdinaryAgyExecutable(this.baseEnv);
     let consumed = false;
     return {
+      provenance: { mode: "ordinary-path", version: null, sha256: null },
       spawn(): ChildProcess {
         if (consumed) throw new Error("native AGY prepared launch was already consumed");
         consumed = true;

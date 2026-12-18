@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import Database from "better-sqlite3";
 import { pino } from "pino";
 import { afterEach, describe, it, expect, vi } from "vitest";
@@ -11,6 +12,7 @@ import { AgentRuntime, type AgentEvent } from "../packages/core/src/agents/agent
 import type { Logger } from "../packages/core/src/lib/logger.js";
 import { createManagedAgyFixture, createOrdinaryAgyFixture } from "./helpers/agy-runtime-fixture.js";
 import { createRung1Recovery } from "../packages/bridge/src/rung1-recovery.js";
+import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
 import { ModelCatalogService } from "../packages/core/src/core/model-catalog/service.js";
 import { ModelCatalogStore } from "../packages/core/src/core/model-catalog/store.js";
 
@@ -96,6 +98,21 @@ async function fixture(timeoutSeconds = 10, fixtureLogger: Logger = logger, stop
 }
 
 describe.sequential("R5 native production lifecycle", () => {
+  it("#1215 snapshots the phase at exit before close drains the diagnostic", async () => {
+    const f = await fixture();
+    const run = new AgyTurnLifecycle("fixture-exit-phase", 5_000);
+    try {
+      const prepared = f.ordinary.runtime.prepare(["-p", "r5-exit"], f.root, {
+        detached: true, stdio: ["ignore", "pipe", "pipe"],
+      });
+      const proc = prepared.spawn();
+      run.attach(proc, false, false, [], prepared.provenance);
+      proc.once("exit", () => { run.streaming = true; });
+      await once(proc, "close");
+      expect(run.abort.signal.reason).toMatchObject({ code: "exited_early", nativeExit: { phase: "startup" } });
+    } finally { await run.close(); await f.close(); }
+  }, 15_000);
+
   it.each([
     { managed: false, prompt: "r5-exit", phase: "startup", exitCode: 3 },
     { managed: true, prompt: "r5-exit", phase: "startup", exitCode: 3 },

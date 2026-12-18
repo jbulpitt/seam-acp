@@ -6,6 +6,8 @@ import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js
 import { acceptReauthWait } from "../packages/core/src/core/reauth-negotiation.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import type { ChoiceInteraction } from "../packages/core/src/platforms/chat-adapter.js";
+import { promises as fs } from "node:fs";
+import path from "node:path";
 
 async function until(check: () => boolean, label: string) {
   const deadline = Date.now() + 10_000;
@@ -18,10 +20,10 @@ async function until(check: () => boolean, label: string) {
 describe("terminal auth recovery handback", () => {
   // A rejection with no output never delivered the brief, so accept sends it once.
   // With output first, the brief was taken: accept continues and never replays it.
-  it.each(["new", "retained-waiting", "retained-accepted", "output-first"] as const)("continues once in the recorded session: %s", async mode => {
+  it.each([false, true].flatMap(authExpired => ["new", "retained-waiting", "retained-accepted", "output-first"].map(mode => ({ mode, authExpired }))))("continues in the recorded session: $mode, authExpired=$authExpired", async ({ mode, authExpired }) => {
     const retained = mode === "retained-waiting" || mode === "retained-accepted";
-    const sendOnce = mode !== "output-first";
-    const h = await savedSessionHost({ authFailure: true, oldAuthDisarm: retained, authOutputFirst: !sendOnce });
+    const sendOnce = !authExpired && mode !== "output-first";
+    const h = await savedSessionHost({ authFailure: true, authExpired, oldAuthDisarm: retained, authOutputFirst: mode === "output-first" });
     const router = h.makeRouter();
     const orch = h.makeOrchestrator(router);
     Object.assign((orch as any).adapter, {
@@ -111,6 +113,36 @@ describe("terminal auth recovery handback", () => {
       requeue.mockRestore();
       await h.close();
     }
+  }, 30_000);
+
+  it("parks again when the ordinary automatic sign-in check still returns auth_expired", async () => {
+    const h = await savedSessionHost({ authFailure: true, authExpired: true });
+    const orch = h.makeOrchestrator(h.makeRouter());
+    const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+      dataDir: h.root, logger: pino({ level: "silent" }), pollMs: 1_000_000 });
+    orch.setDispatchWatcher(watcher);
+    const requeue = vi.spyOn(watcher, "requeueStale");
+    const id = "22222222-2222-4222-8222-222222222222";
+    try {
+      await watcher.start();
+      await enqueueDispatchSpec(h.root, { id, target: h.record.channelRef, session: "live", location: "fixture",
+        prompt: "ORIGINAL-1213", createdUtc: new Date().toISOString(), kind: "wake", reportBack: false }, h.store.turnAttempts);
+      await watcher.tick();
+      expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", acpSessionId: SAVED_SESSION, promptStarted: true });
+      expect(h.store.turnAttempts.get(id)?.remoteRecovery).toBeUndefined();
+      await fs.writeFile(path.join(h.root, "auth.failure"), "still expired");
+      await orch.recoverWaitingTurns("fixture");
+      await until(() => requeue.mock.results.length > 0, "automatic auth check admission");
+      await requeue.mock.results[0]!.value;
+      await watcher.tick();
+      await until(() => h.store.turnAttempts.get(id)?.generation === 2 && h.store.turnAttempts.get(id)?.state === "suspended", "auth check parked again");
+      expect(h.store.turnAttempts.get(id)?.stalledReason).toMatch(/^reauth-waiting:/);
+      const prompts = (await h.requests()).filter(row => row.method === "session/prompt");
+      expect(prompts).toHaveLength(2);
+      expect(prompts.map(row => row.params.sessionId)).toEqual([SAVED_SESSION, SAVED_SESSION]);
+      expect(JSON.stringify(prompts[1])).not.toContain("ORIGINAL-1213");
+      expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
+    } finally { watcher.stop(); requeue.mockRestore(); await h.close(); }
   }, 30_000);
 
   it("does not retire an old child whose submission completed successfully", async () => {

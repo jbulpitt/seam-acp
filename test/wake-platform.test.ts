@@ -71,7 +71,7 @@ async function expectOneAdmission(f: ReturnType<typeof fixture>) {
     targetPlatform: f.wake.platform, kind: "wake", session: "live", prompt: f.wake.prompt } });
   const files = fs.readdirSync(dispatchDirs(dir).pending);
   expect(files).toEqual([`${id}.json`]);
-  expect(parseDispatchSpec("synthetic wake", fs.readFileSync(path.join(dispatchDirs(dir).pending, files[0]!), "utf8")))
+  expect(parseDispatchSpec(id, fs.readFileSync(path.join(dispatchDirs(dir).pending, files[0]!), "utf8")))
     .toMatchObject({ id, targetPlatform: f.wake.platform });
   const onDispatch = vi.fn(async (_spec: DispatchSpec) => ({ output: "synthetic result", stopReason: "end_turn" }));
   watcher = new DispatchWatcher({ dataDir: dir, attempts: store.turnAttempts, logger: logger as any,

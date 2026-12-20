@@ -7610,13 +7610,13 @@ export class Orchestrator {
    */
   async fireWake(wake: WakeEvent, consume = () => this.store.deleteWake(wake.id)): Promise<void> {
     const target: ChannelRef = {
-      platform: PLATFORM,
+      platform: wake.platform,
       id: wake.channelRef,
       ...(wake.parentRef ? { parentId: wake.parentRef } : {}),
     };
 
     // Preconditions: is the thread postable? (deleted → drop; Discord-locked → drop.)
-    if (typeof this.adapter.getThreadLiveState === "function") {
+    if (target.platform === PLATFORM && typeof this.adapter.getThreadLiveState === "function") {
       let state: { locked: boolean; archived: boolean } | undefined;
       let lookupFailed = false;
       try {
@@ -7646,6 +7646,7 @@ export class Orchestrator {
     const spec: DispatchSpec = {
       id: `wake-${wake.id}`,
       target: wake.channelRef,
+      targetPlatform: wake.platform,
       prompt: wake.prompt,
       originPrompt: wake.prompt,
       harnessProvenance: this.wakeHarnessProvenance(wake),

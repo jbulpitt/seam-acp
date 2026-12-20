@@ -9,6 +9,8 @@ export interface ComponentContribution {
   lifetime: "persistent" | "collector";
   access: "read-only" | "mutating" | ((customId: string) => "read-only" | "mutating");
   authorization: "user" | "config-admin";
+  /** Any user allowed on the event's platform may click, not only DISCORD_ALLOWED_USER_IDS. */
+  platformUsers?: true;
   acknowledgement: ComponentAcknowledgement;
   handle(invocation: ComponentEvent, context: PluginContext): Promise<void>;
 }

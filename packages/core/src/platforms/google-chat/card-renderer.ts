@@ -1,5 +1,5 @@
 import type { PanelButton, StructuredLayout, StructuredPanel } from "../../core/types.js";
-import type { ChoiceCardPost, ElicitationCardPost } from "../chat-adapter.js";
+import type { ChoiceCardPost, ComponentForm, ElicitationCardPost } from "../chat-adapter.js";
 import { choiceOptionList } from "../../core/choice/types.js";
 import { parseElicitationCustomId } from "../../core/elicitation/types.js";
 import { describeChoiceOption, DISCORD_BUTTON_LABEL_MAX, DISCORD_SELECT_LABEL_MAX } from "../discord/choice-picker.js";
@@ -132,6 +132,20 @@ export function renderGoogleChatElicitationCard(card: ElicitationCardPost, cardI
   });
   if (buttons?.length) controls.push(buttonList(buttons));
   return panelMessage(card.panel, cardId, controls);
+}
+
+export function renderGoogleChatPrivateForm(form: ComponentForm, cardId: string): GoogleChatCardsMessage {
+  const controls: GoogleChatCardWidget[] = form.inputs.map(input => ({
+    textInput: {
+      name: input.id, label: input.label,
+      type: input.style === "paragraph" ? "MULTIPLE_LINE" : "SINGLE_LINE",
+      ...(input.placeholder ? { hintText: input.placeholder } : {}),
+    },
+  }));
+  controls.push(buttonList([button("Submit", action(GOOGLE_CHAT_COMPONENT_ACTION, {
+    customId: form.customId, operation: "form",
+  }), false, "primary")]));
+  return panelMessage({ title: form.title, fields: [], color: 0x315cc5 }, cardId, controls);
 }
 
 /** Measures the message as JSON; transport adds any text/thread fields afterward. */

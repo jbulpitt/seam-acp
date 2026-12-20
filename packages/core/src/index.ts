@@ -607,6 +607,7 @@ async function main(): Promise<void> {
     const { createTtsAttachPlugin } = await import("./plugins/tts-attach/index.js");
     return createTtsAttachPlugin((caller, input) => orchestrator.prepareReplyAudio(caller, input));
   } }]);
+  if (config.SEAM_NATIVE_ELICITATION_ENABLED) await orchestrator.installNativeElicitation();
   await orchestrator.loadPlugins();
   orchestrator.install();
 

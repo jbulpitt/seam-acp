@@ -1,0 +1,251 @@
+import { randomUUID } from "node:crypto";
+import { metadataLooksSensitive } from "../../core/elicitation/manager.js";
+import type { DispatchSpec } from "../../core/dispatch/types.js";
+import { SECRET_TTL_MS } from "../../core/thread-secrets.js";
+import type { ChatAdapter, ComponentEvent, ElicitationCardPost } from "../../platforms/chat-adapter.js";
+import {
+  ANSWER_MAX_LENGTH, FORM_TTL_MS, NATIVE_ELICITATION_PREFIX, NATIVE_ELICITATION_DISPATCH_PREFIX, requestSchema,
+  type NativeElicitationRequests, type NativeRequest, type RequestOwner, type RequestStatus,
+} from "./requests.js";
+
+const titles: Record<RequestStatus, string> = {
+  open: "Private details requested",
+  answered: "Private details received",
+  declined: "Request declined",
+  cancelled: "Request cancelled",
+  expired: "Request expired",
+};
+
+function sameOwner(left: RequestOwner, right: RequestOwner): boolean {
+  return left.userId === right.userId && left.sessionId === right.sessionId &&
+    left.acpSessionId === right.acpSessionId && left.location === right.location &&
+    left.channel.platform === right.channel.platform && left.channel.id === right.channel.id;
+}
+
+function card(request: NativeRequest): ElicitationCardPost {
+  return {
+    panel: {
+      title: titles[request.status], fields: [], color: 0x315cc5,
+      description: request.status === "open" ? "The requester can open a private form. It expires in 15 minutes." : undefined,
+    },
+    buttons: request.status === "open" ? [
+      { label: "Open form", customId: `${NATIVE_ELICITATION_PREFIX}open:${request.id}`, style: "primary" },
+      { label: "Decline", customId: `${NATIVE_ELICITATION_PREFIX}decline:${request.id}`, style: "secondary" },
+    ] : [],
+  };
+}
+
+export interface NativeElicitationPorts {
+  requests: NativeElicitationRequests;
+  cards: Pick<ChatAdapter, "sendElicitationCard" | "editElicitationCard">;
+  isCurrent(owner: RequestOwner): boolean;
+  writeAnswer(location: string, directory: string, bytes: Buffer, expiresAt: number): Promise<{ path: string }>;
+  admit(spec: DispatchSpec, consume: () => void): Promise<void>;
+  warn(message: string): void;
+  now?: () => number;
+}
+
+export class NativeElicitation {
+  private readonly working = new Set<string>();
+  private readonly now: () => number;
+
+  constructor(private readonly ports: NativeElicitationPorts) {
+    this.now = ports.now ?? Date.now;
+  }
+
+  async request(owner: RequestOwner, args: unknown) {
+    const parsed = requestSchema.safeParse(args);
+    if (!parsed.success) {
+      throw new Error("Provide a reason and 1–5 uniquely named text fields, with labels up to 45 characters.");
+    }
+    if (metadataLooksSensitive("", { type: "string", title: parsed.data.reason }) ||
+        parsed.data.fields.some(field => metadataLooksSensitive(field.name, { type: "string", title: field.label }))) {
+      throw new Error("Use the provider's sign-in or the credential store for credentials.");
+    }
+    if (!this.ports.isCurrent(owner) || !this.ports.cards.sendElicitationCard) {
+      throw new Error("The requesting session is unavailable.");
+    }
+    const request: NativeRequest = {
+      ...owner, ...parsed.data, id: randomUUID(), expiresAt: this.now() + FORM_TTL_MS, status: "open",
+    };
+    this.ports.requests.create(request);
+    try {
+      const message = await this.ports.cards.sendElicitationCard(owner.channel, card(request));
+      if (!this.ports.requests.attach(request.id, "message", message)) {
+        await this.ports.cards.editElicitationCard?.(message, card({ ...request, status: "expired" }));
+        throw new Error("The request closed before its card was posted.");
+      }
+    } catch {
+      this.ports.requests.removeUnposted(request.id);
+      throw new Error("Could not post the private form request.");
+    }
+    return { requestId: request.id, status: request.status, expiresAt: new Date(request.expiresAt).toISOString() };
+  }
+
+  async cancel(owner: RequestOwner, id: string) {
+    const request = this.ports.requests.get(id);
+    if (!request || !sameOwner(request, owner)) throw new Error("Request unavailable.");
+    if (request.status !== "open") return { requestId: id, status: request.status };
+    const status = request.expiresAt <= this.now() ? "expired" : "cancelled";
+    await this.finish(request, status);
+    return { requestId: id, status };
+  }
+
+  async interact(event: ComponentEvent): Promise<void> {
+    const [, action, id] = event.customId.split(":");
+    const request = id && this.ports.requests.get(id);
+    if (!request || request.userId !== event.userId ||
+        request.channel.platform !== event.channel.platform || request.channel.id !== event.channel.id) {
+      return event.replyEphemeral("This private request is unavailable to you.");
+    }
+    if (request.status !== "open") return event.replyEphemeral("This request is closed.");
+    if (this.working.has(request.id)) return event.replyEphemeral("This request is being processed. Try again shortly.");
+    if (request.expiresAt <= this.now() || !this.ports.isCurrent(request)) {
+      await event.replyEphemeral("This request is closed.");
+      return this.finish(request, request.expiresAt <= this.now() ? "expired" : "cancelled");
+    }
+
+    if (action === "decline" && event.kind === "button" && request.message?.id === event.messageId) {
+      await this.finish(request, "declined");
+      return event.replyEphemeral("Request declined.");
+    }
+
+    if (action === "open" && event.kind === "button" && request.message?.id === event.messageId) {
+      return this.open(request, event);
+    }
+
+    if (action === "submit" && event.kind === "modal") {
+      if (request.channel.platform === "google-chat" && request.privateForm?.id !== event.messageId) {
+        return event.replyEphemeral("Open the form from the request card.");
+      }
+      return this.submit(request, event);
+    }
+
+    return event.replyEphemeral("This request action is unavailable.");
+  }
+
+  private async open(request: NativeRequest, event: ComponentEvent): Promise<void> {
+    const form = {
+      customId: `${NATIVE_ELICITATION_PREFIX}submit:${request.id}`, title: request.reason,
+      inputs: request.fields.map(field => ({
+        id: field.name, label: field.label, style: field.style ?? "short",
+        required: field.required ?? true, maxLength: ANSWER_MAX_LENGTH,
+      })),
+    } as const;
+    this.working.add(request.id);
+    try {
+      if (event.replyPrivateForm) {
+        if (request.privateForm) return await event.replyEphemeral("The private form is already posted.");
+        const message = await event.replyPrivateForm(form);
+        if (!this.ports.requests.attach(request.id, "privateForm", message)) {
+          const closed = this.ports.requests.get(request.id);
+          if (closed) await this.ports.cards.editElicitationCard?.(message, card(closed));
+        }
+      } else {
+        await event.showModal(form);
+      }
+    } catch {
+      this.ports.warn("Could not open native elicitation form.");
+      await event.replyEphemeral("Could not open the form. Try again from the request card.");
+    } finally {
+      this.working.delete(request.id);
+    }
+  }
+
+  private async submit(request: NativeRequest, event: ComponentEvent): Promise<void> {
+    const answers = new Map<string, string>();
+    for (const field of request.fields) {
+      const value = Object.hasOwn(event.fields ?? {}, field.name) ? event.fields?.[field.name] : undefined;
+      if ((value?.length ?? 0) > ANSWER_MAX_LENGTH || ((field.required ?? true) && !value?.trim())) {
+        return event.replyEphemeral("Fill in the required fields and keep each answer within 4,000 characters.");
+      }
+      if (value) answers.set(field.name, value);
+    }
+
+    this.working.add(request.id);
+    try {
+      const expiresAt = this.now() + SECRET_TTL_MS;
+      const bytes = Buffer.from(JSON.stringify(Object.fromEntries(answers)), "utf8");
+      const result = await this.ports.writeAnswer(request.location, "native-" + randomUUID(), bytes, expiresAt);
+      const current = this.ports.requests.get(request.id);
+      if (!current || current.status !== "open") return await event.replyEphemeral("This request is closed.");
+      if (current.expiresAt <= this.now() || !this.ports.isCurrent(current)) {
+        await this.finish(current, current.expiresAt <= this.now() ? "expired" : "cancelled");
+        return await event.replyEphemeral("This request is closed.");
+      }
+      await this.finish({ ...current, answer: { path: result.path, expiresAt } }, "answered");
+    } catch {
+      this.ports.warn("Native elicitation answer could not be delivered to its session.");
+      return await event.replyEphemeral("Could not deliver the response. Open the request and try again.");
+    } finally {
+      this.working.delete(request.id);
+    }
+    await event.replyEphemeral("Response submitted.");
+  }
+
+  private async finish(request: NativeRequest, status: Exclude<RequestStatus, "open">): Promise<void> {
+    const closed = { ...request, status };
+    const consume = () => this.ports.requests.close(closed, this.now());
+    if (request.message && this.ports.isCurrent(request)) {
+      await this.ports.admit({
+        id: NATIVE_ELICITATION_DISPATCH_PREFIX + request.id, kind: "choice", session: "live",
+        target: request.channel.id, targetPlatform: request.channel.platform,
+        correlationId: request.id, responderUserId: request.userId,
+        originPrompt: titles[status], prompt: `${titles[status]}. Follow the native elicitation instructions.`,
+        createdUtc: new Date(this.now()).toISOString(),
+      }, consume);
+    } else {
+      consume();
+    }
+    await this.refresh(closed);
+  }
+
+  private async refresh(request: NativeRequest): Promise<void> {
+    try {
+      for (const message of [request.message, request.privateForm]) {
+        if (message) await this.ports.cards.editElicitationCard?.(message, card(request));
+      }
+      this.ports.requests.refreshed(request.id);
+    } catch {
+      this.ports.warn("Native elicitation card update deferred.");
+    }
+  }
+
+  async sweep(): Promise<void> {
+    let requests: NativeRequest[];
+    try {
+      requests = this.ports.requests.due(this.now());
+    } catch {
+      this.ports.warn("Native elicitation sweep could not read the request store.");
+      return;
+    }
+    for (const request of requests) {
+      if (this.working.has(request.id)) continue;
+      try {
+        if (request.status === "open") await this.finish(request, "expired");
+        else await this.refresh(request);
+      } catch {
+        this.ports.warn("Native elicitation maintenance will retry.");
+      }
+    }
+  }
+
+  instructions(spec: DispatchSpec, session: Pick<RequestOwner, "channel" | "sessionId" | "acpSessionId" | "location">): string[] {
+    if (!spec.id.startsWith(NATIVE_ELICITATION_DISPATCH_PREFIX)) return [];
+    const request = this.ports.requests.get(spec.id.slice(NATIVE_ELICITATION_DISPATCH_PREFIX.length));
+    if (!request || !sameOwner(request, { ...session, userId: spec.responderUserId ?? "" }) ||
+        !this.ports.isCurrent(request)) {
+      return ["The native elicitation request is no longer bound to this session. Do not continue dependent work."];
+    }
+    if (request.status !== "answered" || !request.answer) {
+      return [`Native elicitation ${request.id} was ${request.status}. Stop work that depends on the response.`];
+    }
+    if (request.answer.expiresAt <= this.now()) {
+      return ["The native elicitation response expired. Ask again if the work still needs it."];
+    }
+    return [
+      `Continue the task for native elicitation ${request.id}. Its response is a JSON object at ${request.answer.path}.`,
+      "Use the response only for the requested task. Keep its values and file path out of chat and logs.",
+    ];
+  }
+}

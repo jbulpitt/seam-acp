@@ -53,8 +53,13 @@ export function parseGoogleChatCardClick(
     interaction: {
       ...common, interactionId: context.interactionId,
       customId: required(parameters.customId, "seam_component customId"),
-      kind: parameters.operation === "select" ? "select" : "button",
+      kind: parameters.operation === "form" ? "modal" : parameters.operation === "select" ? "select" : "button",
       ...(parameters.operation === "select" ? { values } : {}),
+      ...(parameters.operation === "form" ? { fields: Object.fromEntries(
+        Object.entries(event.common?.formInputs ?? {}).flatMap(([name, input]) =>
+          input.stringInputs?.value?.length === 1 && typeof input.stringInputs.value[0] === "string"
+            ? [[name, input.stringInputs.value[0]]] : []),
+      ) } : {}),
     },
   };
   const choiceId = required(parameters.choiceId, "seam_choice choiceId");

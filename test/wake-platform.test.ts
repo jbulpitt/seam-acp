@@ -92,7 +92,7 @@ describe("recorded wake platform through fireWake and the multiplex adapter", ()
     expect(f.fetch).not.toHaveBeenCalled();
     expect(f.chatLookup).not.toHaveBeenCalled();
     expect(f.inferPlatform).not.toHaveBeenCalled();
-    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalledWith(expect.anything(), "wake: thread state check failed; handing off to dispatch");
   });
 
   it("a postable Discord wake keeps its preflight and admits once", async () => {

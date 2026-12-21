@@ -84,4 +84,22 @@ describe("durable user-message batch admission", () => {
     expect(await loadParkedAttachmentBytes(dir, "batch", a)).toEqual(Buffer.from("first"));
     expect(await loadParkedAttachmentBytes(dir, "batch", b)).toEqual(Buffer.from("second"));
   });
+
+  it("an interrupt cancels only unstarted user batches and leaves independent work and other platforms intact", () => {
+    const p = store.appendParkedBatch(contribution("a"), admission("m1")).parked!;
+    store.admitParkedBatch(p, spec(p));
+    store.turnAttempts.admit({ ...spec(p), id: "wake-independent", kind: "wake" });
+    store.admitInbound({ ...admission("discord-source"), platform: "discord" });
+    expect(store.admitUserInterrupt(admission("interrupt"))).not.toBeNull();
+    expect(store.turnAttempts.get(`parked-${p.id}`)?.state).toBe("cancelled");
+    expect(store.turnAttempts.get("wake-independent")?.state).toBe("pending");
+    expect(store.getInbound("discord-source")?.state).toBe("pending");
+    expect(store.getInbound("interrupt")).toMatchObject({ userMessageAction: "interrupt", interruptApplied: false });
+    store.appendParkedBatch(contribution("b"), admission("m2"));
+    expect(store.admitUserInterrupt(admission("interrupt"))).toBeNull();
+    expect(store.getParkedByChannel("google-chat", "SPACE")?.id).toBe("b");
+    store.markInboundInterruptApplied("interrupt");
+    store.close(); store = new SessionStore(path.join(dir, "seam.db"));
+    expect(store.getInbound("interrupt")?.interruptApplied).toBe(true);
+  });
 });

@@ -201,10 +201,10 @@ describe("park while remote bridge offline (#88)", () => {
     const firstId = store.getParkedByChannel("discord", "thread-1")!.id;
     await (orch as any).handleIncomingMessage(userMsg({ text: "second" }));
     const second = store.getParkedByChannel("discord", "thread-1")!;
-    expect(second.prompt).toBe("first\n\n---\n\nsecond");
-    expect(second.id).toBe(firstId);
+    expect(second.prompt).toBe("second");
+    expect(second.id).not.toBe(firstId);
     expect(store.listParked()).toHaveLength(1);
-    expect(edited.join(" ")).toMatch(/Queued/);
+    expect(edited.join(" ")).toMatch(/replaced by a newer parked prompt/);
   });
 
   it("live user message after reconnect cancels the parked prompt (D2)", async () => {
@@ -694,6 +694,7 @@ describe("/seam queue (#89)", () => {
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
     expect(q.reply).toMatch(/Queued/);
     expect(edited.join(" ")).toMatch(/Queued/);
+    await vi.waitFor(async () => expect(await readdir(dispatchDirs(dir).pending)).toHaveLength(1));
     const pending = await readdir(dispatchDirs(dir).pending);
     expect(pending).toHaveLength(1);
     const spec = JSON.parse(
@@ -713,6 +714,7 @@ describe("/seam queue (#89)", () => {
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
     expect(abortTurn).not.toHaveBeenCalled();
     expect(q.reply).toMatch(/Queued/);
+    await vi.waitFor(async () => expect(await readdir(dispatchDirs(dir).pending)).toHaveLength(1));
     const pending = await readdir(dispatchDirs(dir).pending);
     expect(pending).toHaveLength(1);
     const spec = JSON.parse(
@@ -758,6 +760,7 @@ describe("/seam queue (#89)", () => {
     (orch as any).channelQueues.delete("thread-1");
     await orch.tryFireParked("thread-1");
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
+    await vi.waitFor(async () => expect(await readdir(dispatchDirs(dir).pending)).toHaveLength(1));
     const pending = await readdir(dispatchDirs(dir).pending);
     expect(pending).toHaveLength(1);
     const spec = JSON.parse(

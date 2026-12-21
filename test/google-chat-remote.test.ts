@@ -9,6 +9,8 @@ import type { AgentAdapter } from "@seam/adapters";
 import { pino } from "pino";
 import { buildChannelPresetMaps, type Config } from "../packages/core/src/config.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
+import { ParkedPromptManager } from "../packages/core/src/core/parked-prompts/manager.js";
+import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { GoogleDriveUploader } from "../packages/core/src/core/files/google-drive-upload.js";
 import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/adapter.js";
@@ -203,23 +205,31 @@ describe("Google Chat sessions use the existing host binding", () => {
     expect(h.router.describeConfig(h.record())).toMatchObject({ agent: { value: "codex" }, model: { value: model }, location: { value: remote } });
   });
 
-  it("admits an offline-host message, waits without parking/submitting, then completes once", async () => {
+  it("durably parks an offline-host message and runs the batch once when the host returns", async () => {
     const h = setup({ threads: { "google-chat:dm.thread": { location: remote } } });
-    h.setReady(false);
+    const manager = new ParkedPromptManager({ store: h.store, hub: h.hub, logger,
+      isChannelBusy: (id, platform) => h.orch.isChannelBusy({ platform, id }),
+      onFire: (batch, consume) => h.orch.fireParked(batch, consume) });
+    h.orch.setParkedManager(manager);
+    const watcher = createRuntimeDispatchWatcher({ runtime: h.orch, attempts: h.store.turnAttempts,
+      dataDir: h.dir, logger, pollMs: 1_000_000 });
+    h.orch.setDispatchWatcher(watcher); await watcher.start();
+    h.setReady(false); manager.start();
     try {
-      await h.chat.receiveEvent(event());
-      const inbound = h.store.listInboundNonterminal();
-      expect(inbound).toHaveLength(1);
-      await vi.waitFor(() => expect(h.hub.onBridgeReady).toHaveBeenCalledOnce());
+      await h.chat.receiveEvent(event()); await h.settled();
+      expect(h.store.listInboundNonterminal()).toHaveLength(0);
+      expect(h.store.getParkedByChannel(channel.platform, channel.id)).not.toBeNull();
       expect(h.prompts).toEqual([]);
       expect(h.launches).toEqual([]);
-      expect(h.request.mock.calls.some(([, req]) => JSON.stringify(req.data).includes("Reconnecting to session"))).toBe(true);
+      expect(h.request.mock.calls.some(([, req]) => JSON.stringify(req.data).includes("Parked"))).toBe(true);
+      h.setReady(true); await manager.drain();
+      await watcher.tick();
+      expect(h.prompts).toHaveLength(1);
+      expect(h.store.turnAttempts.list("completed")).toHaveLength(1);
+      expect(h.store.getParkedByChannel(channel.platform, channel.id)).toBeNull();
     } finally {
-      h.setReady(true);
-      await h.settled();
+      manager.stop(); await manager.drain(); watcher.stop(); await watcher.drain();
     }
-    expect(h.prompts).toHaveLength(1);
-    expect(h.store.turnAttempts.list("completed")).toHaveLength(1);
   });
 
   it("reports an unknown location immediately with its real bridge cause", async () => {

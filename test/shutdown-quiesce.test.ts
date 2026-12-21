@@ -1122,13 +1122,15 @@ describe("#174 admission gates", () => {
       logger: silent,
       intakeStopped: true,
       channelQueues: new Map(),
+      platformForChannel: () => "discord",
+      recordForChannel: () => undefined,
+      isChannelBusy: () => false,
       store: testSessionStore({
         getParkedByChannel: () => ({ id: "p1", channelRef: "c1" }),
         deleteParked,
       }),
       fireParked,
       queueChannelRef: Orchestrator.prototype["queueChannelRef" as never],
-      recordForChannel: Orchestrator.prototype["recordForChannel" as never],
       tryFireParked: Orchestrator.prototype["tryFireParked" as never],
     } as unknown as { tryFireParked(c: string): Promise<void> };
 

@@ -37,7 +37,8 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     await h.command("mode", "queue-mode", "on");
     await h.message("a", "ACTIVE"); await h.began.promise;
     const file = (s: string) => [{ filename: "same.txt", contentType: "text/plain", size: s.length, url: `data:text/plain;base64,${Buffer.from(s).toString("base64")}` }];
-    await h.message("b", "FIRST", "topic-a", file("one"));
+    await h.message("b", "FIRST", "topic-a", [...file("one"), { filename: "payload.bin", contentType: "application/octet-stream", size: 6,
+      url: `data:application/octet-stream;base64,${Buffer.from("binary").toString("base64")}` }]);
     await h.message("c", "SECOND", "topic-b", file("two"));
     const card = h.batchCard();
     await Promise.all([h.click(card, "Interrupt", "42", "first-click"), h.click(card, "Interrupt", "43", "second-click")]);
@@ -47,8 +48,10 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.prompts[1]).toContain("FIRST\n\n---\n\nSECOND");
     expect(h.maxConcurrent()).toBe(1);
     expect(h.store.get(h.record.id)?.acpSessionId).toBe("same-acp");
-    expect(h.hub.writeAttachment.mock.calls.map((c: any) => c[3]?.toString()).sort()).toEqual(["one", "two"]);
-    expect(new Set(h.hub.writeAttachment.mock.calls.map((c: any) => c[2])).size).toBe(2);
+    expect(h.hub.writeAttachment.mock.calls.map((c: any) => c[3]?.toString())).toEqual(["binary"]);
+    const inline = (h.runtime.prompt.mock.calls[1] as any)[1] as Array<{ filename: string; url: string }>;
+    expect(inline.map(a => Buffer.from(a.url.split(",")[1]!, "base64").toString()).sort()).toEqual(["one", "two"]);
+    expect(new Set(inline.map(a => a.filename)).size).toBe(2);
     expect(h.panels.get(card.messageId)?.panel.actions ?? []).toEqual([]);
     if (platform === "google-chat") expect(h.posted.filter(p => p.text?.includes("SYNTHETIC_FINAL")).at(-1)?.channel.id).toBe("home.topic-a");
   });
@@ -83,6 +86,21 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     await h.watcher.tick();
     expect(h.prompts).toHaveLength(1);
     expect(h.prompts[0]).toContain("OFFLINE_BATCH\n\n---\n\nLATER");
+  });
+
+  it("keeps persistent controls usable after restart and refuses a different binding", async () => {
+    let h = await fixture(platform); h.setReady(false);
+    await h.command("q", "queue", "STORED_BATCH"); const card = h.batchCard();
+    if (platform === "discord") {
+      await h.click(card, "Interrupt", "42", "wrong-binding", { platform, id: "other" });
+      expect(h.store.getParked(card.batch.id)).not.toBeNull();
+    }
+    const dir = h.dir; await h.close(true);
+    h = await fixture(platform, { directory: dir }); h.setReady(false);
+    const replies = await h.click(card, "Cancel");
+    expect(replies.join(" ")).toMatch(/cancelled.*batch/i);
+    expect(h.store.getParked(card.batch.id)).toBeNull();
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
   });
 
   it("cleans cancelled files durably without a duplicate cancel affecting a new batch", async () => {

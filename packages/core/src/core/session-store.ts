@@ -2714,14 +2714,14 @@ export class SessionStore {
     return admit();
   }
 
-  cancelUnstartedUserBatches(platform: string, channelRef: string): void {
+  cancelUnstartedUserBatches(platform: string, channelRef: string): number {
     const ids = this.db.prepare(`SELECT id FROM turn_attempts
       WHERE state IN ('pending','active') AND prompt_started=0
         AND json_extract(spec_json,'$.kind')='parked'
         AND json_extract(spec_json,'$.target')=?
         AND COALESCE(json_extract(spec_json,'$.targetPlatform'),'discord')=?`)
       .all(channelRef, platform) as Array<{ id: string }>;
-    for (const { id } of ids) this.turnAttempts.cancel(id);
+    return ids.reduce((count, { id }) => count + Number(this.turnAttempts.cancel(id)), 0);
   }
 
   hasUnstartedUserBatch(platform: string, channelRef: string): boolean {
@@ -2732,13 +2732,39 @@ export class SessionStore {
         AND COALESCE(json_extract(spec_json,'$.targetPlatform'),'discord')=? LIMIT 1`).get(channelRef, platform);
   }
 
-  admitUserInterrupt(input: NewInboundAdmission): { parked: ParkedPrompt | null } | null {
+  admitUserInterrupt(input: NewInboundAdmission, expected?: Pick<ParkedPrompt, "id" | "revision">): { parked: ParkedPrompt | null } | null {
     return this.db.transaction(() => {
+      if (expected) {
+        const current = this.getParkedByChannel(input.platform, input.channelRef);
+        if (!current || current.id !== expected.id || (current.revision ?? 0) !== (expected.revision ?? 0)) return null;
+      }
       if (!this.admitInbound({ ...input, preemptive: true, userMessageAction: "interrupt" })) return null;
       const parked = this.deleteParkedByChannel(input.platform, input.channelRef);
       this.cancelUnstartedUserBatches(input.platform, input.channelRef);
       return { parked };
     })();
+  }
+
+  cancelParkedBatch(expected: ParkedPrompt, input: NewInboundAdmission): boolean {
+    return this.db.transaction(() => {
+      const current = this.getParkedByChannel(expected.platform, expected.channelRef);
+      if (!current || current.id !== expected.id || (current.revision ?? 0) !== (expected.revision ?? 0)) return false;
+      const commandResult = { replies: [], batchCancellation: current };
+      if (!this.admitInbound({ ...input, preemptive: false, commandResult })) return false;
+      this.deleteParked(current.id);
+      this.completeInboundCommand(input.messageId, commandResult, input.createdUtc);
+      return true;
+    })();
+  }
+
+  pendingBatchCancellations(): InboundAdmission[] {
+    return (this.db.prepare(`SELECT * FROM inbound_admissions WHERE
+      json_extract(command_result_json,'$.batchCancellation') IS NOT NULL`).all() as InboundAdmissionRow[]).map(mapInboundAdmission);
+  }
+
+  finishBatchCancellation(id: string): void {
+    this.db.prepare(`UPDATE inbound_admissions SET command_result_json=json_remove(command_result_json,'$.batchCancellation')
+      WHERE message_id=?`).run(id);
   }
 
   markInboundInterruptApplied(id: string): void {

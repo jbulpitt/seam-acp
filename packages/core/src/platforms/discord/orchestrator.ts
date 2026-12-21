@@ -12,7 +12,7 @@ import { matchesContextBudget, validContextUsage, type ContextBudgetIdentity, ty
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { ActionCardManager } from "../../core/action-cards/manager.js";
 import { SessionActions, attachCompactedSession, fitTranscriptToWindow } from "../../core/session-actions.js";
@@ -117,6 +117,7 @@ import { rebuildMigratedAgySession } from "../../core/agy-identity-migration.js"
 import type { WakeManager } from "../../core/wake/manager.js";
 import type { WakeEvent, WakeScheduleRequest } from "../../core/wake/types.js";
 import type { ParkedPromptManager } from "../../core/parked-prompts/manager.js";
+import { QUEUED_BATCH_COMPONENT, queuedBatchActions, parseQueuedBatchAction } from "../../core/parked-prompts/controls.js";
 import type { ParkedAttachment, ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
@@ -1828,6 +1829,8 @@ export class Orchestrator {
       { namespace: "seam-elicit:", types: ["button", "select", "modal"], lifetime: "persistent", access: "read-only", authorization: "user",
         acknowledgement: evt => evt.kind === "button" && evt.customId.startsWith("seam-elicit:answer:") ? "modal" : "update",
         handle: evt => this.elicitations.handleComponent(evt) },
+      { namespace: QUEUED_BATCH_COMPONENT, types: ["button"], lifetime: "persistent", access: "mutating", authorization: "user",
+        acknowledgement: "update", handle: evt => this.handleQueuedBatchComponent(evt) },
       { namespace: "seam-tts:", types: ["button", "select", "modal"], lifetime: "persistent", access: "read-only", authorization: "user",
         acknowledgement: "update", handle: evt => this.handleTtsEditorComponent(evt) },
       { namespace: "tvc:", types: ["button", "select", "modal"], lifetime: "persistent", access: "read-only", authorization: "user",
@@ -1868,10 +1871,12 @@ export class Orchestrator {
           await this.loadPlugins();
           const contribution = this.plugins.components.get(evt.customId, evt.kind);
           if (contribution) {
-            const access = { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
+            const queueControl = contribution.namespace === QUEUED_BATCH_COMPONENT;
+            const access = queueControl ? Orchestrator.slashAccess("queue")
+              : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
             const scope = evt.channel.parentId ?? evt.channel.id;
             const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
-            const refusal = !this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId) ? "This user is not allowed to use Seam."
+            const refusal = !(queueControl ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
               : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
               : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
               : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
@@ -1909,6 +1914,7 @@ export class Orchestrator {
     this.adapter.setActiveChannelCheck?.((ref) => this.store.isChannelActive(ref));
     this.watchSentinel();
     this.watchQueueWedges();
+    this.trackContinuation(this.recoverBatchCancellations());
   }
 
   /** Rebind cards to their surviving requests; retire only requests that ended. */
@@ -2489,16 +2495,16 @@ export class Orchestrator {
   }
 
   /** Commands wait for admission, not for the agent's eventual completion. */
-  async submitUserMessage(msg: IncomingMessage): Promise<void> {
+  async submitUserMessage(msg: IncomingMessage, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
     let admit!: () => void;
     let refuse!: (cause: unknown) => void;
     const admitted = new Promise<void>((resolve, reject) => { admit = resolve; refuse = reject; });
-    void this.handleIncomingMessage({ ...msg, onAdmitted: () => { msg.onAdmitted?.(); admit(); } })
+    void this.handleIncomingMessage({ ...msg, onAdmitted: () => { msg.onAdmitted?.(); admit(); } }, undefined, batch)
       .then(admit, refuse);
     await admitted;
   }
 
-  private async handleIncomingMessage(msg: IncomingMessage, recovered?: InboundAdmission): Promise<void> {
+  private async handleIncomingMessage(msg: IncomingMessage, recovered?: InboundAdmission, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
     if (!msg.messageId) return this.handleAdmittedUserMessage(msg);
     const key = this.queueChannelRef(msg.channel.id, msg.channel.platform);
     const previous = this.userAdmissionTails.get(key) ?? Promise.resolve();
@@ -2514,7 +2520,7 @@ export class Orchestrator {
         msg.onAdmitted?.();
         // The durable response can be acknowledged before the replacement is placed.
         if (!interrupt) release();
-      } }, recovered, interrupt ? release : undefined);
+      } }, recovered, interrupt ? release : undefined, batch);
     } finally {
       release();
       if (this.userAdmissionTails.get(key) === tail) this.userAdmissionTails.delete(key);
@@ -2522,7 +2528,7 @@ export class Orchestrator {
   }
 
   private async handleAdmittedUserMessage(msg: IncomingMessage, recovered?: InboundAdmission,
-    releaseInterruptAdmission?: () => void): Promise<void> {
+    releaseInterruptAdmission?: () => void, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
     const channelId = msg.channel.id;
     const preemptive = msg.preemptive !== false;
     let admissionId = recovered?.messageId;
@@ -2534,7 +2540,8 @@ export class Orchestrator {
       const accepted = this.store.admitUserInterrupt({ messageId: msg.messageId!, platform: msg.channel.platform,
         channelRef: channelId, parentRef: msg.channel.parentId, sessionRecordId: record.id,
         authorId: msg.authorId, authorName: msg.authorName, text: msg.text,
-        attachments: msg.attachments, deliveryChannel: msg.deliveryChannel, createdUtc: new Date().toISOString() });
+        attachments: msg.attachments, deliveryChannel: msg.deliveryChannel, createdUtc: new Date().toISOString() }, batch);
+      if (batch && !accepted) throw new Error("This batch changed or is no longer waiting. No running turn was interrupted.");
       msg.onAdmitted?.();
       if (!accepted) return;
       admissionId = msg.messageId;
@@ -2599,6 +2606,7 @@ export class Orchestrator {
     // Offline-bridge parking replaces the row instead.
     if ((msg.raw || msg.messageId) && preemptive && msg.userMessageAction !== "interrupt" && !this.wouldParkForOfflineBridge(msg)) {
       this.lastUserMessageAt.set(channelId, Date.now());
+      this.store.cancelUnstartedUserBatches(msg.channel.platform, channelId);
       await this.clearParkedForChannel(
         channelId,
         "🚫 Cancelled — a newer message is running instead.", msg.channel.platform
@@ -7881,7 +7889,7 @@ export class Orchestrator {
     const attachments: ParkedAttachment[] = [];
     try {
       for (const a of msg.attachments ?? []) {
-        const bytes = this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
+        const bytes = a.platform && this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
           const response = await fetch(a.url);
           if (!response.ok) throw new Error(`download ${response.status} ${response.statusText}`);
           return Buffer.from(await response.arrayBuffer());
@@ -7909,8 +7917,11 @@ export class Orchestrator {
       const body = "📥 Queued — waiting for the session and its host. New queued messages append to this batch.";
       if (parked.noticeMessageId) await this.editParkedNotice(parked, body);
       else {
-        const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, body, parked.prompt);
-        if (ref) this.store.setParkedNotice(parked.id, ref.id);
+        const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, body, parked.prompt, parked);
+        if (ref) {
+          this.store.setParkedNotice(parked.id, ref.id);
+          if (!this.store.getParked(parked.id)) await this.editParkedNotice({ ...parked, noticeMessageId: ref.id }, "▶️ Batch is no longer waiting.");
+        }
       }
       msg.onAdmitted?.();
       this.onParkedChange?.();
@@ -7920,6 +7931,65 @@ export class Orchestrator {
       if (!this.store.getInbound(msg.messageId)) await deleteParkedAttachmentDir(this.config.DATA_DIR, contributionId);
       throw error;
     }
+  }
+
+  private async finishBatchCancellation(row: InboundAdmission): Promise<void> {
+    const batch = row.commandResult?.batchCancellation;
+    if (!batch) return;
+    await this.editParkedNotice(batch, "🚫 Cancelled — the waiting batch was discarded. Current execution is unchanged.");
+    await this.cleanupParkedAttachments(batch);
+    this.store.finishBatchCancellation(row.messageId);
+  }
+
+  private async recoverBatchCancellations(): Promise<void> {
+    for (const row of this.store.pendingBatchCancellations()) {
+      try { await this.finishBatchCancellation(row); }
+      catch (err) { this.logger.error({ err, messageId: row.messageId }, "queued batch attachment cleanup failed"); }
+    }
+  }
+
+  private async handleQueuedBatchComponent(evt: ComponentEvent): Promise<void> {
+    const action = parseQueuedBatchAction(evt.customId);
+    if (!action) return;
+    const messageId = `batch_${createHash("sha256").update(`${evt.channel.platform}:${evt.interactionId}`).digest("base64url")}`;
+    const prior = this.store.getInbound(messageId);
+    if (prior) {
+      await this.finishBatchCancellation(prior);
+      await evt.replyEphemeral("This batch action was already accepted. No additional work was changed.");
+      return;
+    }
+    const batch = this.store.getParkedByChannel(evt.channel.platform, evt.channel.id);
+    if (!batch || batch.id !== action.id || (batch.revision ?? 0) !== action.revision || batch.noticeMessageId !== evt.messageId) {
+      await evt.replyEphemeral("This batch changed or is no longer waiting. No current work was changed.");
+      return;
+    }
+    const input = { messageId, channel: { platform: batch.platform, id: batch.channelRef,
+      ...(batch.parentRef ? { parentId: batch.parentRef } : {}) },
+      authorId: evt.userId, authorName: evt.userName, authorIsBot: false, text: batch.prompt,
+      deliveryChannel: batch.deliveryChannel };
+    if (action.action === "cancel") {
+      const record = this.router.ensureSessionRecord({ platform: batch.platform, channelRef: batch.channelRef,
+        ...(batch.parentRef ? { parentRef: batch.parentRef } : {}), cwd: this.config.REPOS_ROOT });
+      const cancelled = this.store.cancelParkedBatch(batch, { ...input, platform: batch.platform,
+        channelRef: batch.channelRef, sessionRecordId: record.id, createdUtc: new Date().toISOString() });
+      if (!cancelled) { await evt.replyEphemeral("This batch is no longer waiting. No current work was changed."); return; }
+      try { await this.finishBatchCancellation(this.store.getInbound(messageId)!); }
+      catch (err) {
+        this.logger.error({ err, batch: batch.id }, "cancelled batch attachment cleanup failed");
+        await evt.replyEphemeral(`The waiting batch was cancelled; current execution is unchanged. File cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+      this.onParkedChange?.();
+      await evt.replyEphemeral("Cancelled the waiting batch. Current execution, schedules and inbox items were left unchanged.");
+      return;
+    }
+    const attachments = await Promise.all(batch.attachments.map(async file => {
+      const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, batch.id, file, true))!;
+      return { filename: file.storageName ?? file.filename, contentType: file.mime, size: bytes.length,
+        url: `data:${file.mime};base64,${bytes.toString("base64")}` };
+    }));
+    await this.submitUserMessage({ ...input, attachments, userMessageAction: "interrupt" }, batch);
+    await evt.replyEphemeral("Interrupt accepted for this batch. Its replacement is durably retained in the same session.");
   }
 
   private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {
@@ -7958,7 +8028,6 @@ export class Orchestrator {
       busy: args.busy === true,
       skipped,
     });
-    const noticeRef = await this.postParkedNotice(args.deliveryChannel ?? args.channel, body, args.prompt);
 
     const row: ParkedPrompt = {
       id,
@@ -7971,11 +8040,14 @@ export class Orchestrator {
       prompt: args.prompt,
       authorId: args.authorId,
       authorName: args.authorName,
-      noticeMessageId: noticeRef?.id ?? null,
+      noticeMessageId: null,
       attachments: kept,
       createdUtc: new Date().toISOString(),
     };
     this.store.upsertParked(row, args.inboundAdmissionId);
+    const noticeRef = await this.postParkedNotice(args.deliveryChannel ?? args.channel, body, args.prompt, row);
+    if (noticeRef) { row.noticeMessageId = noticeRef.id; this.store.setParkedNotice(row.id, noticeRef.id); }
+
     this.logger.info(
       {
         id,
@@ -8006,7 +8078,7 @@ export class Orchestrator {
         continue;
       }
       try {
-        const buf = this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
+        const buf = a.platform && this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
           const res = await fetch(a.url);
           if (!res.ok) throw new Error(`download ${res.status} ${res.statusText}`);
           return Buffer.from(await res.arrayBuffer());
@@ -8035,7 +8107,8 @@ export class Orchestrator {
   private async postParkedNotice(
     channel: ChannelRef,
     description: string,
-    prompt: string
+    prompt: string,
+    parked?: ParkedPrompt,
   ): Promise<MessageRef | undefined> {
     try {
       const fields = this.promptField(prompt);
@@ -8044,6 +8117,7 @@ export class Orchestrator {
         title: description.startsWith("📥 Queued") ? "📥 Queued" : "📥 Parked",
         description,
         fields,
+        ...(parked ? { actions: queuedBatchActions(parked) } : {}),
       };
       if (this.adapter.sendPanel) return await this.adapter.sendPanel(channel, p);
       const excerpt = fields[0]?.value;
@@ -8076,7 +8150,7 @@ export class Orchestrator {
         title: text.startsWith("▶️") ? "▶️ Running" : text.startsWith("📥") ? "📥 Queued" : "🚫 Cancelled",
         description: text,
         fields,
-        actions: [],
+        actions: text.startsWith("📥") ? queuedBatchActions(parked) : [],
       };
       if (this.adapter.editPanel) await this.adapter.editPanel(ref, p);
       else await this.adapter.editMessage(ref, text);
@@ -8328,7 +8402,6 @@ export class Orchestrator {
     platform = this.platformForChannel(channelRef)
   ): Promise<ParkedPrompt | null> {
     const parked = this.store.deleteParkedByChannel(platform, channelRef);
-    this.store.cancelUnstartedUserBatches(platform, channelRef);
     if (!parked) return null;
     await this.editParkedNotice(parked, notice);
     await this.cleanupParkedAttachments(parked).catch(() => {});
@@ -14883,6 +14956,10 @@ export class Orchestrator {
           }
         }
       }
+    }
+    if (!opts?.cancelLiveOnly && !opts?.preserveDispatch && this.store.cancelUnstartedUserBatches(platform, channelRef)) {
+      cancelled = true;
+      starting = true;
     }
     const now = new Date().toISOString();
     if (liveId) this.liveTurnByChannel.delete(channelRef);

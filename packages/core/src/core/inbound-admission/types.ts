@@ -31,6 +31,8 @@ export interface GoogleChatSpaceCreationReceipt {
 }
 
 export interface InboundCommandResult {
+  /** Cancelled batch files still needing cleanup after a restart. */
+  batchCancellation?: import("../parked-prompts/types.js").ParkedPrompt;
   replies: Array<{ channel: ChannelRef; text: string; index: number; cards?: GoogleChatCardsMessage; messageId?: string }>;
   error?: string;
   spaceCreation?: GoogleChatSpaceCreationReceipt;

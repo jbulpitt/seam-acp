@@ -2509,14 +2509,20 @@ export class Orchestrator {
     await previous;
     try {
       if (!recovered && this.store.getInbound(msg.messageId)) { msg.onAdmitted?.(); return; }
-      await this.handleAdmittedUserMessage({ ...msg, onAdmitted: () => { msg.onAdmitted?.(); release(); } }, recovered);
+      const interrupt = msg.userMessageAction === "interrupt";
+      await this.handleAdmittedUserMessage({ ...msg, onAdmitted: () => {
+        msg.onAdmitted?.();
+        // The durable response can be acknowledged before the replacement is placed.
+        if (!interrupt) release();
+      } }, recovered, interrupt ? release : undefined);
     } finally {
       release();
       if (this.userAdmissionTails.get(key) === tail) this.userAdmissionTails.delete(key);
     }
   }
 
-  private async handleAdmittedUserMessage(msg: IncomingMessage, recovered?: InboundAdmission): Promise<void> {
+  private async handleAdmittedUserMessage(msg: IncomingMessage, recovered?: InboundAdmission,
+    releaseInterruptAdmission?: () => void): Promise<void> {
     const channelId = msg.channel.id;
     const preemptive = msg.preemptive !== false;
     let admissionId = recovered?.messageId;
@@ -2709,6 +2715,7 @@ export class Orchestrator {
       throw err;
     }
     if (parked) {
+      releaseInterruptAdmission?.();
       await resumeQueuedDispatches();
       return;
     }
@@ -2737,6 +2744,7 @@ export class Orchestrator {
         }
       }
     });
+    releaseInterruptAdmission?.();
     await resumeQueuedDispatches();
     await turn;
   }

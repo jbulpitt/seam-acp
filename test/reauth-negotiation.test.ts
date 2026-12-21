@@ -183,6 +183,20 @@ describe("acceptReauthWait", () => {
     expect(attempts.get("parked")!.stalledReason).toBe(REAUTH_COMPLETED_TEXT);
   });
 
+  it.each(["reauth-waiting: provider authentication expired", "reauth-completed: rechecking provider sign-in since=2026-12-18T00:00:00Z"])("durable auth waits cannot be reclaimed by boot or a generic Resume: %s", reason => {
+    started("parked");
+    attempts.markStalled("parked", reason);
+    const held = attempts.get("parked")!;
+    expect(isAwaitingReauth(reason)).toBe(true);
+    for (const operator of [false, true]) {
+      expect(() => attempts.claim(held.spec, held.identity, "boot", "dispatch", operator)).toThrow(/reauth|sign.in/);
+      expect(attempts.get("parked")).toMatchObject({ generation: held.generation, stalledReason: reason,
+        state: "suspended", promptStarted: true, acpSessionId: held.acpSessionId });
+    }
+    expect(acceptReauthWait(attempts, held.id)).not.toBeNull();
+    expect(attempts.claim(held.spec, held.identity, "boot").generation).toBe(held.generation + 1);
+  });
+
   it("returns null and leaves a non-waiting attempt unchanged", () => {
     started("other");
     expect(attempts.markStalled("other", "provider acquisition failed during execution: rpc timed out")).toBe(true);

@@ -41,6 +41,16 @@ async function delegated() {
 }
 
 describe("remote recovery release", () => {
+  it.each(["reauth-waiting: provider authentication expired", "reauth-completed: rechecking provider sign-in since=2026-12-18T00:00:00Z"])("a stale same-generation release preserves the current auth hold: %s", async reason => {
+    const { attempts, claimed } = await delegated();
+    attempts.markStalled(claimed.id, "bridge detached");
+    const captured = attempts.get(claimed.id)!;
+    attempts.markStalled(claimed.id, reason);
+    expect(attempts.releaseLostRemoteRecovery(captured, binding)).toBe(false);
+    expect(attempts.get(claimed.id)).toMatchObject({ generation: captured.generation,
+      remoteRecovery: captured.remoteRecovery, stalledReason: reason, outcome: null });
+  });
+
   it("releases only the exact bridge-acknowledged owner without erasing continuation facts", async () => {
     const { attempts, claimed } = await delegated();
     expect(attempts.releaseRemoteRecovery(claimed, { ...binding, submissionId: "different" })).toBe(false);

@@ -178,7 +178,8 @@ describe("sign-in confirmation authorizes recovery", () => {
         state: "suspended", stalledReason: held.stalledReason, submissions: held.submissions });
     }
     resumeOutcome(h, false);
-    await Promise.all([clickReauth(h), clickReauth(h)]);
+    const confirmation = h.store.listOpenChoiceCards("discord", h.record.channelRef)[0]!;
+    await Promise.all([clickReauth(h, confirmation), clickReauth(h, confirmation)]);
     await settleContinuations(h);
     expect(h.prompt).toHaveBeenCalledTimes(2);
     expect(h.store.turnAttempts.get(id)?.state).toBe("completed");

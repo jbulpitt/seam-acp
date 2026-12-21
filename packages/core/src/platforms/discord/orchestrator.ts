@@ -4475,7 +4475,7 @@ export class Orchestrator {
       // Voice notes are transcribed before the first card post so the Heard:
       // line lands above the status card, in the order the user reads them.
       const voiceNoteText = msg.attachments?.length
-        ? await this.transcribeVoiceNotes(msg, channel)
+        ? await this.transcribeVoiceNotes(msg, msg.deliveryChannel ?? channel)
         : undefined;
       let downloadRejected: RejectedAttachment[] = [];
       if (msg.attachments?.length && this.adapter.downloadAttachment) {

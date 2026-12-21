@@ -160,6 +160,18 @@ describe.each(["discord", "google-chat"])("%s user-message queue and explicit in
     expect(h.prompts[0]).not.toContain("DISCARDED_BATCH");
   });
 
+  it("admits a later queue command while the interrupt replacement is running", async () => {
+    const h = await fixture(platform);
+    await h.command("i", "interrupt", "REPLACEMENT_ACTIVE");
+    await h.began.promise;
+    await h.command("q1", "queue", "AFTER_INTERRUPT");
+    expect(h.prompts).toHaveLength(1);
+    expect(pending(h)?.prompt).toBe("AFTER_INTERRUPT");
+    await runBatch(h);
+    expect(h.prompts).toHaveLength(2);
+    expect(h.prompts[1]).toContain("AFTER_INTERRUPT");
+  });
+
   it("retains two attachments with the same filename as distinct files", async () => {
     const h = await fixture(platform);
     await h.command("mode", "queue-mode", "on");

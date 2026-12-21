@@ -18,7 +18,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(card.panel.actions.flat().map((b: any) => b.label)).toEqual(["Interrupt", "Cancel"]);
     const independent = { id: "independent", target: h.channel.id, targetPlatform: platform, session: "live", kind: "wake", prompt: "INDEPENDENT", createdUtc: new Date().toISOString() } as const;
     h.store.admitTriggeredDispatch(independent, () => {});
-    h.host.pushInbox(h.record, "someone", "KEEP_INBOX");
+    h.store.pushInbox(h.record.id, "someone", "KEEP_INBOX");
     const replies = await h.click(card, "Cancel", "43");
     expect(replies.join(" ")).toMatch(/cancelled.*batch/i);
     expect(h.store.getParked(card.batch.id)).toBeNull();
@@ -91,7 +91,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     await h.command("seed", "queue", "SEED");
     await h.message("file", "FILE", "topic-a", [{ filename: "test.txt", contentType: "text/plain", size: 4, url: "data:text/plain;base64,ZmlsZQ==" }]);
     const card = h.batchCard(), manifest = card.batch.attachments[0]!;
-    const file = path.join(h.dir, "parked", manifest.storageId ?? card.batch.id, manifest.storageName ?? manifest.filename);
+    const file = path.join(h.dir, "parked-attachments", manifest.storageId ?? card.batch.id, manifest.storageName ?? manifest.filename);
     expect(existsSync(file)).toBe(true);
     vi.spyOn(h.host as any, "cleanupParkedAttachments").mockRejectedValueOnce(new Error("synthetic cleanup failure"));
     const reply = await h.click(card, "Cancel", "42", "cancel-files");

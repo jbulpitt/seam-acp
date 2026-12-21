@@ -24,6 +24,13 @@ export type RecoveryCause = "process_restart" | "classified_retry" | "reauthenti
 /** Attempt `stalled_reason` prefixes (#454). One spelling, shared with the negotiator. */
 export const REAUTH_WAITING_PREFIX = "reauth-waiting:";
 export const REAUTH_COMPLETED_PREFIX = "reauth-completed:";
+export const REAUTH_CHECKING_TEXT = `${REAUTH_COMPLETED_PREFIX} rechecking provider sign-in`;
+
+/** Older controllers wrote checking as completed without observing sign-in. */
+export function isAwaitingReauth(reason: string | null | undefined): reason is string {
+  return typeof reason === "string" &&
+    (reason.startsWith(REAUTH_WAITING_PREFIX) || reason.startsWith(REAUTH_CHECKING_TEXT));
+}
 
 export interface DefaultBranchHead {
   /** `origin/main` shape. The caller observed it; this module does not. */

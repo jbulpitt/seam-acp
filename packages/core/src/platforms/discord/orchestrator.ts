@@ -3350,7 +3350,8 @@ export class Orchestrator {
         prompt: "",
         attachments: msg.attachments ?? [],
         ...(channel.platform !== PLATFORM && this.adapter.downloadAttachment ? {
-          downloadFn: (_url: string, attachment: MessageAttachment) => this.adapter.downloadAttachment!(attachment),
+          downloadFn: (url: string, attachment: MessageAttachment) => attachment.platform
+            ? this.adapter.downloadAttachment!(attachment) : this.downloadAttachmentBytes(url),
         } : {}),
         provider: this.config.SEAM_GEMINI_SPEECH_PROVIDER,
         apiKey: this.config.SEAM_GEMINI_API_KEY,

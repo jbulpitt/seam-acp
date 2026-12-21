@@ -214,17 +214,19 @@ describe("Google Chat sessions use the existing host binding", () => {
     const watcher = createRuntimeDispatchWatcher({ runtime: h.orch, attempts: h.store.turnAttempts,
       dataDir: h.dir, logger, pollMs: 1_000_000 });
     h.orch.setDispatchWatcher(watcher); await watcher.start();
+    const logged = vi.spyOn(logger, "error");
     h.setReady(false); manager.start();
     try {
       await h.chat.receiveEvent(event()); await h.settled();
       expect(h.store.listInboundNonterminal()).toHaveLength(0);
-      expect(h.store.getParkedByChannel(channel.platform, channel.id)).not.toBeNull();
+      expect(h.store.getParkedByChannel(channel.platform, channel.id)?.location).toBe(remote);
       expect(h.prompts).toEqual([]);
       expect(h.launches).toEqual([]);
       expect(h.request.mock.calls.some(([, req]) => JSON.stringify(req.data).includes("Parked"))).toBe(true);
       h.setReady(true); await manager.drain();
       await watcher.tick();
-      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts, JSON.stringify({ parked: h.store.listParked(), pending: h.store.turnAttempts.list("pending"),
+        suspended: h.store.turnAttempts.list("suspended"), logs: logged.mock.calls.map((c: any) => [c[1], c[0]?.err?.message]) })).toHaveLength(1);
       expect(h.store.turnAttempts.list("completed")).toHaveLength(1);
       expect(h.store.getParkedByChannel(channel.platform, channel.id)).toBeNull();
     } finally {

@@ -1073,7 +1073,7 @@ describe("#174 boot done-file reconciliation", () => {
  */
 function makeIngressHost<T>(over: Record<string, unknown>): T {
   const self = Object.create(Orchestrator.prototype) as Record<string, unknown>;
-  Object.assign(self, { logger: silent, intakeStopped: true, gatewayClosed: true, ...over });
+  Object.assign(self, { logger: silent, intakeStopped: true, gatewayClosed: true, pendingContinuations: new Set(), ...over });
   return self as unknown as T;
 }
 

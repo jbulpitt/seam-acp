@@ -429,6 +429,14 @@ through the normal preemptive path and submits the replacement in the same ACP
 session. Offline replacements are durable. Schedules, wakes, handoffs and inbox
 items retain their separate lifecycles. The usual command access rules apply.
 
+The waiting card's **Interrupt** button runs its full existing batch as the
+replacement, with its files and first reply destination. **Cancel** discards
+only that waiting batch and files; current work and independent schedules,
+inbox items and dispatches continue unchanged. These native card actions use
+the same user access as the commands. They survive restart, reject old batch
+revisions after append, and retire when the batch is claimed or discarded.
+Clicking an old card or receiving the same click twice cannot affect newer work.
+
 All topics in a root-bound session Space share its batch and busy mode. The first
 contribution's destination owns batch replies, even if later contributions arrive
 in another topic. Legacy topic-bound sessions remain independent.

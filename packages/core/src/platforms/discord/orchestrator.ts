@@ -7798,7 +7798,7 @@ export class Orchestrator {
   private wouldParkForOfflineBridge(msg: IncomingMessage): boolean {
     if (!msg.messageId && !msg.raw) return false;
     if (!this.bridgeHub) return false;
-    const location = resolveThreadLocation(this.config, threadPresetKey(msg.channel.platform, msg.channel.id));
+    const location = resolveThreadLocation(this.config, msg.channel.id);
     if (this.bridgeHub.isBridgeReady(location)) return false;
     return true;
   }
@@ -7814,7 +7814,7 @@ export class Orchestrator {
     inboundAdmissionId?: string
   ): Promise<boolean> {
     if (!this.wouldParkForOfflineBridge(msg)) return false;
-    const location = resolveThreadLocation(this.config, threadPresetKey(msg.channel.platform, msg.channel.id));
+    const location = resolveThreadLocation(this.config, msg.channel.id);
     await this.parkUserPrompt(msg, location, inboundAdmissionId);
     msg.onAdmitted?.();
     // Race: the host came ready while we staged. Fire now rather than waiting
@@ -7884,7 +7884,7 @@ export class Orchestrator {
     if (!msg.messageId) throw new Error("Queued user messages require an admission id");
     const record = this.router.ensureSessionRecord({ platform: msg.channel.platform, channelRef: msg.channel.id,
       ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
-    const location = resolveThreadLocation(this.config, threadPresetKey(record.platform, record.channelRef));
+    const location = resolveThreadLocation(this.config, record.channelRef);
     const contributionId = randomUUID();
     const attachments: ParkedAttachment[] = [];
     try {

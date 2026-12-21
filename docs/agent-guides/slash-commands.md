@@ -150,6 +150,15 @@ run normally. Changing this setting keeps ACP context, active work and pending
 text. With no thread override, an explicitly configured global cooperative
 inbox mode still applies.
 
+The waiting batch card also has **Interrupt** and **Cancel**. Interrupt uses
+that batch's existing text and attachments as the replacement; there is no new
+prompt field. Cancel discards only that waiting batch and its files, leaving
+current execution, schedules, inbox items and other dispatches alone. Both
+controls use the normal queue-command access rules. They are bound to the shown
+batch revision: after an append, use the refreshed card. A consumed, cancelled
+or stale card cannot affect a later batch or running turn. Duplicate clicks do
+not repeat the action; interrupted batches retain their first reply destination.
+
 **Interrupt:** `/seam interrupt prompt:…` clears only the pending user-message
 batch, cancels active work using the normal preemptive path, then runs the
 replacement in the same session. It works in either mode, runs immediately

@@ -2542,10 +2542,11 @@ export class Orchestrator {
     // Must run before abort / park so the upload is not treated as a new turn.
     if (!msg.userMessageAction && await this.tryConsumeConfigEditorRiderUpload(msg)) return;
 
-    const busyMode = this.messagesWhileBusy(msg.channel);
+    const waiting = this.isChannelBusy(msg.channel) || !!this.store.getParkedByChannel(msg.channel.platform, channelId);
+    const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
+      : this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt";
     if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" && busyMode === "queue" &&
-        (this.isChannelBusy(msg.channel) ||
-         this.store.getParkedByChannel(msg.channel.platform, channelId)))) {
+        waiting)) {
       await this.appendQueuedUserMessage(msg);
       return;
     }
@@ -8032,7 +8033,7 @@ export class Orchestrator {
       const fields = this.promptField(prompt);
       const p: StructuredPanel = {
         color: PARKED_COLOR,
-        title: "📥 Parked",
+        title: description.startsWith("📥 Queued") ? "📥 Queued" : "📥 Parked",
         description,
         fields,
       };
@@ -9127,7 +9128,7 @@ export class Orchestrator {
       channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
       authorId: i.user.id, authorName: i.user.globalName || i.user.username, authorIsBot: false,
       text: prompt, userMessageAction: action });
-    await replyToInteraction(i, action === "queue" ? "📥 Added to the user-message batch; it runs when the session is ready."
+    await replyToInteraction(i, action === "queue" ? "📥 Queued — added to the user-message batch; it runs when the session is ready."
       : "Interrupt accepted — replacing the active turn and clearing the pending user-message batch.");
   }
 

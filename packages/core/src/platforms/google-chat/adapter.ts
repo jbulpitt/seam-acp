@@ -355,7 +355,7 @@ export class GoogleChatAdapter implements ChatAdapter {
     const admitted = store.getInbound(messageId)!;
     let receipt = admitted.commandResult!;
     if (admitted.state !== "completed") {
-      const idempotentUserCommand = command.command === "queue" || command.command === "interrupt" || command.command === "queue-mode";
+      const idempotentUserCommand = command.command === "queue" || command.command === "interrupt";
       if (!store.claimInbound(messageId, 0, new Date().toISOString()) && !idempotentUserCommand) {
         this.opts.logger.warn({ messageId, command: command.command, state: admitted.state },
           "Google Chat command execution already claimed; duplicate will not repeat it");

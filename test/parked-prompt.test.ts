@@ -201,10 +201,10 @@ describe("park while remote bridge offline (#88)", () => {
     const firstId = store.getParkedByChannel("discord", "thread-1")!.id;
     await (orch as any).handleIncomingMessage(userMsg({ text: "second" }));
     const second = store.getParkedByChannel("discord", "thread-1")!;
-    expect(second.prompt).toBe("second");
-    expect(second.id).not.toBe(firstId);
+    expect(second.prompt).toBe("first\n\n---\n\nsecond");
+    expect(second.id).toBe(firstId);
     expect(store.listParked()).toHaveLength(1);
-    expect(edited.join(" ")).toMatch(/replaced by a newer parked prompt/);
+    expect(edited.join(" ")).toMatch(/Queued/);
   });
 
   it("live user message after reconnect cancels the parked prompt (D2)", async () => {
@@ -661,25 +661,25 @@ describe("/seam queue (#89)", () => {
     expect(row?.prompt).toBe("do this next");
     expect(row?.kind).toBe("user_queue");
     expect(sent.join(" ")).toMatch(/Queued/);
-    expect(sent.join(" ")).toMatch(/current turn ends/);
-    expect(sent.join(" ")).toMatch(/Send a normal message to run now/);
+    expect(sent.join(" ")).toMatch(/waiting for the session and its host/);
+    expect(sent.join(" ")).toMatch(/New queued messages append/);
     expect(q.reply).toMatch(/Queued/);
   });
 
-  it("second /seam queue cancels the first notice; only the latest remains", async () => {
+  it("second /seam queue appends to the same batch and updates its notice", async () => {
     const { orch, edited } = makeOrch({ ready: true });
     (orch as any).channelQueues.set("thread-1", new Promise(() => {}));
     await (orch as any).cmdQueue(queueIx("first").ix);
     const firstId = store.getParkedByChannel("discord", "thread-1")!.id;
     await (orch as any).cmdQueue(queueIx("second").ix);
     const second = store.getParkedByChannel("discord", "thread-1")!;
-    expect(second.prompt).toBe("second");
-    expect(second.id).not.toBe(firstId);
+    expect(second.prompt).toBe("first\n\n---\n\nsecond");
+    expect(second.id).toBe(firstId);
     expect(store.listParked()).toHaveLength(1);
-    expect(edited.join(" ")).toMatch(/replaced by a newer parked prompt/);
+    expect(edited.join(" ")).toMatch(/Queued/);
   });
 
-  it("idle + host ready replaces a sitting parked row so it cannot fire after", async () => {
+  it("idle + host ready claims a sitting batch with the new contribution exactly once", async () => {
     const { orch, edited } = makeOrch({ ready: false });
     await (orch as any).cmdQueue(queueIx("old parked").ix);
     expect(store.getParkedByChannel("discord", "thread-1")?.prompt).toBe("old parked");
@@ -692,14 +692,14 @@ describe("/seam queue (#89)", () => {
     const q = queueIx("run me now");
     await (orch as any).cmdQueue(q.ix);
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
-    expect(q.reply).toMatch(/Running now/);
-    expect(edited.join(" ")).toMatch(/replaced by a newer parked prompt/);
+    expect(q.reply).toMatch(/Queued/);
+    expect(edited.join(" ")).toMatch(/Queued/);
     const pending = await readdir(dispatchDirs(dir).pending);
     expect(pending).toHaveLength(1);
     const spec = JSON.parse(
       fs.readFileSync(path.join(dispatchDirs(dir).pending, pending[0]!), "utf8")
     );
-    expect(spec.prompt).toBe("run me now");
+    expect(spec.prompt).toBe("old parked\n\n---\n\nrun me now");
     await orch.tryFireParked("thread-1");
     const still = await readdir(dispatchDirs(dir).pending);
     expect(still).toHaveLength(1);
@@ -712,7 +712,7 @@ describe("/seam queue (#89)", () => {
     await (orch as any).cmdQueue(q.ix);
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
     expect(abortTurn).not.toHaveBeenCalled();
-    expect(q.reply).toMatch(/Running now/);
+    expect(q.reply).toMatch(/Queued/);
     const pending = await readdir(dispatchDirs(dir).pending);
     expect(pending).toHaveLength(1);
     const spec = JSON.parse(

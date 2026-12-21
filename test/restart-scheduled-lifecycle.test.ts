@@ -16,7 +16,7 @@ import { ScheduledPromptManager } from "../packages/core/src/core/scheduled-prom
 import type { DeliveryNonceLookup } from "../packages/core/src/platforms/chat-adapter.js";
 import { attachLocalBridge } from "./local-bridge-fixture.js";
 import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
-import { ReauthParked } from "../packages/core/src/core/reauth-negotiation.js";
+import { acceptReauthWait, ReauthParked, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
 import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 
 const transport = vi.hoisted(() => ({ prompt: vi.fn(), load: vi.fn(), fresh: vi.fn(), delete: vi.fn(), dispose: vi.fn() }));
@@ -90,7 +90,10 @@ function rewriteAsLegacy(store: SessionStore, id: string, legacy = "a".repeat(64
 }
 
 describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () => {
-  it.each(["ownerless exit", "active continuation", "bridge-owned", "unclassified stop", "live mode"] as const)(
+  it.each([
+    "ownerless exit", "active continuation", "bridge-owned", "unclassified stop", "live mode",
+    "automatic sign-in check", "explicit sign-in confirmation",
+  ] as const)(
     "reconciles %s without resubmitting the earlier scheduled prompt", async (scenario) => {
       const mode = scenario === "live mode" ? "live" : "isolated";
       const h = setup(mode);
@@ -120,6 +123,12 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
         })).toBe(true);
       }
       h.store.turnAttempts.suspend(old.id, "boot");
+      const authRecovery = scenario === "automatic sign-in check" || scenario === "explicit sign-in confirmation";
+      if (authRecovery) {
+        expect(h.store.turnAttempts.markStalled(old.id, REAUTH_WAITING_TEXT)).toBe(true);
+        expect(acceptReauthWait(h.store.turnAttempts, old.id, new Date(), scenario === "automatic sign-in check")).not.toBeNull();
+      }
+      const stalledReason = h.store.turnAttempts.get(old.id)?.stalledReason;
       const endActivity = scenario === "active continuation" ? orch["scheduledActivity"].begin({
         occurrenceId: old.id, scheduleId: h.row.id, name: h.row.name, platform: h.row.platform,
         channelRef: h.row.channelRef, parentRef: h.row.parentRef, mode,
@@ -145,7 +154,10 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
         expect(h.store.scheduledOccurrences.get(old.id)?.settled).toBe(false);
         expect(h.store.scheduledOccurrences.get(next.id)).toBeNull();
         expect(transport.prompt).not.toHaveBeenCalled();
-        if (scenario !== "active continuation") {
+        if (authRecovery) {
+          expect(h.store.turnAttempts.get(old.id)?.stalledReason).toBe(stalledReason);
+          expect(h.adapter.sendMessage).not.toHaveBeenCalled();
+        } else if (scenario !== "active continuation") {
           await manager["fire"](h.row.id, scheduledOccurrenceKey(h.row.id, "2026-12-21T18:48:00.000Z"));
           expect(h.adapter.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "worker" }),
             expect.stringContaining("missed its scheduled run"), expect.objectContaining({ enforceNonce: true }));

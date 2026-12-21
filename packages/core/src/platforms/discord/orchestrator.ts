@@ -12437,7 +12437,8 @@ export class Orchestrator {
     const attempt = this.store.turnAttempts.get(pending.id);
     if (attempt?.source !== "schedule" || attempt.state !== "suspended"
       || this.scheduledActivity?.snapshot().some(work => work.occurrenceId === attempt.id)) return false;
-    if (isAwaitingReauth(attempt.stalledReason) || isBridgeWaitTimeout(attempt.stalledReason)) return false;
+    if (attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) || isAwaitingReauth(attempt.stalledReason)
+      || isBridgeWaitTimeout(attempt.stalledReason)) return false;
     const submission = attempt.submissions?.at(-1);
     if (row.sessionMode === "isolated" && pending.row.sessionMode === "isolated"
       && !attempt.remoteRecovery && !attempt.runtimeOwner

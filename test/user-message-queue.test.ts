@@ -26,6 +26,20 @@ describe.each(["discord", "google-chat"])("%s user-message queue and explicit in
     expect(h.store.get(h.record.id)?.acpSessionId).toBe("same-acp");
   });
 
+  it("runs an idle ordinary message in Queue mode and lets default-mode ordinary input clear a waiting batch", async () => {
+    const h = await fixture(platform);
+    await h.command("mode", "queue-mode", "on");
+    await h.message("a", "ACTIVE"); await h.began.promise;
+    expect(pending(h)).toBeNull();
+    await h.command("q", "queue", "DO_NOT_RUN");
+    await h.command("off", "queue-mode", "off");
+    await h.message("b", "DEFAULT_REPLACEMENT");
+    await wait(() => expect(h.prompts).toHaveLength(2));
+    expect(pending(h)).toBeNull();
+    expect(h.prompts[1]).toContain("DEFAULT_REPLACEMENT");
+    expect(h.prompts.join("\n")).not.toContain("DO_NOT_RUN");
+  });
+
   it("merges ordinary and command contributions in order, deduplicates, and preserves a batch when mode changes", async () => {
     const h = await fixture(platform);
     await h.command("mode", "queue-mode", "on");
@@ -160,6 +174,19 @@ describe.each(["discord", "google-chat"])("%s user-message queue and explicit in
     await h.watcher.tick();
     expect(h.prompts).toHaveLength(1);
     expect(h.prompts[0]).toContain("BEFORE_RESTART\n\n---\n\nSECOND_CONTRIBUTION");
+  });
+
+  it("recovers a durable interrupt admitted before cancellation was applied, once", async () => {
+    const h = await fixture(platform);
+    h.store.admitUserInterrupt({ messageId: "durable-interrupt", platform, channelRef: h.channel.id,
+      sessionRecordId: h.record.id, authorId: "42", text: "RECOVERED_REPLACEMENT", createdUtc: new Date().toISOString() });
+    await (h.host as any).startRecoveredInbound(h.store.getInbound("durable-interrupt"));
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0]).toContain("RECOVERED_REPLACEMENT");
+    expect(h.store.getInbound("durable-interrupt")?.interruptApplied).toBe(true);
+    await h.host.submitUserMessage({ messageId: "durable-interrupt", channel: h.channel,
+      authorId: "42", authorIsBot: false, text: "RECOVERED_REPLACEMENT", userMessageAction: "interrupt" });
+    expect(h.prompts).toHaveLength(1);
   });
 
   it("puts a post-claim append in the next batch without overwriting the claimed prompt", async () => {

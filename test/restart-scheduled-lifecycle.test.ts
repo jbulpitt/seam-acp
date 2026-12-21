@@ -17,6 +17,7 @@ import type { DeliveryNonceLookup } from "../packages/core/src/platforms/chat-ad
 import { attachLocalBridge } from "./local-bridge-fixture.js";
 import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
 import { ReauthParked } from "../packages/core/src/core/reauth-negotiation.js";
+import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 
 const transport = vi.hoisted(() => ({ prompt: vi.fn(), load: vi.fn(), fresh: vi.fn(), delete: vi.fn(), dispose: vi.fn() }));
 const RIDERS = ["SCHEDULE_CHANNEL_RIDER", "SCHEDULE_THREAD_RIDER"];
@@ -89,6 +90,70 @@ function rewriteAsLegacy(store: SessionStore, id: string, legacy = "a".repeat(64
 }
 
 describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () => {
+  it.each(["ownerless exit", "active continuation", "bridge-owned", "unclassified stop", "live mode"] as const)(
+    "reconciles %s without resubmitting the earlier scheduled prompt", async (scenario) => {
+      const mode = scenario === "live mode" ? "live" : "isolated";
+      const h = setup(mode);
+      const orch = h.make();
+      const old = scheduledOccurrenceKey(h.row.id, "2026-12-18T15:24:00.000Z");
+      const next = scheduledOccurrenceKey(h.row.id, "2026-12-21T18:42:00.000Z");
+      const execution = orch.scheduleExecution(h.row);
+      h.store.scheduledOccurrences.prepare(old, h.row, () => execution);
+      const spec = { id: old.id, target: h.row.channelRef, prompt: "OLD SCHEDULED WORK",
+        kind: "scheduled" as const, session: mode, createdUtc: old.scheduledFor! };
+      h.store.turnAttempts.registerOwner("boot");
+      const original = h.store.turnAttempts.claim(spec, execution.fingerprint, "boot", "schedule");
+      h.store.turnAttempts.bind(original, "old-acp");
+      h.store.turnAttempts.startPrompt(original);
+      const evidence = { ...newSubmissionEvidence("old-acp"), phase: "local_write_completed" as const,
+        localWriteCompletedUtc: "2026-12-18T15:24:03.407Z", outcome: "failed" as const,
+        finishedUtc: "2026-12-18T15:38:02.454Z",
+        failure: { kind: scenario === "unclassified stop" ? "unclassified" as const : "agent_exit" as const } };
+      expect(h.store.turnAttempts.recordSubmission(original, evidence)).toBe(true);
+      h.store.turnAttempts.suspend(old.id, "boot");
+      const continuation = h.store.turnAttempts.claim(spec, execution.fingerprint, "boot", "schedule");
+      expect(continuation.generation).toBe(2);
+      if (scenario === "bridge-owned") {
+        expect(h.store.turnAttempts.recordRemoteRecovery(continuation, {
+          version: 1, location: "remote", slot: 1, submissionId: "bridge-submission",
+          acpSessionId: "old-acp", delegatedUtc: new Date().toISOString(),
+        })).toBe(true);
+      }
+      h.store.turnAttempts.suspend(old.id, "boot");
+      const endActivity = scenario === "active continuation" ? orch["scheduledActivity"].begin({
+        occurrenceId: old.id, scheduleId: h.row.id, name: h.row.name, platform: h.row.platform,
+        channelRef: h.row.channelRef, parentRef: h.row.parentRef, mode,
+      }) : undefined;
+      transport.prompt.mockResolvedValue({ stopReason: "end_turn" });
+      const manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }) as any,
+        resolveExecution: row => orch.scheduleExecution(row),
+        reconcileOverlap: (pending, incoming, row) => orch.reconcileScheduledOverlap(pending, incoming, row),
+        onFire: (id, occurrence) => orch.runScheduledPrompt(id, occurrence) });
+      cleanups.push(() => { endActivity?.(); manager.stop(); });
+      await manager["fire"](h.row.id, next);
+      if (scenario === "ownerless exit") {
+        expect(h.store.turnAttempts.get(old.id)).toMatchObject({ state: "cancelled", generation: 2, deliveryDone: false });
+        expect(h.store.scheduledOccurrences.get(old.id)?.settled).toBe(true);
+        expect(h.store.turnAttempts.get(next.id)?.state).toBe("completed");
+        expect(transport.load).not.toHaveBeenCalled();
+        expect(transport.prompt).toHaveBeenCalledTimes(1);
+        expect(transport.prompt.mock.calls[0]?.[0]).toContain(h.row.promptText);
+        expect(h.adapter.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "worker" }),
+          expect.stringContaining("Its submission receipt was retained."), expect.objectContaining({ enforceNonce: true }));
+      } else {
+        expect(h.store.turnAttempts.get(old.id)?.state).toBe("suspended");
+        expect(h.store.scheduledOccurrences.get(old.id)?.settled).toBe(false);
+        expect(h.store.scheduledOccurrences.get(next.id)).toBeNull();
+        expect(transport.prompt).not.toHaveBeenCalled();
+        if (scenario !== "active continuation") {
+          await manager["fire"](h.row.id, scheduledOccurrenceKey(h.row.id, "2026-12-21T18:48:00.000Z"));
+          expect(h.adapter.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "worker" }),
+            expect.stringContaining("missed its scheduled run"), expect.objectContaining({ enforceNonce: true }));
+        }
+      }
+      expect(h.store.turnAttempts.get(old.id)?.submissions).toEqual([{ ...evidence, generation: 1 }]);
+    });
+
   it.each(["cancelled", "completed", "pending", "active", "suspended", "missing"] as const)(
     "a cron fire reconciles a prior %s attempt before deciding whether it is still running", async state => {
       const h = setup("live");

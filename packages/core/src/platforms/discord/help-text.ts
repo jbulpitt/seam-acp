@@ -41,7 +41,8 @@ export function seamHelpSections(pluginHelp: readonly string[] = []): string[] {
       "`/seam cancel force:true` — escalate if the turn ignores cancel",
       "`/seam cancel scope:all` — force-kill every active session",
       "`/seam steer <prompt> [thread] [now]` — steer a node (defaults to here)",
-      "`/seam queue <prompt>` — queue the next live turn (does not abort)",
+      "`/seam queue prompt:…` — append to the waiting user-message batch",
+      "`/seam interrupt prompt:…` — cancel active work, clear that batch and replace",
       "`/seam workflows` — delegation ledger + pending wakes/watches/live-help",
     ].join("\n"),
 
@@ -52,7 +53,7 @@ export function seamHelpSections(pluginHelp: readonly string[] = []): string[] {
       "`mode <id>` · `repo [path] [scope]` · `tools <allow|exclude> [list]`",
       "`approve <always|ask|deny>` — permission policy",
       "`reset` — end this thread's ACP session; next message starts fresh",
-      "`init` — bind this thread + open the config card",
+      "`init` — bind this thread + open the config card (Messages while busy: Interrupt / Queue)",
       "`detach <detached|attached>` — no bot replies (history is kept)",
       "`tts [on|off] [voice] [pace] [style]` — omit options for the settings card",
     ].join("\n"),

@@ -41,6 +41,8 @@ export interface InboundCommandResult {
  * is the idempotency key: reconnect delivery cannot create a second turn.
  */
 export interface InboundAdmission {
+  userMessageAction?: "interrupt";
+  interruptApplied?: boolean;
   messageId: string;
   platform: string;
   channelRef: string;
@@ -64,6 +66,7 @@ export interface InboundAdmission {
 }
 
 export interface NewInboundAdmission {
+  userMessageAction?: "interrupt";
   messageId: string;
   platform: string;
   channelRef: string;

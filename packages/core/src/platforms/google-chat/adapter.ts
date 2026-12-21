@@ -74,7 +74,7 @@ function inboundId(name: string): string {
   return `gchat_${createHash("sha256").update(name).digest("base64url")}`;
 }
 
-type CommandDeps = Pick<GoogleChatCommandDeps, "router" | "mutation" | "runtimeTransition" | "cancelChannel" | "configPlan" | "modelCatalog"> & {
+type CommandDeps = Pick<GoogleChatCommandDeps, "router" | "mutation" | "runtimeTransition" | "cancelChannel" | "configPlan" | "modelCatalog" | "submitUserMessage" | "messagesWhileBusy" | "setMessagesWhileBusy"> & {
   store: Pick<SessionStore, "getByChannel" | "admitInbound" | "getInbound" | "claimInbound" | "completeInboundCommand" | "rebindChannel" | "saveInboundCommandProgress" | "googleChatSpaces">
     & Partial<Pick<SessionStore, "get">>;
   mutation: GoogleChatCommandDeps["mutation"] & Pick<ConfigMutationService, "restoreThreadPresetEntry">;
@@ -237,7 +237,14 @@ export class GoogleChatAdapter implements ChatAdapter {
         && event.appCommandMetadata?.appCommandType !== "QUICK_COMMAND")
         ? { platform: this.platform, id: resourceId(command.space, "spaces") }
         : command.thread ? channelForThread(command.thread) : undefined;
-      await this.receiveCommand(command, inboundId(identity), replyChannel);
+      const commandAttachments: MessageAttachment[] = (message?.attachment ?? []).map(a => ({
+        url: a.attachmentDataRef?.resourceName ?? "", filename: a.contentName ?? "attachment",
+        contentType: a.contentType ?? null, size: 0, platform: this.platform,
+        googleChat: { space: command.space, source: a.source ?? (a.driveDataRef ? "DRIVE_FILE" : "UPLOADED_CONTENT"),
+          driveFileId: a.driveDataRef?.driveFileId, appAuth: true },
+      }));
+      await this.receiveCommand({ ...command, messageId: inboundId(`user-command:${identity}`),
+        deliveryChannel: replyChannel, attachments: commandAttachments }, inboundId(identity), replyChannel);
       return;
     }
     if (event.type !== "MESSAGE") return;
@@ -348,7 +355,8 @@ export class GoogleChatAdapter implements ChatAdapter {
     const admitted = store.getInbound(messageId)!;
     let receipt = admitted.commandResult!;
     if (admitted.state !== "completed") {
-      if (!store.claimInbound(messageId, 0, new Date().toISOString())) {
+      const idempotentUserCommand = command.command === "queue" || command.command === "interrupt" || command.command === "queue-mode";
+      if (!store.claimInbound(messageId, 0, new Date().toISOString()) && !idempotentUserCommand) {
         this.opts.logger.warn({ messageId, command: command.command, state: admitted.state },
           "Google Chat command execution already claimed; duplicate will not repeat it");
         return;
@@ -704,7 +712,7 @@ export class GoogleChatAdapter implements ChatAdapter {
         let cards: GoogleChatCardsMessage;
         if (config) {
           const kind = parameters.command;
-          if (kind !== "agent" && kind !== "model" && kind !== "effort" && kind !== "repo") throw new Error(`Unknown config command: ${kind}`);
+          if (kind !== "agent" && kind !== "model" && kind !== "effort" && kind !== "repo" && kind !== "queue-mode") throw new Error(`Unknown config command: ${kind}`);
           const command: GoogleChatConfigPickerCommand = { command: kind, space, thread: parameters.thread || null,
             args: parameters.value ?? "", user: { id: resourceId(viewer, "users"), name: event.user?.displayName ?? viewer } };
           const notices: string[] = [];

@@ -117,7 +117,7 @@ import { rebuildMigratedAgySession } from "../../core/agy-identity-migration.js"
 import type { WakeManager } from "../../core/wake/manager.js";
 import type { WakeEvent, WakeScheduleRequest } from "../../core/wake/types.js";
 import type { ParkedPromptManager } from "../../core/parked-prompts/manager.js";
-import type { ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
+import type { ParkedAttachment, ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
   saveParkedAttachment,
@@ -2027,9 +2027,11 @@ export class Orchestrator {
 
   /** True when this thread has admitted work, including a tail whose runtime
    * has gone idle while its renderer/finalizer remains wedged (#180). */
-  isChannelBusy(channelRef: string): boolean {
-    if (this.channelQueues.has(this.queueChannelRef(channelRef))) return true;
-    return this.store.listInboundNonterminal(channelRef).length > 0;
+  isChannelBusy(channel: string | ChannelRef): boolean {
+    const id = typeof channel === "string" ? channel : channel.id;
+    const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
+    if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
+    return this.store.listInboundNonterminal(id).some(row => row.platform === platform && !row.commandResult);
   }
 
   private queueEpoch(channelRef: string): number {
@@ -2469,18 +2471,89 @@ export class Orchestrator {
     throw error;
   }
 
-  private async handleIncomingMessage(msg: IncomingMessage): Promise<void> {
+  private readonly userAdmissionTails = new Map<string, Promise<void>>();
+
+  messagesWhileBusy(channel: ChannelRef): "interrupt" | "queue" | "inbox" {
+    const record = this.store.getByChannel(channel.platform, channel.id);
+    const mode = record && this.store.readConfig(record).messagesWhileBusy;
+    return mode ?? (this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt");
+  }
+
+  setMessagesWhileBusy(channel: ChannelRef, mode: "interrupt" | "queue"): void {
+    const record = this.router.ensureSessionRecord({ platform: channel.platform, channelRef: channel.id,
+      ...(channel.parentId ? { parentRef: channel.parentId } : {}), cwd: this.config.REPOS_ROOT });
+    const cfg = this.store.readConfig(record);
+    record.configJson = this.store.writeConfig({ ...cfg, messagesWhileBusy: mode });
+    record.updatedUtc = new Date().toISOString();
+    this.store.upsert(record);
+  }
+
+  /** Commands wait for admission, not for the agent's eventual completion. */
+  async submitUserMessage(msg: IncomingMessage): Promise<void> {
+    let admit!: () => void;
+    let refuse!: (cause: unknown) => void;
+    const admitted = new Promise<void>((resolve, reject) => { admit = resolve; refuse = reject; });
+    void this.handleIncomingMessage({ ...msg, onAdmitted: () => { msg.onAdmitted?.(); admit(); } })
+      .then(admit, refuse);
+    await admitted;
+  }
+
+  private async handleIncomingMessage(msg: IncomingMessage, recovered?: InboundAdmission): Promise<void> {
+    if (!msg.messageId) return this.handleAdmittedUserMessage(msg);
+    const key = this.queueChannelRef(msg.channel.id, msg.channel.platform);
+    const previous = this.userAdmissionTails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const tail = previous.then(() => gate);
+    this.userAdmissionTails.set(key, tail);
+    await previous;
+    try {
+      if (!recovered && this.store.getInbound(msg.messageId)) { msg.onAdmitted?.(); return; }
+      await this.handleAdmittedUserMessage({ ...msg, onAdmitted: () => { msg.onAdmitted?.(); release(); } }, recovered);
+    } finally {
+      release();
+      if (this.userAdmissionTails.get(key) === tail) this.userAdmissionTails.delete(key);
+    }
+  }
+
+  private async handleAdmittedUserMessage(msg: IncomingMessage, recovered?: InboundAdmission): Promise<void> {
     const channelId = msg.channel.id;
     const preemptive = msg.preemptive !== false;
+    let admissionId = recovered?.messageId;
+    let record = recovered ? this.store.get(recovered.sessionRecordId) ?? undefined : undefined;
+    if (recovered) msg.onAdmitted?.();
+    if (msg.userMessageAction === "interrupt" && !recovered) {
+      record = this.router.ensureSessionRecord({ platform: msg.channel.platform, channelRef: channelId,
+        ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
+      const accepted = this.store.admitUserInterrupt({ messageId: msg.messageId!, platform: msg.channel.platform,
+        channelRef: channelId, parentRef: msg.channel.parentId, sessionRecordId: record.id,
+        authorId: msg.authorId, authorName: msg.authorName, text: msg.text,
+        attachments: msg.attachments, deliveryChannel: msg.deliveryChannel, createdUtc: new Date().toISOString() });
+      msg.onAdmitted?.();
+      if (!accepted) return;
+      admissionId = msg.messageId;
+      if (accepted.parked) {
+        await this.editParkedNotice(accepted.parked, "🚫 Cancelled — an explicit interrupt is replacing this batch.");
+        await this.cleanupParkedAttachments(accepted.parked);
+      }
+    }
 
     // Config editor: next file from the editor owner becomes the draft rider.
     // Must run before abort / park so the upload is not treated as a new turn.
-    if (await this.tryConsumeConfigEditorRiderUpload(msg)) return;
+    if (!msg.userMessageAction && await this.tryConsumeConfigEditorRiderUpload(msg)) return;
+
+    const busyMode = this.messagesWhileBusy(msg.channel);
+    if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" && busyMode === "queue" &&
+        (this.isChannelBusy(msg.channel) ||
+         this.store.getParkedByChannel(msg.channel.platform, channelId)))) {
+      await this.appendQueuedUserMessage(msg);
+      return;
+    }
 
     // Supersede the live ACP's request before admission; isolated permissions
     // keep their own owner. A typed answer is a new turn, not a form reply.
     let supersededElicitation = 0;
-    if (msg.raw && preemptive) {
+    if ((msg.raw || msg.messageId) && preemptive) {
       const existing = this.store.getByChannel(msg.channel.platform, channelId);
       if (existing) {
         supersededElicitation = await this.elicitations.cancelForSession(
@@ -2495,7 +2568,7 @@ export class Orchestrator {
     // Inbox mode routes replies before generation changes or aborts; the agent
     // reads them cooperatively. Abort mode continues through the interrupt path.
     if (
-      this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" &&
+      busyMode === "inbox" && msg.userMessageAction !== "interrupt" &&
       preemptive &&
       this.channelQueues.has(this.queueChannelRef(channelId, msg.channel.platform)) &&
       supersededElicitation === 0
@@ -2517,20 +2590,18 @@ export class Orchestrator {
 
     // Clear superseded parked work before abort so turn-end cannot fire it.
     // Offline-bridge parking replaces the row instead.
-    if (msg.raw && preemptive && !this.wouldParkForOfflineBridge(msg)) {
+    if ((msg.raw || msg.messageId) && preemptive && msg.userMessageAction !== "interrupt" && !this.wouldParkForOfflineBridge(msg)) {
       this.lastUserMessageAt.set(channelId, Date.now());
       await this.clearParkedForChannel(
         channelId,
-        "🚫 Cancelled — a newer message is running instead."
+        "🚫 Cancelled — a newer message is running instead.", msg.channel.platform
       );
     }
 
     // Make a real Discord prompt durable BEFORE it waits on an in-memory tail.
     // Synthetic turns intentionally have no messageId and keep using their
     // existing durable owner (dispatch/wake/schedule/parked).
-    let admissionId: string | undefined;
-    let record: SessionRecord | undefined;
-    if (msg.messageId && !this.wouldParkForOfflineBridge(msg)) {
+    if (!admissionId && msg.messageId) {
       // Also a file name (inbound-<id>.json); adapters emit a safe encoding.
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(msg.messageId)) {
         throw new Error(`invalid ${msg.channel.platform} message id`);
@@ -2624,6 +2695,8 @@ export class Orchestrator {
         }
       }
     }
+
+    if (msg.userMessageAction === "interrupt" && admissionId) this.store.markInboundInterruptApplied(admissionId);
 
     // Park offline bridges after interruption, before runtime acquisition.
     // Recover fenced dispatches on exit so interrupted work is not stranded.
@@ -2800,6 +2873,7 @@ export class Orchestrator {
       ...(row.authorName ? { authorName: row.authorName } : {}),
       authorIsBot: false,
       text: row.text,
+      ...(row.userMessageAction ? { userMessageAction: row.userMessageAction } : {}),
       ...(row.deliveryChannel ? { deliveryChannel: row.deliveryChannel } : {}),
       ...(!row.preemptive ? { preemptive: false } : {}),
       ...(row.attachments.length > 0 ? { attachments: row.attachments } : {}),
@@ -2909,6 +2983,9 @@ export class Orchestrator {
   private startRecoveredInbound(row: InboundAdmission, operatorResume = false,
     queueFence?: ChannelQueueFence): Promise<void> {
     const msg = this.inboundMessage(row);
+    if (row.userMessageAction === "interrupt" && !row.interruptApplied && !queueFence) {
+      return this.handleIncomingMessage(msg, row);
+    }
     const run = async (fence: ChannelQueueFence) => {
       if (this.restartCutoff) return;
       if (!this.store.claimInbound(row.messageId, fence.epoch, new Date().toISOString())) return;
@@ -5348,6 +5425,8 @@ export class Orchestrator {
         return this.cmdSteer(interaction);
       case "queue":
         return this.cmdQueue(interaction);
+      case "interrupt":
+        return this.cmdInterrupt(interaction);
       case "workflows":
         return this.cmdWorkflows(interaction);
       case "rebuild":
@@ -7507,11 +7586,13 @@ export class Orchestrator {
    * starts or cancels a turn; the agent reads it at its next `poll_inbox`. The
    * ledger row (kind "inbox") is best-effort, same as the agent push above.
    */
-  pushHumanInbox(record: SessionRecord, from: string, message: string): { queued: number } {
+  pushHumanInbox(record: SessionRecord, from: string, message: string,
+    inbound?: Parameters<SessionStore["admitInbound"]>[0]): { queued: number } {
     const resolved = this.router.describeConfig(record);
     const activeProfile = this.router.getProfile(resolved.agent.value, resolved.location.value);
     const body = activeProfile?.restrictDiscordAccess ? scrubDiscordUrls(message) : message;
-    const stored = this.store.pushInbox(record.id, from, body);
+    const stored = inbound ? this.store.pushInboundInbox(inbound, record.id, from, body) : this.store.pushInbox(record.id, from, body);
+    if (!stored) return { queued: this.store.countInbox(record.id) };
     try {
       this.store.recordDelegation({
         id: stored.id,
@@ -7546,12 +7627,17 @@ export class Orchestrator {
       ...(channel.parentId ? { parentRef: channel.parentId } : {}),
       cwd: msg.cwd ?? this.config.REPOS_ROOT,
     });
-    if (!body) {
+    if (!body && !msg.messageId) {
       this.logger.debug({ channelId: channel.id, sessionId: record.id }, "mid-turn reply had no text; nothing to queue");
       return;
     }
     const from = humanInboxFrom(msg.authorName, msg.authorId);
-    const { queued } = this.pushHumanInbox(record, from, body);
+    const { queued } = this.pushHumanInbox(record, from, body, msg.messageId ? {
+      messageId: msg.messageId, platform: channel.platform, channelRef: channel.id,
+      parentRef: channel.parentId, sessionRecordId: record.id, authorId: msg.authorId,
+      authorName: msg.authorName, text: msg.text, attachments: msg.attachments,
+      deliveryChannel: msg.deliveryChannel, createdUtc: new Date().toISOString(), preemptive: false,
+    } : undefined);
     msg.onAdmitted?.();
     this.logger.info(
       { channelId: channel.id, sessionId: record.id, from, queued },
@@ -7691,9 +7777,9 @@ export class Orchestrator {
    * clear uses this so it does not wipe a row we are about to replace.
    */
   private wouldParkForOfflineBridge(msg: IncomingMessage): boolean {
-    if (msg.channel.platform !== PLATFORM || !msg.raw) return false;
+    if (!msg.messageId && !msg.raw) return false;
     if (!this.bridgeHub) return false;
-    const location = resolveThreadLocation(this.config, msg.channel.id);
+    const location = resolveThreadLocation(this.config, threadPresetKey(msg.channel.platform, msg.channel.id));
     if (this.bridgeHub.isBridgeReady(location)) return false;
     return true;
   }
@@ -7709,7 +7795,7 @@ export class Orchestrator {
     inboundAdmissionId?: string
   ): Promise<boolean> {
     if (!this.wouldParkForOfflineBridge(msg)) return false;
-    const location = resolveThreadLocation(this.config, msg.channel.id);
+    const location = resolveThreadLocation(this.config, threadPresetKey(msg.channel.platform, msg.channel.id));
     await this.parkUserPrompt(msg, location, inboundAdmissionId);
     msg.onAdmitted?.();
     // Race: the host came ready while we staged. Fire now rather than waiting
@@ -7769,9 +7855,65 @@ export class Orchestrator {
       authorName: msg.authorName ?? null,
       kind: "bridge_offline",
       attachments: msg.attachments,
-      busy: this.channelQueues.has(this.queueChannelRef(msg.channel.id)),
+      deliveryChannel: msg.deliveryChannel,
+      busy: this.channelQueues.has(this.queueChannelRef(msg.channel.id, msg.channel.platform)),
       ...(inboundAdmissionId ? { inboundAdmissionId } : {}),
     });
+  }
+
+  private async appendQueuedUserMessage(msg: IncomingMessage): Promise<void> {
+    if (!msg.messageId) throw new Error("Queued user messages require an admission id");
+    const record = this.router.ensureSessionRecord({ platform: msg.channel.platform, channelRef: msg.channel.id,
+      ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
+    const location = resolveThreadLocation(this.config, threadPresetKey(record.platform, record.channelRef));
+    const contributionId = randomUUID();
+    const attachments: ParkedAttachment[] = [];
+    try {
+      for (const a of msg.attachments ?? []) {
+        const bytes = this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
+          const response = await fetch(a.url);
+          if (!response.ok) throw new Error(`download ${response.status} ${response.statusText}`);
+          return Buffer.from(await response.arrayBuffer());
+        })();
+        if (bytes.length > PARKED_ATTACH_MAX_BYTES) throw new Error(`${a.filename} exceeds the parked attachment limit (${PARKED_ATTACH_MAX_BYTES} bytes)`);
+        attachments.push(await saveParkedAttachment(this.config.DATA_DIR, contributionId, {
+          filename: a.filename, mime: a.contentType ?? "application/octet-stream", bytes, unique: true,
+        }));
+      }
+      const now = new Date().toISOString();
+      const result = this.store.appendParkedBatch({ id: contributionId, platform: msg.channel.platform,
+        channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, location, kind: "user_queue",
+        prompt: msg.text, authorId: msg.authorId, authorName: msg.authorName ?? null, attachments,
+        noticeMessageId: null, createdUtc: now, ...(msg.deliveryChannel ? { deliveryChannel: msg.deliveryChannel } : {}),
+      }, { messageId: msg.messageId, platform: msg.channel.platform, channelRef: msg.channel.id,
+        parentRef: msg.channel.parentId, sessionRecordId: record.id, authorId: msg.authorId,
+        authorName: msg.authorName, text: msg.text, attachments: msg.attachments, createdUtc: now,
+        deliveryChannel: msg.deliveryChannel, preemptive: false });
+      if (result.duplicate) {
+        await deleteParkedAttachmentDir(this.config.DATA_DIR, contributionId);
+        msg.onAdmitted?.();
+        return;
+      }
+      const parked = result.parked!;
+      const body = "📥 Queued — waiting for the session and its host. New queued messages append to this batch.";
+      if (parked.noticeMessageId) await this.editParkedNotice(parked, body);
+      else {
+        const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, body, parked.prompt);
+        if (ref) this.store.setParkedNotice(parked.id, ref.id);
+      }
+      msg.onAdmitted?.();
+      this.onParkedChange?.();
+      await this.tryFireParked(msg.channel.id, msg.channel.platform);
+    } catch (error) {
+      // Once admitted, the manifest owns these bytes through reconnect/restart.
+      if (!this.store.getInbound(msg.messageId)) await deleteParkedAttachmentDir(this.config.DATA_DIR, contributionId);
+      throw error;
+    }
+  }
+
+  private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {
+    await Promise.all([...new Set([parked.id, ...parked.attachments.map(a => a.storageId ?? parked.id)])]
+      .map(id => deleteParkedAttachmentDir(this.config.DATA_DIR, id)));
   }
 
   /**
@@ -7780,6 +7922,7 @@ export class Orchestrator {
    */
   private async parkPrompt(args: {
     channel: ChannelRef;
+    deliveryChannel?: ChannelRef;
     location: string;
     prompt: string;
     authorId: string;
@@ -7789,10 +7932,10 @@ export class Orchestrator {
     busy?: boolean;
     inboundAdmissionId?: string;
   }): Promise<ParkedPrompt> {
-    const previous = this.store.getParkedByChannel(PLATFORM, args.channel.id);
+    const previous = this.store.getParkedByChannel(args.channel.platform, args.channel.id);
     if (previous) {
       await this.editParkedNotice(previous, `🚫 Cancelled — replaced by a newer parked prompt.`);
-      await deleteParkedAttachmentDir(this.config.DATA_DIR, previous.id).catch(() => {});
+      await this.cleanupParkedAttachments(previous).catch(() => {});
       this.store.deleteParked(previous.id);
     }
 
@@ -7804,11 +7947,12 @@ export class Orchestrator {
       busy: args.busy === true,
       skipped,
     });
-    const noticeRef = await this.postParkedNotice(args.channel, body, args.prompt);
+    const noticeRef = await this.postParkedNotice(args.deliveryChannel ?? args.channel, body, args.prompt);
 
     const row: ParkedPrompt = {
       id,
-      platform: PLATFORM,
+      ...(args.deliveryChannel ? { deliveryChannel: args.deliveryChannel } : {}),
+      platform: args.channel.platform,
       channelRef: args.channel.id,
       parentRef: args.channel.parentId ?? null,
       location: args.location,
@@ -7851,9 +7995,11 @@ export class Orchestrator {
         continue;
       }
       try {
-        const res = await fetch(a.url);
-        if (!res.ok) throw new Error(`download ${res.status} ${res.statusText}`);
-        const buf = Buffer.from(await res.arrayBuffer());
+        const buf = this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
+          const res = await fetch(a.url);
+          if (!res.ok) throw new Error(`download ${res.status} ${res.statusText}`);
+          return Buffer.from(await res.arrayBuffer());
+        })();
         if (buf.length > PARKED_ATTACH_MAX_BYTES) {
           skipped.push(`${a.filename} (${buf.length} B)`);
           continue;
@@ -7862,6 +8008,7 @@ export class Orchestrator {
           filename: a.filename,
           mime: a.contentType || "application/octet-stream",
           bytes: buf,
+          unique: true,
         });
         kept.push(saved);
       } catch (err) {
@@ -7904,7 +8051,7 @@ export class Orchestrator {
   private async editParkedNotice(parked: ParkedPrompt, text: string): Promise<void> {
     if (!parked.noticeMessageId) return;
     const ref: MessageRef = {
-      channel: {
+      channel: parked.deliveryChannel ?? {
         platform: parked.platform,
         id: parked.channelRef,
         ...(parked.parentRef ? { parentId: parked.parentRef } : {}),
@@ -7915,7 +8062,7 @@ export class Orchestrator {
       const fields = this.promptField(parked.prompt);
       const p: StructuredPanel = {
         color: PARKED_COLOR,
-        title: text.startsWith("▶️") ? "▶️ Running" : "🚫 Cancelled",
+        title: text.startsWith("▶️") ? "▶️ Running" : text.startsWith("📥") ? "📥 Queued" : "🚫 Cancelled",
         description: text,
         fields,
         actions: [],
@@ -7936,20 +8083,23 @@ export class Orchestrator {
     parked: ParkedPrompt,
     consume = () => this.store.deleteParked(parked.id)
   ): Promise<void> {
+    const latest = this.store.getParkedByChannel(parked.platform, parked.channelRef);
+    if (!latest || latest.id !== parked.id) return;
+    parked = latest;
     // Leave the row cancellable while the thread is busy.
-    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef))) {
+    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
       this.logger.info(
         { id: parked.id, channel: parked.channelRef },
         "parked: thread still busy; not firing"
       );
       return;
     }
-    const target: ChannelRef = {
-      platform: PLATFORM,
+    const target: ChannelRef = parked.deliveryChannel ?? {
+      platform: parked.platform,
       id: parked.channelRef,
       ...(parked.parentRef ? { parentId: parked.parentRef } : {}),
     };
-    if (typeof this.adapter.getThreadLiveState === "function") {
+    if (parked.platform === PLATFORM && typeof this.adapter.getThreadLiveState === "function") {
       let state: { locked: boolean; archived: boolean } | undefined;
       let lookupFailed = false;
       try {
@@ -7961,14 +8111,14 @@ export class Orchestrator {
       if (state === undefined && !lookupFailed) {
         this.logger.info({ id: parked.id, channel: parked.channelRef }, "parked: thread deleted; dropping");
         consume();
-        await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+        await this.cleanupParkedAttachments(parked).catch(() => {});
         this.onParkedChange?.();
         return;
       }
       if (state?.locked) {
         this.logger.info({ id: parked.id, channel: parked.channelRef }, "parked: thread is Discord-locked; dropping");
         consume();
-        await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+        await this.cleanupParkedAttachments(parked).catch(() => {});
         this.onParkedChange?.();
         return;
       }
@@ -7980,14 +8130,14 @@ export class Orchestrator {
         "parked: superseded by a newer user message; dropping"
       );
       consume();
-      await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+      await this.cleanupParkedAttachments(parked).catch(() => {});
       this.onParkedChange?.();
       return;
     }
-    if (this.store.getParkedByChannel(PLATFORM, parked.channelRef)?.id !== parked.id) return;
+    if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
     const record = this.router.ensureSessionRecord({
-      platform: PLATFORM,
+      platform: parked.platform,
       channelRef: parked.channelRef,
       ...(parked.parentRef ? { parentRef: parked.parentRef } : {}),
       cwd: this.config.REPOS_ROOT,
@@ -7999,7 +8149,7 @@ export class Orchestrator {
     const cwd = this.effectiveCwd(record);
     const pathLines: string[] = [];
     for (const a of parked.attachments) {
-      const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a);
+      const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a, !!parked.revision);
       if (!bytes) {
         pathLines.push(`- \`${a.filename}\` — could not be loaded from parked storage`);
         continue;
@@ -8009,7 +8159,7 @@ export class Orchestrator {
         const result = await this.bridgeHub.writeAttachment(
           parked.location,
           cwd,
-          a.filename,
+          a.storageName ?? a.filename,
           bytes
         );
         const written = result?.path;
@@ -8020,6 +8170,7 @@ export class Orchestrator {
         );
       } catch (err) {
         this.logger.warn({ err, filename: a.filename, id: parked.id }, "parked: writeAttachment failed");
+        if (parked.revision) throw err;
         pathLines.push(`- \`${a.filename}\` — could not be transferred to the agent host`);
       }
     }
@@ -8031,7 +8182,7 @@ export class Orchestrator {
       prompt = prompt ? `${prompt}${hint}` : hint.trimStart();
     }
 
-    if (this.store.getParkedByChannel(PLATFORM, parked.channelRef)?.id !== parked.id) return;
+    if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
     const queued = parked.kind === "user_queue";
     const runningText = queued
@@ -8060,13 +8211,13 @@ export class Orchestrator {
         "parked: superseded before enqueue; dropping"
       );
       consume();
-      await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+      await this.cleanupParkedAttachments(parked).catch(() => {});
       this.onParkedChange?.();
       return;
     }
     // Cancellation or replacement during attachment transfer must still win.
-    if (this.store.getParkedByChannel(PLATFORM, parked.channelRef)?.id !== parked.id) return;
-    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef))) {
+    if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
+    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
       this.logger.info(
         { id: parked.id, channel: parked.channelRef },
         "parked: thread became busy before enqueue; not firing"
@@ -8077,6 +8228,8 @@ export class Orchestrator {
     const spec: DispatchSpec = {
       id: `parked-${parked.id}`,
       target: parked.channelRef,
+      targetPlatform: parked.platform,
+      ...(parked.deliveryChannel ? { deliveryChannel: parked.deliveryChannel } : {}),
       prompt,
       session: "live",
       kind: "parked",
@@ -8084,8 +8237,15 @@ export class Orchestrator {
       correlationId: parked.id,
       createdUtc: new Date().toISOString(),
     };
-    await this.admitTriggeredDispatch(spec, consume);
-    await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+    const admitted = this.store.admitParkedBatch(parked, spec, consume);
+    if (!admitted) {
+      const updated = this.store.getParked(parked.id);
+      if (updated) await this.fireParked(updated, consume);
+      return;
+    }
+    try { await enqueueDispatchSpec(this.config.DATA_DIR, admitted); }
+    catch (err) { this.logger.warn({ err, id: spec.id }, "trigger dispatch admitted; ingress publication failed"); }
+    await this.cleanupParkedAttachments(parked).catch(() => {});
     this.logger.info(
       { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: parked.location },
       "parked: fired (dispatch enqueued)"
@@ -8094,6 +8254,8 @@ export class Orchestrator {
   }
 
   private parkedSupersededByNewerUser(parked: ParkedPrompt): boolean {
+    // Batches are superseded by durable cancellation, never a timestamp tie.
+    if (parked.revision) return false;
     const lastUser = this.lastUserMessageAt.get(parked.channelRef);
     const parkedAt = Date.parse(parked.createdUtc);
     return (
@@ -8109,8 +8271,11 @@ export class Orchestrator {
    * (wait for `onBridgeReady`), or a newer user message already took over.
    * Admission consumes the row, as in the manager's location sweep.
    */
-  async tryFireParked(channelRef: string): Promise<void> {
-    if (this.channelQueues.has(this.queueChannelRef(channelRef))) return;
+  async tryFireParked(channelRef: string, platform = this.platformForChannel(channelRef)): Promise<void> {
+    const record = this.recordForChannel(channelRef, platform) ?? this.store.get(channelRef);
+    channelRef = record?.channelRef ?? channelRef;
+    platform = record?.platform ?? platform;
+    if (this.isChannelBusy({ platform, id: channelRef })) return;
     // #174: once admission is closed, RETAIN the parked row instead of
     // deleting it and starting a turn. Firing here would admit a brand-new
     // channel turn after the quiesce snapshot; deleting without firing would
@@ -8120,12 +8285,12 @@ export class Orchestrator {
       this.logger.info({ channelRef }, "parked fire deferred to next boot; shutting down");
       return;
     }
-    const parked = this.store.getParkedByChannel(PLATFORM, channelRef);
+    const parked = this.store.getParkedByChannel(platform, channelRef);
     if (!parked) return;
     if (this.parkedSupersededByNewerUser(parked)) {
       await this.clearParkedForChannel(
         channelRef,
-        "🚫 Cancelled — a newer message is running instead."
+        "🚫 Cancelled — a newer message is running instead.", platform
       );
       return;
     }
@@ -8148,12 +8313,14 @@ export class Orchestrator {
 
   private async clearParkedForChannel(
     channelRef: string,
-    notice = "🚫 Cancelled parked prompt."
+    notice = "🚫 Cancelled parked prompt.",
+    platform = this.platformForChannel(channelRef)
   ): Promise<ParkedPrompt | null> {
-    const parked = this.store.deleteParkedByChannel(this.platformForChannel(channelRef), channelRef);
+    const parked = this.store.deleteParkedByChannel(platform, channelRef);
+    this.store.cancelUnstartedUserBatches(platform, channelRef);
     if (!parked) return null;
     await this.editParkedNotice(parked, notice);
-    await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+    await this.cleanupParkedAttachments(parked).catch(() => {});
     this.onParkedChange?.();
     return parked;
   }
@@ -8162,7 +8329,7 @@ export class Orchestrator {
     const rows = this.store.deleteAllParked();
     for (const parked of rows) {
       await this.editParkedNotice(parked, "🚫 Cancelled parked prompt.");
-      await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+      await this.cleanupParkedAttachments(parked).catch(() => {});
     }
     if (rows.length > 0) this.onParkedChange?.();
     return rows;
@@ -8171,7 +8338,7 @@ export class Orchestrator {
   private async dropParkedForDeletedThread(channelRef: string): Promise<void> {
     const parked = this.store.deleteParkedByChannel(PLATFORM, channelRef);
     if (!parked) return;
-    await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+    await this.cleanupParkedAttachments(parked).catch(() => {});
     this.onParkedChange?.();
     this.logger.info({ channelRef, id: parked.id }, "thread deleted; dropping parked prompt");
   }
@@ -8938,89 +9105,28 @@ export class Orchestrator {
   }
 
   private async cmdQueue(i: ChatInputCommandInteraction): Promise<void> {
+    return this.cmdUserMessage(i, "queue");
+  }
+
+  private async cmdInterrupt(i: ChatInputCommandInteraction): Promise<void> {
+    return this.cmdUserMessage(i, "interrupt");
+  }
+
+  private async cmdUserMessage(i: ChatInputCommandInteraction, action: "queue" | "interrupt"): Promise<void> {
     const prompt = (i.options.getString("prompt", true) ?? "").trim();
-    if (!prompt) {
-      await replyToInteraction(i, {
-        content: "Pass a `prompt:` to queue.",
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
+    if (!prompt) { await replyToInteraction(i, { content: "Pass a `prompt:`.", flags: MessageFlags.Ephemeral }); return; }
     const record = this.recordFromInteraction(i);
-    if (!record) {
-      await replyToInteraction(i, { content: "Use inside a thread.", flags: MessageFlags.Ephemeral });
+    if (!record) { await replyToInteraction(i, { content: "Use inside a thread.", flags: MessageFlags.Ephemeral }); return; }
+    if (action === "queue" && this.store.hasThreadVoiceBufferedSegments(record.platform, record.channelRef)) {
+      await replyToInteraction(i, { content: "Thread Voice already has buffered or batched text for this thread. Wait for it to dispatch, or stop with `discard-pending:true`, before using `/seam queue`.", flags: MessageFlags.Ephemeral });
       return;
     }
-    if (this.store.hasThreadVoiceBufferedSegments(PLATFORM, record.channelRef)) {
-      await replyToInteraction(i, {
-        content: "Thread Voice already has buffered or batched text for this thread. Wait for it to dispatch, or stop with `discard-pending:true`, before using `/seam queue`.",
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
-    const channelId = record.channelRef;
-    const location = resolveThreadLocation(this.config, channelId);
-    const busy = this.channelQueues.has(this.queueChannelRef(channelId));
-    const ready = !!this.bridgeHub?.isBridgeReady(location);
-    const channel: ChannelRef = {
-      platform: PLATFORM,
-      id: channelId,
-      ...(record.parentRef ? { parentId: record.parentRef } : {}),
-    };
-
-    if (!busy && ready) {
-      // D2/D4: a sitting #88/#89 row must not survive this run-now, or it
-      // surprise-fires when this turn ends. Stamp lastUser so an in-flight
-      // fireParked of the old row is also treated as superseded.
-      this.lastUserMessageAt.set(channelId, Date.now());
-      await this.clearParkedForChannel(
-        channelId,
-        "🚫 Cancelled — replaced by a newer parked prompt."
-      );
-      try {
-        await this.sendResultCard(
-          channel,
-          "▶️ queued prompt",
-          "Running now.",
-          PARKED_COLOR,
-          // #154: identifiable from the card alone.
-          this.promptField(prompt)
-        );
-      } catch (err) {
-        this.logger.warn({ err, channel: channelId }, "queue: run-now notice failed");
-      }
-      const spec: DispatchSpec = {
-        id: randomUUID(),
-        target: channelId,
-        prompt,
-        session: "live",
-        kind: "parked",
-        location,
-        createdUtc: new Date().toISOString(),
-      };
-      await enqueueDispatchSpec(this.config.DATA_DIR, spec, this.store.turnAttempts);
-      await replyToInteraction(i, "▶️ Running now — nothing was in flight.");
-      return;
-    }
-
-    await this.parkPrompt({
-      channel,
-      location,
-      prompt,
-      authorId: i.user.id,
-      authorName: i.user.globalName || i.user.username || null,
-      kind: "user_queue",
-      busy,
-    });
-    const host = this.parkedHostLabel(location);
-    const wait = busy
-      ? ready
-        ? "when the current turn ends"
-        : `when the current turn ends, or when **${host}** reconnects`
-      : `when **${host}** reconnects`;
-    await replyToInteraction(i,
-      `📥 Queued — will run ${wait}. A normal message runs now and cancels this queue.`
-    );
+    await this.submitUserMessage({ messageId: `${action}_${i.id ?? randomUUID()}`,
+      channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
+      authorId: i.user.id, authorName: i.user.globalName || i.user.username, authorIsBot: false,
+      text: prompt, userMessageAction: action });
+    await replyToInteraction(i, action === "queue" ? "📥 Added to the user-message batch; it runs when the session is ready."
+      : "Interrupt accepted — replacing the active turn and clearing the pending user-message batch.");
   }
 
   // --- agent-defined watches (#60) ------------------------------------------
@@ -9391,8 +9497,9 @@ export class Orchestrator {
     // These executors own different cards, outside the injected-turn path.
     if (spec.kind === "compact" || spec.kind === "thread_voice"
       || (spec.kind === "ingest" && spec.session !== "live")) return;
-    const target: ChannelRef = this.dispatchChannel(spec);
-    const record = await this.bindThreadRecord(target, spec.cwd);
+    const bindingTarget = this.dispatchChannel(spec);
+    const target = spec.deliveryChannel ?? bindingTarget;
+    const record = await this.bindThreadRecord(bindingTarget, spec.cwd);
     const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
     const isolated = spec.session === "isolated" || Boolean(preset || spec.agentId);
     const described = this.router.describeConfig(record, isolated ? {
@@ -9583,8 +9690,9 @@ export class Orchestrator {
       statusCardDone: false,
     };
 
-    const target: ChannelRef = this.dispatchChannel(spec);
-    let record = await this.bindThreadRecord(target, spec.cwd);
+    const bindingTarget = this.dispatchChannel(spec);
+    const target = spec.deliveryChannel ?? bindingTarget;
+    let record = await this.bindThreadRecord(bindingTarget, spec.cwd);
 
     // Preset worker (#23): dispatch to a reusable stateless identity instead of
     // the target thread's own session. Resolve the preset, force an isolated run
@@ -11071,7 +11179,7 @@ export class Orchestrator {
    * but never silent). A self-scoped compaction has actor == target.
    */
   private async dispatchCompact(spec: DispatchSpec): Promise<{ output: string; stopReason: string }> {
-    const target: ChannelRef = this.dispatchChannel(spec);
+    const target = this.dispatchChannel(spec);
     const record = await this.bindThreadRecord(target, spec.cwd);
     const actor = spec.returnTo ?? spec.target;
 
@@ -14637,7 +14745,7 @@ export class Orchestrator {
   async cancelChannel(channel: ChannelRef) {
     const record = this.router.ensureSessionRecord({ platform: channel.platform, channelRef: channel.id,
       ...(channel.parentId ? { parentRef: channel.parentId } : {}), cwd: this.config.REPOS_ROOT });
-    const parked = await this.clearParkedForChannel(record.channelRef);
+    const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
     let outcome: Awaited<ReturnType<SessionRouter["abortTurn"]>>;
     try {
@@ -14662,7 +14770,7 @@ export class Orchestrator {
     await this.voiceConsoleControl?.cancelBindingSpeech(record.channelRef).catch((err) =>
       this.logger.warn({ err, channelRef: record.channelRef }, "force cancel binding speech failed")
     );
-    const parked = await this.clearParkedForChannel(record.channelRef);
+    const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
     if (!this.router.hasRuntime(record.id)) {
       const queue = this.inspectChannelQueue(record.channelRef);

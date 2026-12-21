@@ -1,13 +1,15 @@
+import type { ChannelRef } from "../../platforms/chat-adapter.js";
+
 /**
- * One parked user prompt — at most one per thread.
+ * One parked user-message batch — at most one per bound session.
  *
  * #88: waiting for a remote bridge to finish hello + prepare() so it can run
  * as a live turn (`kind: "bridge_offline"`).
  * #89: waiting for the current turn on this thread to finish
  * (`kind: "user_queue"`). Same row, same replace/cancel/fire helpers.
  *
- * Distinct from wakes (#59): no due time, no catch-up window. Latest write
- * replaces. Delivery is event-driven (`onBridgeReady` and, for #89, turn-end),
+ * Distinct from wakes (#59): no due time, no catch-up window. Delivery is
+ * event-driven (`onBridgeReady` and, for #89, turn-end),
  * not a sweeper.
  */
 
@@ -19,6 +21,10 @@ export interface ParkedAttachment {
   filename: string;
   mime: string;
   size: number;
+  /** Unique stored name; omitted on legacy manifests. */
+  storageName?: string;
+  /** Contribution storage survives a concurrent claim of its previous batch. */
+  storageId?: string;
 }
 
 export interface ParkedPrompt {
@@ -38,4 +44,8 @@ export interface ParkedPrompt {
   noticeMessageId: string | null;
   attachments: ParkedAttachment[];
   createdUtc: string;
+  /** Changes on each append; dispatch admission compares this revision. */
+  revision?: number;
+  /** First contribution owns replies, independently of the session binding. */
+  deliveryChannel?: ChannelRef;
 }

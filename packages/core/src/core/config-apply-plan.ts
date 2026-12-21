@@ -1086,7 +1086,7 @@ export class ConfigApplyPlan {
       this.publishChannelIdentity();
       return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal: undefined, fastRetireFailed: false };
     }
-    if (plan.permission !== undefined || plan.statusCardStyle !== undefined || plan.simpleCardGif !== undefined) {
+    if (plan.messagesWhileBusy !== undefined || plan.permission !== undefined || plan.statusCardStyle !== undefined || plan.simpleCardGif !== undefined) {
       const record = this.router.ensureSessionRecord({
         platform: "discord",
         channelRef: draft.threadId,
@@ -1115,6 +1115,10 @@ export class ConfigApplyPlan {
         } else {
           cfg.simpleCardGif = plan.simpleCardGif;
         }
+      }
+      if (plan.messagesWhileBusy !== undefined) {
+        if (plan.messagesWhileBusy === null) delete cfg.messagesWhileBusy;
+        else cfg.messagesWhileBusy = plan.messagesWhileBusy;
       }
       this.persistConfig(record, cfg);
       if (plan.permission !== undefined) await this.runtime.applyPermissionMode(record);

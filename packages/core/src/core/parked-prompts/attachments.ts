@@ -6,6 +6,7 @@
  */
 import { promises as fsp } from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { MessageAttachment } from "../../platforms/chat-adapter.js";
 import type { ParkedAttachment } from "./types.js";
 
@@ -24,13 +25,15 @@ function safeName(name: string): string {
 export async function saveParkedAttachment(
   dataDir: string,
   parkedId: string,
-  file: { filename: string; mime: string; bytes: Buffer }
+  file: { filename: string; mime: string; bytes: Buffer; unique?: boolean }
 ): Promise<ParkedAttachment> {
   const dir = dirFor(dataDir, parkedId);
   await fsp.mkdir(dir, { recursive: true });
   const filename = safeName(file.filename);
-  await fsp.writeFile(path.join(dir, filename), file.bytes);
-  return { filename, mime: file.mime, size: file.bytes.length };
+  const storageName = file.unique ? `${randomUUID()}-${filename}` : filename;
+  await fsp.writeFile(path.join(dir, storageName), file.bytes);
+  return { filename, mime: file.mime, size: file.bytes.length,
+    ...(file.unique ? { storageName, storageId: parkedId } : {}) };
 }
 
 export async function deleteParkedAttachmentDir(dataDir: string, parkedId: string): Promise<void> {
@@ -61,11 +64,13 @@ export async function loadParkedAttachments(
 export async function loadParkedAttachmentBytes(
   dataDir: string,
   parkedId: string,
-  a: ParkedAttachment
+  a: ParkedAttachment,
+  required = false,
 ): Promise<Buffer | null> {
   try {
-    return await fsp.readFile(path.join(dirFor(dataDir, parkedId), safeName(a.filename)));
-  } catch {
+    return await fsp.readFile(path.join(dirFor(dataDir, a.storageId ?? parkedId), safeName(a.storageName ?? a.filename)));
+  } catch (error) {
+    if (required) throw error;
     return null;
   }
 }

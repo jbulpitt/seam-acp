@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { access, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { DelegationKind } from "../types.js";
 import { parseDispatchWorker } from "../location.js";
+import type { ChannelRef } from "../../platforms/chat-adapter.js";
 
 export interface SelfMigrationDispatchTarget {
   agent: string;
@@ -36,6 +37,8 @@ export interface DispatchSpec {
   target: string;
   /** Explicit platform for new cross-platform routes; omitted keeps legacy bare lookup. */
   targetPlatform?: string;
+  /** Reply destination may be a topic of a root-bound Chat session. */
+  deliveryChannel?: ChannelRef;
   prompt: string;
   session: DispatchSessionMode;
   /** Run next after the active turn; any session reset waits for this dispatch. */
@@ -254,6 +257,7 @@ export const DispatchSpecSchema = z.object({
   id: z.string().optional(),
   target: z.string().min(1, "target (a thread or Space id) is required"),
   targetPlatform: z.string().min(1).optional(),
+  deliveryChannel: z.object({ platform: z.string().min(1), id: z.string().min(1), parentId: z.string().optional() }).optional(),
   prompt: z.string().min(1, "prompt is required"),
   session: z.enum(["live", "isolated"]).default("live"),
   interrupt: z.object({ fresh: z.boolean() }).optional(),

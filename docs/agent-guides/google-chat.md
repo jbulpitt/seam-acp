@@ -13,9 +13,9 @@ session Space, adds the requester as manager, and binds one ACP session to its
 root. Automatic launches use that message as the first prompt and title.
 `/new` creates an empty session and replies with its Space link.
 
-Every native thread inside that Space shares the same session. A new message
-interrupts the running turn, as in Discord; its predecessor's card settles as
-cancelled. A top-level prompt gets top-level output; a native-thread prompt gets its status,
+Every native thread inside that Space shares the same session. By default a new
+message interrupts the running turn, as in Discord; its predecessor's card settles
+as cancelled. Queue mode, described below, waits instead. A top-level prompt gets top-level output; a native-thread prompt gets its status,
 text and files in that thread. Each admitted prompt retains its own target
 through queuing, controller restart and bridge reattachment. Previously admitted
 work that has not been superseded recovers in admission order. Native-thread
@@ -409,3 +409,38 @@ output is enabled, uploaded files remain in the configured Shared Drive under
 its selected sharing policy. Native images instead remain in Chat under the
 Space's membership and retention policies. This guide describes the integration, not a
 deployment's terms of service or privacy policy.
+
+## Messages while busy, queue and interrupt
+
+`/queue-mode on` makes ordinary messages wait while the session is busy or has
+a waiting batch. `/queue-mode off` restores Interrupt mode. Bare `/queue-mode`
+shows the effective mode with Enable Queue and Disable Queue buttons. Changing
+mode preserves ACP context, active work and already queued contributions. Without
+a session override, an explicit global cooperative inbox setting remains in use.
+
+`/queue <prompt>` always appends to the pending user-message batch, in either
+mode. Ordinary messages in Queue mode join that batch. Contributions keep admission
+order with `\n\n---\n\n` separators; files with the same filename stay distinct.
+When idle and the host is ready, the batch is claimed and runs once. An append
+that arrives after that claim starts a separate batch.
+
+`/interrupt <prompt>` clears the pending user-message batch, cancels active work
+through the normal preemptive path and submits the replacement in the same ACP
+session. Offline replacements are durable. Schedules, wakes, handoffs and inbox
+items retain their separate lifecycles. The usual command access rules apply.
+
+All topics in a root-bound session Space share its batch and busy mode. The first
+contribution's destination owns batch replies, even if later contributions arrive
+in another topic. Legacy topic-bound sessions remain independent.
+
+Register these **Slash command** entries in the Chat API Configuration's Commands
+section, with **Open a dialog unchecked**. Existing ids 1–7 stay unchanged:
+
+- `/queue-mode`, id **8**, description `Messages while busy: /queue-mode on|off`.
+- `/queue`, id **9**, description `Append to the waiting batch: /queue <prompt>`.
+- `/interrupt`, id **10**, description `Replace active work: /interrupt <prompt>`.
+
+Registration is per Chat app. Code installation alone does not register commands.
+For a staging acceptance, register them on the dedicated staging app; production
+activation is a separate decision. Discord registers `/seam interrupt` with its
+normal command tree and keeps the existing 8,000-character registration budget.

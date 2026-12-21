@@ -1,4 +1,5 @@
 import type { GoogleChatAnnotation } from "./spaces.js";
+import type { ChannelRef, MessageAttachment } from "../chat-adapter.js";
 
 export const GOOGLE_CHAT_COMMANDS = [
   { command: "new", id: 1, name: "/new", description: "Start a fresh threaded session: /new [name]", type: "SLASH_COMMAND" },
@@ -8,6 +9,9 @@ export const GOOGLE_CHAT_COMMANDS = [
   { command: "repo", id: 5, name: "/repo", description: "Set this session's repo: /repo <path>", type: "SLASH_COMMAND" },
   { command: "effort", id: 6, name: "/effort", description: "Set this session's effort: /effort <level>", type: "SLASH_COMMAND" },
   { command: "schedules", id: 7, name: "/schedules", description: "Manage this Space's schedules privately", type: "SLASH_COMMAND" },
+  { command: "queue-mode", id: 8, name: "/queue-mode", description: "Messages while busy: /queue-mode on|off", type: "SLASH_COMMAND" },
+  { command: "queue", id: 9, name: "/queue", description: "Append to the waiting batch: /queue <prompt>", type: "SLASH_COMMAND" },
+  { command: "interrupt", id: 10, name: "/interrupt", description: "Clear the waiting batch and replace active work: /interrupt <prompt>", type: "SLASH_COMMAND" },
 ] as const;
 
 export type GoogleChatCommandName = typeof GOOGLE_CHAT_COMMANDS[number]["command"];
@@ -37,6 +41,9 @@ export function parseGoogleChatNewArgs(args: string): GoogleChatNewArgs {
 }
 
 export interface GoogleChatCommand {
+  messageId?: string;
+  deliveryChannel?: ChannelRef;
+  attachments?: MessageAttachment[];
   command: GoogleChatCommandName;
   args: string;
   space: string;

@@ -62,6 +62,20 @@ describe("auth confirmation survives runtime lifecycle", () => {
           stalledReason: checking, remoteRecovery: before[i]!.remoteRecovery,
           submissions: before[i]!.submissions, outcome: null, deliveryDone: false });
       }
+
+      // Sign-in confirmation does not identify an older task in shared history.
+      expect(acceptReauthWait(h.store.turnAttempts, ids[0]!)).not.toBeNull();
+      const confirmed = h.store.turnAttempts.get(ids[0]!)!;
+      await restarted.reconcileRemoteRecoveries();
+      await (restarted as any).settleTrackedContinuations();
+      const refusal = await (restarted as any).continueSuspendedTurn(ids[0]!);
+      expect(refusal).toMatch(/multiple unfinished tasks|shared.*task/i);
+      await watcher.tick();
+      expect(requeue).not.toHaveBeenCalled();
+      expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(8);
+      expect(h.store.turnAttempts.get(ids[0]!)).toMatchObject({ state: "suspended", generation: 1,
+        stalledReason: confirmed.stalledReason, remoteRecovery: before[0]!.remoteRecovery,
+        submissions: before[0]!.submissions, outcome: null, deliveryDone: false });
     } finally { watcher.stop(); requeue.mockRestore(); await h.close(); }
   }, 60_000);
 

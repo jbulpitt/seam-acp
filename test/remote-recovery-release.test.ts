@@ -41,6 +41,29 @@ async function delegated() {
 }
 
 describe("remote recovery release", () => {
+  it.each([
+    { auth: true, peerState: "suspended", sameSession: true, released: false },
+    { auth: false, peerState: "suspended", sameSession: true, released: true },
+    { auth: true, peerState: "completed", sameSession: true, released: true },
+    { auth: true, peerState: "suspended", sameSession: false, released: true },
+  ])("auth confirmation cannot select a shared task; other loss stays recoverable: %j", async ({ auth, peerState, sameSession, released }) => {
+    const { attempts, claimed } = await delegated();
+    attempts.markStalled(claimed.id, auth ? "reauth-completed: provider authentication was completed outside this turn" : "bridge detached");
+    const captured = attempts.get(claimed.id)!;
+    const peer = attempts.claim(spec("peer"), "identity", "boot-1");
+    attempts.bind(peer, sameSession ? binding.acpSessionId : "different-session");
+    attempts.recordRemoteRecovery(peer, { ...binding, submissionId: "peer-submission",
+      acpSessionId: sameSession ? binding.acpSessionId : "different-session" });
+    if (peerState === "completed") attempts.complete(peer, { id: peer.id, target: peer.spec.target,
+      status: "completed", output: "PEER-DONE", finishedUtc: "2026-09-24T12:00:00.000Z" });
+    else attempts.markStalled(peer.id, "reauth-waiting: provider authentication expired");
+    const before = attempts.get(claimed.id)!;
+    expect(attempts.releaseLostRemoteRecovery(captured, binding)).toBe(released);
+    if (!released) expect(attempts.get(claimed.id)).toMatchObject({ state: "suspended",
+      generation: before.generation, remoteRecovery: before.remoteRecovery, stalledReason: before.stalledReason });
+    expect(attempts.get(peer.id)?.state).toBe(peerState);
+  });
+
   it.each(["reauth-waiting: provider authentication expired", "reauth-completed: rechecking provider sign-in since=2026-12-18T00:00:00Z"])("a stale same-generation release preserves the current auth hold: %s", async reason => {
     const { attempts, claimed } = await delegated();
     attempts.markStalled(claimed.id, "bridge detached");

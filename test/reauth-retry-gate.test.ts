@@ -49,6 +49,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
       await orch.reconcileRemoteRecoveries();
       await (orch as any).settleTrackedContinuations();
       await orch.recoverWaitingTurns("fixture");
+      expect(requeue).not.toHaveBeenCalled();
       await watcher.tick();
       const restarted = h.makeOrchestrator(router);
       restarted.setDispatchWatcher(watcher);
@@ -80,6 +81,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1 });
       expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
       expect(acceptReauthWait(h.store.turnAttempts, id)).toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(id)).toBeNull();
       await Promise.all([orch.reconcileRemoteRecoveries(), orch.recoverWaitingTurns("fixture")]);
       await (orch as any).settleTrackedContinuations();
       await watcher.tick();

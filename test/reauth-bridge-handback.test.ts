@@ -63,9 +63,9 @@ describe("terminal auth recovery handback", () => {
       if (mode === "retained-accepted") expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
       oldBridge = false;
       await orch.reconcileRemoteRecoveries();
-      expect(h.store.turnAttempts.get(id)?.remoteRecovery).toBeUndefined();
+      expect(Boolean(h.store.turnAttempts.get(id)?.remoteRecovery)).toBe(retained && mode !== "retained-accepted");
       expect(adopt).not.toHaveBeenCalled();
-      if (retained) expect((await h.client.listSlots()).health.find(row => row.slot === oldSlot)?.alive).toBe(false);
+      if (mode === "retained-accepted") expect((await h.client.listSlots()).health.find(row => row.slot === oldSlot)?.alive).toBe(false);
       else expect((await h.client.listSlots()).health.find(row => row.slot === oldSlot)?.pid).toBe(oldPid);
 
       const replies: string[] = [];

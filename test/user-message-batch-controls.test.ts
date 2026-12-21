@@ -77,15 +77,52 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
   it("retains the button interrupt offline across restart and lets later input append", async () => {
     let h = await fixture(platform); h.setReady(false);
     await h.command("q", "queue", "OFFLINE_BATCH");
+    await h.command("mode", "queue-mode", "on");
+    await h.message("file", "WITH_FILE", "topic-a", [{ filename: "offline.bin", contentType: "application/octet-stream", size: 4,
+      url: "data:application/octet-stream;base64,ZmlsZQ==" }]);
     const card = h.batchCard(); await h.click(card, "Interrupt");
     await h.command("later", "queue", "LATER");
-    await wait(() => expect(h.store.getParkedByChannel(platform, h.channel.id)?.prompt).toBe("OFFLINE_BATCH\n\n---\n\nLATER"));
+    await wait(() => expect(h.store.getParkedByChannel(platform, h.channel.id)?.prompt).toBe("OFFLINE_BATCH\n\n---\n\nWITH_FILE\n\n---\n\nLATER"));
     const dir = h.dir; await h.close(true);
     h = await fixture(platform, { directory: dir }); h.manager.start(); await h.manager.drain();
     await wait(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
     await h.watcher.tick();
+    expect(h.hub.writeAttachment.mock.calls.map((c: any) => c[3]?.toString())).toEqual(["file"]);
     expect(h.prompts).toHaveLength(1);
-    expect(h.prompts[0]).toContain("OFFLINE_BATCH\n\n---\n\nLATER");
+    expect(h.prompts[0]).toContain("OFFLINE_BATCH\n\n---\n\nWITH_FILE\n\n---\n\nLATER");
+  });
+
+  it("serializes competing Cancel and Interrupt clicks without touching any later batch", async () => {
+    const h = await fixture(platform); h.setReady(false);
+    await h.command("q", "queue", "OLD_BATCH"); const card = h.batchCard();
+    await Promise.all([h.click(card, "Cancel", "42", "cancel-race"), h.click(card, "Interrupt", "43", "interrupt-race")]);
+    await h.command("later", "queue", "LATER_BATCH");
+    const later = h.store.getParkedByChannel(platform, h.channel.id)!;
+    await h.click(card, "Interrupt", "43", "interrupt-race");
+    await h.click(card, "Cancel", "42", "cancel-race");
+    expect(h.store.getParked(later.id)?.prompt).toBe(later.prompt);
+    expect(later.prompt).toContain("LATER_BATCH");
+    expect(h.prompts).toHaveLength(0);
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
+  });
+
+  it("retires a queued card whose post finishes after the batch was claimed", async () => {
+    const h = await fixture(platform), posting = deferred(), release = deferred();
+    h.setReady(false); h.manager.start();
+    const send = h.output.sendPanel.getMockImplementation()!;
+    h.output.sendPanel.mockImplementation(async (target: any, panel: any) => {
+      if (panel.title === "📥 Queued") { posting.resolve(); await release.promise; }
+      return send(target, panel);
+    });
+    const queued = h.command("q", "queue", "CLAIM_BEFORE_POST");
+    try {
+      await posting.promise; h.setReady(true); await h.manager.drain();
+      expect(h.store.getParkedByChannel(platform, h.channel.id)).toBeNull();
+    } finally { release.resolve(); }
+    await queued;
+    expect([...h.panels.values()].every(p => !p.panel.actions?.flat().length)).toBe(true);
+    await h.watcher.tick();
+    expect(h.prompts).toHaveLength(1);
   });
 
   it("keeps persistent controls usable after restart and refuses a different binding", async () => {

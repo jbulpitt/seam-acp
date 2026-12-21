@@ -2845,6 +2845,8 @@ export class Orchestrator {
         }
         endTurn();
         if (inboundMessageId) meta.inboundMessageIds?.delete(inboundMessageId);
+        // FIFO may release before finalization completes its inbound receipt.
+        if (!this.channelQueues.has(channelId)) this.trackContinuation(this.tryFireParked(channelId));
       }
     });
     // Keep the stored link nonrejecting so later tasks run without unhandled

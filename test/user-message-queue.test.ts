@@ -6,11 +6,13 @@ afterEach(async () => { for (const h of fixtures.splice(0).reverse()) await h.cl
 async function fixture(platform: string, inbox = false, options?: Parameters<typeof userQueueFixture>[2]) {
   const h = await userQueueFixture(platform, inbox, options); fixtures.push(h); return h;
 }
-const wait = (check: () => void) => vi.waitFor(check, { timeout: 10_000, interval: 10 });
+const wait = (check: () => void) => vi.waitFor(check, { timeout: 2000, interval: 10 });
 const pending = (h: Awaited<ReturnType<typeof fixture>>) => h.store.getParkedByChannel(h.channel.platform, h.channel.id);
 async function runBatch(h: Awaited<ReturnType<typeof fixture>>) {
   h.active.resolve(); await h.activeEnded.promise;
-  await wait(() => expect(h.store.turnAttempts.list("pending").some(a => a.spec.kind === "parked")).toBe(true));
+  await wait(() => expect(h.store.turnAttempts.list("pending").some(a => a.spec.kind === "parked"), JSON.stringify({
+    inbound: h.store.listInboundNonterminal(), logs: h.logs.slice(-10),
+  })).toBe(true));
   await h.watcher.tick();
 }
 
@@ -239,7 +241,7 @@ it("shows the native Chat queue-mode picker and applies its selection without to
     user: { name: "users/42", displayName: "Tester" }, message: { name: "spaces/home/messages/mode-card" },
     action: { actionMethodName: button.onClick.action.function, parameters: button.onClick.action.parameters },
     common: { invokedFunction: button.onClick.action.function } };
-  await h.input.receiveEvent(click); await h.input.receiveEvent(click);
+  await h.input.receiveEvent(click, undefined, "mode-click"); await h.input.receiveEvent(click, undefined, "mode-click");
   expect(h.host.messagesWhileBusy(h.channel)).toBe("queue");
   expect(pending(h)?.prompt).toBe("KEEP_PENDING");
   expect(h.router.getOrStartRuntime).not.toHaveBeenCalled();

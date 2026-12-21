@@ -24,7 +24,8 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
   const store = new SessionStore(path.join(dir, "seam.db"));
   const channel: ChannelRef = platform === "discord" ? { platform, id: "100", parentId: "10" }
     : { platform, id: options.legacyTopics ? "home.topic-a" : "home" };
-  const now = new Date().toISOString(), logger = pino({ level: "silent" });
+  const logs: any[] = [];
+  const now = new Date().toISOString(), logger = pino({ level: "trace" }, { write(line) { logs.push(JSON.parse(line)); } });
   const record = { id: `${platform}:${channel.id}`, platform, channelRef: channel.id, parentRef: channel.parentId ?? null,
     agentId: "codex", acpSessionId: "same-acp", repoPath: dir, configJson: "{}", createdUtc: now, updatedUtc: now };
   if (!store.get(record.id)) store.upsert(record);
@@ -82,7 +83,7 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
       SEAM_DISPATCH_STATUS_PANEL: false, REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map() } as any });
   const readyListeners = new Set<(host: string) => void>();
   const hub = { isBridgeReady: () => ready, onBridgeReady: (listener: (host: string) => void) => { readyListeners.add(listener); return () => readyListeners.delete(listener); },
-    markSessionBridge: () => {}, writeAttachment: vi.fn(async (_host: string, _cwd: string, name: string) => ({ path: `${dir}/${name}` })) };
+    markSessionBridge: () => {}, rpc: vi.fn(async () => null), writeAttachment: vi.fn(async (_host: string, _cwd: string, name: string) => ({ path: `${dir}/${name}` })) };
   host.setBridgeHub(hub as any);
   input.setCommandDeps({ store, router, mutation: { readThreadPresetEntry: () => undefined },
     runtimeTransition: {}, configPlan: {}, modelCatalog: fixtureModelCatalog([]),
@@ -123,7 +124,7 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
     await (host as any)[action === "queue" ? "cmdQueue" : "cmdInterrupt"](interaction);
   }
   let closed = false;
-  return { dir, store, record, channel, host, router, runtime, input, api, output, prompts, posted, watcher, manager, hub,
+  return { dir, store, record, channel, host, router, runtime, input, api, output, prompts, posted, watcher, manager, hub, logs,
     active, began, activeEnded, message, command,
     maxConcurrent: () => maxConcurrent, setReady(value: boolean) { ready = value; if (value) for (const listener of readyListeners) listener("local"); },
     async close(preserveFiles = false) {

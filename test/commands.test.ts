@@ -108,7 +108,7 @@ describe("/seam — everyday surface", () => {
     expect(() => buildSeamCommand().toJSON()).not.toThrow();
   });
 
-  it("registers exactly 8 top-level slots (5 subcommands + 3 groups)", () => {
+  it("registers exactly 9 top-level slots (6 subcommands + 3 groups)", () => {
     const json = seam();
     expect(json.options?.length ?? 0).toBe(9);
     expect(json.options?.length ?? 0).toBeLessThanOrEqual(25);

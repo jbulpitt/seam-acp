@@ -1,0 +1,108 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { userQueueFixture, deferred } from "./helpers/user-message-queue.js";
+const all: Awaited<ReturnType<typeof userQueueFixture>>[] = [];
+afterEach(async () => { for (const h of all.splice(0).reverse()) await h.close(); vi.restoreAllMocks(); });
+async function fixture(platform: string, options?: Parameters<typeof userQueueFixture>[2]) {
+  const h = await userQueueFixture(platform, false, options); all.push(h); h.installComponents(); return h;
+}
+const wait = (f: () => void) => vi.waitFor(f, { timeout: 2000, interval: 10 });
+
+describe.each(["discord", "google-chat"])("%s exact queued batch controls", platform => {
+  it("shows Interrupt and Cancel, and cancels only the shown waiting batch while active work continues", async () => {
+    const h = await fixture(platform);
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    await h.command("queue", "queue", "WAITING");
+    const card = h.batchCard();
+    expect(card.panel.actions.flat().map((b: any) => b.label)).toEqual(["Interrupt", "Cancel"]);
+    const independent = { id: "independent", target: h.channel.id, targetPlatform: platform, session: "live", kind: "wake", prompt: "INDEPENDENT", createdUtc: new Date().toISOString() } as const;
+    h.store.admitTriggeredDispatch(independent, () => {});
+    h.host.pushInbox(h.record, "someone", "KEEP_INBOX");
+    const replies = await h.click(card, "Cancel", "43");
+    expect(replies.join(" ")).toMatch(/cancelled.*batch/i);
+    expect(h.store.getParked(card.batch.id)).toBeNull();
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
+    expect(h.prompts).toHaveLength(1);
+    expect(h.store.turnAttempts.get(independent.id)?.state).toBe("pending");
+    expect(h.host.drainInbox(h.record)[0]?.body).toContain("KEEP_INBOX");
+    expect(h.panels.get(card.messageId)?.panel.actions ?? []).toEqual([]);
+    await h.command("next", "queue", "NEXT_BATCH");
+    await h.click(card, "Cancel", "42");
+    expect(h.store.getParkedByChannel(platform, h.channel.id)?.prompt).toBe("NEXT_BATCH");
+  });
+
+  it("interrupts using all queued text and distinct attachments, with no prompt entry or overlap", async () => {
+    const h = await fixture(platform);
+    await h.command("mode", "queue-mode", "on");
+    await h.message("a", "ACTIVE"); await h.began.promise;
+    const file = (s: string) => [{ filename: "same.txt", contentType: "text/plain", size: s.length, url: `data:text/plain;base64,${Buffer.from(s).toString("base64")}` }];
+    await h.message("b", "FIRST", "topic-a", file("one"));
+    await h.message("c", "SECOND", "topic-b", file("two"));
+    const card = h.batchCard();
+    await Promise.all([h.click(card, "Interrupt", "42", "first-click"), h.click(card, "Interrupt", "43", "second-click")]);
+    await h.click(card, "Interrupt", "42", "first-click");
+    await wait(() => expect(h.prompts).toHaveLength(2));
+    expect(h.router.abortTurn).toHaveBeenCalledOnce();
+    expect(h.prompts[1]).toContain("FIRST\n\n---\n\nSECOND");
+    expect(h.maxConcurrent()).toBe(1);
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("same-acp");
+    expect(h.hub.writeAttachment.mock.calls.map((c: any) => c[3]?.toString()).sort()).toEqual(["one", "two"]);
+    expect(new Set(h.hub.writeAttachment.mock.calls.map((c: any) => c[2])).size).toBe(2);
+    expect(h.panels.get(card.messageId)?.panel.actions ?? []).toEqual([]);
+    if (platform === "google-chat") expect(h.posted.filter(p => p.text?.includes("SYNTHETIC_FINAL")).at(-1)?.channel.id).toBe("home.topic-a");
+  });
+
+  it("ignores an old revision, a claimed card, and an unauthorized user", async () => {
+    const h = await fixture(platform); h.setReady(false);
+    await h.command("q1", "queue", "FIRST"); const old = h.batchCard();
+    await h.command("q2", "queue", "SECOND");
+    await h.click(old, "Interrupt"); await h.click(old, "Cancel");
+    expect(h.store.getParked(old.batch.id)?.prompt).toBe("FIRST\n\n---\n\nSECOND");
+    const current = h.batchCard();
+    await h.click(current, "Cancel", "999");
+    expect(h.store.getParked(current.batch.id)).not.toBeNull();
+    h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
+    expect(h.store.getParked(current.batch.id)).toBeNull();
+    await h.click(current, "Interrupt"); await h.click(current, "Cancel");
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
+    await h.watcher.tick();
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0]).toContain("FIRST\n\n---\n\nSECOND");
+  });
+
+  it("retains the button interrupt offline across restart and lets later input append", async () => {
+    let h = await fixture(platform); h.setReady(false);
+    await h.command("q", "queue", "OFFLINE_BATCH");
+    const card = h.batchCard(); await h.click(card, "Interrupt");
+    await h.command("later", "queue", "LATER");
+    await wait(() => expect(h.store.getParkedByChannel(platform, h.channel.id)?.prompt).toBe("OFFLINE_BATCH\n\n---\n\nLATER"));
+    const dir = h.dir; await h.close(true);
+    h = await fixture(platform, { directory: dir }); h.manager.start(); await h.manager.drain();
+    await wait(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
+    await h.watcher.tick();
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0]).toContain("OFFLINE_BATCH\n\n---\n\nLATER");
+  });
+
+  it("cleans cancelled files durably without a duplicate cancel affecting a new batch", async () => {
+    let h = await fixture(platform); h.setReady(false);
+    await h.command("mode", "queue-mode", "on");
+    await h.command("seed", "queue", "SEED");
+    await h.message("file", "FILE", "topic-a", [{ filename: "test.txt", contentType: "text/plain", size: 4, url: "data:text/plain;base64,ZmlsZQ==" }]);
+    const card = h.batchCard(), manifest = card.batch.attachments[0]!;
+    const file = path.join(h.dir, "parked", manifest.storageId ?? card.batch.id, manifest.storageName ?? manifest.filename);
+    expect(existsSync(file)).toBe(true);
+    vi.spyOn(h.host as any, "cleanupParkedAttachments").mockRejectedValueOnce(new Error("synthetic cleanup failure"));
+    const reply = await h.click(card, "Cancel", "42", "cancel-files");
+    expect(reply.join(" ")).toContain("synthetic cleanup failure");
+    expect(h.store.getParked(card.batch.id)).toBeNull();
+    const dir = h.dir; await h.close(true);
+    h = await fixture(platform, { directory: dir }); h.setReady(false);
+    await wait(() => expect(existsSync(file)).toBe(false));
+    await h.command("new", "queue", "NEW_BATCH");
+    await h.click(card, "Cancel", "42", "cancel-files");
+    expect(h.store.getParkedByChannel(platform, h.channel.id)?.prompt).toBe("NEW_BATCH");
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
+  });
+});

@@ -1,4 +1,6 @@
 import { vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { renderGoogleChatPanel } from "../../packages/core/src/platforms/google-chat/card-renderer.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -32,6 +34,8 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
   if (options.legacyTopics) store.upsert({ ...record, id: `${platform}:home.topic-b`, channelRef: "home.topic-b" });
   const active = deferred(), began = deferred(), activeEnded = deferred();
   const prompts: string[] = [], runs: Promise<void>[] = [], posted: Array<{ channel: ChannelRef; text?: string; panel?: any }> = [];
+  const panels = new Map<string, { panel: any; channel: ChannelRef }>();
+  let component: (event: any) => Promise<void> = async () => { throw new Error("components not installed"); };
   let feed: (event: any) => Promise<void> = async () => {};
   let busy = false, cancelled = false, concurrent = 0, maxConcurrent = 0, ready = true;
   const runtime = { onEvent(handler: typeof feed) { feed = handler; },
@@ -61,14 +65,18 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
   })) };
   const space = { name: "spaces/home", spaceType: "SPACE", spaceThreadingState: "THREADED_MESSAGES" };
   const input = new GoogleChatAdapter({ logger, api, writeIntervalMs: 0, defaultCwd: dir,
-    subscription: "projects/test/subscriptions/events", allowedUserIds: new Set(["users/42"]),
+    subscription: "projects/test/subscriptions/events", allowedUserIds: new Set(["users/42", "users/43"]),
     spaceEvents: { space: () => space, appUser: () => "users/seam", recordAppUser: vi.fn() } as any });
   const output = {
-    platform, sendPanel: vi.fn(async (target: ChannelRef, panel: any) => {
+    platform, onMessage: () => {},
+    onComponent(handler: any, acknowledgement: any) { component = handler; input.onComponent(handler, acknowledgement); },
+    isAllowedUser: (p: string, user: string) => p === "discord" ? ["42", "43"].includes(user) : input.isAllowedUser(p, user),
+    sendPanel: vi.fn(async (target: ChannelRef, panel: any) => {
       posted.push({ channel: target, panel });
-      return platform === "google-chat" ? input.sendPanel(target, panel) : { channel: target, id: `panel-${posted.length}` };
+      const ref = platform === "google-chat" ? await input.sendPanel(target, panel) : { channel: target, id: `panel-${posted.length}` };
+      panels.set(ref.id, { panel, channel: target }); return ref;
     }),
-    editPanel: vi.fn(async (ref: any, panel: any) => { if (platform === "google-chat") await input.editPanel(ref, panel); }),
+    editPanel: vi.fn(async (ref: any, panel: any) => { panels.set(ref.id, { panel, channel: ref.channel }); if (platform === "google-chat") await input.editPanel(ref, panel); }),
     sendMessage: vi.fn(async (target: ChannelRef, text: string, options?: any) => {
       posted.push({ channel: target, text });
       return platform === "google-chat" ? input.sendMessage(target, text, options) : { channel: target, id: `msg-${posted.length}` };
@@ -80,7 +88,8 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
     modelCatalog: fixtureModelCatalog([]), logger: logger as any,
     config: { DATA_DIR: dir, REPOS_ROOT: dir, DEFAULT_MODEL: "test", TURN_TIMEOUT_SECONDS: 60,
       SEAM_MIDTURN_REPLY_MODE: inbox ? "inbox" : "abort", SEAM_TURN_RESUME_ENABLED: true,
-      SEAM_DISPATCH_STATUS_PANEL: false, REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map() } as any });
+      DISCORD_ALLOWED_USER_IDS: new Set(["42", "43"]), SEAM_CONFIG_ADMIN_USER_IDS: new Set(["42"]),
+      SEAM_PARTICIPANT_USER_IDS: new Set(["43"]), SEAM_DISPATCH_STATUS_PANEL: false, REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map() } as any });
   const readyListeners = new Set<(host: string) => void>();
   const hub = { isBridgeReady: () => ready, onBridgeReady: (listener: (host: string) => void) => { readyListeners.add(listener); return () => readyListeners.delete(listener); },
     markSessionBridge: () => {}, rpc: vi.fn(async () => null), writeAttachment: vi.fn(async (_host: string, _cwd: string, name: string) => ({ path: `${dir}/${name}` })) };
@@ -123,8 +132,33 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
       deferred: false, replied: false, reply: vi.fn(async () => {}), followUp: vi.fn(async () => {}) };
     await (host as any)[action === "queue" ? "cmdQueue" : "cmdInterrupt"](interaction);
   }
+  function batchCard() {
+    const p = store.getParkedByChannel(channel.platform, channel.id)!;
+    return { ...panels.get(p.noticeMessageId!)!, messageId: p.noticeMessageId!, batch: p };
+  }
+  async function click(card: ReturnType<typeof batchCard>, action: "Interrupt" | "Cancel", user = "42", id = randomUUID(), target = channel) {
+    const control = card.panel.actions?.flat().find((b: any) => b.label === action);
+    if (!control) throw new Error(`Missing ${action} on batch card`);
+    const replies: string[] = [];
+    if (platform === "google-chat") {
+      const before = api.request.mock.calls.length;
+      const buttons = renderGoogleChatPanel(card.panel, "batch").cardsV2[0]!.card.sections.flatMap(s => s.widgets.flatMap(w => "buttonList" in w ? w.buttonList.buttons : []));
+      const button = buttons.find(b => b.text === action)!;
+      await input.receiveEvent({ type: "CARD_CLICKED", space, user: { name: `users/${user}`, displayName: "Tester", type: "HUMAN" },
+        message: { name: card.messageId, thread: { name: `spaces/home/threads/${card.channel.id.split(".")[1] ?? "topic-a"}` } },
+        common: { invokedFunction: "seam_component" }, action: { actionMethodName: "seam_component",
+          parameters: "action" in button.onClick ? button.onClick.action.parameters : [] } }, undefined, id);
+      for (const [,req] of api.request.mock.calls.slice(before)) if (req.data?.privateMessageViewer && req.data.text) replies.push(req.data.text);
+    } else {
+      const reply = async (text: string) => { replies.push(text); };
+      await component({ interactionId: id, customId: control.customId, userId: user, userName: "Tester", channel: target,
+        messageId: card.messageId, kind: "button", replyEphemeral: reply, followUpEphemeral: reply, editReplyEphemeral: reply });
+    }
+    return replies;
+  }
   let closed = false;
-  return { dir, store, record, channel, host, router, runtime, input, api, output, prompts, posted, watcher, manager, hub, logs,
+  return { dir, store, record, channel, host, router, runtime, input, api, output, prompts, posted, watcher, manager, hub, logs, panels, batchCard, click,
+    installComponents() { host.install(); },
     active, began, activeEnded, message, command,
     maxConcurrent: () => maxConcurrent, setReady(value: boolean) { ready = value; if (value) for (const listener of readyListeners) listener("local"); },
     async close(preserveFiles = false) {

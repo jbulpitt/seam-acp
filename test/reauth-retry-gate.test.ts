@@ -64,7 +64,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
       }
 
       // Sign-in confirmation does not identify an older task in shared history.
-      expect(acceptReauthWait(h.store.turnAttempts, ids[0]!)).not.toBeNull();
+      expect(acceptReauthWait(h.store.turnAttempts, ids[0]!)).toBeNull();
       const confirmed = h.store.turnAttempts.get(ids[0]!)!;
       await restarted.reconcileRemoteRecoveries();
       await (restarted as any).settleTrackedContinuations();
@@ -76,6 +76,14 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect(h.store.turnAttempts.get(ids[0]!)).toMatchObject({ state: "suspended", generation: 1,
         stalledReason: confirmed.stalledReason, remoteRecovery: before[0]!.remoteRecovery,
         submissions: before[0]!.submissions, outcome: null, deliveryDone: false });
+      for (const id of ids.slice(1)) h.store.turnAttempts.cancel(id, "fixture peer cancelled");
+      await restarted.reconcileRemoteRecoveries();
+      await watcher.tick();
+      expect(requeue).not.toHaveBeenCalled();
+      expect(acceptReauthWait(h.store.turnAttempts, ids[0]!)).toBeNull();
+      expect(h.store.turnAttempts.get(ids[0]!)).toMatchObject({ state: "suspended", generation: 1,
+        stalledReason: checking, remoteRecovery: before[0]!.remoteRecovery, submissions: before[0]!.submissions });
+      expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(8);
     } finally { watcher.stop(); requeue.mockRestore(); await h.close(); }
   }, 60_000);
 

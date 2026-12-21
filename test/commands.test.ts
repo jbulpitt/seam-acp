@@ -110,7 +110,7 @@ describe("/seam — everyday surface", () => {
 
   it("registers exactly 8 top-level slots (5 subcommands + 3 groups)", () => {
     const json = seam();
-    expect(json.options?.length ?? 0).toBe(8);
+    expect(json.options?.length ?? 0).toBe(9);
     expect(json.options?.length ?? 0).toBeLessThanOrEqual(25);
   });
 
@@ -122,7 +122,7 @@ describe("/seam — everyday surface", () => {
 
   it("lists exactly the everyday top-level names — no admin verbs", () => {
     const names = (seam().options ?? []).map((o) => o.name);
-    expect(names).toEqual(["cancel", "steer", "new", "workflows", "queue", "config", "info", "preset"]);
+    expect(names).toEqual(["cancel", "steer", "new", "workflows", "queue", "interrupt", "config", "info", "preset"]);
     for (const moved of [
       "rebuild", "compact-thread", "schedule", "project", "upload", "bridge", "debug", "voice", "naming",
     ]) {
@@ -304,6 +304,13 @@ describe("/seam — everyday surface", () => {
     expect(steer?.options?.[1]?.autocomplete).toBe(true);
     expect(steer?.options?.[2]?.type).toBe(BOOLEAN);
     expect(steer?.options?.[2]?.required ?? false).toBe(false);
+  });
+
+  it("interrupt is a top-level preemptive command with required prompt", () => {
+    const interrupt = slot(seam(), "interrupt");
+    expect(interrupt?.type).toBe(SUB_COMMAND);
+    expect((interrupt?.options ?? []).map(o => o.name)).toEqual(["prompt"]);
+    expect(interrupt?.options?.[0]?.required).toBe(true);
   });
 
   it("queue is a top-level subcommand with required prompt (#89)", () => {

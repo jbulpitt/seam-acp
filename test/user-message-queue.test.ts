@@ -132,6 +132,34 @@ describe.each(["discord", "google-chat"])("%s user-message queue and explicit in
     expect(h.prompts[0]).toContain("OFFLINE_REPLACEMENT");
   });
 
+  it("keeps a later queue command when offline interrupt admission pauses before parking", async () => {
+    const h = await fixture(platform), editingCancellation = deferred(), releaseEdit = deferred();
+    h.setReady(false);
+    h.manager.start();
+    await h.command("q1", "queue", "DISCARDED_BATCH");
+    h.output.editPanel.mockImplementation(async (_ref: unknown, panel: { title: string }) => {
+      if (panel.title === "🚫 Cancelled") {
+        editingCancellation.resolve();
+        await releaseEdit.promise;
+      }
+    });
+    const interrupt = h.command("i", "interrupt", "OFFLINE_REPLACEMENT");
+    try {
+      await editingCancellation.promise;
+      const later = h.command("q2", "queue", "AFTER_INTERRUPT");
+      await new Promise<void>(resolve => setImmediate(resolve));
+      releaseEdit.resolve();
+      await Promise.all([interrupt, later]);
+      await wait(() => expect(pending(h)?.prompt).toBe("OFFLINE_REPLACEMENT\n\n---\n\nAFTER_INTERRUPT"));
+    } finally { releaseEdit.resolve(); }
+    h.setReady(true);
+    await wait(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
+    await h.watcher.tick();
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0]).toContain("OFFLINE_REPLACEMENT\n\n---\n\nAFTER_INTERRUPT");
+    expect(h.prompts[0]).not.toContain("DISCARDED_BATCH");
+  });
+
   it("retains two attachments with the same filename as distinct files", async () => {
     const h = await fixture(platform);
     await h.command("mode", "queue-mode", "on");

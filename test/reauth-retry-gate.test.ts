@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { pino } from "pino";
+import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
@@ -22,7 +23,11 @@ describe("auth confirmation survives runtime lifecycle", () => {
     const h = await savedSessionHost({ authExpired: true, authOutputFirst: true,
       oldAuthDisarm: retained, runtimeIdleTtlMs: ttl });
     const router = h.makeRouter();
-    const orch = h.makeOrchestrator(router);
+    let cardOrdinal = 0;
+    const orch = h.makeOrchestrator(router, {
+      sendChoiceCard: async (channel: unknown) => ({ channel, id: `auth-card-${++cardOrdinal}` }),
+      editChoiceCard: async () => {},
+    });
     const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
       dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
     orch.setDispatchWatcher(watcher);
@@ -64,6 +69,17 @@ describe("auth confirmation survives runtime lifecycle", () => {
       }
 
       // Sign-in confirmation does not identify an older task in shared history.
+      const card = h.store.listOpenChoiceCards("discord", h.record.channelRef)
+        .find(card => card.options.some(option => option.payload === `reauth-accept:${ids[0]}`))!;
+      expect(card).toBeDefined();
+      const replies: string[] = [];
+      await (restarted as any).handleChoiceCardInteraction({ kind: "button",
+        channel: { platform: "discord", id: h.record.channelRef }, customId: makeChoiceCustomId(card.id, 0),
+        messageId: card.messageId, userId: "fixture-user", userName: "Fixture",
+        deferUpdate: async () => {}, replyEphemeral: async () => {},
+        followUpEphemeral: async (text: string) => { replies.push(text); } });
+      expect(replies.join(" ")).toMatch(/shared.*task/i);
+      expect(h.store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
       expect(acceptReauthWait(h.store.turnAttempts, ids[0]!)).toBeNull();
       const confirmed = h.store.turnAttempts.get(ids[0]!)!;
       await restarted.reconcileRemoteRecoveries();

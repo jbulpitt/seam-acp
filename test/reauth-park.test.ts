@@ -169,6 +169,7 @@ describe("sign-in confirmation authorizes recovery", () => {
     h.prompt.mockRejectedValueOnce(new RequestError(-32603, "Authentication required", { errorKind: kind }));
     const id = await parkMessage(h);
     const held = h.store.turnAttempts.get(id)!;
+    expect(held.promptStarted).toBe(kind === "auth_expired");
     for (const wait of [10_000, 30_000, 120_000, 300_000, 420_000, 8 * 60 * 60_000]) {
       await vi.advanceTimersByTimeAsync(wait);
       await Promise.all([h.orch.reconcileRemoteRecoveries(), h.orch.recoverWaitingTurns("local")]);
@@ -183,7 +184,7 @@ describe("sign-in confirmation authorizes recovery", () => {
     await settleContinuations(h);
     expect(h.prompt).toHaveBeenCalledTimes(2);
     expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
-    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(2);
+    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(kind === "auth_required" ? 2 : 1);
     h.store.close();
   });
 

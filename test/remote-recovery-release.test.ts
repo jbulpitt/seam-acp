@@ -47,9 +47,11 @@ describe("remote recovery release", () => {
     { auth: true, peerState: "completed", sameSession: true, released: false },
     { auth: true, peerState: "cancelled", sameSession: true, released: false },
     { auth: true, peerState: "suspended", sameSession: false, released: true },
-  ])("auth confirmation cannot select a shared task; other loss stays recoverable: %j", async ({ auth, peerState, sameSession, released }) => {
+    { auth: true, peerState: "suspended", sameSession: true, submitted: false, released: true },
+  ])("auth confirmation cannot select a shared task; other loss stays recoverable: %j", async ({ auth, peerState, sameSession, submitted = true, released }) => {
     const { attempts, claimed } = await delegated();
     attempts.markStalled(claimed.id, auth ? "reauth-completed: provider authentication was completed outside this turn" : "bridge detached");
+    if (!submitted) attempts.unstartRejectedPrompt(claimed.id);
     const captured = attempts.get(claimed.id)!;
     const peer = attempts.claim(spec("peer"), "identity", "boot-1");
     attempts.bind(peer, sameSession ? binding.acpSessionId : "different-session");

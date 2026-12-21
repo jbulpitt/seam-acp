@@ -161,3 +161,28 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.router.abortTurn).not.toHaveBeenCalled();
   });
 });
+
+it("uses retained Chat voice bytes for the ordinary Heard/caption path when Interrupt takes a batch", async () => {
+  const h = await fixture("google-chat");
+  Object.assign((h.host as any).config, { SEAM_GEMINI_API_KEY: "fixture-key", SEAM_GEMINI_STT_MODEL: "gemini-3.7-flash" });
+  const originalFetch = globalThis.fetch;
+  const speech = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith("data:")) return originalFetch(input, init);
+    if (!url.startsWith("https://generativelanguage.googleapis.com/")) throw new Error("Unexpected fixture network request");
+    return Response.json({ candidates: [{ content: { parts: [{ text: "SPOKEN_BATCH_TRANSCRIPT" }] } }] });
+  });
+  h.output.downloadAttachment.mockImplementation(async a => {
+    if (!a.platform) throw new Error("Native media endpoint cannot read a retained data URL");
+    return Buffer.from(a.url.split(",")[1]!, "base64");
+  });
+  await h.command("mode", "queue-mode", "on");
+  await h.message("a", "ACTIVE"); await h.began.promise;
+  await h.message("voice", "KEEP_CAPTION", "topic-a", [{ filename: "voice.ogg", contentType: "audio/ogg", size: 4, url: "data:audio/ogg;base64,T2dnUw==" }]);
+  await h.click(h.batchCard(), "Interrupt");
+  await wait(() => expect(h.prompts).toHaveLength(2));
+  expect(h.prompts[1]).toContain("KEEP_CAPTION");
+  expect(h.prompts[1]).toContain("SPOKEN_BATCH_TRANSCRIPT");
+  expect(h.posted.filter(p => p.text?.includes("Heard:")).map(p => p.channel.id)).toEqual(["home.topic-a"]);
+  expect(speech.mock.calls.filter(([input]) => String(input).startsWith("https://generativelanguage.googleapis.com/"))).toHaveLength(1);
+});

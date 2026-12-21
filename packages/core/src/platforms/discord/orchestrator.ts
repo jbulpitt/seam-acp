@@ -7799,6 +7799,8 @@ export class Orchestrator {
     if (!msg.messageId && !msg.raw) return false;
     if (!this.bridgeHub) return false;
     const location = resolveThreadLocation(this.config, msg.channel.id);
+    // Let normal acquisition report an unknown binding with its real cause.
+    if (location !== LOCAL_LOCATION && !this.config.bridgePresets?.has(location)) return false;
     if (this.bridgeHub.isBridgeReady(location)) return false;
     return true;
   }
@@ -7919,8 +7921,7 @@ export class Orchestrator {
       else {
         const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, body, parked.prompt, parked);
         if (ref) {
-          this.store.setParkedNotice(parked.id, ref.id);
-          if (!this.store.getParked(parked.id)) await this.editParkedNotice({ ...parked, noticeMessageId: ref.id }, "▶️ Batch is no longer waiting.");
+          await this.recordParkedNotice(parked, ref);
         }
       }
       msg.onAdmitted?.();
@@ -7931,6 +7932,12 @@ export class Orchestrator {
       if (!this.store.getInbound(msg.messageId)) await deleteParkedAttachmentDir(this.config.DATA_DIR, contributionId);
       throw error;
     }
+  }
+
+  private async recordParkedNotice(batch: ParkedPrompt, ref: MessageRef): Promise<void> {
+    this.store.setParkedNotice(batch.id, ref.id);
+    if (!this.store.getParked(batch.id)) await this.editParkedNotice({ ...batch, noticeMessageId: ref.id },
+      "ℹ️ This batch is no longer waiting.");
   }
 
   private async finishBatchCancellation(row: InboundAdmission): Promise<void> {
@@ -8046,7 +8053,7 @@ export class Orchestrator {
     };
     this.store.upsertParked(row, args.inboundAdmissionId);
     const noticeRef = await this.postParkedNotice(args.deliveryChannel ?? args.channel, body, args.prompt, row);
-    if (noticeRef) { row.noticeMessageId = noticeRef.id; this.store.setParkedNotice(row.id, noticeRef.id); }
+    if (noticeRef) { row.noticeMessageId = noticeRef.id; await this.recordParkedNotice(row, noticeRef); }
 
     this.logger.info(
       {
@@ -8147,7 +8154,8 @@ export class Orchestrator {
       const fields = this.promptField(parked.prompt);
       const p: StructuredPanel = {
         color: PARKED_COLOR,
-        title: text.startsWith("▶️") ? "▶️ Running" : text.startsWith("📥") ? "📥 Queued" : "🚫 Cancelled",
+        title: text.startsWith("▶️") ? "▶️ Running" : text.startsWith("📥") ? "📥 Queued"
+          : text.startsWith("ℹ️") ? "Batch no longer waiting" : "🚫 Cancelled",
         description: text,
         fields,
         actions: text.startsWith("📥") ? queuedBatchActions(parked) : [],

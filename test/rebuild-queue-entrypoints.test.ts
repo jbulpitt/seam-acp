@@ -97,11 +97,12 @@ describe.each([
 ] as const)("%s Rebuild on %s", (entry, platform) => {
   if (entry === "config" || entry === "tool") it("applies the saved selection before rebuilding and preserves the rebuilt session on reuse", async () => {
     const h = fixture(platform), entered = deferred(), release = deferred();
+    let originalCompleted = false;
     const runtime = { busy: true, lastActivityAtMs: Date.now(),
       getSessionInfo: () => ({ sessionId: "old-conversation" }),
       dispose: vi.fn(async () => {}), detach: vi.fn(async () => {}) };
     (h.router as any).runtimes.set(h.record().id, runtime);
-    const peer = h.queue(async () => { entered.resolve(); await release.promise; runtime.busy = false; });
+    const peer = h.queue(async () => { entered.resolve(); await release.promise; originalCompleted = true; runtime.busy = false; });
     await entered.promise;
     const before = h.router.describeConfig(h.record());
     const cwd = path.join(h.root, "selected-folder");
@@ -111,6 +112,7 @@ describe.each([
     expect(h.router.hasPendingRuntimeTransition(h.record().id)).toBe(true);
     const acquire = vi.spyOn(h.router, "getOrStartRuntime");
     h.seed.mockImplementationOnce(async () => {
+      expect(originalCompleted).toBe(true);
       expect(h.router.hasPendingRuntimeTransition(h.record().id)).toBe(false);
       expect(runtime.dispose).toHaveBeenCalledOnce();
       expect(acquire).not.toHaveBeenCalled();

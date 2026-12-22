@@ -29,6 +29,7 @@ export async function savedSessionHost(options: {
   failLoad?: boolean;
   loadGate?: boolean;
   newGate?: boolean;
+  promptGate?: boolean;
   sessionGone?: boolean;
   legacy?: boolean;
   oldAuthDisarm?: boolean;
@@ -121,6 +122,7 @@ export async function savedSessionHost(options: {
       FAKE_AGENT_LOAD_FAILURE: failure, FAKE_AGENT_NEW_SESSION_ID: "replacement-conversation",
       ...(options.loadGate ? { FAKE_AGENT_LOAD_GATE: path.join(root, "load.release") } : {}),
       ...(options.newGate ? { FAKE_AGENT_NEW_GATE: path.join(root, "new.release") } : {}),
+      ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",
@@ -194,6 +196,7 @@ export async function savedSessionHost(options: {
     repairLoad: () => fs.rm(failure, { force: true }),
     releaseLoad: () => fs.writeFile(path.join(root, "load.release"), "released"),
     releaseNew: () => fs.writeFile(path.join(root, "new.release"), "released"),
+    releasePrompt: () => fs.writeFile(path.join(root, "prompt.release"), "released"),
     async close() {
       for (const router of routers) await router.disposeAll();
       socket.close();

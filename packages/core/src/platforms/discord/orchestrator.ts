@@ -15616,6 +15616,8 @@ export class Orchestrator {
           recoveryRecord,
           child,
           binding.acpSessionId,
+          undefined,
+          binding.submissionId,
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;

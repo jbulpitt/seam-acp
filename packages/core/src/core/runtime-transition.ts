@@ -261,17 +261,17 @@ export class RuntimeTransition {
   async publishIdentity(record: SessionRecord): Promise<void> { await this.deps.identityCommitted?.(record.id); }
 
   /** Apply an editor's already-audited selection to the retained runtime. */
-  async applySavedSelection(record: SessionRecord, before: ConfigDescription): Promise<void> {
+  async applySavedSelection(record: SessionRecord, before: ConfigDescription, opts?: { reload?: boolean }): Promise<void> {
     // D10: Save never aborts a live turn. Transition before its next acquisition.
     await this.router.transitionWhenIdle(record.id, () =>
-      this.applySavedSelectionNow(this.deps.store.get(record.id) ?? record, before)
+      this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before), opts
     );
   }
 
   /** Reload commits join the existing transition queue before the next turn. */
   queueSavedSelection(record: SessionRecord, before: ConfigDescription): void {
     this.router.queueRuntimeTransition(record.id, () =>
-      this.applySavedSelectionNow(this.deps.store.get(record.id) ?? record, before)
+      this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before)
     );
   }
 
@@ -292,72 +292,11 @@ export class RuntimeTransition {
     // D10: retire the source only after its prompt; load the seeded target next.
     await this.router.transitionWhenIdle(target.id, async () => {
       await this.retire(target.id, { clearAcpSession: false, clearStartFailure: true });
-      await this.applySavedSelectionNow(this.deps.store.get(target.id) ?? target, migrated);
+      await this.router.applySavedRuntimeSelection(this.deps.store.get(target.id) ?? target, migrated);
     }, { replacePending: true });
     await this.deps.identityCommitted?.(target.id);
   }
 
-  private async applySavedSelectionNow(record: SessionRecord, before: ConfigDescription): Promise<void> {
-    const after = this.deps.router.describeConfig(record);
-    if (before.cwd?.value !== after.cwd?.value) {
-      await this.retire(record.id, { clearAcpSession: true, clearStartFailure: true,
-        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
-        operatorIntent: "replace-session" });
-      return;
-    }
-    const agentChanged = before.agent.value !== after.agent.value;
-    const locationChanged = before.location.value !== after.location.value;
-    const modelChanged = before.model.value !== after.model.value;
-    const effortChanged = before.effort.value !== after.effort.value;
-    const fastModeChanged = before.fastMode.value !== after.fastMode.value;
-    if (!agentChanged && !locationChanged && !modelChanged && !effortChanged && !fastModeChanged) return;
-
-    const binding = { agentId: after.agent.value, location: after.location.value };
-    const model = this.deps.modelCatalog.model(binding, after.model.value);
-    const reset = detectSessionReset({
-      previousAgentId: before.agent.value,
-      nextAgentId: after.agent.value,
-      locationChanged,
-      modelChanged,
-      modelApplicationMode: model?.applicationMode ?? "reload",
-      fastModeChanged: fastModeNeedsFreshSession({ descriptor: this.deps.router.getProfile(after.agent.value, after.location.value)?.fastMode,
-        nextFastMode: after.fastMode.value, fastModeChanged, modelChanged, agentChanged }),
-    });
-    if (reset.sessionReset) {
-      await this.retire(record.id, {
-        clearAcpSession: true,
-        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}` },
-        clearStartFailure: true,
-        operatorIntent: "replace-session",
-      });
-      const current = this.deps.store.get(record.id) ?? record;
-      this.deps.store.upsert({ ...current, acpSessionId: "", updatedUtc: new Date().toISOString() }, {
-        source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}`,
-      });
-      return;
-    }
-
-    const mechanism = model?.effort.mechanism;
-    if (
-      (modelChanged && (model?.applicationMode ?? "reload") === "reload") ||
-      (effortChanged && (!model || mechanism === "meta" || mechanism === "spawnArgs" || after.effort.value === null))
-    ) {
-      await this.retire(record.id, { clearAcpSession: false });
-      return;
-    }
-
-    const runtime = this.router.getRuntime(record.id);
-    if (runtime) {
-      const selection = this.deps.modelCatalog.resolve(binding, {
-        model: after.model.value,
-        effort: after.effort.value ?? undefined,
-      });
-      if (modelChanged) await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
-      if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
-        await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
-      }
-    }
-  }
 
   async setPermission(record: SessionRecord, policy: "always" | "ask" | "deny"): Promise<void> {
     const cfg = this.store.readConfig(record);

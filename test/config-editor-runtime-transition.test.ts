@@ -218,12 +218,14 @@ describe("saved settings during an active reply", () => {
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
   });
 
-  it("retains a JSON-only runtime reload when JSON follows an already pending editor selection", async () => {
+  it.each(["card-first", "json-first"])("retains a JSON-only reload across coalesced saves in %s order", async order => {
     const h = await fixture(), running = h.warm.prompt("original request");
     void running.catch(() => {});
     try {
-      expect((await h.save({ role: "worker" })).ok).toBe(true);
-      expect((await applySet(h, setRequest({}, '{"model":"old","reasoningEffort":"low","mode":"plan"}'))).ok).toBe(true);
+      const card = async () => expect((await h.save({ role: "worker" })).ok).toBe(true);
+      const json = async () => expect((await applySet(h, setRequest({}, '{"model":"old","reasoningEffort":"low","mode":"plan"}'))).ok).toBe(true);
+      if (order === "card-first") { await card(); await json(); }
+      else { await json(); await card(); }
       expect((h.warm as any).disposed).toBe(false);
       (h.warm as any).finishPrompt(); await running;
       const next = await h.next();
@@ -234,7 +236,7 @@ describe("saved settings during an active reply", () => {
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
   });
 
-  it("reports an unavailable deferred agent before losing the old conversation", async () => {
+  it("reports the real unavailable-agent error on the next acquisition", async () => {
     const h = await fixture(), running = h.warm.prompt("original request");
     void running.catch(() => {});
     const offered = h.router.getProfile.bind(h.router);
@@ -244,9 +246,9 @@ describe("saved settings during an active reply", () => {
       const profile = vi.spyOn(h.router, "getProfile").mockImplementation((id, location) =>
         id === "codex" ? undefined : offered(id, location));
       try {
-        await expect(h.next()).rejects.toThrow(/codex/);
-        expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
-        expect((h.warm as any).disposed).toBe(false);
+        await expect(h.next()).rejects.toThrow('Unknown agent profile "codex"');
+        expect(store.get(h.record.id)?.acpSessionId).toBe("");
+        expect((h.warm as any).disposed).toBe(true);
       } finally { profile.mockRestore(); }
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
   });
@@ -266,6 +268,24 @@ describe("saved settings during an active reply", () => {
       expect((h.warm as any).disposeCalls).toBe(1);
       expect(store.get(h.record.id)?.acpSessionId).toBe("");
     } finally { acquire.mockRestore(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
+  });
+
+  it("keeps strict original-session recovery separate from applying a saved selection", async () => {
+    const h = await fixture(), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    try {
+      expect((await applySet(h, setRequest({ model: "new" }))).ok).toBe(true);
+      (h.warm as any).finishPrompt(); await running;
+      expect(await h.router.getOrStartRuntime(store.get(h.record.id)!, { resumeSessionId: "existing-context" })).toBe(h.warm);
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+      expect((h.warm as any).disposed).toBe(false);
+      store.upsert({ ...store.get(h.record.id)!, acpSessionId: "newer-conversation" },
+        { source: "fixture", cause: "explicit later attachment" });
+      await expect(h.router.getOrStartRuntime(store.get(h.record.id)!, { resumeSessionId: "existing-context" }))
+        .rejects.toThrow("Strict resume refused");
+      expect(store.get(h.record.id)?.acpSessionId).toBe("newer-conversation");
+      expect((h.warm as any).disposed).toBe(false);
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
   });
 });
 

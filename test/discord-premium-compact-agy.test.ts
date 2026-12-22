@@ -41,6 +41,8 @@ function makePolicyOrch(opts: {
   destModel: string;
   destEffort: string;
   destCwd?: string;
+  cloud?: boolean;
+  location?: string;
   agy?: false | { manager?: boolean; models?: string[] };
   agyError?: string;
 }) {
@@ -49,8 +51,10 @@ function makePolicyOrch(opts: {
   const dest = {
     id: opts.destId,
     displayName: opts.destId,
+    ...(opts.cloud ? { harness: "agy", provider: "google-cloud" } : {}),
     defaultModel: opts.destModel,
-    staticModels: [{ modelId: opts.destModel, name: opts.destModel }],
+    staticModels: [opts.destModel, ...(opts.cloud ? [DISCORD_COMPACTION_MODEL] : [])]
+      .map(modelId => ({ modelId, name: modelId })),
     effort: { mechanism: "configOption", levels: [opts.destEffort] },
     sessionManager: destMgr,
   };
@@ -80,6 +84,7 @@ function makePolicyOrch(opts: {
     label?: string;
     prompt?: string;
     jsonSchema?: Record<string, unknown>;
+    location?: string;
   }> = [];
   const seedCalls: any[] = [];
   const fetches: number[] = [];
@@ -103,7 +108,7 @@ function makePolicyOrch(opts: {
       agent: { value: opts.destId, source: "session config" },
       model: { value: opts.destModel, source: "session config" },
       effort: { value: opts.destEffort, source: "session config" },
-      location: { value: "local", source: "default" },
+      location: { value: opts.location ?? "local", source: "default" },
       cwd: { value: record.repoPath, source: "session config" },
     }),
     getProfile: (id?: string) => (id === "agy" ? agy : dest),
@@ -157,8 +162,9 @@ function makePolicyOrch(opts: {
       label: injectOpts.logContext?.compaction,
       prompt,
       jsonSchema: injectOpts.jsonSchema,
+      location: injectOpts.location,
     });
-    if (injectOpts.profile?.id !== "agy") {
+    if (injectOpts.profile?.id !== (opts.cloud ? opts.destId : "agy")) {
       return {
         text: "",
         error: "destination provider must not run Discord premium analysis",
@@ -181,6 +187,18 @@ function makePolicyOrch(opts: {
 }
 
 describe("Premium Compact (Discord) AGY executor boundary", () => {
+  it("keeps Cloud analysis on the selected account and host instead of subscription AGY", async () => {
+    const t = makePolicyOrch({ destId: "cloud-project", destModel: "gemini-4-neon-high",
+      destEffort: "default", cloud: true, location: "cloud-host" });
+    const result = await t.orch.compactThread(t.record, { source: "discord" });
+    expect(t.injectCalls.length).toBeGreaterThan(0);
+    expect(t.injectCalls.every(call => call.profileId === "cloud-project"
+      && call.location === "cloud-host" && call.model === DISCORD_COMPACTION_MODEL)).toBe(true);
+    expect(t.seedCalls).toHaveLength(1);
+    expect(t.seedCalls[0].profile.id).toBe("cloud-project");
+    expect(result.analysisExecutor.id).toBe("cloud-project");
+  });
+
   it.each(DESTINATIONS)(
     "runs every analysis call through AGY + exact model for destination $agentId",
     async (dest) => {

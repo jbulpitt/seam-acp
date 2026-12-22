@@ -22,6 +22,7 @@ import {
   type CopilotCatalogProbe,
   type HelloAgentInventory,
 } from "@seam/adapters";
+import { readAgyAdcProfiles } from "./agy-adc-profiles.js";
 import path from "node:path";
 import os from "node:os";
 
@@ -218,6 +219,39 @@ export function loadHostAdapters(
   // it — a reinstall must not silently re-enable a seat this host is not
   // licensed to use. Mirrors AGY_ENABLED: explicit opt-out, refused loudly.
   const copilotExplicitlyDisabled = env.COPILOT_ENABLED === "false";
+  const adcEntries = readAgyAdcProfiles(env.AGY_ADC_PROFILES, env.HOME || os.homedir());
+  const cloudFactories: Array<{ id: string; bin: string; make: () => AgentAdapter; strict: boolean }> = [];
+  for (const entry of adcEntries) {
+    if ("missing" in entry) {
+      reportUnavailable(options, { agentId: entry.id, code: "configuration_incomplete", missing: entry.missing });
+      continue;
+    }
+    const cfg = entry.profile;
+    const missing = agyUnpinned ? [] : [
+      ...(!agyNativeBin || !path.isAbsolute(agyNativeBin) ? [AGY_NATIVE_REQUIREMENTS[1]] : []),
+      ...(!agyVersion ? [AGY_NATIVE_REQUIREMENTS[3]] : []),
+      ...(!agySha256 ? [AGY_NATIVE_REQUIREMENTS[4]] : []),
+      ...(!agyRuntimeRoot || !path.isAbsolute(agyRuntimeRoot) ? [AGY_NATIVE_REQUIREMENTS[5]] : []),
+    ];
+    if (missing.length) {
+      reportUnavailable(options, { agentId: cfg.id, code: "configuration_incomplete", missing });
+      continue;
+    }
+    cloudFactories.push({ id: cfg.id, bin: agyUnpinned ? "agy" : agyNativeBin!, strict: true,
+      make: () => {
+        if (out.has(cfg.id)) throw new Error("AGY_ADC_PROFILES id conflicts with an existing agent");
+        return makeAgyProfile({ id: cfg.id, displayName: cfg.displayName ?? cfg.id,
+        runtime: agyUnpinned
+          ? makeAgyUnpinnedRuntime({ credentialScope: `adc:${createHash("sha256").update(JSON.stringify(cfg)).digest("hex").slice(0, 48)}`,
+              cwd: options.cwd ?? process.cwd(), baseEnv: env, adc: cfg })
+          : makeAgyNativeRuntime({ executable: agyNativeBin!, runtimeRoot: agyRuntimeRoot!, version: agyVersion!, sha256: agySha256!,
+              credentialScope: `adc:${createHash("sha256").update(JSON.stringify(cfg)).digest("hex").slice(0, 48)}`,
+              cwd: options.cwd ?? process.cwd(), baseEnv: env, adc: cfg }),
+        defaultModel: cfg.defaultModel, printTimeoutSeconds: options.turnTimeoutSeconds,
+      });
+      },
+    });
+  }
   const factories: Array<{
     id: string;
     bin: string;
@@ -334,6 +368,7 @@ export function loadHostAdapters(
       },
     },
   ];
+  factories.push(...cloudFactories);
   for (const f of factories) {
     // Explicit opt-out outranks discovery: refuse before probing the binary, so
     // the reason recorded is the licence decision rather than "not installed".
@@ -415,7 +450,8 @@ export function inventoryFromAdapters(
   };
   const rows: HelloAgentInventory[] = [];
   for (const [id, adapter] of adapters) {
-    let installed = commandExists(bins[id] ?? id);
+    const bin = bins[id] ?? (adapter.harness === "agy" ? bins.agy! : id);
+    let installed = commandExists(bin);
     let version = AGENT_ADAPTER_VERSION;
     try {
       version = adapter.describe().version;

@@ -1564,7 +1564,7 @@ export class AgentRuntime {
         new Promise<{ stopReason: string }>((resolve, reject) => {
           this.rejectInFlightPrompt = reject;
           this.providerReplyGate = this.profile.id === "codex" && !this.sessionFailuresSupported ? new CodexReplyGate() : undefined;
-          const context = this.profile.id === "agy" ? this.catalogContext?.(
+          const context = (this.profile.harness === "agy" || this.profile.id === "agy") ? this.catalogContext?.(
             this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel ?? "default") : undefined;
           const meta = {
             ...(opts?.jsonSchema ? { [SEAM_AGY_JSON_SCHEMA_META]: opts.jsonSchema } : {}),
@@ -2530,7 +2530,7 @@ export class AgentRuntime {
     const fallback = objectRecord(objectRecord(update._meta)?.[SEAM_AGY_STDOUT_FALLBACK_META]);
     // Refuse only malformed/foreign telemetry. The answer and existing caveat
     // still flow; neither prose nor an unrelated adapter can assert this fact.
-    if (this.profile.id === "agy" &&
+    if ((this.profile.harness === "agy" || this.profile.id === "agy") &&
         (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
         typeof fallback?.code === "string" && permitsAgyStdoutFallback(fallback.code)) {
       await this.emit({ kind: "agy-stdout-fallback", code: fallback.code });

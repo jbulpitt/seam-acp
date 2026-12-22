@@ -28,6 +28,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { AgyAdcError } from "../agy-adc.js";
 import type { SessionSummary, SessionSummaryLine } from "../session-manager.js";
 import { addAbortSignal, PassThrough, Readable, Writable } from "node:stream";
 import {
@@ -130,10 +131,6 @@ function agyKindFromStreamCode(streamCode: string): AdapterErrorKind | null {
   if (streamCode === "unauthenticated") return "auth_required";
   if (streamCode === "permission_denied") return "permission_denied";
   return null;
-}
-
-function agyData(kind: AdapterErrorKind, extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return classifiedErrorData(AGY_AGENT_ID, kind, extra);
 }
 
 export function classifyAgyError(error: unknown, agentId = AGY_AGENT_ID): AdapterErrorClassification {
@@ -598,8 +595,8 @@ const LEGACY_MAPPING_FILE = path.join(AGY_HOME, "seam_sessions.json");
  * still deliver anything new. The DB is opened read-only so it never contends
  * with the live language server writing the cascade.
  */
-function conversationMaxStepIndex(cascadeId: string): number {
-  const dbPath = path.join(CONVERSATION_DIR, `${cascadeId}.db`);
+function conversationMaxStepIndex(cascadeId: string, conversationDir = CONVERSATION_DIR): number {
+  const dbPath = path.join(conversationDir, `${cascadeId}.db`);
   try {
     const db = new Database(dbPath, { readonly: true, fileMustExist: true });
     try {
@@ -629,13 +626,13 @@ function ownedCascadeIdForDeletion(value: string | undefined): string | undefine
   return value;
 }
 
-async function deleteNativeSessionArtifacts(cascadeId: string | undefined): Promise<void> {
+async function deleteNativeSessionArtifacts(cascadeId: string | undefined, agyHome = AGY_HOME): Promise<void> {
   const ownedId = ownedCascadeIdForDeletion(cascadeId);
   if (!ownedId) return;
   for (const ext of [".db", ".pb"]) {
-    await fs.unlink(path.join(CONVERSATION_DIR, `${ownedId}${ext}`)).catch(() => {});
+    await fs.unlink(path.join(agyHome, "conversations", `${ownedId}${ext}`)).catch(() => {});
   }
-  await fs.rm(path.join(AGY_HOME, "brain", ownedId), {
+  await fs.rm(path.join(agyHome, "brain", ownedId), {
     recursive: true,
     force: true,
   }).catch(() => {});
@@ -646,6 +643,7 @@ export interface AgyNativeCatalogScopeOptions {
   credentialScope?: string;
   defaultModel: string;
   staticModels?: ReadonlyArray<{ modelId: string; name: string; contextLimit?: number }>;
+  cloud?: boolean;
 }
 
 /** Binding-local account/selection identity, independent of CLI upgrades. */
@@ -669,7 +667,7 @@ export function agyNativeCatalogScope(opts: AgyNativeCatalogScopeOptions): Catal
     .update(JSON.stringify(selection))
     .digest("hex");
   return manifestCatalogScope({
-    provider: "google-antigravity",
+    provider: opts.cloud ? "google-cloud" : "google-antigravity",
     backend: "agy-native-language-server-v1",
     credentialProfile,
     policy: `configured-selection-v1:${selectionFingerprint}`,
@@ -677,6 +675,8 @@ export function agyNativeCatalogScope(opts: AgyNativeCatalogScopeOptions): Catal
 }
 
 export function makeAgyProfile(opts: {
+  id?: string;
+  displayName?: string;
   /** One verified launch identity shared by catalog, quota, turns and helpers. */
   runtime: AgyLaunchRuntime;
   /** Global managed MCP servers (playwright, …). Per-session seam-mcp arrives on newSession. */
@@ -703,25 +703,32 @@ export function makeAgyProfile(opts: {
   initialSettingsFile?: string;
 }): AgentAdapter {
   const runtime = opts.runtime;
+  const agentId = opts.id ?? AGY_AGENT_ID;
+  const cloud = !!runtime.adc;
+  const realGemini = runtime.adc ? path.join(runtime.adc.home, ".gemini") : REAL_GEMINI;
+  const agyHome = path.join(realGemini, "antigravity-cli");
+  const conversationDir = path.join(agyHome, "conversations");
+  const mcpHomeRoot = runtime.adc ? path.join(runtime.adc.home, ".seam", "mcp-homes") : AGY_MCP_HOME_ROOT;
   const defaultModel = opts.defaultModel ?? "antigravity";
   const catalogScope = agyNativeCatalogScope({
     credentialScope: runtime.credentialScope,
     defaultModel,
     staticModels: opts.staticModels,
+    cloud,
   });
   const mappingFile = opts.dataDir
     ? path.join(opts.dataDir, "agy-sessions.json")
-    : LEGACY_MAPPING_FILE;
+    : cloud ? path.join(agyHome, "seam_sessions.json") : LEGACY_MAPPING_FILE;
   const sessionStore = new AgySessionStore(
     mappingFile,
-    mappingFile === LEGACY_MAPPING_FILE ? undefined : LEGACY_MAPPING_FILE,
+    cloud || mappingFile === LEGACY_MAPPING_FILE ? undefined : LEGACY_MAPPING_FILE,
   );
   const fetchCatalog = async (refresh: boolean) => {
-    const rows = await getCatalogRows(runtime, refresh);
+    const rows = (await getCatalogRows(runtime, refresh)).filter(row => !cloud || isAgyCloudModel(row.modelId));
     let models: ReadonlyArray<ManifestCatalogModel>;
     if (opts.staticModels && opts.staticModels.length > 0) {
       const byId = new Map(rows.map((row) => [row.modelId, row]));
-      models = opts.staticModels.map((model) => {
+      models = opts.staticModels.filter(model => !cloud || isAgyCloudModel(model.modelId)).map((model) => {
         const row = byId.get(model.modelId);
         return agyManifestModel(
           model,
@@ -742,7 +749,7 @@ export function makeAgyProfile(opts: {
     const enriched = models.some((model) => model.evidence?.some((entry) =>
       entry.kind === "live-observation" && entry.source === "agy language server"));
     const candidate = await manifestCatalogSource({
-      provider: "google-antigravity",
+      provider: cloud ? "google-cloud" : "google-antigravity",
       backend: catalogScope.backend,
       credentialProfile: catalogScope.credentialProfile,
       policy: catalogScope.policy,
@@ -759,14 +766,22 @@ export function makeAgyProfile(opts: {
     return candidate;
   };
   const profile: AgentAdapter = asLocalAdapter({
-    id: "agy",
+    id: agentId,
+    ...(cloud ? { brand: "vertex" } : {}),
     harness: "agy", provider: catalogScope.provider,
-    account: { provenance: "configured-context" },
-    displayName: "Antigravity",
+    account: { provenance: "configured-context", ...(cloud ? { contextKey: runtime.credentialScope } : {}) },
+    displayName: opts.displayName ?? "Antigravity",
     defaultModel,
     catalog: {
       scope: () => catalogScope,
-      fetch: () => fetchCatalog(true),
+      fetch: async () => {
+        try { return await fetchCatalog(true); }
+        catch (error) {
+          const prior = readErrorClassification(error);
+          classifyAndAttach(error, prior ? { ...prior, agentId } : classifyAgyError(error, agentId));
+          throw error;
+        }
+      },
     },
     // agy bakes effort into the model choice (high/med/low model variants) —
     // there is no separate reasoning-effort knob, so the picker is suppressed.
@@ -775,7 +790,7 @@ export function makeAgyProfile(opts: {
     sessionMetaCodec: "unknown",
     errorClassifier: "agy",
     classifyError(error: unknown) {
-      return classifyAndAttach(error, classifyAgyError(error, AGY_AGENT_ID));
+      return classifyAndAttach(error, classifyAgyError(error, agentId));
     },
     spawn() {
       return makeFakeAgyProcess(
@@ -788,7 +803,8 @@ export function makeAgyProfile(opts: {
         {
           exposeGlobalStaging: opts.exposeGlobalStaging ?? true,
         },
-        opts.initialSettingsFile ?? SETTINGS_FILE,
+        opts.initialSettingsFile ?? (cloud ? path.join(agyHome, "settings.json") : SETTINGS_FILE),
+        { agentId, agyHome, realGemini, mcpHomeRoot },
       );
     },
     sessionManager: {
@@ -804,7 +820,7 @@ export function makeAgyProfile(opts: {
             const seamDbPath = path.resolve(dataDir, "seam.db");
             const db = new Database(seamDbPath);
             try {
-              const rows = db.prepare("SELECT acp_session_id FROM sessions WHERE repo_path = ? AND agent_id = ?").all(cwd, 'agy') as Array<{ acp_session_id?: string }>;
+              const rows = db.prepare("SELECT acp_session_id FROM sessions WHERE repo_path = ? AND agent_id = ?").all(cwd, agentId) as Array<{ acp_session_id?: string }>;
               for (const row of rows) {
                 if (row.acp_session_id) {
                   seamDbSessions.add(row.acp_session_id);
@@ -834,7 +850,7 @@ export function makeAgyProfile(opts: {
             if (!matchesCwd) continue;
 
             const transcriptFile = path.join(
-              AGY_HOME,
+              agyHome,
               "brain",
               cascadeId,
               ".system_generated",
@@ -943,8 +959,8 @@ export function makeAgyProfile(opts: {
         for (const ext of [".db", ".pb"]) {
           try {
             await fs.copyFile(
-              path.join(CONVERSATION_DIR, `${oldCascadeId}${ext}`),
-              path.join(CONVERSATION_DIR, `${newCascadeId}${ext}`),
+              path.join(conversationDir, `${oldCascadeId}${ext}`),
+              path.join(conversationDir, `${newCascadeId}${ext}`),
             );
             break; // copied whichever exists
           } catch {
@@ -953,8 +969,8 @@ export function makeAgyProfile(opts: {
         }
 
         // 2. Copy brain folder recursively
-        const oldBrain = path.join(AGY_HOME, "brain", oldCascadeId);
-        const newBrain = path.join(AGY_HOME, "brain", newCascadeId);
+        const oldBrain = path.join(agyHome, "brain", oldCascadeId);
+        const newBrain = path.join(agyHome, "brain", newCascadeId);
         try {
           await fs.mkdir(newBrain, { recursive: true });
           await fs.cp(oldBrain, newBrain, { recursive: true });
@@ -980,7 +996,7 @@ export function makeAgyProfile(opts: {
           (record) => { ownedCascadeIdForDeletion(record.cascadeId); },
         );
         if (!entry) return;
-        await deleteNativeSessionArtifacts(entry.cascadeId);
+        await deleteNativeSessionArtifacts(entry.cascadeId, agyHome);
       },
 
       async getTranscript(cwd: string, sessionId: string): Promise<string> {
@@ -993,7 +1009,7 @@ export function makeAgyProfile(opts: {
         if (!cascadeId) return "";
 
         const transcriptFile = path.join(
-          AGY_HOME,
+          agyHome,
           "brain",
           cascadeId,
           ".system_generated",
@@ -1039,6 +1055,17 @@ export function makeAgyProfile(opts: {
 // Fake ChildProcess: PassThrough streams + EventEmitter, ACP server attached.
 // ---------------------------------------------------------------------------
 
+interface AgyProfileContext {
+  agentId: string; agyHome: string; realGemini: string; mcpHomeRoot: string;
+}
+const DEFAULT_AGY_CONTEXT: AgyProfileContext = {
+  agentId: AGY_AGENT_ID, agyHome: AGY_HOME, realGemini: REAL_GEMINI, mcpHomeRoot: AGY_MCP_HOME_ROOT,
+};
+
+export function isAgyCloudModel(id: string): boolean {
+  return /^gemini-/.test(id);
+}
+
 type FakeProc = ChildProcessByStdio<Writable, Readable, Readable>;
 
 function makeFakeAgyProcess(
@@ -1050,6 +1077,7 @@ function makeFakeAgyProcess(
   mcpServers: McpServer[] = [],
   execution: AgyExecutionPolicy = DEFAULT_AGY_EXECUTION_POLICY,
   initialSettingsFile: string = SETTINGS_FILE,
+  context: AgyProfileContext = DEFAULT_AGY_CONTEXT,
 ): FakeProc {
   const fakeStdin = new PassThrough(); // client writes here; we read from it
   const fakeStdout = new PassThrough(); // we write here; client reads from it
@@ -1066,6 +1094,7 @@ function makeFakeAgyProcess(
     mcpServers,
     execution,
     initialSettingsFile,
+    context,
   );
 
   const stream = ndJsonStream(
@@ -1393,7 +1422,16 @@ class AgyAgent implements Agent {
     private readonly defaultMcpServers: McpServer[] = [],
     private readonly execution: AgyExecutionPolicy = DEFAULT_AGY_EXECUTION_POLICY,
     private readonly initialSettingsFile: string = SETTINGS_FILE,
+    private readonly context: AgyProfileContext = DEFAULT_AGY_CONTEXT,
   ) {}
+
+  private errorData(kind: AdapterErrorKind, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return classifiedErrorData(this.context.agentId, kind, extra);
+  }
+
+  private async catalogRows(): Promise<AgyCatalogEntry[]> {
+    return (await getCatalog(this.runtime)).filter(row => !this.runtime.adc || isAgyCloudModel(row.modelId));
+  }
 
   bind(conn: AgentSideConnection): void {
     this.conn = conn;
@@ -1429,9 +1467,9 @@ class AgyAgent implements Agent {
   async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
     const id = randomUUID();
     const mcpServers = params.mcpServers?.length ? params.mcpServers : this.defaultMcpServers;
-    const mcpHome = await prepareAgyMcpHome(id, mcpServers);
+    const mcpHome = await prepareAgyMcpHome(id, mcpServers, this.context.realGemini, this.context.mcpHomeRoot);
     try {
-      const catalog = await getCatalog(this.runtime).catch(catalogFailure);
+      const catalog = await this.catalogRows().catch(error => catalogFailure(error, this.context.agentId));
       // An empty catalog cannot supply the exact canonical id required by --model;
       // deleting this guard would silently fall back to AGY's process-global default.
       if (catalog.length === 0) throw new Error("AGY model catalog is unavailable");
@@ -1467,20 +1505,20 @@ class AgyAgent implements Agent {
     // known sessions and the rest of the adapter remain usable.
     if (!persisted) {
       const detail = `unknown AGY session ${params.sessionId}`;
-      throw RequestError.invalidParams(agyData("session_gone", { details: detail }), detail);
+      throw RequestError.invalidParams(this.errorData("session_gone", { details: detail }), detail);
     }
     if (persisted.backend !== AGY_SESSION_BACKEND) {
       const detail = `AGY session ${params.sessionId} belongs to another backend`;
-      throw RequestError.invalidParams(agyData("invalid_request", { details: detail }), detail);
+      throw RequestError.invalidParams(this.errorData("invalid_request", { details: detail }), detail);
     }
     if (persisted.cwd && persisted.cwd !== params.cwd) {
       const detail = `AGY session ${params.sessionId} belongs to cwd ${persisted.cwd}`;
-      throw RequestError.invalidParams(agyData("invalid_request", { details: detail }), detail);
+      throw RequestError.invalidParams(this.errorData("invalid_request", { details: detail }), detail);
     }
     const mcpServers = params.mcpServers?.length ? params.mcpServers : this.defaultMcpServers;
-    const mcpHome = await prepareAgyMcpHome(params.sessionId, mcpServers);
+    const mcpHome = await prepareAgyMcpHome(params.sessionId, mcpServers, this.context.realGemini, this.context.mcpHomeRoot);
     try {
-      const catalog = await getCatalog(this.runtime).catch(catalogFailure);
+      const catalog = await this.catalogRows().catch(error => catalogFailure(error, this.context.agentId));
       // Resume cannot validate or invoke a canonical session model without a catalog;
       // deleting this guard would reintroduce implicit global/list-order selection.
       if (catalog.length === 0) throw new Error("AGY model catalog is unavailable");
@@ -1489,13 +1527,13 @@ class AgyAgent implements Agent {
       // A persisted id must still exist in the exact current catalog; deleting this
       // check would pass a stale/unknown id to AGY or silently substitute a model.
       if (!modelId || !catalog.some((entry) => entry.modelId === modelId)) {
-        throw RequestError.invalidParams(agyData(
+        throw RequestError.invalidParams(this.errorData(
           modelId ? "model_not_found" : "invalid_request",
           { details: modelId ? `unknown AGY model ${modelId}` : "AGY session has no model selection" },
         ));
       }
       const legacyProgress = persisted.cascadeId && !persisted.cwd && !persisted.modelId
-        ? conversationMaxStepIndex(persisted.cascadeId)
+        ? conversationMaxStepIndex(persisted.cascadeId, path.join(this.context.agyHome, "conversations"))
         : persisted.maxStepIndex;
       const session: AgySession = {
         cwd: params.cwd,
@@ -1520,7 +1558,7 @@ class AgyAgent implements Agent {
 
   async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
     if (params.cursor) {
-      throw RequestError.invalidParams(agyData("invalid_request", {
+      throw RequestError.invalidParams(this.errorData("invalid_request", {
         details: "AGY session list has no additional page",
       }));
     }
@@ -1573,7 +1611,7 @@ class AgyAgent implements Agent {
     } catch (error) {
       if (error instanceof AgySessionStoreError) {
         throw RequestError.internalError(
-          agyData("protocol_error", { code: `session_store_${error.code}` }),
+          this.errorData("protocol_error", { code: `session_store_${error.code}` }),
           error.message,
         );
       }
@@ -1581,9 +1619,9 @@ class AgyAgent implements Agent {
     }
     if (!record) {
       const detail = `unknown AGY session ${params.sessionId}`;
-      throw RequestError.invalidParams(agyData("session_gone", { details: detail }), detail);
+      throw RequestError.invalidParams(this.errorData("session_gone", { details: detail }), detail);
     }
-    await deleteNativeSessionArtifacts(record.cascadeId);
+    await deleteNativeSessionArtifacts(record.cascadeId, this.context.agyHome);
     return {};
   }
 
@@ -1600,11 +1638,11 @@ class AgyAgent implements Agent {
     // Config changes for an unknown session cannot be persisted or invoked;
     // deleting this guard would acknowledge a model choice that no session owns.
     if (!sess) {
-      throw RequestError.invalidParams(agyData("session_gone", {
+      throw RequestError.invalidParams(this.errorData("session_gone", {
         details: `unknown session ${params.sessionId}`,
       }));
     }
-    const catalog = await getCatalog(this.runtime).catch(catalogFailure);
+    const catalog = await this.catalogRows().catch(error => catalogFailure(error, this.context.agentId));
     // An unavailable catalog cannot validate an exact model binding; deleting
     // this guard would turn a transient catalog failure into an arbitrary choice.
     if (catalog.length === 0) throw new Error("AGY model catalog is unavailable");
@@ -1616,7 +1654,7 @@ class AgyAgent implements Agent {
     const modelId = params.value;
     const entry = catalog.find((e) => e.modelId === modelId);
     if (!entry) {
-      throw RequestError.invalidParams(agyData("model_not_found", {
+      throw RequestError.invalidParams(this.errorData("model_not_found", {
         details: `unknown AGY model ${modelId}`,
       }));
     }
@@ -1637,12 +1675,12 @@ class AgyAgent implements Agent {
       if (error instanceof RequestError) failure = error;
       else if (error instanceof AgySessionStoreError) {
         failure = RequestError.internalError(
-          agyData("protocol_error", { code: `session_store_${error.code}` }),
+          this.errorData("protocol_error", { code: `session_store_${error.code}` }),
           error.message,
         );
       } else {
         const code = error instanceof ProbeError ? error.code : "protocol_error";
-        failure = RequestError.internalError(agyData(agyKindFromCode(code), { code }), `native AGY ${code}`);
+        failure = RequestError.internalError(this.errorData(agyKindFromCode(code), { code }), `native AGY ${code}`);
       }
       const session = this.sessions.get(params.sessionId);
       if (session && !session.cascadeId) {
@@ -1681,9 +1719,12 @@ class AgyAgent implements Agent {
       if (run.userCancelled && !(error instanceof ProbeError && error.code === "not_reaped")) return { stopReason: "cancelled" };
       // Keep local ACP parameter refusals (including R3 model validation) intact.
       if (error instanceof RequestError) throw error;
+      if (error instanceof AgyAdcError) {
+        throw RequestError.internalError(this.errorData("auth_required", { details: error.message }), error.message);
+      }
       if (error instanceof AgySessionStoreError) {
         throw RequestError.internalError(
-          agyData("protocol_error", { code: `session_store_${error.code}` }),
+          this.errorData("protocol_error", { code: `session_store_${error.code}` }),
           error.message,
         );
       }
@@ -1691,7 +1732,7 @@ class AgyAgent implements Agent {
         // Refuse this interrupted stream only; preserve its named cause for
         // bridge operators while other turns/bindings remain usable.
         console.error(`[agy] ${error.message}`);
-        throw RequestError.internalError(agyData(
+        throw RequestError.internalError(this.errorData(
           agyKindFromStreamCode(error.streamCode) ?? agyKindFromCode(error.code),
           { code: error.code, streamCode: error.streamCode, streamMessage: error.streamMessage },
         ), error.message);
@@ -1728,7 +1769,7 @@ class AgyAgent implements Agent {
         ? `native AGY ${cause}: ${overflow.limit} ${(overflow.observedBytes / 1_048_576).toFixed(1)} MiB exceeds ${(overflow.limitBytes / 1_048_576).toFixed(1)} MiB limit`
         : `native AGY ${cause}${childExit}${exitContext}`;
       throw RequestError.internalError(
-        agyData(errorKind, safeEvidence),
+        this.errorData(errorKind, safeEvidence),
         message,
       );
     }
@@ -1738,7 +1779,7 @@ class AgyAgent implements Agent {
     if (!this.conn) throw new Error("ACP connection not bound");
     const sess = this.sessions.get(params.sessionId);
     if (!sess) {
-      throw RequestError.invalidParams(agyData("session_gone", {
+      throw RequestError.invalidParams(this.errorData("session_gone", {
         details: `unknown session ${params.sessionId}`,
       }));
     }
@@ -1755,13 +1796,13 @@ class AgyAgent implements Agent {
     const agyLogPath = await newSpawnLogPath();
     runRef.temporaryFiles.push(agyLogPath);
 
-    const catalog = await agyWait(getCatalog(this.runtime).catch(catalogFailure), runRef.abort.signal);
+    const catalog = await agyWait(this.catalogRows().catch(error => catalogFailure(error, this.context.agentId)), runRef.abort.signal);
     const selected = selectAgyTurnModel({
       catalog,
       sessionModelId: sess.modelId,
     });
     if (selected.error) {
-      throw RequestError.invalidParams(agyData(
+      throw RequestError.invalidParams(this.errorData(
         /unknown AGY model/.test(selected.error) ? "model_not_found" : "invalid_request",
         { details: selected.error },
       ));
@@ -1865,7 +1906,7 @@ class AgyAgent implements Agent {
         csrfToken,
       ) : Promise.resolve(false)).then(async (available) => {
         if (!available) return;
-        const enriched = await getCatalog(this.runtime);
+        const enriched = await this.catalogRows();
         const enrichedCurrent = enriched.find((entry) => entry.modelId === currentModel.modelId);
         maxTokens = enrichedCurrent?.maxTokens || known?.maxTokens || agyContextWindow(enriched, currentModel);
         const corrected = translator?.setContextWindow(maxTokens);
@@ -1909,7 +1950,7 @@ class AgyAgent implements Agent {
       // previous conversation repeated. Anything strictly above is new.
       let skipUpTo = sess.maxStepIndex;
       if (sess.cascadeId) {
-        const dbMax = conversationMaxStepIndex(sess.cascadeId);
+        const dbMax = conversationMaxStepIndex(sess.cascadeId, path.join(this.context.agyHome, "conversations"));
         if (dbMax !== -1) {
           if (process.env.AGY_PROFILE_DEBUG || dbMax < skipUpTo) {
             // eslint-disable-next-line no-console
@@ -2769,10 +2810,13 @@ const sessionCatalogMetadata = new Map<string, {
   runtimeVersion: string;
 }>();
 
-function catalogFailure(error: unknown): never {
+function catalogFailure(error: unknown, agentId = AGY_AGENT_ID): never {
+  if (error instanceof AgyAdcError) {
+    throw RequestError.internalError(classifiedErrorData(agentId, "auth_required", { details: error.message }), error.message);
+  }
   // Plain errors lose their message and classification over ACP.
   if (error instanceof ProbeError && error.code !== "not_reaped") {
-    throw RequestError.internalError({ ...errorData(error), code: error.code }, error.message);
+    throw RequestError.internalError({ ...errorData(error), agentId, code: error.code }, error.message);
   }
   throw error;
 }

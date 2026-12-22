@@ -6,6 +6,8 @@
     "packages/bridge/src/**/*.ts",
     "test/agy-package-profile.test.ts",
     "test/agy-config.test.ts",
+    "test/agy-adc.test.ts",
+    "test/discord-premium-compact-agy.test.ts",
     "test/agy-cutover.test.ts",
     "test/agy-identity-migration.test.ts",
     "test/agy-catalog-identity-migration.test.ts",

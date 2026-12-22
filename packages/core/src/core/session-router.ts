@@ -1062,7 +1062,7 @@ export class SessionRouter {
       if (record?.acpSessionId) {
         // Native AGY keeps its durable cascade key across fresh process spawns.
         // Invalidation leaves it available for the next turn.
-        if (record.agentId === "agy") {
+        if (record.agentId === "agy" || this.getProfile(record.agentId, this.describeConfig(record).location.value)?.harness === "agy") {
           this.logger.info(
             { sessionId },
             "preserving agy acp/cascade id across invalidate (durable across agy -p spawns)"

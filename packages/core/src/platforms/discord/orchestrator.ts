@@ -4506,7 +4506,7 @@ export class Orchestrator {
             // A corrected window can clear an earlier conservative estimate.
             agyAutoCompactNeeded =
               this.config.AGY_AUTO_COMPACT_THRESHOLD > 0 &&
-              described.agent.value.startsWith("agy") &&
+              this.router.getProfile(described.agent.value, described.location.value)?.harness === "agy" &&
               used / size >= this.config.AGY_AUTO_COMPACT_THRESHOLD;
             void refresh();
             return;
@@ -6427,10 +6427,15 @@ export class Orchestrator {
     cwd: string;
     channel?: ChannelRef;
     restrictionChannelId?: string;
+    location?: string;
     onProgress?: (msg: string) => void;
   }): Promise<PremiumCompactionResult> {
     const { sessionId, channel, onProgress } = args;
-    const analysisExecutor = discordCompactionExecutor();
+    const cloud = args.profile.harness === "agy" && args.profile.provider === "google-cloud";
+    const analysisExecutor = cloud
+      ? { id: args.profile.id, displayName: args.profile.displayName, model: DISCORD_COMPACTION_MODEL }
+      : discordCompactionExecutor();
+    const location = cloud ? args.location ?? "local" : "local";
     const log = (m: string) => {
       onProgress?.(m);
       this.logger.debug(
@@ -6443,11 +6448,12 @@ export class Orchestrator {
       );
     };
 
-    const { profile: analysisProfile, manager: analysisManager } =
-      resolveDiscordCompactionProfile((id) => this.router.getProfile(id));
+    const { profile: analysisProfile, manager: analysisManager } = cloud
+      ? { profile: args.profile, manager: args.manager }
+      : resolveDiscordCompactionProfile((id) => this.router.getProfile(id));
     const catalog = this.modelCatalog.models({
       agentId: analysisProfile.id,
-      location: "local",
+      location,
     }, { includeHidden: true }).map((model) => ({
       modelId: model.id,
       name: model.displayName,
@@ -6510,6 +6516,7 @@ export class Orchestrator {
 
     const runAgent = this.makeCompactionRunAgent(analysisProfile, analysisManager, {
       bindingThread: channel,
+      location,
       model: analysisModel,
       strictModel: true,
       effort: this.compactionEffortFor(analysisProfile, analysisModel, "premium"),
@@ -6878,6 +6885,7 @@ export class Orchestrator {
             manager,
             sessionId,
             cwd,
+            location,
             channel,
             restrictionChannelId: record.parentRef ?? record.channelRef,
             ...(onProgress ? { onProgress } : {}),
@@ -19157,7 +19165,7 @@ export class Orchestrator {
     }
     if (!id) {
       await replyToInteraction(i, {
-        content: ["codex", "agy", "grok"].includes(profile.id)
+        content: ["codex", "agy", "grok"].includes(profile.harness)
           ? `Agent \`${profile.id}\` (${profile.displayName}) does not expose account info.`
           :
           `Agent \`${profile.id}\` (${profile.displayName}) — no logged-in account found. ` +

@@ -604,7 +604,7 @@ export class BridgeHub {
       return;
     }
     for (const a of hello.agents ?? []) {
-      if (a.agentId === "agy" && a.runtime?.topology === "virtual-acp-native-cli") {
+      if ((a.agentId === "agy" || a.metadata?.harness === "agy") && a.runtime?.topology === "virtual-acp-native-cli") {
         try {
           safeNativeAgyRuntimeProvenance(a.runtime);
         } catch {
@@ -637,7 +637,7 @@ export class BridgeHub {
         ...(a.runtime ? { runtime: a.runtime } : {}),
         ...(a.metadata ? { metadata: a.metadata } : {}),
       });
-      if (a.agentId === "agy" && a.runtime?.topology === "virtual-acp-native-cli") {
+      if ((a.agentId === "agy" || a.metadata?.harness === "agy") && a.runtime?.topology === "virtual-acp-native-cli") {
         this.mutation.recordRuntimeProvenance({
           agentId: a.agentId,
           location: expectedId,

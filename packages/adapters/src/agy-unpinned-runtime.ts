@@ -1,3 +1,4 @@
+import type { AgyAdcConfig } from "./agy-adc.js";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -19,6 +20,7 @@ export interface AgyUnpinnedRuntimeOptions {
   credentialScope: string;
   cwd: string;
   baseEnv?: NodeJS.ProcessEnv;
+  adc?: AgyAdcConfig;
 }
 
 /**
@@ -39,14 +41,17 @@ export class AgyUnpinnedRuntime implements AgyLaunchRuntime {
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly labelVersion: string;
 
+  readonly adc?: AgyAdcConfig;
+
   constructor(options: AgyUnpinnedRuntimeOptions) {
+    this.adc = options.adc;
     const scope = options.credentialScope.trim();
     if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/.test(scope) || path.isAbsolute(scope)) {
       throw new Error("AGY_CREDENTIAL_SCOPE must be a non-secret semantic identifier");
     }
     this.credentialScope = scope;
     this.baseEnv = { ...(options.baseEnv ?? process.env) };
-    const env = buildApprovedEnvironment(this.baseEnv);
+    const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     const executable = resolveOrdinaryAgyExecutable(this.baseEnv);
     this.labelVersion = probeOrdinaryAgyVersion(executable, options.cwd, env);
     const environmentFingerprint = createHash("sha256").update(JSON.stringify(
@@ -88,7 +93,7 @@ export class AgyUnpinnedRuntime implements AgyLaunchRuntime {
     if (!Array.isArray(options.stdio) || options.stdio.length !== 3) {
       throw new Error("native AGY launch requires exactly three stdio entries");
     }
-    const env = buildApprovedEnvironment(this.baseEnv);
+    const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     if (options.mcpHome) applyMcpHome(env, options.mcpHome);
     // Resolve again. A self-update between turns is the binary this child
     // runs. Do not snapshot it and do not pass a retained descriptor.

@@ -2771,7 +2771,7 @@ export class SessionStore {
   newestInboundMessageId(platform: string): string | undefined {
     const row = this.db
       .prepare<[string], { message_id: string }>(
-        "SELECT message_id FROM inbound_admissions WHERE platform = ? ORDER BY length(message_id) DESC, message_id DESC LIMIT 1"
+        "SELECT message_id FROM inbound_admissions WHERE platform = ? AND message_id NOT GLOB '*[^0-9]*' ORDER BY length(message_id) DESC, message_id DESC LIMIT 1"
       )
       .get(platform);
     return row?.message_id;

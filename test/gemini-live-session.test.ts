@@ -377,7 +377,7 @@ it.each(["close", "parser error"])("drains all received speech and the actual pl
     // Hold the real player while the producer empties its finite queue. Empty
     // playQueue/playing alone must not end the call with handed-off audio left.
     expect(player.pause(false)).toBe(true);
-    const closed = once(route.clients[0]!, "close");
+    const closed = new Promise<void>(resolve => route.clients[0]!.once("close", () => resolve()));
     if (ending === "close") peer.close(1011, "fixture answer finished");
     else wire.write(Buffer.from([0x83, 0x00]));
     await closed;

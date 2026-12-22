@@ -32,7 +32,7 @@ afterEach(async () => {
 });
 
 function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-up" | "fast" = "fast",
-  logger = pino({ level: "silent" }), platform: "discord" | "google-chat" = "discord", agentId = "claude") {
+  logger = pino({ level: "silent" }), platform: "discord" | "google-chat" = "discord", agentId = "claude", harness = agentId) {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const dir = mkdtempSync(path.join(tmpdir(), "seam-live-delivery-"));
   const store = new SessionStore(path.join(dir, "test.db"));
@@ -47,7 +47,7 @@ function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-
   let statusReleased = false;
   let run: Promise<void> | undefined;
   const pending: Promise<void>[] = [];
-  const profile = { id: agentId, defaultModel: "fixture-model" } as AgentAdapter;
+  const profile = { id: agentId, harness, defaultModel: "fixture-model" } as AgentAdapter;
   const runtime = new AgentRuntime({ profile, logger: logger as never,
     spawnFn: () => { throw new Error("provider spawning forbidden"); } });
   const feed = (update: SessionUpdate) => {
@@ -198,6 +198,22 @@ describe("live-turn status and answer delivery", () => {
     });
     await h.run();
     expect(compact).toHaveBeenCalledTimes(size === 128_000 ? 1 : 0);
+    expect(h.messages).toEqual([ANSWER]);
+  });
+
+  it.each([
+    { name: "missing host metadata", agentId: "agy", harness: "unknown" },
+    { name: "a Google Cloud agent", agentId: "agy-vertex-school", harness: "agy" },
+  ])("auto-compacts with $name", async ({ agentId, harness }) => {
+    const h = setup("fast", undefined, "google-chat", agentId, harness);
+    const compact = vi.spyOn(h.orch as any, "runAgyAutoCompact").mockResolvedValue(undefined);
+    h.prompt.mockImplementationOnce(async () => {
+      await h.feed({ sessionUpdate: "usage_update", used: 120_000, size: 128_000 } as SessionUpdate);
+      await h.feed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: ANSWER } });
+      return { stopReason: "end_turn" };
+    });
+    await h.run();
+    expect(compact).toHaveBeenCalledOnce();
     expect(h.messages).toEqual([ANSWER]);
   });
   it.each(["google-chat", "discord"] as const)("keeps %s wrap-up owned after early FIFO release, past the old sweep grace", async platform => {

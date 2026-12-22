@@ -57,6 +57,7 @@ import {
 } from "@seam/adapters";
 import { remoteSessionManager } from "./core/remote-session-manager.js";
 import { controllerQuotaProfiles } from "./core/quota/controller-profiles.js";
+import { GROK_DISABLED_MESSAGE, isGrokDisabled } from "./core/parked-agents.js";
 import { discordRenderer } from "./platforms/discord/renderer.js";
 import { DiscordAdapter } from "./platforms/discord/adapter.js";
 import { GoogleChatAdapter } from "./platforms/google-chat/adapter.js";
@@ -347,11 +348,12 @@ async function main(): Promise<void> {
       // #622: keeps withheld bindings out of refresh-all and the fleet view.
       // The fetch refusal itself is `withheld` below, which covers callers
       // that never read this list (onBridgeReady, session, manual refresh).
-      return withoutDeniedBindings(bindings, config.AGENT_LOCATION_DENY);
+      return withoutDeniedBindings(bindings, config.AGENT_LOCATION_DENY)
+        .filter(({ agentId }) => !isGrokDisabled(agentId, config.GROK_ENABLED));
     },
     isOnline: ({ location }) => Boolean(bridgeHub?.isBridgeReady(location)),
-    withheld: ({ agentId, location }) =>
-      isAgentLocationDenied(agentId, location, config.AGENT_LOCATION_DENY) ? "is withheld by AGENT_LOCATION_DENY" : null,
+    withheld: ({ agentId, location }) => isGrokDisabled(agentId, config.GROK_ENABLED) ? GROK_DISABLED_MESSAGE
+      : isAgentLocationDenied(agentId, location, config.AGENT_LOCATION_DENY) ? "is withheld by AGENT_LOCATION_DENY" : null,
     scope: async ({ agentId, location }) => {
       if (!bridgeHub) throw new Error("bridge hub is not ready");
       return await bridgeHub.rpc(location, "describeModelCatalog", {}, agentId) as ReturnType<AgentAdapter["catalog"]["scope"]>;
@@ -364,19 +366,20 @@ async function main(): Promise<void> {
 
   const router = new SessionRouter({
     logger,
+    midturnReplyMode: config.SEAM_MIDTURN_REPLY_MODE,
     store,
     profiles: [],
     modelCatalog,
     claudeSessionOptions: {
       thinkingDisplay: config.CLAUDE_THINKING_DISPLAY,
     },
-    profileMetadata: (id, location) => bridgeHub?.get(location)?.agents.get(id)?.metadata,
-    profileIds: location => bridgeHub?.installedAgentsByHost().get(location)
+    profileMetadata: (id, location, retained) => bridgeHub?.agentMetadata(location, id, retained),
+    profileIds: location => bridgeHub?.installedAgentsByHost(true).get(location)
       ?? modelCatalog.knownBindings().filter(binding => binding.location === location).map(binding => binding.agentId),
     profileCatalog: (id, location) => {
       return {
         scope: () => {
-          const scope = bridgeHub?.get(location)?.agents.get(id)?.metadata?.catalogScope
+          const scope = bridgeHub?.agentMetadata(location, id, true)?.catalogScope
             ?? modelCatalog.lookup({ agentId: id, location }).snapshot?.candidate.scope;
           if (!scope) throw new Error(`catalog scope for ${id}@${location} is not available yet`);
           return scope;
@@ -385,12 +388,13 @@ async function main(): Promise<void> {
       };
     },
     profileSessions: (id, location) => {
-      const capabilities = bridgeHub?.get(location)?.agents.get(id)?.metadata?.sessionManagement;
+      const capabilities = bridgeHub?.agentMetadata(location, id, true)?.sessionManagement;
       return capabilities ? remoteSessionManager(bridgeHub, location, id, capabilities) : undefined;
     },
     modelMetadata: modelMetadataStore,
     defaultAgentId: config.DEFAULT_AGENT,
     defaultAgentDisabledReason: config.defaultAgentDisabledReason,
+    grokEnabled: config.GROK_ENABLED,
     agyMigrationErrors,
     defaultModel: config.DEFAULT_MODEL,
     // Legacy DEFAULT_AUTO_APPROVE=true overrides the policy default to "always".
@@ -580,7 +584,10 @@ async function main(): Promise<void> {
       ports: { ...createScheduleListPorts({ store, manager: () => scheduledManager, runNow: (id, onReserved) =>
         orchestrator.runScheduledPrompt(id, undefined, false, undefined, onReserved) }),
         reposRoot: config.REPOS_ROOT, builderDefaults: channel => scheduleBuilderDefaults({ config, router, modelCatalog }, channel) } },
-    cancelChannel: channel => orchestrator.cancelChannel(channel) });
+    cancelChannel: channel => orchestrator.cancelChannel(channel),
+    submitUserMessage: msg => orchestrator.submitUserMessage(msg),
+    messagesWhileBusy: channel => orchestrator.messagesWhileBusy(channel),
+    setMessagesWhileBusy: (channel, mode) => orchestrator.setMessagesWhileBusy(channel, mode) });
   googleChat?.installSessionSpaces({ config,
     prepare: snapshot => prepareGoogleChatSpaceSelection(snapshot, { router, modelCatalog,
       configPlan: orchestrator.getConfigApplyPlan(), defaultCwd: config.REPOS_ROOT }),
@@ -1475,7 +1482,7 @@ async function main(): Promise<void> {
     onFire: (parked, consume) => orchestrator.fireParked(parked, consume),
     // #89: a reconnect must not fire a `/seam queue` row while that thread's
     // current turn is still running (D5/D9 — park stays cancellable).
-    isChannelBusy: (channelRef) => orchestrator.isChannelBusy(channelRef),
+    isChannelBusy: (id, platform) => orchestrator.isChannelBusy({ platform, id }),
   });
   orchestrator.setParkedManager(parkedManager);
   parkedManager.start();

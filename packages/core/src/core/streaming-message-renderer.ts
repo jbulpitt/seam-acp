@@ -82,6 +82,7 @@ export class StreamingMessageRenderer {
   // order isn't guaranteed — reordering output. Enqueueing is synchronous, so
   // drains (and their sends) run strictly in call order.
   private readonly flushQueue = new SerialQueue();
+  private stopped = false;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private fenceWatchdogTripped = false;
   private finalized = false;
@@ -129,6 +130,14 @@ export class StreamingMessageRenderer {
    *  test) await pending mid-stream flushes without finalizing the renderer. */
   whenIdle(): Promise<void> {
     return this.flushQueue.idle();
+  }
+
+  /** Retire queued output after its caller loses delivery ownership. */
+  stop(): void {
+    this.stopped = true;
+    this.finalized = true;
+    this.textBuffer = "";
+    this.cancelIdleTimer();
   }
 
   /** Force-drain prose received so far without ending the stream. */
@@ -232,6 +241,7 @@ export class StreamingMessageRenderer {
   /** Fence handlers and source fallback share the prose output queue. */
   private emitFence(fence: CompletedFence, notice?: string): Promise<void> {
     return this.flushQueue.run(async () => {
+      if (this.stopped) return;
       if (this.handleFence && (await this.handleFence(fence, notice))) {
         this.sent += 1;
         return;
@@ -255,7 +265,7 @@ export class StreamingMessageRenderer {
   private async sendBounded(text: string): Promise<void> {
     let rest = text;
     try {
-      while (rest) {
+      while (rest && !this.stopped) {
         const split = splitForFlush(rest, {
           maxLen: this.hardMax,
           softMin: this.softMin,
@@ -268,7 +278,7 @@ export class StreamingMessageRenderer {
         rest = split?.send ? split.keep : rest.slice(next.length);
       }
     } catch (err) {
-      this.textBuffer = rest + this.textBuffer;
+      if (!this.stopped) this.textBuffer = rest + this.textBuffer;
       throw err;
     }
   }
@@ -295,7 +305,7 @@ export class StreamingMessageRenderer {
   }
 
   private async drainBufferInner(force: boolean, allowUnsafeCut = false): Promise<void> {
-    while (this.textBuffer) {
+    while (this.textBuffer && !this.stopped) {
       const buffered = this.textBuffer;
       const split = splitForFlush(buffered, {
         maxLen: this.hardMax,
@@ -311,7 +321,7 @@ export class StreamingMessageRenderer {
         try {
           await this.sendText(split.send);
         } catch (err) {
-          this.textBuffer = pending + this.textBuffer;
+          if (!this.stopped) this.textBuffer = pending + this.textBuffer;
           throw err;
         }
       }

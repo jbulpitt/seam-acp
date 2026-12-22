@@ -85,9 +85,11 @@ describe("unpinned AGY", () => {
     expect(runtime.descriptor.executable).not.toContain(path.sep);
 
     const run = () => {
-      const child = runtime.prepare(["--version"], dir, {
+      const prepared = runtime.prepare(["--version"], dir, {
         stdio: ["ignore", "pipe", "pipe"],
-      }).spawn();
+      });
+      expect(prepared.provenance).toEqual({ mode: "ordinary-path", version: null, sha256: null });
+      const child = prepared.spawn();
       let text = "";
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk) => { text += chunk; });

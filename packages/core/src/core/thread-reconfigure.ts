@@ -57,7 +57,8 @@ export class ThreadReconfiguration implements BulkPorts {
         && snapshot.preset.projectRef === (request.presetScope ?? null)));
   }
   private async prepare(record: SessionRecord, before: BulkSnapshot, request: BulkRequest): Promise<BulkRow> {
-    const input = { model: request.targetModel, ...(request.targetAgent ? { agent: request.targetAgent } : {}) };
+    const input = { model: request.targetModel, effort: request.targetEffort,
+      ...(request.targetAgent ? { agent: request.targetAgent } : {}) };
     const p = await this.deps.runtime().prepareSelection(record, input);
     if (!p.ok) return { before, status: "failed", reason: p.error };
     const after = { ...p.plannedIdentity, location: before.identity.location };
@@ -71,8 +72,10 @@ export class ThreadReconfiguration implements BulkPorts {
     if (!["all", "guild", "channel"].includes(request.scope) || request.scope !== "all" && !request.scopeId) {
       throw new Error("Choose all, guild + scope-id, or channel + scope-id.");
     }
-    if (!request.targetModel?.trim() || request.targetAgent !== undefined && (!request.targetAgent.trim() || request.targetAgent.includes("@"))) {
-      throw new Error("Provide a target model and, optionally, a bare agent id; each thread keeps its host.");
+    if (request.targetModel === undefined && request.targetEffort === undefined
+      || request.targetModel !== undefined && !request.targetModel.trim()
+      || request.targetAgent !== undefined && (!request.targetAgent.trim() || request.targetAgent.includes("@"))) {
+      throw new Error("Provide a target model or effort and, optionally, a bare agent id; each thread keeps its host.");
     }
     if (!this.deps.adapter.configParentChannels || !this.deps.adapter.configurationThread) throw new Error("Thread configuration metadata is unavailable on this platform.");
     const parents = (await this.deps.adapter.configParentChannels()).filter(p => this.permitted(actor, p.id)
@@ -99,44 +102,45 @@ export class ThreadReconfiguration implements BulkPorts {
   async apply(actor: Actor, plan: BulkPlan): Promise<BulkRow[]> {
     const results: BulkRow[] = [];
     for (const row of plan.rows) {
-      if (row.status !== "eligible") { results.push(row); continue; }
+      if (row.status !== "eligible") { results.push({ ...row, saved: false }); continue; }
       let saved: boolean | undefined = false;
       try {
         const before = row.before;
         const record = this.deps.store.getByChannel("discord", before.id);
         if (!record || !this.permitted(actor, before.parentId)) {
-          results.push({ ...row, status: "skipped", reason: "no longer eligible/authorized" }); continue;
+          results.push({ ...row, status: "skipped", saved: false, reason: "no longer eligible/authorized" }); continue;
         }
         const current = await this.snapshot(record);
         const live = await this.deps.adapter.getThreadLiveState?.({ platform: "discord", id: before.id });
         if (!current || !same(current, before) || !this.matches(current, plan.request)) {
-          results.push({ ...row, status: "skipped", reason: "preview changed; preview again" }); continue;
+          results.push({ ...row, status: "skipped", saved: false, reason: "preview changed; preview again" }); continue;
         }
         if (!live || live.archived || this.deps.router.describeConfig(record).detached.value) {
-          results.push({ ...row, status: "skipped", reason: "no longer live/attached/unarchived" }); continue;
+          results.push({ ...row, status: "skipped", saved: false, reason: "no longer live/attached/unarchived" }); continue;
         }
         const prepared = await this.prepare(record, current, plan.request);
         if (prepared.status !== "eligible" || !same(prepared.after, row.after) || prepared.consequence !== row.consequence) {
-          results.push({ ...prepared, status: "skipped", reason: prepared.reason ?? "selection changed; preview again" }); continue;
+          results.push({ ...prepared, status: "skipped", saved: false, reason: prepared.reason ?? "selection changed; preview again" }); continue;
         }
         // Re-read after I/O. No await separates eligibility from the audited write.
         const fresh = this.deps.store.get(record.id);
         if (!fresh || fresh.configJson !== record.configJson || fresh.agentId !== record.agentId || fresh.acpSessionId !== record.acpSessionId
           || !this.permitted(actor, before.parentId) || this.busy(fresh)) {
-          results.push({ ...row, status: "skipped", reason: "busy or changed during preparation" }); continue;
+          results.push({ ...row, status: "skipped", saved: false, reason: "busy or changed during preparation" }); continue;
         }
         this.deps.router.assertAgentAllowedForRecord(fresh, prepared.after!.agent);
         const described = this.deps.router.describeConfig(fresh);
         if (!same(this.identity(fresh), before.identity)
           || !same(this.deps.store.presets.getApplication(fresh.id), before.preset)) {
-          results.push({ ...row, status: "skipped", reason: "effective selection changed during preparation" }); continue;
+          results.push({ ...row, status: "skipped", saved: false, reason: "effective selection changed during preparation" }); continue;
         }
         const after = prepared.after!;
         saved = undefined; // A throwing write can have partially committed.
         const changed = this.deps.plan().applyTargetIdentity(fresh, {
           ...(after.agent !== before.identity.agent ? { agent: after.agent } : {}),
-          ...(after.model !== before.identity.model || after.agent !== before.identity.agent ? { model: after.model,
-            effort: after.effort === "auto" ? null : after.effort } : {}),
+          ...(after.model !== before.identity.model || after.agent !== before.identity.agent ? { model: after.model } : {}),
+          ...(after.effort !== before.identity.effort || after.model !== before.identity.model || after.agent !== before.identity.agent
+            ? { effort: after.effort === "auto" ? null : after.effort } : {}),
           ...(after.fastMode !== before.identity.fastMode ? { fastMode: after.fastMode } : {}),
         }, actor);
         if (!changed.ok) throw new Error(changed.error);

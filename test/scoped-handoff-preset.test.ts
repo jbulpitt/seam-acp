@@ -9,6 +9,7 @@ import { asLocalAdapter, manifestCatalogSource } from "@seam/adapters";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
+import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
 import { enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import type { InjectTurnOptions, InjectTurnResult } from "../packages/core/src/core/inject-turn.js";
@@ -21,7 +22,7 @@ const logger = pino({ level: "silent" }) as unknown as Logger;
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 
-async function fixture() {
+async function fixture(opts: { cold?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "seam-scoped-handoff-"));
   const store = new SessionStore(":memory:");
   const profiles = ["agy", "codex"].map(id => asLocalAdapter({
@@ -34,11 +35,26 @@ async function fixture() {
     }),
     spawn: () => { throw new Error("fixture uses controlled bridge RPC"); },
   }));
-  const modelCatalog = fixtureModelCatalog(profiles);
+  let bridgeReady = !opts.cold;
+  const readyEvents = new EventEmitter();
+  const publishedCatalog = fixtureModelCatalog(profiles);
+  const emptyCatalog = fixtureModelCatalog([]);
+  const modelCatalog = new Proxy(publishedCatalog, {
+    get: (_target, key) => Reflect.get(bridgeReady ? publishedCatalog : emptyCatalog, key),
+  });
   const threadPresets = new Map([["fixture-thread", { location: "fixture-host" }]]);
   const router = new SessionRouter({
-    logger, store, profiles, modelCatalog, defaultAgentId: "codex", defaultModel: "caller-model",
+    logger, store, profiles: opts.cold ? [] : profiles, modelCatalog, defaultAgentId: "codex", defaultModel: "caller-model",
     defaultCwd: root, threadPresets,
+    profileIds: () => bridgeReady ? profiles.map(profile => profile.id) : [],
+    profileCatalog: (id, location) => ({
+      scope: () => {
+        const scope = modelCatalog.lookup({ agentId: id, location }).snapshot?.candidate.scope;
+        if (!scope) throw new Error(`catalog scope for ${id}@${location} is not available yet`);
+        return scope;
+      },
+      fetch: async () => { throw new Error("fixture must not fetch a provider catalog"); },
+    }),
   });
   const caller = router.ensureSessionRecord({
     platform: "discord", channelRef: "fixture-thread", parentRef: "project-a", cwd: root,
@@ -59,12 +75,17 @@ async function fixture() {
       DEFAULT_AGENT: "codex", DEFAULT_MODEL: "caller-model", SEAM_DISPATCH_STATUS_PANEL: true,
       REPO_EMOJIS: new Map(),
       SEAM_DISPATCH_OUTPUT_STYLE: "messages", channelPresets: new Map(), threadPresets,
+      bridgePresets: new Map([["fixture-host", {}]]),
     } as any,
   });
   const requests: Array<Record<string, unknown>> = [];
   let slot = 0;
   orch.setBridgeHub({
-    isBridgeReady: () => true, defaultCwdForLocation: () => root,
+    isBridgeReady: () => bridgeReady, defaultCwdForLocation: () => root,
+    onBridgeReady: (listener: (host: string) => void) => {
+      readyEvents.on("ready", listener);
+      return () => { readyEvents.off("ready", listener); };
+    },
     markSessionBridge: vi.fn(), mcpServersForBridgeSpawn: () => undefined,
     get: () => ({ mux: {
       spawn: () => Object.assign(new EventEmitter(), {
@@ -124,10 +145,57 @@ async function fixture() {
     expect(admitted).toHaveLength(1);
     return admitted[0]!;
   }
-  return { root, store, router, caller, orch, panels, requests, inject, admitted, preset, handoff, admit };
+  return { root, store, router, caller, orch, panels, requests, inject, admitted, preset, handoff, admit,
+    hostWaiters: () => readyEvents.listenerCount("ready"),
+    reconnect: () => { bridgeReady = true; readyEvents.emit("ready", "fixture-host"); },
+  };
 }
 
 describe("scoped preset handoff admission and selection", () => {
+  it("waits for a cold offline host before resolving a real direct-agent handoff", async () => {
+    const f = await fixture({ cold: true });
+    const spec = await f.admit("codex@fixture-host");
+    expect(f.router.getProfile("codex", "fixture-host")).toBeUndefined();
+    const run = f.orch.dispatchInjectTurn(spec);
+    void run.catch(() => {});
+    await vi.waitFor(() => expect(f.hostWaiters()).toBe(1));
+    expect(f.store.turnAttempts.get(spec.id)).toMatchObject({ state: "pending", generation: 0 });
+    expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
+    f.reconnect();
+    await expect(run).resolves.toMatchObject({ output: "FIXTURE_DONE" });
+    await expect(f.orch.dispatchInjectTurn(spec)).resolves.toMatchObject({ output: "FIXTURE_DONE" });
+    expect(f.inject).toHaveBeenCalledTimes(1);
+    expect(f.requests).toEqual([expect.objectContaining({ agentId: "codex" })]);
+  });
+
+  it("waits for a cold offline host before failing an unoffered name once", async () => {
+    const f = await fixture({ cold: true });
+    const spec = await f.admit("missing-worker");
+    const run = f.orch.dispatchInjectTurn(spec);
+    void run.catch(() => {});
+    await vi.waitFor(() => expect(f.hostWaiters()).toBe(1));
+    expect(f.store.turnAttempts.get(spec.id)).toMatchObject({ state: "pending", generation: 0 });
+    f.reconnect();
+    await expect(run).rejects.toThrow('unknown preset "missing-worker"');
+    const settled = f.store.turnAttempts.get(spec.id);
+    expect(settled).toMatchObject({ state: "completed", outcome: { status: "failed" } });
+    await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "missing-worker"');
+    expect(f.store.turnAttempts.get(spec.id)).toEqual(settled);
+    expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
+  });
+
+  it("fails an unoffered name once when its host is already connected", async () => {
+    const f = await fixture();
+    const spec = await f.admit("missing-worker");
+    await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "missing-worker"');
+    expect(f.hostWaiters()).toBe(0);
+    const settled = f.store.turnAttempts.get(spec.id);
+    expect(settled).toMatchObject({ state: "completed", outcome: { status: "failed" } });
+    await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "missing-worker"');
+    expect(f.store.turnAttempts.get(spec.id)).toEqual(settled);
+    expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
+  });
+
   it("shows the qualified preset identity and defaults on the queued card", async () => {
     const f = await fixture();
     const preset = f.preset("reviewer", "project-b");
@@ -201,6 +269,48 @@ describe("scoped preset handoff admission and selection", () => {
     expect(f.admitted).toEqual([]);
     const spec = await f.admit("foreign-only");
     await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "foreign-only"');
+    expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
+  });
+
+  it("settles an unsent retained unknown preset once without acquiring a provider", async () => {
+    const f = await fixture();
+    f.preset("foreign-only", "project-b");
+    const spec = await f.admit("foreign-only");
+    const boot = (f.orch as unknown as { attemptBoot: string }).attemptBoot;
+    f.store.turnAttempts.registerOwner(boot);
+    const identity = executionIdentity({ agentId: "foreign-only", location: "fixture-host",
+      session: "isolated", model: "caller-model", cwd: f.root, config: f.caller.configJson });
+    const attempt = f.store.turnAttempts.claim(spec, identity, boot);
+    f.store.turnAttempts.markStalled(attempt.id, "recorded unavailable agent cause");
+    for (let boot = 0; boot < 2; boot++) {
+      await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "foreign-only"');
+      expect(f.store.turnAttempts.get(attempt.id)).toMatchObject({
+        state: "completed", generation: 2, identity,
+        promptStarted: false, acpSessionId: null,
+        outcome: { status: "failed", error: 'dispatch: unknown preset "foreign-only"' },
+      });
+    }
+    expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
+  });
+
+  it.each(["bound", "submitted", "remote"])("preserves a retained unknown preset with %s ownership evidence", async mode => {
+    const f = await fixture();
+    const spec = await f.admit("foreign-only");
+    const boot = (f.orch as unknown as { attemptBoot: string }).attemptBoot;
+    f.store.turnAttempts.registerOwner(boot);
+    const identity = executionIdentity({ agentId: "foreign-only", location: "fixture-host",
+      session: "isolated", model: "caller-model", cwd: f.root, config: f.caller.configJson });
+    const attempt = f.store.turnAttempts.claim(spec, identity, boot);
+    if (mode !== "remote") f.store.turnAttempts.bind(attempt, "recorded-acp");
+    if (mode === "submitted") f.store.turnAttempts.startPrompt(attempt);
+    if (mode === "remote") f.store.turnAttempts.recordRemoteRecovery(attempt, {
+      version: 1, location: "fixture-host", slot: 123, submissionId: "recorded-submission",
+      acpSessionId: "recorded-acp", delegatedUtc: spec.createdUtc,
+    });
+    f.store.turnAttempts.markStalled(attempt.id, "recorded acquisition cause");
+    const before = f.store.turnAttempts.get(attempt.id);
+    await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "foreign-only"');
+    expect(f.store.turnAttempts.get(attempt.id)).toEqual(before);
     expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
   });
 });

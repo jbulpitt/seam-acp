@@ -1426,6 +1426,13 @@ export class DiscordAdapter implements ChatAdapter {
           },
         });
         if (!settled.applied) return null;
+        if (settled.error) {
+          this.logger.warn({ error: settled.error }, "choice applied but confirmation update failed");
+          await replyToInteraction(interaction, {
+            content: `Your choice **${chosen.label}** was applied, but its confirmation could not be updated: ${settled.error}`,
+            flags: MessageFlags.Ephemeral,
+          }).catch(err => this.logger.warn({ err }, "applied choice warning could not be delivered"));
+        }
         return { value: chosen.value, userId: interaction.user.id };
       }
       await msg.edit(successPayload(chosen, username));

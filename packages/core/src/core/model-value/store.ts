@@ -107,8 +107,7 @@ export class ModelValueStore {
       WHERE a.singleton = 1 AND g.catalog_signature != 'legacy-unknown'
     `).get() as { values_json: string } | undefined : undefined;
     if (coordinated) {
-      try { return JSON.parse(coordinated.values_json) as ModelValueSnapshotRow[]; }
-      catch { return []; }
+      return JSON.parse(coordinated.values_json) as ModelValueSnapshotRow[];
     }
     const latest = this.db
       .prepare("SELECT MAX(fetched_at) AS fetched_at FROM model_value_snapshot")

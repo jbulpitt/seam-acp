@@ -21,6 +21,7 @@ import {
   REAUTH_WAITING_TEXT,
 } from "../packages/core/src/core/reauth-negotiation.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 
 const EXPIRED = Date.parse("2026-01-01T00:00:00.000Z");
 const NOW = Date.parse("2026-09-22T12:00:00.000Z");
@@ -150,6 +151,13 @@ describe("acceptReauthWait", () => {
     }), "boot");
     attempts.bind(row, "acp-1");
     attempts.startPrompt(row);
+    submission(id, "2026-09-22T03:00:00.000Z");
+  }
+
+  function submission(id: string, intendedUtc: string): void {
+    const attempt = attempts.get(id)!;
+    expect(attempts.recordSubmission(attempt, { ...newSubmissionEvidence(attempt.acpSessionId),
+      intendedUtc, rpcInvokedUtc: intendedUtc, phase: "rpc_invoked" })).toBe(true);
   }
 
   it("returns a continue story and does not keep the device code or the original brief", () => {
@@ -183,11 +191,183 @@ describe("acceptReauthWait", () => {
     expect(attempts.get("parked")!.stalledReason).toBe(REAUTH_COMPLETED_TEXT);
   });
 
+  it.each(["reauth-waiting: provider authentication expired", "reauth-completed: rechecking provider sign-in since=2026-12-18T00:00:00Z"])("durable auth waits cannot be reclaimed by boot or a generic Resume: %s", reason => {
+    started("parked");
+    attempts.markStalled("parked", reason);
+    const held = attempts.get("parked")!;
+    expect(isAwaitingReauth(reason)).toBe(true);
+    for (const operator of [false, true]) {
+      expect(() => attempts.claim(held.spec, held.identity, "boot", "dispatch", operator)).toThrow(/reauth|sign.in/);
+      expect(attempts.get("parked")).toMatchObject({ generation: held.generation, stalledReason: reason,
+        state: "suspended", promptStarted: true, acpSessionId: held.acpSessionId });
+    }
+    expect(acceptReauthWait(attempts, held.id)).not.toBeNull();
+    expect(attempts.claim(held.spec, held.identity, "boot").generation).toBe(held.generation + 1);
+  });
+
   it("returns null and leaves a non-waiting attempt unchanged", () => {
     started("other");
     expect(attempts.markStalled("other", "provider acquisition failed during execution: rpc timed out")).toBe(true);
     expect(acceptReauthWait(attempts, "other")).toBeNull();
     expect(attempts.get("other")!.stalledReason).toBe("provider acquisition failed during execution: rpc timed out");
     expect(acceptReauthWait(attempts, "missing")).toBeNull();
+  });
+
+  it("a scheduled retry does not claim authentication was confirmed and shares the click gate", () => {
+    started("schedule-auth");
+    attempts.markStalled("schedule-auth", REAUTH_WAITING_TEXT);
+    const retry = acceptReauthWait(attempts, "schedule-auth", new Date(), "schedule-tick");
+    expect(retry?.prompt).toContain("Rechecking provider sign-in by continuing this session.");
+    expect(retry?.prompt).not.toContain("Authentication was completed outside this turn.");
+    expect(isAwaitingReauth(attempts.get("schedule-auth")?.stalledReason)).toBe(false);
+    expect(acceptReauthWait(attempts, "schedule-auth")).toBeNull();
+  });
+
+  it("keeps proof-accepted work manually confirmable without authorizing another automatic attempt", () => {
+    started("proof-auth");
+    attempts.markStalled("proof-auth", REAUTH_WAITING_TEXT);
+    expect(acceptReauthWait(attempts, "proof-auth", new Date(), "provider-reply")).not.toBeNull();
+    expect(isAwaitingReauth(attempts.get("proof-auth")?.stalledReason)).toBe(false);
+    expect(acceptReauthWait(attempts, "proof-auth", new Date(), "provider-reply")).toBeNull();
+    // Genuine cadence reuses the accepted attempt without another auth grant.
+    expect(acceptReauthWait(attempts, "proof-auth", new Date(), "schedule-tick")).toBeNull();
+    expect(acceptReauthWait(attempts, "proof-auth")).not.toBeNull();
+    expect(acceptReauthWait(attempts, "proof-auth")).toBeNull();
+  });
+
+  it.each([false, true])("refuses a shared submitted task after peer binding handback (current bound=%s)", bound => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    if (bound) attempts.recordRemoteRecovery(original, { version: 1, location: "local", slot: 7,
+      submissionId: "current-submission", acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
+    const peer = attempts.claim({ ...original.spec, id: "peer" }, original.identity!, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    submission(peer.id, "2026-09-22T04:00:00.000Z");
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    const before = attempts.get("parked");
+    expect(attempts.canConfirmReauth("parked")).toBe(false);
+    expect(acceptReauthWait(attempts, "parked")).toBeNull();
+    expect(acceptReauthWait(attempts, "parked", new Date(), "schedule-tick")).toBeNull();
+    attempts.cancel(peer.id, "fixture peer cancelled");
+    expect(attempts.canConfirmReauth("parked")).toBe(false);
+    expect(attempts.get("parked")).toEqual(before);
+  });
+
+  it.each([false, true])("completed earlier turns do not block sign-in (current bound=%s)", bound => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    if (bound) attempts.recordRemoteRecovery(original, { version: 1, location: "local", slot: 7,
+      submissionId: "current-submission", acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
+    for (let i = 0; i < 3; i++) {
+      const peer = attempts.claim({ ...original.spec, id: `earlier-${i}` }, original.identity, "boot");
+      attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+      submission(peer.id, `2026-09-22T01:0${i}:00.000Z`);
+      attempts.recordRemoteRecovery(peer, { version: 1, location: "local", slot: 7,
+        submissionId: `earlier-submission-${i}`, acpSessionId: "acp-1", delegatedUtc: "2026-09-22T01:00:00.000Z" });
+      if (i !== 1) attempts.releaseRemoteRecovery(peer, attempts.get(peer.id)!.remoteRecovery!);
+      attempts.complete(peer, { id: peer.id, target: "thread", status: "completed", finishedUtc: "2026-09-22T02:00:00.000Z" });
+      db.prepare("UPDATE turn_attempts SET updated_utc=? WHERE id=?").run("2027-01-01T00:00:00.000Z", peer.id);
+    }
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("parked")).toBe(true);
+    expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
+    expect(acceptReauthWait(attempts, "parked")).toBeNull();
+  });
+
+  it.each([
+    { bound: false, mixed: false }, { bound: true, mixed: false },
+    { bound: false, mixed: true }, { bound: true, mixed: true },
+  ])("a cancelled unsent peer is not missing chronology (bound=$bound, mixed=$mixed)", ({ bound, mixed }) => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    if (bound) attempts.recordRemoteRecovery(original, { version: 1, location: "local", slot: 7,
+      submissionId: "current-submission", acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
+    const peer = attempts.claim({ ...original.spec, id: "cancelled-before-send" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    for (let i = 0; i < 2; i++) expect(attempts.recordSubmission(peer, { ...newSubmissionEvidence("acp-1"),
+      intendedUtc: `2026-09-22T04:0${i}:00.000Z`, phase: "intent", outcome: "not_sent",
+      acceptance: { state: "not_accepted", scope: "provider_submission", reason: "rpc_never_invoked" },
+    })).toBe(true);
+    if (mixed) submission(peer.id, "2026-09-22T05:00:00.000Z");
+    attempts.cancel(peer.id, "cancelled before prompt submission");
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.get(peer.id)).toMatchObject({ state: "cancelled", promptStarted: true });
+    expect(attempts.canConfirmReauth("parked")).toBe(!mixed);
+    if (mixed) expect(acceptReauthWait(attempts, "parked")).toBeNull();
+    else expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
+  });
+
+  it.each(["active", "suspended", "completed", "cancelled"] as const)
+  ("a %s later submission blocks sign-in even after binding release", state => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    const peer = attempts.claim({ ...original.spec, id: "later" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    submission(peer.id, "2026-09-22T04:00:00.000Z");
+    if (state === "suspended") attempts.suspend(peer.id, "boot");
+    if (state === "completed") attempts.complete(peer, { id: peer.id, target: "thread", status: "completed",
+      finishedUtc: "2026-09-22T05:00:00.000Z" });
+    if (state === "cancelled") attempts.cancel(peer.id);
+    db.prepare("UPDATE turn_attempts SET updated_utc=? WHERE id=?").run("2026-01-01T00:00:00.000Z", peer.id);
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("parked")).toBe(false);
+    expect(acceptReauthWait(attempts, "parked")).toBeNull();
+  });
+
+  it.each(["active", "suspended"] as const)("an earlier %s submission still blocks the newest task", state => {
+    started("newest");
+    const original = attempts.get("newest")!;
+    const peer = attempts.claim({ ...original.spec, id: "earlier" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    submission(peer.id, "2026-09-22T01:00:00.000Z");
+    if (state === "suspended") attempts.suspend(peer.id, "boot");
+    attempts.markStalled("newest", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("newest")).toBe(false);
+    attempts.cancel(peer.id);
+    expect(attempts.canConfirmReauth("newest")).toBe(true);
+    expect(acceptReauthWait(attempts, "newest")).not.toBeNull();
+  });
+
+  it.each([
+    { updatedUtc: "2026-09-22T02:00:00.000Z", allowed: true },
+    { updatedUtc: "2026-09-22T04:00:00.000Z", allowed: false },
+  ])("a terminal legacy peer's update is only a settlement upper bound ($updatedUtc)", ({ updatedUtc, allowed }) => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    const peer = attempts.claim({ ...original.spec, id: "legacy-terminal" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    attempts.complete(peer, { id: peer.id, target: "thread", status: "completed", finishedUtc: updatedUtc });
+    db.prepare("UPDATE turn_attempts SET updated_utc=? WHERE id=?").run(updatedUtc, peer.id);
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.get(peer.id)?.submissions).toBeUndefined();
+    expect(attempts.canConfirmReauth("parked")).toBe(allowed);
+    if (allowed) expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
+    else expect(acceptReauthWait(attempts, "parked")).toBeNull();
+  });
+
+  it.each(["current", "peer", "tied"])("does not infer submission order from mutable timestamps (%s)", missing => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    const peer = attempts.claim({ ...original.spec, id: "legacy" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    if (missing !== "peer") submission(peer.id,
+      missing === "tied" ? "2026-09-22T03:00:00.000Z" : "2026-09-22T01:00:00.000Z");
+    if (missing === "current") db.prepare("UPDATE turn_attempts SET runtime_json=NULL WHERE id=?").run(original.id);
+    attempts.complete(peer, { id: peer.id, target: "thread", status: "completed", finishedUtc: "2026-09-22T02:00:00.000Z" });
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("parked")).toBe(false);
+    expect(acceptReauthWait(attempts, "parked")).toBeNull();
+  });
+
+  it.each([{ agent: "codex", location: "local" }, { agent: "claude", location: "other-host" }])
+  ("a matching ACP id on $agent@$location is not a shared provider session", binding => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    const peer = attempts.claim({ ...original.spec, id: "peer" }, executionIdentity({
+      ...binding, session: "live", model: "m", cwd: "/repo", config: {} }), "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("parked")).toBe(true);
+    expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
   });
 });

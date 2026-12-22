@@ -8,6 +8,10 @@ import {
   supportsSessionFailures,
   CodexReplyGate,
   isSessionRecoveryProgress,
+  resolveError,
+  GROK_SPENDING_LIMIT_RULE,
+  redactProbeText,
+  type AdapterErrorClassification,
   type AdapterErrorKind,
   type RemoteRecoveryResult,
   type RemoteRecoverySnapshot,
@@ -48,7 +52,7 @@ interface ArmedRecovery {
 export interface Rung1RecoveryHooks {
   agentId?: string;
   policyFor(slot: number): RemoteRung1Policy | undefined;
-  classify(slot: number, error: unknown): AdapterErrorKind;
+  classify(slot: number, error: unknown): AdapterErrorKind | AdapterErrorClassification;
   write(slot: number, line: string): boolean;
   publishSnapshot(slot: number, snapshot: RemoteRecoverySnapshot): void;
   publishResult(slot: number, result: RemoteRecoveryResult): void;
@@ -237,12 +241,18 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
           prompt: [{ type: "text", text: state.continuation }],
         },
       })}\n`;
-      if (!hooks.write(slot, line)) {
+      try {
+        if (hooks.write(slot, line)) return;
+        throw new Error("agent stdin is not writable");
+      } catch (writeError) {
+        const cause = writeError instanceof Error ? writeError.message : String(writeError);
         finish(slot, state, "failed", {
-          phase: "awaiting_app",
-          terminalReason: "client_request_requires_app",
+          phase: "exhausted",
           errorKind: "connection_closed",
-        });
+        }, undefined, cause);
+        hooks.publishOutput?.(slot, `${JSON.stringify({ jsonrpc: "2.0", id: state.originalRequestId,
+          error: { code: -32603, message: cause, data: { errorKind: "connection_closed" } },
+        })}\n`);
       }
     }, delay);
     state.timer.unref?.();
@@ -397,8 +407,15 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       }
 
       const error = errorForClassification(message);
-      const kind = hooks.classify(slot, error);
-      const shouldRetry = state.policy.retryableErrorKinds.includes(kind)
+      const classified = hooks.classify(slot, error);
+      const classification = typeof classified === "string"
+        ? { errorKind: classified, agentId: hooks.agentId ?? "unknown" } : classified;
+      const kind = classification.errorKind;
+      const stopped = resolveError(classification, [GROK_SPENDING_LIMIT_RULE]).action === "stop";
+      if (stopped && error.message === "Internal error" && classification.details) {
+        error.message = `Internal error: ${redactProbeText(classification.details, process.env)}`;
+      }
+      const shouldRetry = !stopped && state.policy.retryableErrorKinds.includes(kind)
         && !errorData(error)?.continuationUnavailable;
       if (shouldRetry && scheduleContinuation(slot, state, kind, error, message)) return { forward: null };
       if (kind === "quota_exhausted") notice(slot, state.acpSessionId,
@@ -478,7 +495,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       if (!state || state.submissionId !== submissionId) return false;
       // A terminal auth rejection hands ownership back for the durable park.
       const authFailed = state.terminal && state.result?.status === "failed"
-        && state.result.errorKind === "auth_required";
+        && (state.result.errorKind === "auth_required" || state.result.errorKind === "auth_expired");
       if (!authFailed && (state.terminal || state.inputObserved)) return false;
       if (state.timer) clearTimeout(state.timer);
       armed.delete(slot);

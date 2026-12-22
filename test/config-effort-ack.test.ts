@@ -49,6 +49,7 @@ async function fixture(agent: "claude" | "codex") {
       return click;
     }) };
     const adapter = Object.create(DiscordAdapter.prototype) as DiscordAdapter;
+    (adapter as any).logger = { warn: vi.fn() };
     (adapter as any).fetchSendableChannel = async () => ({ send: async (payload: any) => {
       customId = payload.components.flatMap((row: any) => row.toJSON().components).find((button: any) => button.label === "High").custom_id;
       return pickerMessage;
@@ -62,6 +63,23 @@ async function fixture(agent: "claude" | "codex") {
 }
 
 describe.each(["claude", "codex"] as const)("%s effort interaction acknowledgement", agent => {
+  it("reports a saved picker choice honestly when the confirmation edit fails", async () => {
+    const h = await fixture(agent);
+    const picker = h.installPicker();
+    const cause = new Error("synthetic Discord confirmation edit failed: missing permissions");
+    picker.pickerMessage.edit.mockRejectedValueOnce(cause);
+    h.router.hasRuntime = () => true;
+    h.router.invalidate = vi.fn(async () => {});
+    const interaction = h.slash("effort");
+    await h.orchestrator.handleSlashInteraction(interaction as never);
+    expect(h.router.describeConfig(h.store.getByChannel("discord", THREAD)!).effort.value).toBe("high");
+    expect(h.store.getByChannel("discord", THREAD)!.acpSessionId).toBe("existing-context");
+    expect(h.router.invalidate).toHaveBeenCalledOnce();
+    expect(picker.pickerMessage.edit).toHaveBeenCalledOnce();
+    expect(picker.click.transcript.some(entry => entry.content?.includes("was applied") && entry.content.includes(cause.message))).toBe(true);
+    expect(interaction.transcript.at(-1)?.content).toContain("Reasoning effort set to `high`");
+  });
+
   it.each(["direct", "picker", "set", "editor"] as const)("acknowledges %s before a slow transition and reports success afterwards", async entry => {
     const h = await fixture(agent);
     const entered = gate();

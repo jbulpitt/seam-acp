@@ -264,4 +264,17 @@ describe("finalizeChoicePick commit-then-render order", () => {
     expect(result.applied).toBe(false);
     expect(order).toEqual(["commit", "failure:injected persistence exception"]);
   });
+
+  it("keeps a committed choice applied when its confirmation cannot render", async () => {
+    const order: string[] = [];
+    const cause = new Error("synthetic confirmation edit failed");
+    const result = await finalizeChoicePick({
+      picked, username: "alex",
+      commit: async () => { order.push("commit"); return { ok: true }; },
+      showSuccess: async () => { order.push("success"); throw cause; },
+      showFailure: async () => { order.push("failure"); },
+    });
+    expect(result).toEqual({ applied: true, error: cause.message });
+    expect(order).toEqual(["commit", "success"]);
+  });
 });

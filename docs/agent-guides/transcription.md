@@ -43,3 +43,27 @@ No new Live mode, transcript filter or model default is introduced here.
 Real audio, requested/accepted models, vocabulary effectiveness, usage and cleanup
 need separately coordinated acceptance. Inbound STT is distinct from outbound TTS
 and voice-to-voice Live Help.
+
+## Account and data routing
+
+The opt-in is deployment-wide, not a per-thread setting. Do not change a clinic
+controller's speech provider to enable it for one thread. With `developer`, the
+original voice-note bytes (base64), configured vocabulary and speaker name go to
+`generativelanguage.googleapis.com`, authorized and billed through the project
+owning `SEAM_GEMINI_API_KEY`. Streaming uses that same key; a unary fallback
+resends the captured clip under the same provider. No AGY login is involved.
+With `vertex`, audio stays on the existing configured Vertex project/global
+endpoint using ADC and `x-goog-user-project`; this change adds no cross-provider
+fallback. Source code cannot establish which account owns a deployed API key.
+
+Google's [current deprecation list](https://aistudio.google.com/docs/deprecations)
+still lists the old transcription defaults without an announced shutdown. It
+also states that API requests to `gemini-3.7-flash` automatically route to
+`gemini-3.8-flash`. The existing fallback string is unchanged; do not interpret
+it as verification of the model Google actually served.
+
+On provider failure, the user sees the returned cause in the failure line and
+the prompt carries a failure note rather than an invented transcript. The
+original message/audio remains on its chat platform; Discord also includes the
+original signed CDN link, which can expire. This is not a new durable audio
+archive or a guarantee of later download availability.

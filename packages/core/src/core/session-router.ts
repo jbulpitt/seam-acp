@@ -1072,9 +1072,10 @@ export class SessionRouter {
     }
 
     if (cwdChanged) {
-      await this.invalidate(record.id, { clearAcpSession: !keepSessionOnCwdChange, clearStartFailure: true,
+      if (keepSessionOnCwdChange) await this.invalidate(record.id, { clearAcpSession: false, clearStartFailure: true });
+      else await this.invalidate(record.id, { clearAcpSession: true, clearStartFailure: true,
         bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
-        ...(keepSessionOnCwdChange ? {} : { operatorIntent: "replace-session" as const }) });
+        operatorIntent: "replace-session" });
       return;
     }
 
@@ -1515,7 +1516,8 @@ export class SessionRouter {
         model: { ...current.model, value: identity.model },
         effort: { ...current.effort, value: identity.effort || null },
       };
-      this.queueRuntimeTransition(record.id, () => this.applySavedRuntimeSelection(this.store.get(record.id) ?? record, before));
+      this.queueRuntimeTransition(record.id, keepSessionOnCwdChange =>
+        this.applySavedRuntimeSelection(this.store.get(record.id) ?? record, before, keepSessionOnCwdChange));
     }
     if (capabilities?.sessionId !== acpSessionId) {
       this.logger.warn({ sessionId: record.id, acpSessionId },

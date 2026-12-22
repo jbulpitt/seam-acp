@@ -167,7 +167,8 @@ export interface ThreadSessionControlDeps {
     upsert(record: SessionRecord, binding?: SessionBindingChange): void;
     compareAndSwapAcpSession: SessionStore["compareAndSwapAcpSession"];
   };
-  router: {
+  router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
+    "applySavedRuntimeSelection" | "hasPendingRuntimeTransition" | "planRuntimeSpawn" | "bindRecordLocation"> & {
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
@@ -292,9 +293,9 @@ export class RuntimeTransition {
     Object.assign(target, this.deps.store.get(target.id) ?? current);
     const migrated = this.deps.router.describeConfig(target);
     // D10: retire the source only after its prompt; load the seeded target next.
-    await this.router.transitionWhenIdle(target.id, async () => {
+    await this.router.transitionWhenIdle(target.id, async keepSessionOnCwdChange => {
       await this.retire(target.id, { clearAcpSession: false, clearStartFailure: true });
-      await this.router.applySavedRuntimeSelection(this.deps.store.get(target.id) ?? target, migrated);
+      await this.router.applySavedRuntimeSelection(this.deps.store.get(target.id) ?? target, migrated, keepSessionOnCwdChange);
     }, { replacePending: true });
     await this.deps.identityCommitted?.(target.id);
   }

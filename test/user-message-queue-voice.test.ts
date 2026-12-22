@@ -32,7 +32,7 @@ describe.each(["discord", "google-chat"])("%s cached voice uses the ordinary tra
     const h = await fixture(platform), stt = speech(h);
     h.setReady(false); h.manager.start();
     await h.message("offline-voice", "ORIGINAL_CAPTION", "topic-a", voice);
-    expect(h.store.getParkedByChannel(platform, h.channel.id)).not.toBeNull();
+    await wait(() => expect(h.store.getParkedByChannel(platform, h.channel.id)).not.toBeNull());
     expect(h.prompts).toHaveLength(0);
     h.setReady(true);
     await drain(h);
@@ -66,6 +66,8 @@ describe.each(["discord", "google-chat"])("%s cached voice uses the ordinary tra
     let h = await fixture(platform);
     h.setReady(false);
     await h.message("restart-voice", "RESTART_CAPTION", "topic-a", voice);
+    await wait(() => expect(h.store.getParkedByChannel(platform, h.channel.id)).not.toBeNull());
+    await wait(() => expect(h.host.isChannelBusy(h.channel)).toBe(false));
     h.setReady(true);
     await (h.host as any).tryFireParked(h.channel.id, platform);
     const attempt = h.store.turnAttempts.list("pending").find(a => a.spec.kind === "parked")!;
@@ -89,6 +91,7 @@ describe.each(["discord", "google-chat"])("%s cached voice uses the ordinary tra
     const h = await fixture(platform); speech(h, true);
     h.setReady(false); h.manager.start();
     await h.message("failed-voice", "KEEP_CAPTION_ON_ERROR", "topic-a", voice);
+    await wait(() => expect(h.store.getParkedByChannel(platform, h.channel.id)).not.toBeNull());
     h.setReady(true); await drain(h);
     expect(h.prompts).toHaveLength(1);
     expect(h.prompts[0]).toContain("KEEP_CAPTION_ON_ERROR");
@@ -109,6 +112,21 @@ describe.each(["discord", "google-chat"])("%s cached voice uses the ordinary tra
     expect(h.posted.filter(p => p.text?.includes("Heard:")).map(p => p.channel.id))
       .toEqual([platform === "google-chat" ? "home.topic-a" : h.channel.id]);
     expect(h.maxConcurrent()).toBe(1);
+  });
+
+  it("gives an honest unavailable-audio outcome when speech is not configured", async () => {
+    const h = await fixture(platform), stt = speech(h);
+    delete (h.host as any).config.SEAM_GEMINI_API_KEY;
+    h.setReady(false); h.manager.start();
+    await h.message("unconfigured-voice", "KEEP_UNAVAILABLE_CAPTION", "topic-a", voice);
+    await wait(() => expect(h.store.getParkedByChannel(platform, h.channel.id)).not.toBeNull());
+    h.setReady(true); await drain(h);
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0]).toContain("KEEP_UNAVAILABLE_CAPTION");
+    expect(h.prompts[0]).toMatch(/transcription failed:.*not configured/i);
+    expect(h.posted.filter(p => p.text?.includes("Couldn't transcribe")).map(p => p.channel.id))
+      .toEqual([platform === "google-chat" ? "home.topic-a" : h.channel.id]);
+    expect(stt.mock.calls.filter(([input]) => String(input).startsWith("https://generativelanguage.googleapis.com/"))).toHaveLength(0);
   });
 });
 

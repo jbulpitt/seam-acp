@@ -112,6 +112,10 @@ it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, b
           expect(listed.health.find(row => row.slot === slot)?.recovery?.phase).toBe("succeeded");
         });
         const replay = await h.slots.replay(slot, 0);
+        replay.activate();
+        if (busyAtAttach && change.startsWith("live")) {
+          expect((h.slots as any).bindings.get(slot)?.mode, "inspection replay must restore live output").toBe("live");
+        }
         const result = replay.result.frames.find(frame => frame.type === "recovery_result")?.recoveryResult as RemoteRecoveryResult;
         expect(result).toMatchObject({ status: "completed", stopReason: "end_turn" });
         expect(result.text).toContain("ORIGINAL_FINISHED");
@@ -183,7 +187,7 @@ it.each(["unchanged-default", "wrong-slot", "wrong-submission", "wrong-session"]
       } });
       void original.catch(() => {});
       await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
-      const delegated = (await h.client.listSlots()).health.find(row => row.slot === slot)?.recovery;
+      const delegated = (await h.slots.listSlots()).health.find(row => row.slot === slot)?.recovery;
       expect(delegated).toBeDefined();
       expect(h.store.turnAttempts.get(attempt.id)?.remoteRecovery).toMatchObject({
         slot: mismatch === "wrong-slot" ? slot + 1000 : slot,

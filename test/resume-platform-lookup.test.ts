@@ -95,6 +95,25 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(orch.adapter.getThreadLiveState.mock.calls.every(([target]: any) => target.platform === platform)).toBe(true);
   });
 
+  it.each(["dispatch", "schedule", "inbound"] as const)("a healthy inventory view cannot strand the automatic %s retry", async source => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+    const { id, orch, watcher, attempt } = setup(platform, source);
+    orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary failure"));
+    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+    orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
+    vi.setSystemTime(start + 30_000);
+    const rows = await orch.collectInterruptedRows("worker");
+    expect(rows.find((row: any) => row.id === id)?.actions).toContain("resume");
+    expect(store.turnAttempts.get(id)?.resumeLookupFailure?.waiting).toBe(true);
+    vi.spyOn(watcher, "requeueStale").mockResolvedValue(true);
+    vi.spyOn(orch, "runScheduledPrompt").mockResolvedValue(undefined);
+    vi.spyOn(orch, "startRecoveredInbound").mockResolvedValue(undefined);
+    const resume = vi.spyOn(orch, "continueSuspendedTurn");
+    vi.setSystemTime(start + 60_000); await orch.reconcileRemoteRecoveries(); await orch.settleTrackedContinuations();
+    expect(resume).toHaveBeenCalledExactlyOnceWith(id, false);
+  });
+
   it.each(["dispatch", "schedule", "inbound"] as const)("stops %s checks at fifteen minutes but leaves human Resume usable", async source => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);

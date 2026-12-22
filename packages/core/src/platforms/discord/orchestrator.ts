@@ -14899,16 +14899,11 @@ export class Orchestrator {
 
   private async checkAttemptResumePreconditions(attempt: TurnAttempt, target: ChannelRef,
     onLookupFailure?: (err: unknown) => void): Promise<ResumePrecondition> {
-    const pre = await this.checkResumePreconditions(target, err => {
+    return this.checkResumePreconditions(target, err => {
       const failure = this.store.turnAttempts.recordResumeLookupFailure(attempt, this.resumeLookupFailure(err));
       if (failure) this.indexResumeLookupFailure({ ...attempt, resumeLookupFailure: failure });
       onLookupFailure?.(err);
     });
-    if (pre !== "unreachable") {
-      if (attempt.resumeLookupFailure?.waiting) this.store.turnAttempts.resolveResumeLookupFailure(attempt);
-      if (this.resumeLookupRetries?.get(attempt.id)?.generation === attempt.generation) this.resumeLookupRetries.delete(attempt.id);
-    }
-    return pre;
   }
 
   /** No lookup work means no SQL or platform calls on the reconciliation tick. */
@@ -14934,6 +14929,8 @@ export class Orchestrator {
       const current = this.store.turnAttempts.get(id);
       if (!current || current.state !== "suspended" || current.generation !== attempt.generation
         || current.ownerBoot !== attempt.ownerBoot) continue;
+      this.store.turnAttempts.resolveResumeLookupFailure(current);
+      this.resumeLookupRetries.delete(id);
       if (pre !== "ok") { await this.notifyParkedTurn(current); continue; }
       const refusal = await this.continueSuspendedTurn(id, false);
       if (refusal) this.logger.info({ attempt: id, refusal }, "lookup recovered; continuation remains suspended");

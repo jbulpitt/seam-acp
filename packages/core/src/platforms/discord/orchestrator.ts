@@ -466,6 +466,7 @@ import { isWithinRoot } from "../../core/path-utils.js";
 import {
   applyVoiceNoteTranscriptions,
   formatHeardMessage,
+  formatVoiceNoteBlock,
   isVoiceNoteAttachment,
   withoutVoiceNotes,
 } from "../../core/audio/voice-notes.js";
@@ -3366,6 +3367,12 @@ export class Orchestrator {
         },
         speakerLabel,
       });
+      if (!voiced.notes.length) {
+        voiced.notes = (msg.attachments ?? []).filter(isVoiceNoteAttachment).map(a => ({
+          filename: a.filename, error: "Speech-to-text is not configured.",
+        }));
+        voiced.prompt = formatVoiceNoteBlock(speakerLabel, voiced.notes);
+      }
       const heard = formatHeardMessage(voiced.notes);
       if (heard) {
         await this.adapter.sendMessage(channel, heard).catch((err) => {

@@ -3,7 +3,7 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import type { DispatchResult, DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity } from "./execution-identity.js";
+import { compareExecutionIdentity, parseExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
 import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX } from "./recovery-story.js";
@@ -91,6 +91,7 @@ export interface TurnAttempt {
   stdoutFallback?: { count: number; reasons: Record<string, number>; lastUtc: string };
   submissions?: Array<SubmissionEvidence & { generation: number }>;
   remoteRecovery?: RemoteRecoveryBinding & { generation: number };
+  automaticReauthProof?: string | null;
   providerIdentity: string | null;
   source: "dispatch" | "inbound" | "schedule";
   /** The one Discord status card owned by this logical attempt. It survives
@@ -216,7 +217,7 @@ interface TurnAttemptRow {
   stalled_utc: string | null; stalled_reason: string | null;
   stall_notice_utc: string | null; stall_notice_reason: string | null;
   status_card_channel: string | null; status_card_message: string | null; status_card_state_json: string | null;
-  reply_audio_json: string | null;
+  reply_audio_json: string | null; automatic_reauth_proof: string | null;
 }
 
 export class TurnAttemptStore {
@@ -259,6 +260,7 @@ export class TurnAttemptStore {
       "ALTER TABLE turn_attempts ADD COLUMN status_card_message TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN status_card_state_json TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN reply_audio_json TEXT",
+      "ALTER TABLE turn_attempts ADD COLUMN automatic_reauth_proof TEXT",
     ]) {
       try { db.exec(ddl); } catch (err) {
         if (!(err instanceof Error) || !err.message.includes("duplicate column name")) throw err;
@@ -346,6 +348,7 @@ export class TurnAttemptStore {
       stdoutFallback: runtime?.stdoutFallback,
       submissions: runtime?.submissions,
       remoteRecovery: runtime?.remoteRecovery,
+      automaticReauthProof: row.automatic_reauth_proof ?? null,
       providerIdentity: row.provider_identity,
       source: row.source,
       statusCard: row.status_card_channel && row.status_card_message
@@ -614,6 +617,38 @@ export class TurnAttemptStore {
         AND json_extract(runtime_json, '$.remoteRecovery.slot')=?`)
       .run(new Date().toISOString(), a.id, a.generation, `${REAUTH_WAITING_PREFIX}%`,
         `${REAUTH_CHECKING_TEXT}%`, binding.submissionId, binding.slot).changes === 1;
+    }).immediate();
+  }
+
+  /** A completed provider submission is evidence; transport readiness is not. */
+  successfulReauthProof(held: TurnAttempt): string | null {
+    if (held.automaticReauthProof || !isAwaitingReauth(held.stalledReason) || !held.stalledUtc) return null;
+    const target = parseExecutionIdentity(held.identity);
+    if (!target?.agent || !target.location) return null;
+    const rows = this.db.prepare(`SELECT * FROM turn_attempts WHERE state='completed'
+      AND prompt_started=1 AND json_extract(outcome_json, '$.status')='completed'
+      AND json_extract(outcome_json, '$.finishedUtc') > ? ORDER BY updated_utc DESC`)
+      .all(held.stalledUtc) as TurnAttemptRow[];
+    for (const row of rows) {
+      const proof = this.decode(row), identity = parseExecutionIdentity(proof.identity);
+      if (proof.id === held.id || proof.outcome?.error || proof.outcome?.workerError
+        || identity?.agent !== target.agent || identity?.location !== target.location) continue;
+      if (proof.submissions?.some(entry => entry.generation === proof.generation
+        && entry.outcome === "completed" && entry.rpcInvokedUtc)) return proof.id;
+    }
+    return null;
+  }
+
+  /** One automatic confirmation per logical request, including after restart. */
+  claimReauthProof(held: TurnAttempt, proofId: string): boolean {
+    return this.db.transaction(() => {
+      const current = this.get(held.id);
+      if (!current || current.generation !== held.generation || current.state !== "suspended"
+        || current.stalledReason !== held.stalledReason || !this.canConfirmReauth(held.id)
+        || this.successfulReauthProof(current) !== proofId) return false;
+      return this.db.prepare(`UPDATE turn_attempts SET automatic_reauth_proof=?
+        WHERE id=? AND generation=? AND state='suspended' AND automatic_reauth_proof IS NULL`)
+        .run(proofId, held.id, held.generation).changes === 1;
     }).immediate();
   }
 

@@ -15464,6 +15464,7 @@ export class Orchestrator {
   reconcileRemoteRecoveries(): Promise<void> {
     if (this.remoteRecoveryReconciliation) return this.remoteRecoveryReconciliation;
     const run = this.reconcileRemoteRecoveriesInner().then(() => this.retryAdoptedDeliveries())
+      .then(() => this.confirmProvenSignins())
       .finally(() => { this.remoteRecoveryReconciliation = undefined; });
     this.remoteRecoveryReconciliation = run;
     return run;
@@ -15586,6 +15587,20 @@ export class Orchestrator {
   }
 
   /** Parked auth failures release ownership, never adopt their terminal result. */
+  private async confirmProvenSignins(): Promise<void> {
+    if (this.restartCutoff) return;
+    for (const held of this.store.turnAttempts.list("suspended")) {
+      if (!isAwaitingReauth(held.stalledReason)) continue;
+      const proof = this.store.turnAttempts.successfulReauthProof(held);
+      if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
+      if (!acceptReauthWait(this.store.turnAttempts, held.id)) continue;
+      this.logger.info({ attempt: held.id, proof }, "confirming sign-in after a completed turn on the same agent and host");
+      this.trackContinuation(this.continueSuspendedTurn(held.id).then(refusal => {
+        if (refusal) this.logger.warn({ attempt: held.id, cause: refusal }, "proven sign-in continuation deferred");
+      }).catch(err => this.logger.warn({ err, attempt: held.id }, "proven sign-in continuation failed")));
+    }
+  }
+
   private async handBackReauthRecovery(attempt: TurnAttempt, resumeAccepted = true): Promise<boolean> {
     const binding = attempt.remoteRecovery;
     const accepted = attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;

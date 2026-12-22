@@ -30,7 +30,7 @@ export const REAUTH_WAITING_TEXT = `${REAUTH_WAITING_PREFIX} provider authentica
 export const REAUTH_COMPLETED_TEXT =
   `${REAUTH_COMPLETED_PREFIX} provider authentication was completed outside this turn`;
 export const SHARED_REAUTH_TASK_REFUSAL =
-  "This shared session has multiple recorded tasks. Sign-in confirmation cannot identify which submitted task to continue; the work and receipts remain parked.";
+  "This shared session has multiple recorded tasks. Sign-in confirmation cannot identify which submitted task to continue; the work and receipts remain parked. Cancel the ambiguous attempts and resend each original request in its own session.";
 export { isAwaitingReauth, REAUTH_CHECKING_TEXT } from "./dispatch/recovery-story.js";
 
 export type ReauthDecision =

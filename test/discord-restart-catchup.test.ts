@@ -44,6 +44,30 @@ function restartHarness() {
 }
 
 describe("restart catch-up platform ownership", () => {
+  it.each(["queue", "interrupt"])("handles downtime messages after a newer %s interaction admission", async action => {
+    const h = restartHarness();
+    h.admit("discord", h.after);
+    h.admit("discord", `${action}_${id(h.since + 2_000)}`, new Date(h.since + 2_000).toISOString());
+    const rows = h.store.listInboundNonterminal();
+
+    await expect(h.run()).resolves.toBeUndefined();
+
+    expect(h.busyFetch).toHaveBeenCalledExactlyOnceWith({ after: h.after, limit: 100 });
+    expect(h.handled).toEqual([h.missed]);
+    expect(h.store.listInboundNonterminal()).toEqual(rows);
+  });
+
+  it("does not use a synthetic interaction as a cutoff when no Discord message was admitted", async () => {
+    const h = restartHarness();
+    h.admit("discord", `queue_${h.after}`);
+    h.admit("discord", `interrupt_${h.missed}`);
+
+    await expect(h.run()).resolves.toBeUndefined();
+
+    expect(h.fetchActiveThreads).not.toHaveBeenCalled();
+    expect(h.handled).toEqual([]);
+  });
+
   it("replays Discord downtime messages after the newest Discord admission, not a newer Chat hash", async () => {
     const h = restartHarness();
     h.admit("discord", h.after);

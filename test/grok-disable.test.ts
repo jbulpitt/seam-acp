@@ -335,8 +335,10 @@ describe("controller Grok off switch", () => {
     expect(h.store.getScheduled(h.row.id)?.enabled).toBe(true);
   });
 
-  it.each(["thread", "agent", "bare agent", "preset"] as const)("settles a saved %s handoff with the off message and no replacement submission", async selection => {
-    const h = fixture();
+  it.each((["thread", "agent", "bare agent", "preset"] as const)
+    .flatMap(selection => [true, false].map(online => ({ selection, online }))))
+  ("settles a saved $selection handoff with host online=$online before waiting or submitting", async ({ selection, online }) => {
+    const h = fixture(false, "remote-a", online);
     const id = `disabled-${selection}`;
     const spec = { id, target: "worker", prompt: "synthetic input", kind: "handoff" as const,
       session: selection === "thread" ? "live" as const : "isolated" as const, reportBack: false,
@@ -353,6 +355,7 @@ describe("controller Grok off switch", () => {
     expect(h.spawn).not.toHaveBeenCalled();
     expect(h.mux.rpc).not.toHaveBeenCalled();
     expect(h.store.getPreset(h.preset.id)).toEqual(h.preset);
+    expect(h.onBridgeReady).not.toHaveBeenCalled();
   });
 
   it.each([false, true])("matches quota registration to GROK_ENABLED=%s without touching other sources", enabled => {

@@ -43,6 +43,15 @@ describe("Seam-owned acquisition budget", () => {
     expect(h.acquire).toHaveBeenCalledTimes(3);
     expect(h.saved()?.phase).toBe("exhausted");
   });
+  it("names the requested model and agent with the real refusal when acquisition is exhausted", async () => {
+    const h = fixture(); h.acquire.mockRejectedValue(refused());
+    const failure = await h.run().catch(error => error);
+    expect(failure).toMatchObject({ acquisitionRecoveryExhausted: true, cause: expect.any(Error) });
+    expect(failure.message).toContain('agent "claude" (requested model "original")');
+    expect(failure.message).toContain("model unavailable");
+    await expect(h.run()).rejects.toMatchObject({ acquisitionRecoveryExhausted: true });
+    expect(h.acquire).toHaveBeenCalledTimes(3);
+  });
   it("resumes a persisted trying choice after a transport interruption, without replenishing rejected choices", async () => {
     const h = fixture();
     h.acquire.mockImplementation(async model => { if (model === "original") throw refused(); throw new Error("connection closed"); });

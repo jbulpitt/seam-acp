@@ -26,6 +26,7 @@ export const REAUTH_WAITING_PREFIX = "reauth-waiting:";
 export const REAUTH_COMPLETED_PREFIX = "reauth-completed:";
 export const REAUTH_CHECKING_TEXT = `${REAUTH_COMPLETED_PREFIX} rechecking provider sign-in`;
 export const REAUTH_SCHEDULE_RETRY_TEXT = `${REAUTH_COMPLETED_PREFIX} scheduled tick authorized one sign-in retry`;
+export const REAUTH_PROVEN_REPLY_TEXT = `${REAUTH_COMPLETED_PREFIX} provider reply confirmed sign-in automatically`;
 
 /** Older controllers wrote checking as completed without observing sign-in. */
 export function isAwaitingReauth(reason: string | null | undefined): reason is string {

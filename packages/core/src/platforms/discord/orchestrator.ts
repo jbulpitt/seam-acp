@@ -202,7 +202,6 @@ import {
 } from "../../core/dispatch/turn-resume.js";
 import {
   REAUTH_COMPLETED_PREFIX,
-  REAUTH_SCHEDULE_RETRY_TEXT,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -342,7 +341,6 @@ import type { SessionStore } from "../../core/session-store.js";
 import { makeSessionId } from "../../core/session-store.js";
 import {
   ElicitationManager,
-  type CodexAsyncAnswerDelivery,
 } from "../../core/elicitation/manager.js";
 import type { InboundAdmission } from "../../core/inbound-admission/types.js";
 import { CANCEL_SIGNAL_TIMEOUT_MS, DefaultAgentUnavailableError, SessionRouter, simpleCardGifForRender, statusCardStyleForRender } from "../../core/session-router.js";
@@ -838,6 +836,7 @@ export class Orchestrator {
   private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
+  private reauthProofBootChecked = false;
   private readonly dispatchAcquisitions = new Set<DispatchAcquisitionPhase>();
 
   /** Final restart cutoff, NOT ordinary drain/admission or intentional cancel.
@@ -961,6 +960,8 @@ export class Orchestrator {
   private readonly remoteAdoptionFinishers = new Map<string, (retainChild?: boolean) => void>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
+  private resumeLookupRetries?: Map<string, { generation: number; nextCheck: number; expiresAt: number; running?: boolean }>;
+  private resumeLookupRetriesLoaded = false;
   private readonly remoteRecoveryLogFailures = new Map<string, {
     cause: string; err: unknown; sinceMs: number; lastLoggedMs: number;
   }>();
@@ -1051,8 +1052,6 @@ export class Orchestrator {
       adapter: this.adapter,
       logger: this.logger,
       currentUserId: (channelRef) => this.currentAuthorIds.get(channelRef),
-      isTurnActive: (channelRef) => this.channelQueues.has(this.queueChannelRef(channelRef)),
-      onCodexAsyncAnswer: (delivery) => this.admitCodexAsyncAnswer(delivery),
       owner: async (row, response) => {
         const record = this.store.get(row.sessionRecordId);
         if (!record || record.acpSessionId !== row.acpSessionId) return {
@@ -1240,6 +1239,8 @@ export class Orchestrator {
       },
     });
     this.store.turnAttempts.onSettled(id => {
+      this.trackContinuation(this.confirmProvenSignins(id).catch(err =>
+        this.logger.warn({ err, attemptId: id }, "completed-turn sign-in confirmation failed")));
       this.trackContinuation(this.retireParkedTurnCards(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "parked-turn card retirement failed")));
       this.trackContinuation(this.actionCards.finishAttempt(id).catch(err =>
@@ -3088,37 +3089,6 @@ export class Orchestrator {
     });
   }
 
-  private async admitCodexAsyncAnswer(delivery: CodexAsyncAnswerDelivery): Promise<boolean> {
-    const { row } = delivery;
-    if (!/^\d+$/.test(delivery.interactionId) || !row.acpSessionId) return false;
-    const current = this.store.get(row.sessionRecordId);
-    if (!current || current.platform !== row.platform || current.channelRef !== row.channelRef ||
-        current.acpSessionId !== row.acpSessionId) return false;
-    const input = {
-      messageId: delivery.interactionId,
-      platform: row.platform,
-      channelRef: row.channelRef,
-      parentRef: row.parentRef,
-      sessionRecordId: row.sessionRecordId,
-      authorId: row.authorizedUserId,
-      authorName: delivery.authorName ?? null,
-      text: delivery.prompt,
-      attachments: [],
-      expectedAcpSessionId: row.acpSessionId,
-      preemptive: false,
-      createdUtc: new Date().toISOString(),
-    };
-    const inserted = this.store.admitInbound(input);
-    const admission = this.store.getInbound(delivery.interactionId);
-    if (!admission || admission.platform !== input.platform ||
-        admission.channelRef !== input.channelRef ||
-        admission.sessionRecordId !== input.sessionRecordId ||
-        admission.authorId !== input.authorId || admission.text !== input.text ||
-        admission.expectedAcpSessionId !== input.expectedAcpSessionId || admission.preemptive) return false;
-    if (inserted || admission.state === "pending") this.startRecoveredInbound(admission);
-    return true;
-  }
-
   /** Fence and repair exactly one thread at an operator's explicit request. */
   async recoverChannel(
     channelRef: string,
@@ -4289,10 +4259,6 @@ export class Orchestrator {
           }
           case "recovery": {
             await this.adapter.sendMessage(msg.channel, event.message);
-            return;
-          }
-          case "async-user-input": {
-            await this.elicitations.createCodexAsync(record, event);
             return;
           }
           case "agent-text": {
@@ -10571,15 +10537,6 @@ export class Orchestrator {
               await this.adapter.sendMessage(target, event.message);
               return;
             }
-            // Questions are interactive control events, not optional status
-            // output. Refuse only an unanswerable question; keep work running.
-            if (event.kind === "async-user-input") {
-              await this.elicitations.createCodexAsync(record, event, {
-                session: isLiveDispatch ? "live" : "isolated",
-                responderUserId: spec.responderUserId,
-              });
-              return;
-            }
             if (event.kind === "agent-text") {
               if (dispatchSpeech) {
                 this.voiceConsole?.acceptVisibleAgentText(
@@ -11493,7 +11450,7 @@ export class Orchestrator {
       // #179: state the attachment outcome explicitly, including the cases
       // where the binding was deliberately left alone. Silence used to be the
       // only signal that the seeded session had nothing pointing at it.
-      const summary =
+      let summary =
         `✅ Compacted into a new session \`${res.newSessionId}\` via the multi-agent pipeline ` +
         `(${res.stats.chunks} chunk(s)` +
         (res.analysisExecutor
@@ -11505,7 +11462,13 @@ export class Orchestrator {
       await finalize(summary);
       await statusPanel?.finalize("Done", `Compacted (${res.stats.chunks} chunk(s))`).catch(() => {});
       // Attach the full premium report for review, alongside the panel.
-      await this.sendResultFile(target, res.originalSessionId, res.reportMarkdown, "premium-compaction").catch(() => {});
+      await this.sendResultFile(target, res.originalSessionId, res.reportMarkdown, "premium-compaction").catch(async err => {
+        const warning = `Compaction succeeded, but its report was not delivered: ${err instanceof Error ? err.message : String(err)}`;
+        summary += `\n\n⚠️ ${warning}`;
+        this.logger.warn({ err, dispatch: spec.id }, "compact-dispatch: report delivery failed");
+        await this.adapter.sendMessage(target, `⚠️ ${warning}`).catch(noticeError =>
+          this.logger.warn({ err: noticeError, dispatch: spec.id }, "compact-dispatch: report warning delivery failed"));
+      });
       try { this.store.updateDelegationStatus(spec.id, "completed"); } catch { /* best-effort */ }
       this.logger.info(
         { dispatch: spec.id, actor, target: spec.target, newSessionId: res.newSessionId, attachment: res.attachment },
@@ -12835,6 +12798,7 @@ export class Orchestrator {
         agentId: execution.agentId, location: execution.location, model: execution.model,
         cwd: execution.cwd, ...(execution.effort ? { effort: execution.effort } : {}),
       }, execution.fingerprint, this.attemptBoot, "schedule", manualResume);
+      if (attempt.resumeLookupFailure?.waiting) this.indexResumeLookupFailure(attempt);
       try {
         const execute = () => this.runScheduledPromptInner(executionRow, {
           occurrence: { ...occurrence, row: executionRow, execution },
@@ -13053,16 +13017,43 @@ export class Orchestrator {
       this.store.turnAttempts.markDeliveryDone(a.id);
     };
 
+    const lookupExpired = (): boolean => {
+      assertOwned();
+      const failure = owned?.attempt.resumeLookupFailure;
+      if (!owned?.operatorResume && failure?.waiting
+        && (this.config.SEAM_TURN_RESUME_ENABLED !== true
+          || Date.now() >= Date.parse(failure.firstFailedUtc) + 15 * 60_000)) {
+        this.store.turnAttempts.markStalled(owned!.attempt.id, failure.cause);
+        return true;
+      }
+      return false;
+    };
     // 1. Can we post to the output target? run / skip-locked / drop-deleted.
     if (typeof this.adapter.getThreadLiveState === "function") {
+      if (lookupExpired()) return;
       let state: { locked: boolean; archived: boolean } | undefined;
       try {
         state = await this.adapter.getThreadLiveState(target);
       } catch (err) {
+        if (lookupExpired()) return;
+        if (owned?.attempt.promptStarted && !owned.operatorResume) {
+          const cause = this.resumeLookupFailure(err);
+          this.store.turnAttempts.markStalled(owned.attempt.id, cause);
+          const parked = this.store.turnAttempts.get(owned.attempt.id)!;
+          this.recordAutomaticResumeLookupFailure(parked, err);
+          this.patchScheduledStatus(id, `retained: ${cause}`);
+          await this.notifyParkedTurn(parked);
+          return;
+        }
         this.logger.warn({ id, err }, "scheduled: target state check failed (transient); skipping");
         this.patchScheduledStatus(id, "skipped: target unreachable");
         skip(err instanceof Error ? err.message : String(err));
         return;
+      }
+      if (lookupExpired()) return;
+      if (owned?.attempt.resumeLookupFailure?.waiting) {
+        this.store.turnAttempts.resolveResumeLookupFailure(owned.attempt);
+        this.resumeLookupRetries?.delete(owned.attempt.id);
       }
       if (state === undefined) {
         if (target.id === row.channelRef) {
@@ -15217,7 +15208,7 @@ export class Orchestrator {
     );
   }
 
-  private async checkResumePreconditions(target: ChannelRef): Promise<ResumePrecondition> {
+  private async checkResumePreconditions(target: ChannelRef, onLookupFailure?: (err: unknown) => void): Promise<ResumePrecondition> {
     if (typeof this.adapter.getThreadLiveState !== "function") return "ok";
     try {
       const state = await this.adapter.getThreadLiveState(target);
@@ -15225,9 +15216,100 @@ export class Orchestrator {
       if (state.locked) return "locked";
       if (state.archived) return "archived";
       return "ok";
-    } catch {
+    } catch (err) {
+      this.logger.warn({ err, target }, "resume target lookup failed; work retained");
+      onLookupFailure?.(err);
       return "unreachable";
     }
+  }
+
+  private resumeLookupFailure(err: unknown): string {
+    return `target lookup failed temporarily: ${err instanceof Error ? err.message : String(err)}`;
+  }
+
+  private indexResumeLookupFailure(attempt: TurnAttempt): void {
+    const failure = attempt.resumeLookupFailure;
+    if (!failure?.waiting || Date.now() - Date.parse(failure.firstFailedUtc) >= 15 * 60_000) return;
+    const retries = this.resumeLookupRetries ??= new Map();
+    if (retries.get(attempt.id)?.generation !== attempt.generation) {
+      const next = { generation: attempt.generation, nextCheck: Date.now() + 60_000,
+        expiresAt: Date.parse(failure.firstFailedUtc) + 15 * 60_000 };
+      retries.set(attempt.id, Object.assign(retries.get(attempt.id) ?? next, next));
+    }
+  }
+
+  private loadResumeLookupRetries(): void {
+    if (this.resumeLookupRetriesLoaded) return;
+    this.resumeLookupRetriesLoaded = true;
+    for (const attempt of this.store.turnAttempts.listResumeLookupFailures()) this.indexResumeLookupFailure(attempt);
+  }
+
+  private recordAutomaticResumeLookupFailure(attempt: TurnAttempt, err: unknown): void {
+    const failure = this.store.turnAttempts.recordResumeLookupFailure(attempt, this.resumeLookupFailure(err));
+    if (failure) this.indexResumeLookupFailure({ ...attempt, resumeLookupFailure: failure });
+  }
+
+  private checkAutomaticResumePreconditions(attempt: TurnAttempt, target: ChannelRef): Promise<ResumePrecondition> {
+    return this.checkResumePreconditions(target, err => this.recordAutomaticResumeLookupFailure(attempt, err));
+  }
+
+  /** No lookup work means no SQL or platform calls on the reconciliation tick. */
+  private retryResumeLookups(): void {
+    if (this.restartCutoff || this.config.SEAM_TURN_RESUME_ENABLED !== true || !this.resumeLookupRetries?.size) return;
+    for (const [id, retry] of this.resumeLookupRetries) {
+      if (Date.now() >= retry.expiresAt) {
+        if (retry.running) {
+          const attempt = this.store.turnAttempts.get(id);
+          if (attempt?.source === "schedule" && attempt.state === "active"
+            && attempt.generation === retry.generation && attempt.ownerBoot === this.attemptBoot
+            && attempt.resumeLookupFailure?.waiting) {
+            this.store.turnAttempts.markStalled(id, attempt.resumeLookupFailure.cause);
+          }
+        }
+        this.resumeLookupRetries.delete(id);
+        continue;
+      }
+      if (retry.running || Date.now() < retry.nextCheck) continue;
+      retry.nextCheck = Date.now() + 60_000;
+      retry.running = true;
+      this.trackContinuation(this.retryResumeLookup(id, retry).catch(err => {
+        this.logger.warn({ err, attempt: id }, "automatic resume lookup check failed");
+      }).finally(() => { retry.running = false; }));
+    }
+  }
+
+  private async retryResumeLookup(id: string, retry: { generation: number; expiresAt: number }): Promise<void> {
+    const attempt = this.store.turnAttempts.get(id);
+    const failure = attempt?.resumeLookupFailure;
+    if (!attempt || attempt.state !== "suspended" || attempt.generation !== retry.generation
+      || !failure?.waiting || isAwaitingReauth(attempt.stalledReason)
+      || (attempt.stalledReason !== failure.reason && attempt.stalledReason !== failure.cause)) {
+      this.resumeLookupRetries?.delete(id);
+      return;
+    }
+    // Schedules own target selection and archived-thread policy in their executor.
+    if (attempt.source === "schedule") {
+      const refusal = await this.continueSuspendedTurn(id, false);
+      if (refusal) this.logger.info({ attempt: id, refusal }, "lookup retry remains suspended");
+      return;
+    }
+    let lookupError: unknown;
+    const pre = await this.checkResumePreconditions(
+      { platform: this.platformForAttempt(attempt), id: attempt.spec.target }, err => { lookupError = err; });
+    if (this.restartCutoff || this.config.SEAM_TURN_RESUME_ENABLED !== true || Date.now() >= retry.expiresAt) return;
+    const current = this.store.turnAttempts.get(id);
+    if (!current || current.state !== "suspended" || current.generation !== attempt.generation
+      || current.ownerBoot !== attempt.ownerBoot || !current.resumeLookupFailure?.waiting
+      || (current.stalledReason !== failure.reason && current.stalledReason !== failure.cause)) {
+      this.resumeLookupRetries?.delete(id);
+      return;
+    }
+    if (pre === "unreachable") { this.recordAutomaticResumeLookupFailure(current, lookupError); return; }
+    this.store.turnAttempts.resolveResumeLookupFailure(current);
+    this.resumeLookupRetries?.delete(id);
+    if (pre !== "ok") { await this.notifyParkedTurn(current); return; }
+    const refusal = await this.continueSuspendedTurn(id, false);
+    if (refusal) this.logger.info({ attempt: id, refusal }, "lookup recovered; continuation remains suspended");
   }
 
   private async postResumeNotice(channelRef: string, text: string, deliveryChannel?: ChannelRef): Promise<void> {
@@ -15603,9 +15685,6 @@ export class Orchestrator {
           case "recovery":
             await this.adapter.sendMessage(target, event.message);
             return;
-          case "async-user-input":
-            await this.elicitations.createCodexAsync(recoveryRecord!, event);
-            return;
           case "cwd-fallback":
           case "tool-update":
           case "agent-thought":
@@ -15676,7 +15755,11 @@ export class Orchestrator {
       if (result.status === "failed" && result.errorKind === "connection_closed") {
         // The agent process died mid-turn. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
-        this.continueLostRemoteTurn(current, "the agent process exited before the turn finished");
+        const cause = result.error || "the agent process exited before the turn finished";
+        if (this.continueLostRemoteTurn(current, cause)) {
+          void this.postResumeNotice(current.spec.target,
+            `⚠️ ${cause}\nContinuing the interrupted turn in its recorded session.`, target);
+        }
         return;
       }
       if (recoveryRuntime) {
@@ -15799,6 +15882,12 @@ export class Orchestrator {
   reconcileRemoteRecoveries(): Promise<void> {
     if (this.remoteRecoveryReconciliation) return this.remoteRecoveryReconciliation;
     const run = this.reconcileRemoteRecoveriesInner().then(() => this.retryAdoptedDeliveries())
+      .then(async () => {
+        if (this.reauthProofBootChecked) return;
+        await this.confirmProvenSignins();
+        this.reauthProofBootChecked = true;
+      })
+      .then(() => this.retryResumeLookups())
       .finally(() => { this.remoteRecoveryReconciliation = undefined; });
     this.remoteRecoveryReconciliation = run;
     return run;
@@ -15922,10 +16011,28 @@ export class Orchestrator {
   }
 
   /** Parked auth failures release ownership, never adopt their terminal result. */
+  private async confirmProvenSignins(completedId?: string): Promise<void> {
+    if (this.restartCutoff) return;
+    const completed = completedId ? this.store.turnAttempts.get(completedId) : undefined;
+    const completedIdentity = completed && parseExecutionIdentity(completed.identity);
+    if (completedId && (completed?.state !== "completed" || !completedIdentity)) return;
+    for (const held of this.store.turnAttempts.list("suspended")) {
+      if (!isAwaitingReauth(held.stalledReason)) continue;
+      const heldIdentity = parseExecutionIdentity(held.identity);
+      if (completedIdentity && (completedIdentity.agent !== heldIdentity?.agent
+        || completedIdentity.location !== heldIdentity?.location)) continue;
+      const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
+      if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
+      this.logger.info({ attempt: held.id, proof }, "confirming sign-in after a completed turn on the same agent and host");
+      this.trackContinuation(this.continueSuspendedTurn(held.id, false).then(refusal => {
+        if (refusal) this.logger.warn({ attempt: held.id, cause: refusal }, "proven sign-in continuation deferred");
+      }).catch(err => this.logger.warn({ err, attempt: held.id }, "proven sign-in continuation failed")));
+    }
+  }
+
   private async handBackReauthRecovery(attempt: TurnAttempt, resumeAccepted = true): Promise<boolean> {
     const binding = attempt.remoteRecovery;
     const accepted = attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
-    const scheduleRetry = attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT) === true;
     if (!binding || attempt.state !== "suspended") return false;
     if (isAwaitingReauth(attempt.stalledReason)) return true;
     if (!accepted) return false;
@@ -15947,7 +16054,7 @@ export class Orchestrator {
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot },
       "parked auth recovery handed back to its recorded session");
     if (accepted && resumeAccepted) {
-      this.trackContinuation(this.continueSuspendedTurn(attempt.id, !scheduleRetry)
+      this.trackContinuation(this.continueSuspendedTurn(attempt.id, false)
         .then(() => {}).catch(err => this.logger.warn({ err, attempt: attempt.id }, "reauth continuation deferred")));
     }
     return true;
@@ -16037,18 +16144,19 @@ export class Orchestrator {
   }
 
   /** Continue the recorded ACP session when its bridge owner cannot return a result. */
-  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string): void {
+  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string): boolean {
     const binding = attempt.remoteRecovery;
-    if (isAwaitingReauth(attempt.stalledReason)) return;
+    if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The SQL release is the single gate: exactly one caller gets past it.
-    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding)) return;
+    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding)) return false;
     this.remoteAdoptionFinishers.get(attempt.id)?.();
     this.remoteAdoptionWaiters.get(attempt.id)?.();
     this.logger.warn({ attempt: attempt.id, location: binding.location, slot: binding.slot, cause },
       "delegated turn lost its bridge owner; continuing it in its recorded session");
-    if (attempt.spec.session === "live" && this.adoptingRemoteResults.has(attempt.id)) return;
+    if (attempt.spec.session === "live" && this.adoptingRemoteResults.has(attempt.id)) return true;
     void this.requestLostRemoteContinuation(attempt, binding).catch((err) =>
       this.logger.error({ err, attempt: attempt.id }, "lost remote turn continuation failed"));
+    return true;
   }
 
   private async requestLostRemoteContinuation(attempt: TurnAttempt,
@@ -16218,6 +16326,7 @@ export class Orchestrator {
   /** Reconciliation still runs with auto-resume disabled.
    * Recovery assumes one controller per DATA_DIR to avoid duplicate continuations. */
   async recoverInterruptedTurns(): Promise<void> {
+    this.loadResumeLookupRetries();
     // A pre-prompt Cancel may commit while its controller is exiting.
     for (const attempt of this.store.turnAttempts.list("cancelled")) {
       const state = attempt.statusCardState?.status.input.state;
@@ -16252,7 +16361,7 @@ export class Orchestrator {
         }
         if (isAwaitingReauth(a.stalledReason)) continue;
         if (a.state !== "suspended" || (a.promptStarted && !enabled)) continue;
-        if (await this.checkResumePreconditions(this.inboundMessage(row).channel) !== "ok") continue;
+        if (await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel) !== "ok") continue;
       } else if (row.state !== "pending" || (row.preemptive && live.some(m => m.channelRef === row.channelRef))) {
         // Legacy ambiguous execution is inventory, not original-task replay.
         continue;
@@ -16311,7 +16420,8 @@ export class Orchestrator {
         // Disabling auto-resume leaves never-started work available.
         if (owned.promptStarted && !enabled) continue;
         // Session-bound continuation shares the operator Resume path.
-        const refusal = await this.dispatchContinuationRefusal(spec);
+        const onLookupFailure = (err: unknown) => this.recordAutomaticResumeLookupFailure(owned, err);
+        const refusal = await this.dispatchContinuationRefusal(spec, onLookupFailure);
         if (refusal) {
           await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
           continue;
@@ -16325,7 +16435,7 @@ export class Orchestrator {
           }
           bindSessionLocation(this.bridgeHub, this.recordForChannel(spec.target, spec.targetPlatform)?.id
             ?? makeSessionId(this.platformForDispatch(spec), spec.target), loc);
-          const refusal = await this.requestDispatchContinuation(spec);
+          const refusal = await this.requestDispatchContinuation(spec, false, onLookupFailure);
           if (refusal) await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
         })());
       }
@@ -16678,7 +16788,8 @@ export class Orchestrator {
   }
 
   /** Unified interrupted/abandoned inventory for `/seam workflows`. */
-  private async collectInterruptedRows(channelRef?: string, displayChannelRef = channelRef): Promise<InterruptedTurnRow[]> {
+  private async collectInterruptedRows(channelRef?: string, displayChannelRef = channelRef,
+    action?: ParkedTurnAction): Promise<InterruptedTurnRow[]> {
     const rows: InterruptedTurnRow[] = [];
     const seen = new Set<string>();
     const inScope = (target: string) => !channelRef || target === channelRef;
@@ -16757,19 +16868,26 @@ export class Orchestrator {
       row.actions = [];
       if (attempt.state !== "suspended") continue;
       row.actions = ["cancel"];
+      if (action === "cancel") continue;
       if (attempt.source === "dispatch") {
         const spec = stale.get(row.id);
-        const refusal = await this.dispatchContinuationRefusal(spec ?? attempt.spec);
+        let lookupFailed = false;
+        const refusal = await this.dispatchContinuationRefusal(spec ?? attempt.spec, () => { lookupFailed = true; });
         if (refusal) row.resumeRefusal = refusal;
-        else row.actions = ["resume", "cancel"];
+        if (!refusal || lookupFailed) row.actions = ["resume", "cancel"];
       } else {
         const inbound = attempt.source === "inbound" ? this.store.getInbound(row.id.slice("inbound-".length)) : null;
         const backed = attempt.source === "inbound"
           ? inbound && inbound.state !== "completed"
           : this.store.scheduledOccurrences.get(row.id)?.settled === false;
-        if (backed && !isAwaitingReauth(attempt.stalledReason)
-          && await this.checkResumePreconditions({ platform: this.platformForChannel(row.channelRef), id: row.channelRef }) === "ok") {
+        if (backed && !isAwaitingReauth(attempt.stalledReason) && attempt.source === "schedule") {
           row.actions = ["resume", "cancel"];
+        } else if (backed && !isAwaitingReauth(attempt.stalledReason)) {
+          let lookupError: unknown;
+          const pre = await this.checkResumePreconditions({ platform: this.platformForAttempt(attempt), id: row.channelRef },
+            err => { lookupError = err; });
+          if (pre === "ok" || pre === "unreachable") row.actions = ["resume", "cancel"];
+          if (pre === "unreachable") row.resumeRefusal = this.resumeLookupFailure(lookupError);
         }
       }
     }
@@ -16811,7 +16929,7 @@ export class Orchestrator {
 
   /** Availability shared by notices, inventory and explicit continuation.
    * Ownership and session/load still belong to the executor. */
-  private async dispatchContinuationRefusal(spec: DispatchSpec): Promise<string | null> {
+  private async dispatchContinuationRefusal(spec: DispatchSpec, onLookupFailure?: (err: unknown) => void): Promise<string | null> {
     if (spec.kind === "thread_voice") {
       return "this voice turn has no recorded execution, so Seam can't tell whether its prompt was sent";
     }
@@ -16830,15 +16948,21 @@ export class Orchestrator {
     // Isolated ingest owns an ACP session, not a Discord thread. Its optional
     // notify thread does not decide whether the HTTP job can continue.
     if (spec.kind === "ingest" && spec.session === "isolated") return null;
-    const pre = await this.checkResumePreconditions(this.dispatchChannel(spec));
+    let lookupError: unknown;
+    const pre = await this.checkResumePreconditions(this.dispatchChannel(spec), err => {
+      lookupError = err;
+      onLookupFailure?.(err);
+    });
+    if (pre === "unreachable") return this.resumeLookupFailure(lookupError);
     if (pre !== "ok") return `target thread is ${pre}; continuation cannot currently be admitted`;
     return null;
   }
 
-  private async requestDispatchContinuation(spec: DispatchSpec, operatorResume = false): Promise<string | null> {
+  private async requestDispatchContinuation(spec: DispatchSpec, operatorResume = false,
+    onLookupFailure?: (err: unknown) => void): Promise<string | null> {
     // Recheck after any boot host-readiness wait, just as operator admission
     // does. A change during that wait cannot authorize an unsafe continuation.
-    const refusal = await this.dispatchContinuationRefusal(spec);
+    const refusal = await this.dispatchContinuationRefusal(spec, onLookupFailure);
     if (refusal) return refusal;
     return await this.dispatchWatcher?.requeueStale(spec.id, operatorResume)
       ? null : "the suspended execution could not be authorized for continuation";
@@ -16938,8 +17062,9 @@ export class Orchestrator {
   }
 
   private async workflowActionRefusal(action: ParkedTurnAction, id: string, channelRef?: string): Promise<string | null> {
-    const row = (await this.collectInterruptedRows(channelRef)).find(row => row.id === id);
+    const row = (await this.collectInterruptedRows(channelRef, channelRef, action)).find(row => row.id === id);
     if (!row) return `No parked turn \`${id}\` in this scope; it may already have finished.`;
+    if (action === "resume" && row.resumeRefusal) return `Cannot resume \`${id}\` — ${row.resumeRefusal}.`;
     return interruptedRowActions(row).includes(action) ? null
       : `Cannot ${action} \`${id}\` — ${(action === "resume" ? row.resumeRefusal : null) ?? row.reason ?? "no action is currently available"}.`;
   }
@@ -20296,6 +20421,9 @@ export class Orchestrator {
     const platform = channelRef === attempt.spec.target ? this.platformForAttempt(attempt) : this.platformForChannel(channelRef);
     const notices = this.store.listOpenChoiceCards(platform, channelRef).filter(card =>
       card.options.some(option => parkedTurnAction(option.payload)?.attemptId === attempt.id));
+    if (current?.resumeRefusal && actions.includes("resume")) {
+      body += `\nResume is temporarily unavailable: ${current.resumeRefusal}. Try Resume again after the platform recovers.`;
+    }
     if (actions.length === 1 && actions[0] === "cancel" && !isAwaitingReauth(attempt.stalledReason)) {
       const cause = [attempt.stalledReason, current?.resumeRefusal].filter((value, index, values) => value && values.indexOf(value) === index).join("; ");
       const message = `🚫 Cancelled ${attempt.source === "dispatch" ? "dispatch" : "turn"} \`${attempt.id}\`: ${cause}.${attempt.promptStarted ? "" : " The prompt was never sent."}`;
@@ -20457,7 +20585,8 @@ export class Orchestrator {
       return;
     }
     const promptStarted = this.store.turnAttempts.get(attemptId)?.promptStarted === true;
-    const refusal = await this.continueSuspendedTurn(attemptId, true);
+    // Keep job overrides while acknowledging the click before the run settles.
+    const refusal = await this.continueSuspendedTurn(attemptId, false, false);
     await evt.followUpEphemeral(
       refusal
         ? `Authentication was recorded. The parked turn did not continue: ${refusal}`
@@ -20469,7 +20598,7 @@ export class Orchestrator {
   }
 
   /** Shared executors retain session, identity and submission checks. */
-  private async continueSuspendedTurn(attemptId: string, manualResume: boolean): Promise<string | null> {
+  private async continueSuspendedTurn(attemptId: string, manualResume: boolean, waitForSchedule = true): Promise<string | null> {
     let attempt = this.store.turnAttempts.get(attemptId);
     if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
     if ((attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) || isAwaitingReauth(attempt.stalledReason))
@@ -20483,9 +20612,11 @@ export class Orchestrator {
     if (attempt.source === "schedule") {
       const occurrence = this.store.scheduledOccurrences.get(attemptId);
       if (!occurrence) return "no suspended occurrence";
-      this.trackContinuation(this.runScheduledPrompt(occurrence.scheduleId, occurrence, manualResume).catch((err) => {
+      const run = this.runScheduledPrompt(occurrence.scheduleId, occurrence, manualResume).catch((err) => {
         this.logger.warn({ err, id: attemptId }, "parked schedule continuation failed");
-      }));
+      });
+      if (manualResume || !waitForSchedule) this.trackContinuation(run);
+      else await run;
       return null;
     }
     if (attempt.source === "inbound") {
@@ -20500,7 +20631,8 @@ export class Orchestrator {
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
     const spec = stale.find((item) => item.id === attemptId);
     if (!spec) return "no suspended dispatch execution is recorded";
-    return this.requestDispatchContinuation(spec);
+    return this.requestDispatchContinuation(spec, false, manualResume ? undefined
+      : err => this.recordAutomaticResumeLookupFailure(attempt!, err));
   }
 
   /** Bridge readiness resumes transport waits, not provider sign-in waits. */

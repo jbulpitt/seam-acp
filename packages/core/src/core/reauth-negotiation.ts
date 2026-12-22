@@ -15,6 +15,7 @@ import {
   REAUTH_COMPLETED_PREFIX,
   REAUTH_WAITING_PREFIX,
   REAUTH_SCHEDULE_RETRY_TEXT,
+  REAUTH_PROVEN_REPLY_TEXT,
   isAwaitingReauth,
   recoveryFactsFromAttempt,
   recoveryStory,
@@ -232,12 +233,15 @@ export function acceptReauthWait(
   store: ReauthAttemptStore,
   attemptId: string,
   now: Date = new Date(),
-  trigger?: "schedule-tick",
+  trigger?: "schedule-tick" | "provider-reply",
 ): RecoveryRender | null {
   const before = store.get(attemptId);
-  if (!before || before.state !== "suspended" || !isAwaitingReauth(before.stalledReason)) return null;
+  const proofAccepted = before?.stalledReason?.startsWith(REAUTH_PROVEN_REPLY_TEXT) === true;
+  if (!before || before.state !== "suspended" || !(isAwaitingReauth(before.stalledReason)
+    || (!trigger && proofAccepted))) return null;
   if (store.canConfirmReauth?.(attemptId) === false) return null;
-  store.markStalled(attemptId, trigger === "schedule-tick" ? REAUTH_SCHEDULE_RETRY_TEXT : REAUTH_COMPLETED_TEXT);
+  store.markStalled(attemptId, trigger === "schedule-tick" ? REAUTH_SCHEDULE_RETRY_TEXT
+    : trigger === "provider-reply" ? REAUTH_PROVEN_REPLY_TEXT : REAUTH_COMPLETED_TEXT);
   const after = store.get(attemptId);
   if (!after?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX)) return null;
   const facts = recoveryFactsFromAttempt(after, now);

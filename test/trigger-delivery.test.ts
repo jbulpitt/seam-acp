@@ -116,6 +116,18 @@ async function deliver() {
 }
 
 describe("trigger lookup and durable dispatch ownership", () => {
+  it("a plain healthy wake fires through fireWake and admits one dispatch", async () => {
+    const f = fixture();
+    const row = wake();
+    store.upsertWake(row);
+    await f.orch.fireWake(row);
+    expect(f.fetch).toHaveBeenCalledOnce();
+    expect(store.getWake(row.id)).toBeNull();
+    expect(store.turnAttempts.list("pending")).toEqual([expect.objectContaining({
+      id: "wake-wake-1", spec: expect.objectContaining({ kind: "wake", prompt: row.prompt, target: target.id }),
+    })]);
+  });
+
   for (const kind of kinds) {
     it.each([
       ["network", Object.assign(new Error("socket closed"), { code: "ECONNRESET" })],

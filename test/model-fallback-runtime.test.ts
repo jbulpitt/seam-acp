@@ -84,12 +84,14 @@ describe("model selection fallback execution", () => {
     expect(attempts(conn)).toEqual(["original"]);
   });
 
-  it("never replenishes the candidate list and throws the final provider cause", async () => {
+  it("never replenishes the candidate list and retains the contextualized final provider cause", async () => {
     const error = rejection();
     const { rt, conn, compute } = runtime(fallback(), () => error);
     await rt.newSession({ cwd: "/tmp" });
     conn.setSessionConfigOption.mockClear(); compute.mockClear();
-    await expect(rt.setModel("original")).rejects.toBe(error);
+    await expect(rt.setModel("original")).rejects.toMatchObject({ cause: error,
+      message: expect.stringContaining('Agent "claude" rejected model "sibling"'),
+      data: error.data });
     expect(attempts(conn)).toEqual(["original", "sibling"]);
     expect(compute).toHaveBeenCalledTimes(1);
   });

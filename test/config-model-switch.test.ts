@@ -201,6 +201,15 @@ describe("/seam config model — #191 failure-atomic commit", () => {
 
       expect(replies[0]?.content).toContain("Model will be `My-Typed-Model`");
       expect(replies[0]?.content).toContain("unverified");
+      if (warm) {
+        expect(replies[0]?.content).toContain("Closest offered models: `known`");
+        expect(replies[0]?.content).toContain("/seam config model id:known");
+        expect(replies[0]?.content).not.toContain("`retired`");
+        expect(replies[0]?.content).not.toContain("`unavailable`");
+      } else {
+        expect(replies[0]?.content).toContain("no catalog is available for this host");
+        expect(replies[0]?.content).not.toContain("Closest offered");
+      }
       expect(replies[0]?.content).not.toContain("`undefined`");
       expect(sessionConfig(store).model).toBe("My-Typed-Model");
       expect(sessionConfig(store).reasoningEffort).toBeUndefined();

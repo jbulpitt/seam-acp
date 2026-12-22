@@ -12513,7 +12513,7 @@ export class Orchestrator {
     if (prior?.promptStarted && !manualResume && !reauthAccepted
       && !this.config.SEAM_TURN_RESUME_ENABLED) return;
     if (prior?.state === "suspended" && !manualResume
-      && await this.checkAutomaticResumePreconditions(prior, { platform: row.platform, id: row.channelRef }) !== "ok") {
+      && await this.checkAutomaticResumePreconditions(prior, { platform: row.platform, id: row.channelRef }) === "unreachable") {
       await this.notifyParkedTurn(this.store.turnAttempts.get(prior.id)!);
       return;
     }

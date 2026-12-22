@@ -114,7 +114,8 @@ describe("controller Grok off switch", () => {
       cause: expect.objectContaining({ message: GROK_DISABLED_MESSAGE }) });
     expect(h.store.turnAttempts.get(spec.id)).toEqual(before);
     expect(before).toMatchObject({ state: "suspended", generation: 1, promptStarted: false,
-      acpSessionId: null, outcome: null, submissions: [] });
+      acpSessionId: null, outcome: null });
+    expect(before?.submissions ?? []).toEqual([]);
     expect(h.spawn).not.toHaveBeenCalled(); expect(h.mux.rpc).not.toHaveBeenCalled();
     expect(h.onBridgeReady).not.toHaveBeenCalled();
   });

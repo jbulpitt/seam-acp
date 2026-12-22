@@ -311,14 +311,21 @@ if (fs.existsSync(${JSON.stringify(flag)})) {
     }
   });
 
-  it("redacts a synthetic secret in successful version-probe output when the version mismatches", () => {
+  it.each([
+    { name: "plain", prefix: "agy changed ", secret: "synthetic-mismatch-secret-1222" },
+    { name: "crosses character 256", prefix: "agy changed " + "x".repeat(228), secret: "synthetic-mismatch-secret-1222" },
+    { name: "quote and backslash", prefix: "agy changed ", secret: 'synthetic-"quoted"\\secret-1222' },
+  ])("redacts raw successful version-probe output before shortening or escaping: $name", ({ name, prefix, secret }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "seam-agy-version-mismatch-"));
     const source = path.join(root, "probe.mjs"), flag = path.join(root, "changed");
-    const secret = "synthetic-mismatch-secret-1222";
-    const baseEnv = { ...process.env, AGY_DIAGNOSTIC_SECRET: secret };
+    const receipt = path.join(root, "stdout.txt");
+    const baseEnv = { ...process.env, SEAM_THREAD_ID: secret };
     fs.writeFileSync(source, `#!/usr/bin/env node\nimport fs from 'node:fs';
-process.stdout.write(fs.existsSync(${JSON.stringify(flag)})
-  ? 'agy changed ' + process.env.AGY_DIAGNOSTIC_SECRET + '\\n' : 'probe-version\\n');\n`);
+if (fs.existsSync(${JSON.stringify(flag)})) {
+  const output = ${JSON.stringify(prefix)} + process.env.SEAM_THREAD_ID + '\\n';
+  fs.writeFileSync(${JSON.stringify(receipt)}, output);
+  process.stdout.write(output);
+} else { process.stdout.write('probe-version\\n'); }\n`);
     const fixture = createManagedAgyFixture({ source, version: "probe-version", baseEnv });
     try {
       fs.writeFileSync(flag, "changed");
@@ -327,11 +334,19 @@ process.stdout.write(fs.existsSync(${JSON.stringify(flag)})
         makeAgyNativeRuntime({ executable: fixture.executable, runtimeRoot: fixture.runtimeRoot, sha256: fixture.sha256,
           version: "expected-next-version", credentialScope: "synthetic-mismatch-redaction", cwd: root, baseEnv });
       } catch (error) { failure = error; }
+      const raw = prefix + secret;
+      expect(fs.readFileSync(receipt, "utf8")).toBe(raw + "\n");
+      if (name === "crosses character 256") {
+        expect(prefix.length).toBeLessThan(256);
+        expect(raw.length).toBeGreaterThan(256);
+      }
       expect(failure).toBeInstanceOf(Error);
       const message = (failure as Error).message;
       expect(message).toContain('version does not match AGY_VERSION: expected "expected-next-version"');
-      expect(message).toContain('observed "agy changed [redacted]"');
+      expect(message).toContain(`observed ${JSON.stringify((prefix + "[redacted]").slice(0, 256))}`);
       expect(message).not.toContain(secret);
+      expect(message).not.toContain(secret.slice(0, 12));
+      expect(message).not.toContain(JSON.stringify(secret).slice(1, -1));
       expect(message).not.toContain("exit=");
     } finally {
       fixture.cleanup();

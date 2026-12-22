@@ -410,9 +410,11 @@ function probePinnedVersion(snapshot: VerifiedSnapshot, cwd: string, env: NodeJS
     throw new Error(`AGY executable version verification failed (expected AGY_VERSION ${JSON.stringify(expectedVersion)}): ${redactProbeText(details, env)}`,
       { cause: result.error });
   }
-  const observed = result.stdout.trim().split(/\r?\n/, 1)[0]?.slice(0, 256) ?? "";
+  const observed = result.stdout.trim().split(/\r?\n/, 1)[0] ?? "";
   if (observed !== expectedVersion) {
-    throw new Error(redactProbeText(`AGY executable version does not match AGY_VERSION: expected ${JSON.stringify(expectedVersion)}; observed ${JSON.stringify(observed)}`, env));
+    const safeObserved = redactProbeText(observed, env).slice(0, 256);
+    const safeExpected = redactProbeText(expectedVersion, env);
+    throw new Error(`AGY executable version does not match AGY_VERSION: expected ${JSON.stringify(safeExpected)}; observed ${JSON.stringify(safeObserved)}`);
   }
   return observed;
 }

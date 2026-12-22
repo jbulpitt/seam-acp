@@ -121,8 +121,10 @@ describe.each([
     release.resolve(); await Promise.all([peer, action]);
     if (entry === "tool") await vi.waitFor(() => expect(h.orch.pendingContinuationCount).toBe(0));
     expect(h.attach).toHaveBeenCalledWith(expect.objectContaining({
-      observedAtStart: entry === "browser" ? "old-conversation" : "peer-conversation" }));
-    expect(h.record().acpSessionId).toBe("rebuilt-conversation"); expect(runtime.dispose).toHaveBeenCalledOnce();
+      observedAtStart: entry === "browser" || entry === "admin" ? "old-conversation" : "peer-conversation" }));
+    expect(h.record().acpSessionId).toBe(entry === "admin" ? "peer-conversation" : "rebuilt-conversation");
+    if (entry === "admin") expect(runtime.dispose).not.toHaveBeenCalled();
+    else expect(runtime.dispose).toHaveBeenCalledOnce();
   });
 });
 
@@ -139,6 +141,7 @@ describe("queued Rebuild lifecycle", () => {
       { source: "test", cause: "Detach while the requested rebuild waits" });
     release.resolve(); await Promise.all([peer, action]);
     expect(h.attach).toHaveBeenCalledWith(expect.objectContaining({ observedAtStart: "old-conversation" }));
+    expect(await h.attach.mock.results[0]!.value).toMatchObject({ attached: false, reason: "rebound-elsewhere" });
     expect(h.record().acpSessionId).toBe("");
   });
 

@@ -18095,7 +18095,7 @@ export class Orchestrator {
   }
 
   private async rebuildThreadInQueue(record: SessionRecord, beforeAttach?: () => void, deliveryChannel?: ChannelRef,
-    onCard?: (card: RebuildCardSession<MessageRef>) => void): Promise<{
+    onCard?: (card: RebuildCardSession<MessageRef>) => void, observedAtStart?: string): Promise<{
     newSessionId: string;
     agent: string;
     model: string;
@@ -18113,7 +18113,7 @@ export class Orchestrator {
     const result = await this.reconstructSessionFromDiscord({
       record: live,
       channel,
-      observedAtStart: live.acpSessionId,
+      observedAtStart: observedAtStart ?? live.acpSessionId,
       attachIntent: "attach",
       beforeAttach,
       onCard,
@@ -18351,13 +18351,15 @@ export class Orchestrator {
       await replyToInteraction(i, { content: "No session record is bound to this thread.", flags: MessageFlags.Ephemeral });
       return;
     }
+    const observedAtStart = record.acpSessionId;
     await replyToInteraction(i, {
       content: this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform))
         ? "The rebuild will start when the current reply finishes." : "Rebuild is running in this thread.",
       flags: MessageFlags.Ephemeral,
     });
     try {
-      await this.queueRebuild(channel, (live, beforeAttach) => this.rebuildThreadInQueue(live, beforeAttach, channel), null);
+      await this.queueRebuild(channel, (live, beforeAttach) =>
+        this.rebuildThreadInQueue(live, beforeAttach, channel, undefined, observedAtStart), null);
     } catch (err) {
       this.logger.error({ err, channelId: channel.id }, "slash rebuild failed");
       await i.followUp({ content: `Rebuild failed: ${err instanceof Error ? err.message : String(err)}. /seamadmin rebuild tries again.`, flags: MessageFlags.Ephemeral })

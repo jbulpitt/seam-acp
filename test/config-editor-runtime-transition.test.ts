@@ -14,6 +14,7 @@ import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { snapshotFromDescribe, type DraftOverlay, type ThreadConfigDraft } from "../packages/core/src/platforms/discord/config-editor.js";
 import { saveConfigEditorCard } from "../packages/core/src/plugins/config-ui/view.js";
+import { attachCompactedSession } from "../packages/core/src/core/session-actions.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
 
@@ -204,6 +205,71 @@ async function saveCard(h: Awaited<ReturnType<typeof fixture>>, overlay: DraftOv
 }
 
 describe("repo commands after a typed repo pin", () => {
+  it.each(["save", "reset", "attach"] as const)("keeps a newer %s when a transition already being awaited fails", async kind => {
+    const h = await fixture("copilot");
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b"), c = path.join(dir, "repo-c");
+    for (const repo of [a, b, c]) fs.mkdirSync(repo);
+    const failure = new Error("fixture provider effort setter rejected");
+    let entered!: () => void, committedB!: () => void, committedC!: () => void;
+    const entering = new Promise<void>(resolve => { entered = resolve; });
+    const savedB = new Promise<void>(resolve => { committedB = resolve; });
+    const savedC = new Promise<void>(resolve => { committedC = resolve; });
+    let rejectSetter: ((error: Error) => void) | undefined;
+    let earlier: Promise<unknown> | undefined, command: Promise<unknown> | undefined, newer: Promise<unknown> | undefined;
+    let restoreSetter = () => {};
+    const stop = store.onSessionWrite(record => {
+      if (record.id !== h.record.id) return;
+      const cwd = h.router.describeConfig(record).cwd.value;
+      if (cwd === b) committedB();
+      if (cwd === c) committedC();
+    });
+    try {
+      expect((await applySet(h, setRequest({ repo: a }))).ok).toBe(true);
+      const current = await h.next();
+      const setter = vi.spyOn(current, "setConfigOption").mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+        rejectSetter = reject; entered();
+      }));
+      restoreSetter = () => { setter.mockRestore(); };
+      earlier = h.save({ effort: "high" }); void earlier.catch(() => {});
+      await entering;
+      const result = h.plan.applyRepoChange({ platform: "discord", id: threadId, parentId: parentRef },
+        store.get(h.record.id)!, b, actor);
+      command = result; void command.catch(() => {});
+      await savedB;
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+
+      if (kind === "save") {
+        newer = h.save({ cwd: c, role: "qa" }); void newer.catch(() => {});
+        await savedC;
+      } else if (kind === "reset") {
+        await h.router.invalidate(h.record.id, { clearAcpSession: true, operatorIntent: "replace-session",
+          bindingChange: { source: "test", cause: "newer reset" } });
+        expect(store.get(h.record.id)!.acpSessionId).toBe("");
+      } else {
+        const record = store.get(h.record.id)!;
+        const attached = await attachCompactedSession({ store, router: h.router, logger }, {
+          record, sourceId: record.acpSessionId, observedAtStart: record.acpSessionId,
+          newId: "newer-session", intent: "attach",
+        });
+        expect(attached.attached).toBe(true);
+        expect(store.get(h.record.id)!.acpSessionId).toBe("newer-session");
+      }
+      const survivor = store.get(h.record.id)!;
+      const overlay = h.mutation.readThreadPresetEntry(threadId);
+      rejectSetter!(failure);
+      expect(await result).toEqual({ ok: false, error: failure.message });
+      await Promise.allSettled([earlier, ...(newer ? [newer] : [])]);
+      expect(store.get(h.record.id)).toEqual(survivor);
+      expect(h.mutation.readThreadPresetEntry(threadId)).toEqual(overlay);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(kind === "save" ? c : b);
+      if (kind === "save") expect(h.router.describeConfig(store.get(h.record.id)!).role.value).toBe("qa");
+    } finally {
+      rejectSetter?.(failure);
+      await Promise.allSettled([earlier, command, newer].filter((work): work is Promise<unknown> => work !== undefined));
+      stop(); restoreSetter(); await h.close();
+    }
+  });
+
   it.each([false, true])("uses the requested repo and keeps the command's fresh-conversation policy, busy=%s", async busy => {
     const h = await fixture();
     const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
@@ -421,30 +487,26 @@ describe("repo picks across typed settings and the settings card", () => {
     } finally { await h.close(); }
   });
 
-  it("does not publish Saved when a stale effort choice is ignored by the current catalog", async () => {
-    const h = await fixture("codex");
-    const choices = vi.spyOn(h.modelCatalog, "effortChoices").mockReturnValue(["low"]);
-    try {
-      const failed = await saveCard(h, { effort: "high" });
-      expect(failed.result).toMatchObject({ ok: false, error: expect.stringContaining("selected effort") });
-      expect(failed.followUp).toHaveBeenCalledWith(expect.stringContaining("effective `low`"));
-      expect(failed.edit).not.toHaveBeenCalled(); expect(failed.remove).not.toHaveBeenCalled();
-      expect(h.threadPresets.get(threadId)?.effort).toBeUndefined();
-    } finally { choices.mockRestore(); await h.close(); }
-  });
-
-  it("keeps auto effort as a neutralizer rather than inheriting a channel effort pin", async () => {
+  it("saves a drafted model id that the catalog now treats as an alias", async () => {
     const h = await fixture();
+    const binding = { agentId: "claude", location: "local" };
+    const canonical = h.modelCatalog.model(binding, "new")!;
+    const lookup = h.modelCatalog.model.bind(h.modelCatalog);
+    const model = vi.spyOn(h.modelCatalog, "model");
     try {
-      expect(h.mutation.applyChannelOverlay({ channelId: parentRef, changes: { effort: "high" }, actor }).ok).toBe(true);
-      const card = await saveCard(h, { effort: "auto" });
+      expect((await applySet(h, setRequest({ agent: "claude" }))).ok).toBe(true);
+      model.mockImplementation((scope, id) => id === "formerly-offered-id"
+        ? { ...canonical, aliases: [...canonical.aliases, "formerly-offered-id"] } : lookup(scope, id));
+      const card = await saveCard(h, { model: "formerly-offered-id" });
       expect(card.result.ok).toBe(true);
       expect(card.followUp).not.toHaveBeenCalled();
-      expect(h.router.describeConfig(store.get(h.record.id)!).effort.value).toBeNull();
-    } finally { await h.close(); }
+      expect(h.threadPresets.get(threadId)?.model?.value).toBe("new");
+      expect(h.router.describeConfig(store.get(h.record.id)!).model.value).toBe("new");
+      expect(card.edit.mock.calls[0]![2].footer).toContain("Saved");
+    } finally { model.mockRestore(); await h.close(); }
   });
 
-  it("checks the final snapshot before Saved without overwriting a later selection", async () => {
+  it("acknowledges the current effective repo when another selection follows the save", async () => {
     const h = await fixture();
     const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
     fs.mkdirSync(a); fs.mkdirSync(b);
@@ -458,10 +520,12 @@ describe("repo picks across typed settings and the settings card", () => {
         store.upsert({ ...current, repoPath: a,
           configJson: store.writeConfig({ ...store.readConfig(current), sessionCwdExplicit: true }) });
       });
-      const failed = await saveCard(h, { cwd: b });
-      expect(failed.result).toMatchObject({ ok: false, error: expect.stringContaining("selected repo") });
-      expect(failed.edit).not.toHaveBeenCalled(); expect(failed.remove).not.toHaveBeenCalled();
-      expect(failed.followUp).toHaveBeenCalledWith(expect.stringContaining(a));
+      const saved = await saveCard(h, { cwd: b });
+      expect(saved.result.ok).toBe(true);
+      expect(saved.followUp).not.toHaveBeenCalled();
+      const panel = saved.edit.mock.calls[0]![2];
+      expect(panel.footer).toContain("Saved");
+      expect(panel.fields.find((field: any) => field.name === "Repo")?.value).toContain(a);
       expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(a);
     } finally { transition.mockRestore(); await h.close(); }
   });

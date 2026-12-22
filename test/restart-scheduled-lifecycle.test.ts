@@ -298,6 +298,48 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe("ok");
   });
 
+  it("a live-session schedule retries once on its next tick after normally completed inbound history", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-22T01:00:00.000Z"));
+    try {
+      const h = setup("live", "claude");
+      const orch = h.make();
+      transport.prompt.mockResolvedValue({ stopReason: "end_turn" });
+      for (const messageId of ["history-1", "history-2", "history-3"]) {
+        vi.setSystemTime(new Date(Date.now() + 60_000));
+        await orch["handleIncomingMessage"]({ messageId, channel: { platform: "discord", id: "worker" },
+          authorId: "user", authorIsBot: false, text: `SYNTHETIC ${messageId}` });
+        await orch["channelQueues"].get("worker");
+        expect(h.store.turnAttempts.get(`inbound-${messageId}`)).toMatchObject({ state: "completed",
+          promptStarted: true, acpSessionId: "live-session" });
+      }
+      expect(transport.prompt).toHaveBeenCalledTimes(3);
+      const manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }) as any,
+        resolveExecution: row => orch.scheduleExecution(row), onFire: (id, key) => orch.runScheduledPrompt(id, key) });
+      cleanups.push(() => manager.stop());
+      vi.setSystemTime(new Date("2026-12-22T02:00:00.000Z"));
+      transport.prompt.mockRejectedValueOnce(new ReauthParked({ action: "park", reason: "Authentication required",
+        park: { errorKind: "auth_required" } }, new Error("Authentication required")));
+      const first = scheduledOccurrenceKey(h.row.id, new Date().toISOString());
+      await manager["fire"](h.row.id, first);
+      const parked = h.store.turnAttempts.get(first.id)!;
+      expect(parked).toMatchObject({ state: "suspended", promptStarted: true, acpSessionId: "live-session" });
+      expect(h.store.turnAttempts.canConfirmReauth(first.id)).toBe(true);
+      vi.setSystemTime(new Date("2026-12-22T02:01:00.000Z"));
+      await manager["fire"](h.row.id, scheduledOccurrenceKey(h.row.id, new Date().toISOString()));
+      await orch["settleTrackedContinuations"]();
+      await orch.reconcileRemoteRecoveries();
+      expect(transport.prompt).toHaveBeenCalledTimes(5);
+      expect(transport.prompt.mock.calls[4]![0]).toMatch(/^continue\n/);
+      expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+      expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
+        acpSessionId: "live-session" });
+      expect(h.store.scheduledOccurrences.get(first.id)?.settled).toBe(true);
+      expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe("ok");
+      expect(transport.fresh).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(["live", "isolated"] as const)("three signed-out %s ticks make three attempts; passive recovery adds none", async mode => {
     const h = setup(mode, "claude");
     const orch = h.make();

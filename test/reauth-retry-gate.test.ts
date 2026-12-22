@@ -107,7 +107,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
         stalledReason: confirmed.stalledReason,
         submissions: before[0]!.submissions, outcome: null, deliveryDone: false });
       expect(h.store.turnAttempts.get(ids[0]!)?.remoteRecovery).toEqual(before[0]!.remoteRecovery);
-      for (const id of ids.slice(1)) h.store.turnAttempts.cancel(id, "fixture peer cancelled");
+      for (const id of ids.slice(1, -1)) h.store.turnAttempts.cancel(id, "fixture peer cancelled");
       await restarted.reconcileRemoteRecoveries();
       await watcher.tick();
       expect(requeue).not.toHaveBeenCalled();
@@ -116,6 +116,25 @@ describe("auth confirmation survives runtime lifecycle", () => {
         stalledReason: checking, submissions: before[0]!.submissions });
       expect(h.store.turnAttempts.get(ids[0]!)?.remoteRecovery).toEqual(before[0]!.remoteRecovery);
       expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(8);
+
+      // The newest task is still blocked by the one remaining unsettled peer.
+      expect(h.store.turnAttempts.canConfirmReauth(ids[7]!)).toBe(false);
+      expect(acceptReauthWait(h.store.turnAttempts, ids[7]!)).toBeNull();
+      h.store.turnAttempts.cancel(ids[0]!, "fixture peer cancelled");
+      expect(h.store.turnAttempts.canConfirmReauth(ids[0]!)).toBe(false);
+      expect(h.store.turnAttempts.canConfirmReauth(ids[7]!)).toBe(true);
+      expect(acceptReauthWait(h.store.turnAttempts, ids[7]!)).not.toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(ids[7]!)).toBeNull();
+      await watcher.tick();
+      await until(() => h.store.turnAttempts.get(ids[7]!)?.state === "completed", "newest shared task did not complete");
+      expect(h.store.turnAttempts.get(ids[7]!)).toMatchObject({ state: "completed", generation: 2,
+        acpSessionId: SAVED_SESSION });
+      const prompts = (await h.requests()).filter(r => r.method === "session/prompt");
+      expect(prompts).toHaveLength(9);
+      expect(prompts[8].params.sessionId).toBe(SAVED_SESSION);
+      expect(prompts[8].params.prompt[0].text).toMatch(/^continue\n/);
+      expect(prompts[8].params.prompt[0].text).not.toContain("DISTINCT-ORIGINAL-");
+      expect(h.store.turnAttempts.canConfirmReauth(ids[0]!)).toBe(false);
     } finally { watcher.stop(); requeue.mockRestore(); await h.close(); }
   }, 60_000);
 

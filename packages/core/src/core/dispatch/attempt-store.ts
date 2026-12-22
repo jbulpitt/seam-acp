@@ -623,23 +623,31 @@ export class TurnAttemptStore {
     const binding = current?.remoteRecovery;
     if (!current?.promptStarted) return true;
     const identity = parseExecutionIdentity(current.identity);
-    if (identity && current.acpSessionId) {
-      const peers = this.db.prepare(`SELECT identity FROM turn_attempts
-        WHERE acp_session_id=? AND id<>? AND prompt_started=1`)
-        .all(current.acpSessionId, id) as Array<{ identity: string }>;
-      if (peers.some(peer => {
-        const other = parseExecutionIdentity(peer.identity);
-        return other?.agent === identity.agent && other?.location === identity.location;
-      })) return false;
-    }
-    if (!binding) return true;
-    // Terminal peers still changed the session head; settling them is not task evidence.
-    return !this.db.prepare(`SELECT 1 FROM turn_attempts
-      WHERE acp_session_id=? AND id<>? AND prompt_started=1
-        AND json_extract(runtime_json, '$.remoteRecovery.location')=?
-        AND json_extract(runtime_json, '$.remoteRecovery.slot')=?
-        AND json_extract(runtime_json, '$.remoteRecovery.acpSessionId')=? LIMIT 1`)
-      .get(binding.acpSessionId, id, binding.location, binding.slot, binding.acpSessionId);
+    if (!current.acpSessionId) return true;
+    // Intent time is recorded at submission, unlike later settlement/reconciliation.
+    const firstSubmission = (attempt: TurnAttempt): number | undefined => {
+      const times = (attempt.submissions ?? []).filter(entry => entry.acpSessionId === attempt.acpSessionId
+        && entry.outcome !== "not_sent").map(entry => Date.parse(entry.intendedUtc)).filter(Number.isFinite);
+      return times.length ? Math.min(...times) : undefined;
+    };
+    const started = firstSubmission(current);
+    const peers = this.db.prepare(`SELECT * FROM turn_attempts
+      WHERE acp_session_id=? AND id<>? AND prompt_started=1`)
+      .all(current.acpSessionId, id) as TurnAttemptRow[];
+    return !peers.some(row => {
+      const peer = this.decode(row);
+      const other = parseExecutionIdentity(peer.identity);
+      const peerBinding = peer.remoteRecovery;
+      const sameSession = identity && other
+        ? other.agent === identity.agent && other.location === identity.location
+        : binding && peerBinding && peerBinding.location === binding.location
+          && peerBinding.slot === binding.slot && peerBinding.acpSessionId === binding.acpSessionId;
+      if (!sameSession) return false;
+      if (peer.state === "active" || peer.state === "suspended") return true;
+      const peerStarted = firstSubmission(peer);
+      // Missing or tied legacy times cannot establish that a terminal peer was earlier.
+      return started === undefined || peerStarted === undefined || peerStarted >= started;
+    });
   }
 
   /** Adopt a bridge-completed result without claiming or prompting again. */

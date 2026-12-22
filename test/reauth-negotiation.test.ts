@@ -21,6 +21,7 @@ import {
   REAUTH_WAITING_TEXT,
 } from "../packages/core/src/core/reauth-negotiation.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 
 const EXPIRED = Date.parse("2026-01-01T00:00:00.000Z");
 const NOW = Date.parse("2026-09-22T12:00:00.000Z");
@@ -150,6 +151,13 @@ describe("acceptReauthWait", () => {
     }), "boot");
     attempts.bind(row, "acp-1");
     attempts.startPrompt(row);
+    submission(id, "2026-09-22T03:00:00.000Z");
+  }
+
+  function submission(id: string, intendedUtc: string): void {
+    const attempt = attempts.get(id)!;
+    expect(attempts.recordSubmission(attempt, { ...newSubmissionEvidence(attempt.acpSessionId),
+      intendedUtc, rpcInvokedUtc: intendedUtc, phase: "rpc_invoked" })).toBe(true);
   }
 
   it("returns a continue story and does not keep the device code or the original brief", () => {
@@ -222,6 +230,7 @@ describe("acceptReauthWait", () => {
       submissionId: "current-submission", acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
     const peer = attempts.claim({ ...original.spec, id: "peer" }, original.identity!, "boot");
     attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    submission(peer.id, "2026-09-22T04:00:00.000Z");
     attempts.markStalled("parked", REAUTH_WAITING_TEXT);
     const before = attempts.get("parked");
     expect(attempts.canConfirmReauth("parked")).toBe(false);
@@ -230,6 +239,72 @@ describe("acceptReauthWait", () => {
     attempts.cancel(peer.id, "fixture peer cancelled");
     expect(attempts.canConfirmReauth("parked")).toBe(false);
     expect(attempts.get("parked")).toEqual(before);
+  });
+
+  it.each([false, true])("completed earlier turns do not block sign-in (current bound=%s)", bound => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    if (bound) attempts.recordRemoteRecovery(original, { version: 1, location: "local", slot: 7,
+      submissionId: "current-submission", acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
+    for (let i = 0; i < 3; i++) {
+      const peer = attempts.claim({ ...original.spec, id: `earlier-${i}` }, original.identity, "boot");
+      attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+      submission(peer.id, `2026-09-22T01:0${i}:00.000Z`);
+      attempts.recordRemoteRecovery(peer, { version: 1, location: "local", slot: 7,
+        submissionId: `earlier-submission-${i}`, acpSessionId: "acp-1", delegatedUtc: "2026-09-22T01:00:00.000Z" });
+      if (i !== 1) attempts.releaseRemoteRecovery(peer, attempts.get(peer.id)!.remoteRecovery!);
+      attempts.complete(peer, { id: peer.id, target: "thread", status: "completed", finishedUtc: "2026-09-22T02:00:00.000Z" });
+      db.prepare("UPDATE turn_attempts SET updated_utc=? WHERE id=?").run("2027-01-01T00:00:00.000Z", peer.id);
+    }
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("parked")).toBe(true);
+    expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
+    expect(acceptReauthWait(attempts, "parked")).toBeNull();
+  });
+
+  it.each(["active", "suspended", "completed", "cancelled"] as const)
+  ("a %s later submission blocks sign-in even after binding release", state => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    const peer = attempts.claim({ ...original.spec, id: "later" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    submission(peer.id, "2026-09-22T04:00:00.000Z");
+    if (state === "suspended") attempts.suspend(peer.id, "boot");
+    if (state === "completed") attempts.complete(peer, { id: peer.id, target: "thread", status: "completed",
+      finishedUtc: "2026-09-22T05:00:00.000Z" });
+    if (state === "cancelled") attempts.cancel(peer.id);
+    db.prepare("UPDATE turn_attempts SET updated_utc=? WHERE id=?").run("2026-01-01T00:00:00.000Z", peer.id);
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("parked")).toBe(false);
+    expect(acceptReauthWait(attempts, "parked")).toBeNull();
+  });
+
+  it.each(["active", "suspended"] as const)("an earlier %s submission still blocks the newest task", state => {
+    started("newest");
+    const original = attempts.get("newest")!;
+    const peer = attempts.claim({ ...original.spec, id: "earlier" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    submission(peer.id, "2026-09-22T01:00:00.000Z");
+    if (state === "suspended") attempts.suspend(peer.id, "boot");
+    attempts.markStalled("newest", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("newest")).toBe(false);
+    attempts.cancel(peer.id);
+    expect(attempts.canConfirmReauth("newest")).toBe(true);
+    expect(acceptReauthWait(attempts, "newest")).not.toBeNull();
+  });
+
+  it.each(["current", "peer", "tied"])("does not infer submission order from mutable timestamps (%s)", missing => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    const peer = attempts.claim({ ...original.spec, id: "legacy" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    if (missing !== "peer") submission(peer.id,
+      missing === "tied" ? "2026-09-22T03:00:00.000Z" : "2026-09-22T01:00:00.000Z");
+    if (missing === "current") db.prepare("UPDATE turn_attempts SET runtime_json=NULL WHERE id=?").run(original.id);
+    attempts.complete(peer, { id: peer.id, target: "thread", status: "completed", finishedUtc: "2026-09-22T02:00:00.000Z" });
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("parked")).toBe(false);
+    expect(acceptReauthWait(attempts, "parked")).toBeNull();
   });
 
   it.each([{ agent: "codex", location: "local" }, { agent: "claude", location: "other-host" }])

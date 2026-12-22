@@ -83,7 +83,7 @@ export async function applyVoiceNoteTranscriptions(opts: {
   const download = opts.downloadFn ?? defaultDownload(opts.fetchFn ?? fetch);
   const notes: VoiceNoteResult[] = [];
   for (const a of voice) {
-    const sourceUrl = !a.platform || a.platform === "discord" ? a.url : undefined;
+    const sourceUrl = (!a.platform || a.platform === "discord") && !a.url.startsWith("data:") ? a.url : undefined;
     try {
       const bytes = await download(a.url, a);
       const result = await transcribeAudioWithGemini({

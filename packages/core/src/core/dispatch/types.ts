@@ -39,6 +39,11 @@ export interface DispatchSpec {
   targetPlatform?: string;
   /** Reply destination may be a topic of a root-bound Chat session. */
   deliveryChannel?: ChannelRef;
+  /** Cached parked audio stays with its durable admission until ordinary STT runs. */
+  voiceNotes?: {
+    speakerLabel: string;
+    attachments: Array<{ filename: string; contentType: string; size: number; url: string }>;
+  };
   prompt: string;
   session: DispatchSessionMode;
   /** Run next after the active turn; any session reset waits for this dispatch. */
@@ -258,6 +263,9 @@ export const DispatchSpecSchema = z.object({
   target: z.string().min(1, "target (a thread or Space id) is required"),
   targetPlatform: z.string().min(1).optional(),
   deliveryChannel: z.object({ platform: z.string().min(1), id: z.string().min(1), parentId: z.string().optional() }).optional(),
+  voiceNotes: z.object({ speakerLabel: z.string(), attachments: z.array(z.object({
+    filename: z.string(), contentType: z.string(), size: z.number(), url: z.string(),
+  })) }).optional(),
   prompt: z.string().min(1, "prompt is required"),
   session: z.enum(["live", "isolated"]).default("live"),
   interrupt: z.object({ fresh: z.boolean() }).optional(),
@@ -395,6 +403,8 @@ export function parseDispatchSpec(id: string, raw: string): DispatchSpec {
     id,
     target: d.target,
     ...(d.targetPlatform ? { targetPlatform: d.targetPlatform } : {}),
+    ...(d.deliveryChannel ? { deliveryChannel: d.deliveryChannel } : {}),
+    ...(d.voiceNotes ? { voiceNotes: d.voiceNotes } : {}),
     prompt: d.prompt,
     session: d.session,
     ...(d.model ? { model: d.model } : {}),

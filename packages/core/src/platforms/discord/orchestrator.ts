@@ -7647,7 +7647,7 @@ export class Orchestrator {
       ...(channel.parentId ? { parentRef: channel.parentId } : {}),
       cwd: msg.cwd ?? this.config.REPOS_ROOT,
     });
-    if (!body && !msg.messageId) {
+    if (!body) {
       this.logger.debug({ channelId: channel.id, sessionId: record.id }, "mid-turn reply had no text; nothing to queue");
       return;
     }
@@ -8242,10 +8242,16 @@ export class Orchestrator {
     bindSessionLocation(this.bridgeHub, record.id, parked.location);
     const cwd = this.effectiveCwd(record);
     const pathLines: string[] = [];
+    const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
     for (const a of parked.attachments) {
       const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a, !!parked.revision);
       if (!bytes) {
         pathLines.push(`- \`${a.filename}\` — could not be loaded from parked storage`);
+        continue;
+      }
+      if (isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })) {
+        voiceNotes.push({ filename: a.filename, contentType: a.mime, size: bytes.length,
+          url: `data:${a.mime};base64,${bytes.toString("base64")}` });
         continue;
       }
       try {
@@ -8324,7 +8330,8 @@ export class Orchestrator {
       target: parked.channelRef,
       targetPlatform: parked.platform,
       ...(parked.deliveryChannel ? { deliveryChannel: parked.deliveryChannel } : {}),
-      prompt,
+      prompt: prompt || (voiceNotes.length ? "_Queued voice note:_" : prompt),
+      ...(voiceNotes.length ? { voiceNotes: { speakerLabel: parked.authorName ?? "user", attachments: voiceNotes } } : {}),
       session: "live",
       kind: "parked",
       location: parked.location,
@@ -10192,6 +10199,13 @@ export class Orchestrator {
       let toolSeen = false;
       let statusCardDone = false;
       let statusCardFinalizeTimeout: SelfCanaryDispatchResult["statusCardFinalizeTimeout"];
+      let promptForExecution = effectivePrompt;
+      if (!isResume && spec.kind === "parked" && spec.voiceNotes) {
+        const transcript = await this.transcribeVoiceNotes({ channel: target, authorId: "user",
+          authorName: spec.voiceNotes.speakerLabel, authorIsBot: false,
+          text: spec.prompt, attachments: spec.voiceNotes.attachments }, target);
+        if (transcript) promptForExecution += `\n\n${transcript}`;
+      }
 
       // STATUS PANEL: post the traditional live panel FIRST (above the answer),
       // driven from injectTurn's onEvent below. Resolve the panel's model/effort/
@@ -10396,7 +10410,7 @@ export class Orchestrator {
       if (dispatchSpeech) this.voiceConsoleSpeechByChannel.set(spec.target, dispatchSpeech);
       let result: InjectTurnResult | undefined;
       try {
-        result = await this.injectTurn(record, effectivePrompt, {
+        result = await this.injectTurn(record, promptForExecution, {
           session: effectiveSession,
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
           ...(effectiveSession === "isolated" ? { cwd: isolatedWorkerCwd! } : {}),

@@ -2772,6 +2772,7 @@ export class SessionStore {
   }
 
   pushInboundInbox(input: NewInboundAdmission, sessionId: string, from: string, body: string): InboxMessage | null {
+    if (!body.trim()) return null;
     return this.db.transaction(() => {
       if (!this.admitInbound({ ...input, preemptive: false })) return null;
       const message = body ? this.pushInbox(sessionId, from, body) : null;

@@ -1,15 +1,20 @@
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { AudioPlayerStatus, type AudioPlayer, type AudioResource } from "@discordjs/voice";
 import { Collection, ChannelType, type Client } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import { GeminiLiveSession } from "../packages/core/src/core/audio/gemini-live.js";
 import { runLiveHelpCall } from "../packages/core/src/platforms/discord/live-help-call.js";
 import type { LiveHelpSession } from "../packages/core/src/core/live-help/types.js";
+import { LIVE_HELP_EMPTY_VC_IDLE_MS, LIVE_HELP_MAX_MS } from "../packages/core/src/core/live-help/types.js";
 import { LiveHelpManager } from "../packages/core/src/core/live-help/manager.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { VoiceLeaseManager } from "../packages/core/src/core/voice-lease.js";
@@ -29,14 +34,28 @@ vi.mock("ws", async (original) => {
     }
   } };
 });
-const voice = vi.hoisted(() => ({ connection: undefined as unknown, destroy: vi.fn(), stop: vi.fn() }));
-vi.mock("@discordjs/voice", async (original) => ({
-  ...await original<typeof import("@discordjs/voice")>(),
-  getVoiceConnection: () => undefined,
-  joinVoiceChannel: () => voice.connection,
-  entersState: async () => voice.connection,
-  createAudioPlayer: () => ({ stop: voice.stop }),
-}));
+const voice = vi.hoisted(() => ({ connection: undefined as unknown, destroy: vi.fn(), stop: vi.fn(),
+  players: [] as AudioPlayer[], resources: [] as AudioResource[] }));
+vi.mock("@discordjs/voice", async (original) => {
+  const actual = await original<typeof import("@discordjs/voice")>();
+  return { ...actual,
+    getVoiceConnection: () => undefined,
+    joinVoiceChannel: () => voice.connection,
+    entersState: async () => voice.connection,
+    createAudioPlayer: (...args: Parameters<typeof actual.createAudioPlayer>) => {
+      const player = actual.createAudioPlayer(...args);
+      voice.players.push(player);
+      const stop = player.stop.bind(player);
+      vi.spyOn(player, "stop").mockImplementation(force => { voice.stop(); return stop(force); });
+      return player;
+    },
+    createAudioResource: (stream: PassThrough, options: Parameters<typeof actual.createAudioResource>[1]) => {
+      const resource = actual.createAudioResource(stream, options);
+      voice.resources.push(resource);
+      return resource;
+    },
+  };
+});
 
 type Frame = Record<string, any>;
 let http: ReturnType<typeof createServer>;
@@ -52,6 +71,7 @@ let received: EventEmitter;
 
 beforeEach(async () => {
   frames = []; receipts = []; route.requested = []; route.clients = [];
+  voice.players = []; voice.resources = [];
   historyPending = false; replyToSetup = true; upgradeRefused = false;
   received = new EventEmitter();
   http = createServer();
@@ -93,6 +113,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.useRealTimers();
+  for (const player of voice.players) player.stop(true);
   for (const socket of route.clients) socket.terminate();
   for (const socket of server.clients) socket.terminate();
   wire?.destroy();
@@ -301,6 +322,122 @@ it.each(["close", "parser error", "cancel"])("ends the actual voice-call loop on
     expect(voice.destroy).toHaveBeenCalledTimes(1);
     expect(client.listenerCount("voiceStateUpdate")).toBe(0);
   } finally { abort.abort(); await running; }
+});
+
+async function playbackCall() {
+  const speaking = Object.assign(new EventEmitter(), { users: new Map() });
+  const microphone = new PassThrough();
+  voice.destroy.mockReset(); voice.stop.mockReset();
+  voice.connection = { receiver: { speaking, subscriptions: new Map(), subscribe: () => microphone },
+    subscribe() {}, destroy: voice.destroy };
+  const channel = { id: "123456789012345678", type: ChannelType.GuildVoice, name: "Fixture Voice", parentId: null,
+    isVoiceBased: () => true, members: new Collection([["human", { id: "human", user: { bot: false } }]]),
+    guild: { id: "fixture-guild", voiceAdapterCreator: {}, voiceStates: { cache: new Collection([
+      ["human", { channelId: "123456789012345678", selfMute: false, serverMute: false }],
+    ]) } } };
+  const client = Object.assign(new EventEmitter(), { user: { id: "bot" }, channels: { fetch: async () => channel } });
+  const abort = new AbortController();
+  const log = { info() {}, warn() {}, debug() {} } as unknown as Logger;
+  let live = false, finished = false;
+  const running = runLiveHelpCall({ client: client as unknown as Client, apiKey: "fixture-key",
+    row: { id: "lh_playback", voiceChannelId: channel.id, system: "tutor" } as LiveHelpSession,
+    signal: abort.signal, logger: log, onLive: () => { live = true; }, onTranscript() {} });
+  void running.then(() => { finished = true; });
+  await vi.waitFor(() => expect(live).toBe(true));
+  return { running, abort, speaking, microphone, channel, finished: () => finished,
+    async dispose() { abort.abort(); await running; microphone.destroy(); } };
+}
+
+function queueThreeSeconds() {
+  const pcm = Buffer.alloc(150 * 960);
+  for (let i = 0; i < pcm.length / 2; i++) pcm.writeInt16LE(Math.round(8000 * Math.sin(i / 12)), i * 2);
+  send({ serverContent: { modelTurn: { parts: [{ inlineData: {
+    mimeType: "audio/pcm;rate=24000", data: pcm.toString("base64"),
+  } }] }, turnComplete: true } });
+}
+
+it.each(["close", "parser error"])("drains all received speech and the actual player after provider %s", async (ending) => {
+  const call = await playbackCall();
+  const sendPcm = vi.spyOn(GeminiLiveSession.prototype, "sendPcm16k");
+  try {
+    // Start a real microphone activity before the answer, so further microphone
+    // frames during drain exercise socket sends without starting a barge-in.
+    const { OpusEncoder } = createRequire(import.meta.url)("@discordjs/opus");
+    const encoder = new OpusEncoder(48_000, 2);
+    const pcm = Buffer.alloc(3840);
+    for (let i = 0; i < pcm.length / 2; i++) pcm.writeInt16LE(Math.round(8000 * Math.sin(i / 12)), i * 2);
+    const packet: Buffer = encoder.encode(pcm);
+    call.speaking.emit("start", "human");
+    for (let i = 0; i < 10; i++) call.microphone.write(packet);
+    await vi.waitFor(() => expect(frames.some(frame => frame.realtimeInput?.audio)).toBe(true));
+    queueThreeSeconds();
+    await vi.waitFor(() => expect(voice.players[0]!.state.status).toBe(AudioPlayerStatus.Playing));
+    const player = voice.players[0]!;
+    const resource = voice.resources[0]!;
+    // Hold the real player while the producer empties its finite queue. Empty
+    // playQueue/playing alone must not end the call with handed-off audio left.
+    expect(player.pause(false)).toBe(true);
+    const closed = once(route.clients[0]!, "close");
+    if (ending === "close") peer.close(1011, "fixture answer finished");
+    else wire.write(Buffer.from([0x83, 0x00]));
+    await closed;
+    const framesBefore = frames.length, sendsBefore = sendPcm.mock.calls.length;
+    call.microphone.write(packet);
+    await vi.waitFor(() => expect(sendPcm.mock.calls.length).toBeGreaterThan(sendsBefore));
+    expect(frames).toHaveLength(framesBefore);
+    await delay(3300);
+    expect(call.finished()).toBe(false);
+    expect(resource.playbackDuration).toBeLessThan(3000);
+    expect(player.state.status).toBe(AudioPlayerStatus.Paused);
+    expect(player.unpause()).toBe(true);
+    await vi.waitFor(() => expect(call.finished()).toBe(true), { timeout: 5000 });
+    expect(await call.running).toEqual({ reason: ending === "close"
+      ? "live provider closed (code=1011 reason=fixture answer finished)"
+      : "live provider error: Invalid WebSocket frame: invalid opcode 3" });
+    expect(resource.playbackDuration).toBe(3000);
+    expect(resource.playStream.readableEnded).toBe(true);
+    expect(voice.destroy).toHaveBeenCalledTimes(1);
+  } finally { sendPcm.mockRestore(); await call.dispose(); }
+}, 15_000);
+
+it("cancels immediately during provider-close playback drain", async () => {
+  const call = await playbackCall();
+  try {
+    queueThreeSeconds();
+    await vi.waitFor(() => expect(voice.players[0]!.state.status).toBe(AudioPlayerStatus.Playing));
+    const closed = once(route.clients[0]!, "close");
+    peer.close(1011, "fixture answer finished");
+    await closed;
+    expect(call.finished()).toBe(false);
+    call.abort.abort();
+    expect(await call.running).toEqual({ reason: "cancelled" });
+    expect(voice.resources[0]!.playbackDuration).toBeLessThan(3000);
+    expect(voice.players[0]!.state.status).toBe(AudioPlayerStatus.Idle);
+    expect(voice.destroy).toHaveBeenCalledTimes(1);
+  } finally { await call.dispose(); }
+});
+
+it.each(["goaway", "empty-vc", "max-duration", "interrupted"])("keeps %s ahead of provider-close playback drain", async (ending) => {
+  const call = await playbackCall();
+  const now = Date.now;
+  let clock: ReturnType<typeof vi.spyOn> | undefined;
+  try {
+    queueThreeSeconds();
+    await vi.waitFor(() => expect(voice.players[0]!.state.status).toBe(AudioPlayerStatus.Playing));
+    if (ending === "goaway") send({ goAway: { timeLeft: "10s" } });
+    if (ending === "interrupted") send({ serverContent: { interrupted: true } });
+    if (ending === "empty-vc") {
+      call.channel.members.clear(); call.channel.guild.voiceStates.cache.clear();
+      clock = vi.spyOn(Date, "now").mockImplementation(() => now() + LIVE_HELP_EMPTY_VC_IDLE_MS + 1);
+    }
+    if (ending === "max-duration") clock = vi.spyOn(Date, "now").mockImplementation(() => now() + LIVE_HELP_MAX_MS + 1);
+    peer.close(1011, "fixture answer finished");
+    await vi.waitFor(() => expect(call.finished()).toBe(true), { timeout: 1800 });
+    expect(await call.running).toEqual({ reason: ending === "interrupted"
+      ? "live provider closed (code=1011 reason=fixture answer finished)" : ending });
+    expect(voice.resources[0]!.playbackDuration).toBeLessThan(3000);
+    expect(voice.destroy).toHaveBeenCalledTimes(1);
+  } finally { clock?.mockRestore(); await call.dispose(); }
 });
 
 it.each(["close", "parser error", "setup refusal"])("posts the actual %s cause in the originating Live Help thread", async (ending) => {

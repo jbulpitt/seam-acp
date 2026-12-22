@@ -12,6 +12,7 @@ const { OpusEncoder } = require("@discordjs/opus") as {
   ) => { decode(buf: Buffer): Buffer; encode(buf: Buffer): Buffer };
 };
 import {
+  AudioPlayerStatus,
   EndBehaviorType,
   NoSubscriberBehavior,
   StreamType,
@@ -679,7 +680,10 @@ export async function runLiveHelpCall(opts: {
         if (reason === "goaway") {
           cleanup();
           resolve();
-        } else if (providerEndReason) {
+        } else if (
+          providerEndReason && playQueue.length === 0 && !playing &&
+          player.state.status === AudioPlayerStatus.Idle
+        ) {
           reason = providerEndReason;
           cleanup();
           resolve();

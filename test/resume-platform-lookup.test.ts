@@ -57,7 +57,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const error = new Error(`${platform} lookup: synthetic rate limit with Retry-After`);
     const warn = vi.spyOn(logger, "warn");
     orch.adapter.getThreadLiveState.mockRejectedValue(error);
-    await orch.notifyParkedTurn(attempt);
+    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
     expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: attempt.generation,
       acpSessionId: "original-acp", promptStarted: true });
     if (source === "schedule") expect(store.scheduledOccurrences.get(id)?.settled).toBe(false);
@@ -90,7 +90,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     it.each(["dispatch", "schedule", "inbound"] as const)("preserves existing automatic %s settlement", async source => {
       const { id, orch, attempt } = setup(platform, source);
       orch.adapter.getThreadLiveState.mockResolvedValue(state === "deleted" ? undefined : { locked: state === "locked", archived: state === "archived" });
-      await orch.notifyParkedTurn(attempt);
+      await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
       expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
       expect(orch.adapter.sendChoiceCard).not.toHaveBeenCalled();
       if (source === "schedule") expect(store.scheduledOccurrences.get(id)?.settled).toBe(true);

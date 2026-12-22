@@ -11,7 +11,7 @@
 import { Cron } from "croner";
 import type { SessionStore } from "../session-store.js";
 import type { ScheduledPrompt } from "./types.js";
-import { scheduledOccurrenceKey, type ScheduledOccurrenceKey, type ScheduledExecutionIdentity } from "./occurrence-store.js";
+import { scheduledOccurrenceKey, type ScheduledOccurrence, type ScheduledOccurrenceKey, type ScheduledExecutionIdentity } from "./occurrence-store.js";
 import { legacyAttachmentQuarantine, legacyAttachmentStatus } from "./quarantine.js";
 import type { Logger } from "../../lib/logger.js";
 import { isAwaitingReauth, reauthWaitingStatus } from "../reauth-negotiation.js";
@@ -24,6 +24,7 @@ export interface ScheduledPromptManagerOpts {
   /** Synchronous, fallible identity resolution, after durable intent admission
    * but before runnable publication. Must not start a provider or post output. */
   resolveExecution: (row: ScheduledPrompt) => ScheduledExecutionIdentity;
+  reconcileOverlap?: (pending: ScheduledOccurrence, next: ScheduledOccurrenceKey, row: ScheduledPrompt) => boolean;
   logger: Logger;
 }
 
@@ -38,12 +39,14 @@ export class ScheduledPromptManager {
   private readonly store: SessionStore;
   private readonly onFire: ScheduledPromptManagerOpts["onFire"];
   private readonly resolveExecution: ScheduledPromptManagerOpts["resolveExecution"];
+  private readonly reconcileOverlap: ScheduledPromptManagerOpts["reconcileOverlap"];
   private readonly logger: Logger;
 
   constructor(opts: ScheduledPromptManagerOpts) {
     this.store = opts.store;
     this.onFire = opts.onFire;
     this.resolveExecution = opts.resolveExecution;
+    this.reconcileOverlap = opts.reconcileOverlap;
     this.logger = opts.logger;
   }
 
@@ -231,11 +234,17 @@ export class ScheduledPromptManager {
     let admitted = false;
     try {
       if (!current) { onAdmittedOrSkipped?.(); return; }
-      const intent = this.store.scheduledOccurrences.reserve(occurrence, current);
+      let intent = this.store.scheduledOccurrences.reserve(occurrence, current);
+      const pending = !intent
+        ? this.store.scheduledOccurrences.pending().find(row => row.scheduleId === id)
+        : undefined;
+      if (pending && occurrence.scheduledFor && !this.inFlight.has(pending.id)
+        && this.reconcileOverlap?.(pending, occurrence, current)) {
+        intent = this.store.scheduledOccurrences.reserve(occurrence, current);
+      }
       admitted = intent !== null;
       onAdmittedOrSkipped?.(); // committed intent or intentional durable overlap skip
       if (!intent) {
-        const pending = this.store.scheduledOccurrences.pending().find(row => row.scheduleId === id);
         const attempt = pending && this.store.turnAttempts.get(pending.id);
         if (attempt?.state === "suspended"
           && (isAwaitingReauth(attempt.stalledReason) || isBridgeWaitTimeout(attempt.stalledReason))) {

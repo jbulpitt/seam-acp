@@ -12431,6 +12431,43 @@ export class Orchestrator {
     return { agentId: d.agent.value, location: d.location.value, model, effort: d.effort.value, cwd, fingerprint };
   }
 
+  /** Advance the cadence after a known agent exit without replaying its prompt. */
+  reconcileScheduledOverlap(pending: ScheduledOccurrence, next: ScheduledOccurrenceKey, row: ScheduledPrompt): boolean {
+    if (!pending.scheduledFor || !next.scheduledFor || pending.scheduledFor >= next.scheduledFor) return false;
+    const attempt = this.store.turnAttempts.get(pending.id);
+    if (attempt?.source !== "schedule" || attempt.state !== "suspended"
+      || this.scheduledActivity?.snapshot().some(work => work.occurrenceId === attempt.id)) return false;
+    if (attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) || isAwaitingReauth(attempt.stalledReason)
+      || isBridgeWaitTimeout(attempt.stalledReason)) return false;
+    const submission = attempt.submissions?.at(-1);
+    if (row.sessionMode === "isolated" && pending.row.sessionMode === "isolated"
+      && !attempt.remoteRecovery && !attempt.runtimeOwner
+      && submission?.outcome === "failed" && submission.finishedUtc
+      && submission.failure?.kind === "agent_exit" && submission.generation < attempt.generation) {
+      const reason = "The agent exited and the recorded continuation stopped. The original prompt was not replayed.";
+      if (!this.store.turnAttempts.cancel(attempt.id, reason, true, attempt)) return false;
+      this.logger.warn({ scheduleId: row.id, occurrenceId: attempt.id, generation: attempt.generation, next: next.id },
+        "scheduled: released an isolated occurrence after agent exit");
+      this.sendScheduledOverlapNotice(pending.row, attempt.id,
+        `An earlier run of **${row.name}** ended after its agent exited. Its submission receipt was retained. The next scheduled run can proceed.`);
+      return true;
+    }
+    if (!attempt.stallNoticeUtc) {
+      this.store.turnAttempts.markStalled(attempt.id, attempt.stalledReason ?? "An earlier occurrence is suspended");
+      this.sendScheduledOverlapNotice(pending.row, attempt.id,
+        `**${row.name}** missed its scheduled run because an earlier occurrence is still suspended.`, true);
+    }
+    return false;
+  }
+
+  private sendScheduledOverlapNotice(row: ScheduledPrompt, occurrenceId: string, message: string, blocked = false): void {
+    void this.adapter.sendMessage({ platform: row.platform, id: row.channelRef,
+      ...(row.parentRef ? { parentId: row.parentRef } : {}) }, `${message} Occurrence: \`${occurrenceId}\`.`,
+      { nonce: deliveryNonce(`${occurrenceId}-overlap-${blocked ? "blocked" : "released"}`), enforceNonce: true })
+      .then(() => { if (blocked) this.store.turnAttempts.markStallNoticeDelivered(occurrenceId); })
+      .catch(err => this.logger.warn({ err, scheduleId: row.id, occurrenceId }, "scheduled overlap notice failed"));
+  }
+
   private async runDurableScheduledPrompt(row: ScheduledPrompt, key: ScheduledOccurrenceKey, manualResume = false,
     queueFence?: ChannelQueueFence): Promise<void> {
     const saved = this.store.scheduledOccurrences.get(key.id);

@@ -1211,6 +1211,7 @@ async function main(): Promise<void> {
   const scheduledManager = new ScheduledPromptManager({
     store,
     resolveExecution: row => orchestrator.scheduleExecution(row),
+    reconcileOverlap: (pending, next, row) => orchestrator.reconcileScheduledOverlap(pending, next, row),
     logger: logger.child({ mod: "scheduled" }),
     onFire: (id, occurrence) => orchestrator.runScheduledPrompt(id, occurrence),
   });

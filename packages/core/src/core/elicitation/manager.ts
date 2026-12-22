@@ -405,73 +405,12 @@ interface Waiter {
   resolve: (response: CreateElicitationResponse) => void;
 }
 
-export interface CodexAsyncUserInputRequest {
-  itemId: string;
-  threadId: string;
-  turnId: string;
-  questions: Array<{ title: string; options: string[] | null }>;
-}
-
-export interface CodexAsyncAnswerDelivery {
-  row: ElicitationRow;
-  interactionId: string;
-  authorName?: string;
-  prompt: string;
-}
-
-function codexAsyncForm(input: CodexAsyncUserInputRequest): FormRequest {
-  const keys = input.questions.map((_, index) => `question_${index + 1}`);
-  return {
-    mode: "form",
-    sessionId: input.threadId,
-    toolCallId: input.itemId,
-    message: input.questions.length === 1
-      ? input.questions[0]!.title
-      : "Codex asked several questions. Answer every field to continue the same conversation.",
-    requestedSchema: {
-      type: "object",
-      title: input.questions.length === 1 ? "Codex question" : "Codex questions",
-      properties: Object.fromEntries(input.questions.map((question, index) => [
-        keys[index]!,
-        question.options === null
-          ? { type: "string", title: question.title, minLength: 1, maxLength: ELICITATION_MAX_TEXT }
-          : {
-              type: "string",
-              title: question.title,
-              oneOf: question.options.map((option) => ({ title: option, const: option })),
-            },
-      ])),
-      required: keys,
-    },
-  } as FormRequest;
-}
-
-export const CODEX_ASYNC_REFUSALS = {
-  missing_responder: "No trusted human responder was recorded.",
-  invalid_responder: "The recorded responder is not a Discord user identifier.",
-  missing_acp_session: "The originating ACP session is not bound.",
-  card_send_unsupported: "The chat adapter cannot post question cards.",
-  card_edit_unsupported: "The chat adapter cannot update question cards.",
-  session_mismatch: "The question does not belong to the currently bound ACP conversation.",
-  isolated_session: "An isolated worker cannot receive a later answer in a persistent conversation.",
-  invalid_form: "The question cannot be represented as a safe supported form.",
-  card_post_failed: "The question card could not be posted.",
-} as const;
-export type CodexAsyncRefusalReason = keyof typeof CODEX_ASYNC_REFUSALS;
-export type CodexAsyncAdmission =
-  | { ok: true; status: "created" | "duplicate" }
-  | { ok: false; reason: CodexAsyncRefusalReason };
-
 export class ElicitationManager {
   private readonly store: SessionStore;
   private readonly adapter: ChatAdapter;
   private readonly logger: Logger;
   private readonly currentUserId: (channelRef: string) => string | undefined;
-  private readonly isTurnActive: (channelRef: string) => boolean;
   private readonly now: () => number;
-  private readonly onCodexAsyncAnswer?: (
-    delivery: CodexAsyncAnswerDelivery
-  ) => Promise<boolean>;
   private readonly waiters = new Map<string, Waiter>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly owner?: (row: ElicitationRow, response?: CreateElicitationResponse) => Promise<ElicitationOwnerState | undefined>;
@@ -482,8 +421,6 @@ export class ElicitationManager {
     adapter: ChatAdapter;
     logger: Logger;
     currentUserId: (channelRef: string) => string | undefined;
-    isTurnActive?: (channelRef: string) => boolean;
-    onCodexAsyncAnswer?: (delivery: CodexAsyncAnswerDelivery) => Promise<boolean>;
     owner?: (row: ElicitationRow, response?: CreateElicitationResponse) => Promise<ElicitationOwnerState | undefined>;
     now?: () => number;
   }) {
@@ -491,8 +428,6 @@ export class ElicitationManager {
     this.adapter = opts.adapter;
     this.logger = opts.logger.child({ comp: "elicitation" });
     this.currentUserId = opts.currentUserId;
-    this.isTurnActive = opts.isTurnActive ?? (() => false);
-    this.onCodexAsyncAnswer = opts.onCodexAsyncAnswer;
     this.owner = opts.owner;
     this.now = opts.now ?? Date.now;
   }
@@ -501,12 +436,6 @@ export class ElicitationManager {
     if (this.detached) return 0;
     const rows = this.store.listOpenElicitations();
     for (const row of rows) {
-      if (row.source === "codex_async") {
-        if (location) continue;
-        if (row.answerMessageId) await this.deliverClaimedCodexAsyncAnswer(row);
-        else this.armExpiry(row.id, row.expiresUtc);
-        continue;
-      }
       if (location && this.requestIdentity(row).owner?.location !== location) continue;
       try {
         if (row.expiresUtc <= this.nowUtc()) await this.cancelOne(row.id, "expired", "The request expired.");
@@ -534,114 +463,6 @@ export class ElicitationManager {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.waiters.clear();
-  }
-
-  async createCodexAsync(
-    record: SessionRecord,
-    input: CodexAsyncUserInputRequest,
-    dispatch?: { responderUserId?: string; session: "live" | "isolated" }
-  ): Promise<CodexAsyncAdmission> {
-    // Refuse only this question; the turn keeps running. Dispatch authority is
-    // explicit: never fall back to a different human active in the target channel.
-    const userId = dispatch ? dispatch.responderUserId : this.currentUserId(record.channelRef);
-    if (dispatch?.session === "isolated") return this.refuseCodexAsync(record, "isolated_session");
-    if (!userId) return this.refuseCodexAsync(record, "missing_responder");
-    if (dispatch && !/^\d{17,20}$/.test(userId)) return this.refuseCodexAsync(record, "invalid_responder");
-    if (!record.acpSessionId) return this.refuseCodexAsync(record, "missing_acp_session");
-    if (!this.adapter.sendElicitationCard) return this.refuseCodexAsync(record, "card_send_unsupported");
-    if (!this.adapter.editElicitationCard) return this.refuseCodexAsync(record, "card_edit_unsupported");
-    if (input.threadId !== record.acpSessionId) return this.refuseCodexAsync(record, "session_mismatch");
-    const correlation = JSON.stringify({
-      threadId: input.threadId,
-      turnId: input.turnId,
-      itemId: input.itemId,
-    });
-    if (this.store.getCodexAsyncElicitation(record.id, correlation)) return { ok: true, status: "duplicate" };
-    const request = codexAsyncForm(input);
-    const checked = validateFormRequest(request);
-    if (!checked.ok) {
-      return this.refuseCodexAsync(record, "invalid_form", { message: request.message, error: checked.error });
-    }
-    const now = this.now();
-    const row: ElicitationRow & { status: "open" } = {
-      id: randomUUID(),
-      sessionRecordId: record.id,
-      platform: record.platform,
-      channelRef: record.channelRef,
-      parentRef: record.parentRef,
-      authorizedUserId: userId,
-      acpSessionId: record.acpSessionId,
-      requestCorrelation: correlation,
-      source: "codex_async",
-      answerMessageId: null,
-      mode: "form",
-      elicitationId: null,
-      requestJson: durableRequest(request),
-      valuesJson: "{}",
-      completedPagesJson: "[]",
-      currentPage: 0,
-      status: "open",
-      messageId: null,
-      leaseToken: null,
-      leaseExpiresUtc: null,
-      terminalDetail: null,
-      createdUtc: new Date(now).toISOString(),
-      updatedUtc: new Date(now).toISOString(),
-      expiresUtc: new Date(now + ELICITATION_TTL_MS).toISOString(),
-    };
-    const superseded = this.store.replaceOpenElicitation(row);
-    for (const old of superseded) {
-      await this.finish(old, responseForTerminal(old.status as ElicitationTerminalStatus));
-      await this.refresh(old);
-    }
-    try {
-      const sent = await this.adapter.sendElicitationCard(
-        {
-          platform: row.platform,
-          id: row.channelRef,
-          ...(row.parentRef ? { parentId: row.parentRef } : {}),
-        },
-        this.render(row, checked.value)
-      );
-      if (!this.store.attachElicitationMessage(row.id, sent.id, this.nowUtc())) {
-        const latest = this.store.getElicitation(row.id);
-        if (latest) await this.adapter.editElicitationCard(sent, this.render(latest));
-      } else {
-        row.messageId = sent.id;
-      }
-      this.armExpiry(row.id, row.expiresUtc);
-      return { ok: true, status: "created" };
-    } catch {
-      const failed = this.store.settleElicitation(
-        row.id, "declined", "The Discord card could not be posted.", this.nowUtc()
-      );
-      if (failed) await this.refresh(failed);
-      return this.refuseCodexAsync(record, "card_post_failed");
-    }
-  }
-
-  private async refuseCodexAsync(
-    record: SessionRecord, reason: CodexAsyncRefusalReason,
-    form?: { message: string; error: string }
-  ): Promise<Extract<CodexAsyncAdmission, { ok: false }>> {
-    // No question, answer, or transport error bodies: they may contain secrets.
-    this.logger.warn({ reason, sessionRecordId: record.id }, "async elicitation refused");
-    try {
-      if (form) {
-        // Preserve the existing human invalid-form card, adding the named reason.
-        if (!await this.postRefusal(record, form.message, `[${reason}] ${form.error}`)) {
-          throw new Error("refusal_notice_failed");
-        }
-      } else {
-        await this.adapter.sendMessage(
-          { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
-          `⚠️ Async question unavailable [${reason}]. ${CODEX_ASYNC_REFUSALS[reason]} The turn can continue.`
-        );
-      }
-    } catch {
-      this.logger.warn({ reason, sessionRecordId: record.id }, "async elicitation refusal notice failed");
-    }
-    return { ok: false, reason };
   }
 
   async create(
@@ -1275,84 +1096,8 @@ export class ElicitationManager {
     known?: ValidatedForm
   ): Promise<boolean> {
     const current = this.store.getElicitation(id);
-    if (current?.source === "codex_async") {
-      if (!event) return false;
-      const claimed = this.store.claimCodexAsyncElicitationAnswer(
-        id,
-        event.interactionId,
-        JSON.stringify(values),
-        this.nowUtc(),
-        leaseToken
-      );
-      if (!claimed) return false;
-      const delivered = await this.deliverClaimedCodexAsyncAnswer(claimed, event.userName);
-      if (!delivered) {
-        await event.followUpEphemeral(
-          "The originating Codex conversation is no longer available; the answer was not sent."
-        ).catch(() => {});
-      }
-      return delivered;
-    }
     if (!current || current.status !== "open" || (leaseToken !== undefined && current.leaseToken !== leaseToken)) return false;
     return this.settleResponse(current, { action: "accept", content: values }, detail, leaseToken, known);
-  }
-
-  private async deliverClaimedCodexAsyncAnswer(
-    row: ElicitationRow,
-    authorName?: string
-  ): Promise<boolean> {
-    if (row.source !== "codex_async" || !row.answerMessageId || !this.onCodexAsyncAnswer) {
-      return false;
-    }
-    const request = parseStored<CreateElicitationRequest | null>(row.requestJson, null);
-    if (!request || request.mode !== "form") {
-      const failed = this.store.settleElicitation(
-        row.id, "declined", "Stored async question state was unreadable.", this.nowUtc()
-      );
-      if (failed) await this.refresh(failed);
-      return false;
-    }
-    const checked = validateFormRequest(request as FormRequest);
-    const values = parseStored<ElicitationValues>(row.valuesJson, {});
-    if (!checked.ok || checked.value.fields.some((field) => values[field.key] === undefined)) {
-      const failed = this.store.settleElicitation(
-        row.id, "declined", "Stored async answer state was invalid.", this.nowUtc()
-      );
-      if (failed) await this.refresh(failed);
-      return false;
-    }
-    const answerLines = checked.value.fields.map((field) =>
-      `${field.title}: ${this.displayValue(values[field.key]!)}`
-    );
-    const prompt = answerLines.length === 1
-      ? this.displayValue(values[checked.value.fields[0]!.key]!)
-      : `Answers to your questions:\n${answerLines.map((line) => `- ${line}`).join("\n")}`;
-    const behindTurn = this.isTurnActive(row.channelRef);
-    let admitted = false;
-    try {
-      admitted = await this.onCodexAsyncAnswer({
-        row,
-        interactionId: row.answerMessageId,
-        ...(authorName ? { authorName } : {}),
-        prompt,
-      });
-    } catch (error) {
-      this.logger.warn({ error, id: row.id }, "async elicitation answer admission failed");
-    }
-    if (!admitted) {
-      const failed = this.store.settleElicitation(
-        row.id, "interrupted", "The originating conversation changed; no answer was sent.", this.nowUtc()
-      );
-      if (failed) await this.refresh(failed, checked.value);
-      return false;
-    }
-    const accepted = this.store.acceptElicitation(
-      row.id, behindTurn
-        ? "Answer queued behind the running turn in the originating Codex conversation; it will not interrupt it."
-        : "Answer queued for delivery to the originating Codex conversation.", this.nowUtc()
-    );
-    if (accepted) await this.refresh(accepted, checked.value);
-    return accepted !== null;
   }
 
   private async cancelOne(

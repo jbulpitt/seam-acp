@@ -20003,7 +20003,9 @@ export class Orchestrator {
     const delivery = channelRef === current.spec.target && inbound?.deliveryChannel
       ? inbound.deliveryChannel : { platform: channelRef === current.spec.target ? platform : this.platformForChannel(channelRef), id: channelRef };
     const body = [`Cause: ${cause}`, ...this.parkedAttemptContext(current, channelRef),
-      "Resume continues the recorded attempt. Rebuild uses this thread's history without replaying the original prompt. Stop cancels only this attempt."].join("\n");
+      "Resume continues this interrupted attempt in its existing conversation. A prompt already sent is not replayed.",
+      "Rebuild starts a new conversation from this thread's history and stops this interrupted attempt. Anything only the old session knew is lost. The original prompt is not replayed.",
+      "Stop cancels only this interrupted attempt and settles its waiting caller or schedule. Other queued work is kept."].join("\n");
     if (!this.adapter.sendChoiceCard) {
       if (!current.stallNoticeUtc) await this.postResumeNotice(channelRef, body, delivery);
       this.store.turnAttempts.markStallNoticeDelivered(current.id);

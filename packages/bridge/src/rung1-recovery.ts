@@ -489,7 +489,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       if (!state || state.submissionId !== submissionId) return false;
       // A terminal auth rejection hands ownership back for the durable park.
       const authFailed = state.terminal && state.result?.status === "failed"
-        && state.result.errorKind === "auth_required";
+        && (state.result.errorKind === "auth_required" || state.result.errorKind === "auth_expired");
       if (!authFailed && (state.terminal || state.inputObserved)) return false;
       if (state.timer) clearTimeout(state.timer);
       armed.delete(slot);

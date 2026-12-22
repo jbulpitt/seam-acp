@@ -68,6 +68,28 @@ async function readDone(id: string): Promise<Record<string, unknown>> {
 }
 
 describe("DispatchWatcher", () => {
+  it("counts a job once while its claim is still finishing", async () => {
+    const seen: number[] = [];
+    const logger = { error() {}, info() {}, debug() {}, trace() {}, fatal() {},
+      warn: (_obj: unknown, msg?: string) => {
+        if (msg?.includes("running projection unavailable")) seen.push(watcher.inFlightCount);
+      },
+      child: () => logger,
+    } as unknown as Logger;
+    const watcher = makeWatcher({ attempts: queueStore.turnAttempts, dataDir, logger,
+      onDispatch: async () => {
+        await rm(path.join(dirs.running, "once.json"), { recursive: true, force: true });
+        return { output: "done", stopReason: "end_turn" };
+      },
+    });
+    await watcher.start();
+    // A folder in the running file's place makes that write fail inside the claim.
+    await mkdir(path.join(dirs.running, "once.json"), { recursive: true });
+    await dropSpec({ id: "once" });
+    await watcher.tick();
+    await vi.waitFor(() => expect(seen).toEqual([1]));
+  });
+
   it("continues an already-admitted suspended dispatch through acquisition retry and normal publication", async () => {
     simulateRetiredOwnerProcess();
     const spec: DispatchSpec = { id: "adopted", target: "thread-1", prompt: "original brief", session: "live" };

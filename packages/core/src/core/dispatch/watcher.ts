@@ -392,9 +392,9 @@ export class DispatchWatcher {
     this.ready = false;
   }
 
-  /** True while any claimed spec is still running. */
+  /** Specs being claimed or run; an id is briefly in both sets. */
   get inFlightCount(): number {
-    return this.inFlight.size + this.claiming.size;
+    return new Set([...this.inFlight.keys(), ...this.claiming]).size;
   }
 
   /**

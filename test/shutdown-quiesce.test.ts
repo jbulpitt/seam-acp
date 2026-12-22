@@ -2137,7 +2137,7 @@ describe("#174 post-dispose drain covers an ISOLATED dispatch", () => {
       correlationId: "corr-iso",
     });
     void watcher.start();
-    await vi.waitFor(() => expect(watcher.inFlightCount).toBe(1));
+    await vi.waitFor(() => expect(host.activeTurns).toBe(1));
     host.dispatchWatcher = watcher;
 
     // The structural fact that made phase 2 blind: nothing in the two sets it

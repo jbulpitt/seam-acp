@@ -196,7 +196,8 @@ describe.sequential("configured ADC AGY profiles", () => {
     const catalog = await profile.catalog.fetch();
     expect(catalog.models.map(x => x.id)).toEqual(expect.arrayContaining(["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high", "gemini-3.8-flash-high", "gemini-helium", "gemini-future-model", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"]));
     expect(catalog.models.every(x => x.id.startsWith("gemini-"))).toBe(true);
-    const usage = createUsageProviderPort({ profiles: [profile] });
+    const { id, displayName, harness, brand } = profile;
+    const usage = createUsageProviderPort({ profiles: [{ id, displayName, harness, brand }] });
     expect(usage.binding(c.id)).toMatchObject({ provider: null, quotaAvailable: false });
     await expect(usage.readUsage(usage.binding(c.id))).rejects.toThrow("does not expose usage");
     const tool = quotaMcp(new QuotaRegistry(), () => [profile])[0]!;

@@ -120,6 +120,10 @@ describe("refused automatic continuation controls", () => {
     expect(card).toBeDefined();
     expect(card.options.map(option => option.label)).toEqual(["Resume", "Rebuild", "Stop"]);
     expect(card.body).toContain(reason);
+    expect(card.body).toContain("Resume continues this interrupted attempt in its existing conversation");
+    expect(card.body).toContain("Rebuild starts a new conversation from this thread's history and stops this interrupted attempt");
+    expect(card.body).toContain("Anything only the old session knew is lost");
+    expect(card.body).toContain("Stop cancels only this interrupted attempt");
     expect(orch.adapter.sendMessage).not.toHaveBeenCalled();
     await Promise.all([orch.postContinuationRecoveryCard(attempt, reason), orch.postContinuationRecoveryCard(attempt, reason)]);
     expect(orch.adapter.sendChoiceCard).toHaveBeenCalledOnce();

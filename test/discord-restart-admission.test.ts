@@ -196,6 +196,7 @@ describe("Discord restart replay through real admission", () => {
       await h.host.submitUserMessage({ messageId: "200", channel: h.channel, authorId: "42", authorName: "Tester",
         authorIsBot: false, text: "NEWER_REQUEST", attachments: [newer], userMessageAction: "queue" });
     } else await h.message("200", "NEWER_REQUEST", "topic-a", [newer]);
+    await wait(() => expect(h.store.getParkedByChannel("discord", h.channel.id)?.noticeMessageId).toBeTruthy());
     const first = h.store.getParkedByChannel("discord", h.channel.id)!;
     expect(first.kind).toBe(mode === "queue" ? "user_queue" : "bridge_offline");
     const notices = h.output.sendPanel.mock.calls.length;
@@ -239,6 +240,7 @@ describe("Discord restart replay through real admission", () => {
     h.setReady(false); h.manager.start();
     const attachment = { filename: "old.txt", contentType: "text/plain", size: 3, url: "data:text/plain;base64,T0xE" };
     await h.message("100", "REPLACED_REQUEST", "topic-a", [attachment]);
+    await wait(() => expect(h.store.getParkedByChannel("discord", h.channel.id)?.noticeMessageId).toBeTruthy());
     const old = h.store.getParkedByChannel("discord", h.channel.id)!;
     await h.replay(h.native("200", "NEWEST_REQUEST", [], MessageType.Default, "43"));
     await Promise.all(h.runs);

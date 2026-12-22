@@ -100,9 +100,9 @@ describe("renderRebuildCard — simple", () => {
     const attachLine = describeAttachOutcome(attachment, { newId: STATS.newSessionId, sourceId: "old" });
     const stats = { ...STATS, attachment, attachLine };
     const panel = renderRebuildCard("simple", { kind: "success", startedAt: T0, now: later(5000), stats });
-    expect(panel.title).toBe("Kept your current conversation");
+    expect(panel.title).toBe("Rebuilt copy wasn't used");
     expect(panel.description).toBe(reason === "record-gone" ? attachLine
-      : "It changed while the rebuild was waiting or running, so the rebuilt copy wasn't used. To rebuild it as it is now, run /seamadmin rebuild again.");
+      : "This conversation changed while the rebuild was waiting or running, so it was kept as it is. To try again, start another rebuild or ask an admin to.");
     expect(panelTextBlob(panel)).not.toContain(SIMPLE_SUCCESS_LINE);
     expect(panel.fields).toEqual([]);
     expect(panel.actions).toEqual([]);

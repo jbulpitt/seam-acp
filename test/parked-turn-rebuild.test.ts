@@ -85,7 +85,8 @@ function click(card: ChoiceCard, action: "resume" | "cancel" | "rebuild", userId
   expect(index).toBeGreaterThanOrEqual(0);
   return { kind: "button", channel: { platform: card.platform, id: card.channelRef, parentId: "parent" },
     customId: makeChoiceCustomId(card.id, index), messageId: card.messageId, userId, userName: userId,
-    deferUpdate: vi.fn(async () => {}), replyEphemeral: vi.fn(async () => {}), followUpEphemeral: vi.fn(async () => {}) };
+    deferUpdate: vi.fn(async () => {}), replyEphemeral: vi.fn(async (_content: string) => {}),
+    followUpEphemeral: vi.fn(async (_content: string) => {}) };
 }
 
 describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => {

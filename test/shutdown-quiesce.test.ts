@@ -1073,7 +1073,7 @@ describe("#174 boot done-file reconciliation", () => {
  */
 function makeIngressHost<T>(over: Record<string, unknown>): T {
   const self = Object.create(Orchestrator.prototype) as Record<string, unknown>;
-  Object.assign(self, { logger: silent, intakeStopped: true, gatewayClosed: true, ...over });
+  Object.assign(self, { logger: silent, intakeStopped: true, gatewayClosed: true, pendingContinuations: new Set(), ...over });
   return self as unknown as T;
 }
 
@@ -1122,13 +1122,15 @@ describe("#174 admission gates", () => {
       logger: silent,
       intakeStopped: true,
       channelQueues: new Map(),
+      platformForChannel: () => "discord",
+      recordForChannel: () => undefined,
+      isChannelBusy: () => false,
       store: testSessionStore({
         getParkedByChannel: () => ({ id: "p1", channelRef: "c1" }),
         deleteParked,
       }),
       fireParked,
       queueChannelRef: Orchestrator.prototype["queueChannelRef" as never],
-      recordForChannel: Orchestrator.prototype["recordForChannel" as never],
       tryFireParked: Orchestrator.prototype["tryFireParked" as never],
     } as unknown as { tryFireParked(c: string): Promise<void> };
 

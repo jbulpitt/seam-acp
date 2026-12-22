@@ -13,6 +13,19 @@ export async function renderGoogleChatConfigPicker(
   options: { page?: number; notice?: string; cancelled?: boolean } = {},
 ): Promise<GoogleChatCardsMessage> {
   const channel = deps.channelFor(command.space, command.thread);
+  if (command.command === "queue-mode") {
+    if (!deps.messagesWhileBusy) throw new Error("Google Chat queue-mode handlers are not installed");
+    const mode = deps.messagesWhileBusy(channel);
+    const buttons: GoogleChatCardButton[] = [{ value: "on", label: "Enable Queue" }, { value: "off", label: "Disable Queue (Interrupt)" }].map(choice => ({
+      text: choice.label, type: "OUTLINED",
+      onClick: { action: { function: GOOGLE_CHAT_CONFIG_ACTION,
+        parameters: Object.entries({ command: "queue-mode", thread: command.thread ?? "", action: "select", value: choice.value })
+          .map(([key, value]) => ({ key, value })) } },
+    }));
+    return { cardsV2: [{ cardId: "queue-mode", card: { header: { title: "Messages while busy" },
+      sections: [{ widgets: [{ textParagraph: { text: formatGoogleChatCardText(`Current: ${mode}${options.notice ? `\n${options.notice}` : ""}`) } },
+        ...(!options.cancelled ? [{ buttonList: { buttons } }] : [])] }] } }] };
+  }
   const record = deps.store.getByChannel(channel.platform, channel.id);
   if (!record) throw new Error("Start a session Space with /new before changing its configuration.");
   const current = deps.router.describeConfig(record);

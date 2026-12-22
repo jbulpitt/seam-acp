@@ -399,6 +399,8 @@ export class SessionStore {
       "ALTER TABLE inbound_admissions ADD COLUMN preemptive INTEGER NOT NULL DEFAULT 1",
       "ALTER TABLE inbound_admissions ADD COLUMN command_result_json TEXT",
       "ALTER TABLE inbound_admissions ADD COLUMN delivery_channel_json TEXT",
+      "ALTER TABLE inbound_admissions ADD COLUMN user_action TEXT",
+      "ALTER TABLE inbound_admissions ADD COLUMN interrupt_applied INTEGER NOT NULL DEFAULT 0",
     ]) {
       try { this.db.exec(ddl); } catch { /* column already exists */ }
     }
@@ -953,6 +955,9 @@ export class SessionStore {
         "ALTER TABLE parked_prompts ADD COLUMN kind TEXT NOT NULL DEFAULT 'bridge_offline'"
       );
     }
+    const columns = new Set(this.db.prepare("PRAGMA table_info(parked_prompts)").all().map(c => (c as { name: string }).name));
+    if (!columns.has("revision")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    if (!columns.has("delivery_channel_json")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN delivery_channel_json TEXT");
   }
 
 
@@ -2519,10 +2524,10 @@ export class SessionStore {
         .prepare(
         `INSERT INTO parked_prompts
            (id, platform, channel_ref, parent_ref, location, kind, prompt,
-            author_id, author_name, notice_message_id, attachments_json, created_utc)
+           author_id, author_name, notice_message_id, attachments_json, created_utc, revision, delivery_channel_json)
          VALUES
            (@id, @platform, @channelRef, @parentRef, @location, @kind, @prompt,
-            @authorId, @authorName, @noticeMessageId, @attachmentsJson, @createdUtc)
+            @authorId, @authorName, @noticeMessageId, @attachmentsJson, @createdUtc, @revision, @deliveryChannelJson)
          ON CONFLICT(platform, channel_ref) DO UPDATE SET
            id                 = excluded.id,
            parent_ref         = excluded.parent_ref,
@@ -2533,7 +2538,9 @@ export class SessionStore {
            author_name        = excluded.author_name,
            notice_message_id  = excluded.notice_message_id,
            attachments_json   = excluded.attachments_json,
-           created_utc        = excluded.created_utc`
+           created_utc        = excluded.created_utc,
+           revision           = excluded.revision,
+           delivery_channel_json = excluded.delivery_channel_json`
       )
         .run({
           id: p.id,
@@ -2548,6 +2555,8 @@ export class SessionStore {
           noticeMessageId: p.noticeMessageId,
           attachmentsJson: JSON.stringify(p.attachments),
           createdUtc: p.createdUtc,
+          revision: p.revision ?? 0,
+          deliveryChannelJson: p.deliveryChannel ? JSON.stringify(p.deliveryChannel) : null,
         });
       if (completedInboundMessageId) {
         const completed = this.db
@@ -2565,6 +2574,35 @@ export class SessionStore {
       }
     });
     upsert();
+  }
+
+  /** Admission and append commit together; a redelivery cannot append twice. */
+  appendParkedBatch(p: ParkedPrompt, inbound: NewInboundAdmission): { parked: ParkedPrompt | null; duplicate: boolean } {
+    return this.db.transaction(() => {
+      if (!this.admitInbound({ ...inbound, preemptive: false })) {
+        return { parked: this.getParkedByChannel(p.platform, p.channelRef), duplicate: true };
+      }
+      const old = this.getParkedByChannel(p.platform, p.channelRef);
+      const merged: ParkedPrompt = old ? { ...old,
+        prompt: `${old.prompt}\n\n---\n\n${p.prompt}`,
+        attachments: [...old.attachments, ...p.attachments], revision: (old.revision ?? 0) + 1,
+      } : { ...p, revision: 1 };
+      this.upsertParked(merged, inbound.messageId);
+      return { parked: merged, duplicate: false };
+    })();
+  }
+
+  /** The first successful claim freezes the batch and consumes it atomically. */
+  admitParkedBatch(p: ParkedPrompt, spec: DispatchSpec, consume = () => this.deleteParked(p.id)): DispatchSpec | null {
+    return this.db.transaction(() => {
+      const current = this.getParkedByChannel(p.platform, p.channelRef);
+      if (!current || current.id !== p.id || (current.revision ?? 0) !== (p.revision ?? 0)) return null;
+      return this.admitTriggeredDispatch(spec, consume);
+    })();
+  }
+
+  setParkedNotice(id: string, messageId: string): void {
+    this.db.prepare("UPDATE parked_prompts SET notice_message_id=? WHERE id=?").run(messageId, id);
   }
 
   getParked(id: string): ParkedPrompt | null {
@@ -2636,11 +2674,11 @@ export class SessionStore {
           `INSERT OR IGNORE INTO inbound_admissions
              (message_id, platform, channel_ref, parent_ref, session_record_id,
               author_id, author_name, prompt, attachments_json, state,
-              queue_epoch, created_utc, updated_utc, expected_acp_session_id, preemptive, command_result_json, delivery_channel_json)
+              queue_epoch, created_utc, updated_utc, expected_acp_session_id, preemptive, command_result_json, delivery_channel_json, user_action)
            VALUES
              (@messageId, @platform, @channelRef, @parentRef, @sessionRecordId,
               @authorId, @authorName, @text, @attachmentsJson, 'pending',
-              NULL, @createdUtc, @createdUtc, @expectedAcpSessionId, @preemptive, @commandResultJson, @deliveryChannelJson)`
+              NULL, @createdUtc, @createdUtc, @expectedAcpSessionId, @preemptive, @commandResultJson, @deliveryChannelJson, @userAction)`
         )
         .run({
           ...input,
@@ -2651,6 +2689,7 @@ export class SessionStore {
           preemptive: input.preemptive === false ? 0 : 1,
           commandResultJson: input.commandResult ? JSON.stringify(input.commandResult) : null,
           deliveryChannelJson: input.deliveryChannel ? JSON.stringify(input.deliveryChannel) : null,
+          userAction: input.userMessageAction ?? null,
         });
         if (result.changes !== 1) return false;
       // A normal user message is a priority replacement, not FIFO. Make
@@ -2658,21 +2697,88 @@ export class SessionStore {
       // recovery cannot resurrect the turn it superseded.
       if (input.preemptive !== false) {
         for (const old of this.db.prepare(`SELECT message_id FROM inbound_admissions
-          WHERE channel_ref=? AND message_id<>? AND state IN ('pending','running') AND command_result_json IS NULL`)
-          .all(input.channelRef, input.messageId) as { message_id: string }[]) {
+          WHERE platform=? AND channel_ref=? AND message_id<>? AND state IN ('pending','running') AND command_result_json IS NULL`)
+          .all(input.platform, input.channelRef, input.messageId) as { message_id: string }[]) {
           this.turnAttempts.cancel(inboundAttemptId(old.message_id));
         }
         this.db
           .prepare(
             `UPDATE inbound_admissions SET state = 'completed', updated_utc = ?
-             WHERE channel_ref = ? AND message_id <> ?
+             WHERE platform = ? AND channel_ref = ? AND message_id <> ?
                AND state IN ('pending','running') AND command_result_json IS NULL`
           )
-          .run(input.createdUtc, input.channelRef, input.messageId);
+          .run(input.createdUtc, input.platform, input.channelRef, input.messageId);
       }
       return true;
     });
     return admit();
+  }
+
+  cancelUnstartedUserBatches(platform: string, channelRef: string): number {
+    const ids = this.db.prepare(`SELECT id FROM turn_attempts
+      WHERE state IN ('pending','active') AND prompt_started=0
+        AND json_extract(spec_json,'$.kind')='parked'
+        AND json_extract(spec_json,'$.target')=?
+        AND COALESCE(json_extract(spec_json,'$.targetPlatform'),'discord')=?`)
+      .all(channelRef, platform) as Array<{ id: string }>;
+    return ids.reduce((count, { id }) => count + Number(this.turnAttempts.cancel(id)), 0);
+  }
+
+  hasUnstartedUserBatch(platform: string, channelRef: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM turn_attempts
+      WHERE state IN ('pending','active') AND prompt_started=0
+        AND json_extract(spec_json,'$.kind')='parked'
+        AND json_extract(spec_json,'$.target')=?
+        AND COALESCE(json_extract(spec_json,'$.targetPlatform'),'discord')=? LIMIT 1`).get(channelRef, platform);
+  }
+
+  admitUserInterrupt(input: NewInboundAdmission, expected?: Pick<ParkedPrompt, "id" | "revision">): { parked: ParkedPrompt | null } | null {
+    return this.db.transaction(() => {
+      if (expected) {
+        const current = this.getParkedByChannel(input.platform, input.channelRef);
+        if (!current || current.id !== expected.id || (current.revision ?? 0) !== (expected.revision ?? 0)) return null;
+      }
+      if (!this.admitInbound({ ...input, preemptive: true, userMessageAction: "interrupt" })) return null;
+      const parked = this.deleteParkedByChannel(input.platform, input.channelRef);
+      this.cancelUnstartedUserBatches(input.platform, input.channelRef);
+      return { parked };
+    })();
+  }
+
+  cancelParkedBatch(expected: ParkedPrompt, input: NewInboundAdmission): boolean {
+    return this.db.transaction(() => {
+      const current = this.getParkedByChannel(expected.platform, expected.channelRef);
+      if (!current || current.id !== expected.id || (current.revision ?? 0) !== (expected.revision ?? 0)) return false;
+      const commandResult = { replies: [], batchCancellation: current };
+      if (!this.admitInbound({ ...input, preemptive: false, commandResult })) return false;
+      this.deleteParked(current.id);
+      this.completeInboundCommand(input.messageId, commandResult, input.createdUtc);
+      return true;
+    })();
+  }
+
+  pendingBatchCancellations(): InboundAdmission[] {
+    return (this.db.prepare(`SELECT * FROM inbound_admissions WHERE
+      json_extract(command_result_json,'$.batchCancellation') IS NOT NULL`).all() as InboundAdmissionRow[]).map(mapInboundAdmission);
+  }
+
+  finishBatchCancellation(id: string): void {
+    this.db.prepare(`UPDATE inbound_admissions SET command_result_json=json_remove(command_result_json,'$.batchCancellation')
+      WHERE message_id=?`).run(id);
+  }
+
+  markInboundInterruptApplied(id: string): void {
+    this.db.prepare("UPDATE inbound_admissions SET interrupt_applied=1 WHERE message_id=? AND user_action='interrupt'").run(id);
+  }
+
+  pushInboundInbox(input: NewInboundAdmission, sessionId: string, from: string, body: string): InboxMessage | null {
+    return this.db.transaction(() => {
+      if (!this.admitInbound({ ...input, preemptive: false })) return null;
+      const message = body ? this.pushInbox(sessionId, from, body) : null;
+      this.db.prepare("UPDATE inbound_admissions SET state='completed',updated_utc=? WHERE message_id=?")
+        .run(input.createdUtc, input.messageId);
+      return message;
+    })();
   }
 
   getInbound(messageId: string): InboundAdmission | null {
@@ -7293,6 +7399,8 @@ interface ParkedRow {
   notice_message_id: string | null;
   attachments_json: string;
   created_utc: string;
+  revision: number;
+  delivery_channel_json: string | null;
 }
 
 function parseParkedAttachments(raw: string): ParkedAttachment[] {
@@ -7325,6 +7433,8 @@ const mapParked = (r: ParkedRow): ParkedPrompt => ({
   noticeMessageId: r.notice_message_id,
   attachments: parseParkedAttachments(r.attachments_json),
   createdUtc: r.created_utc,
+  ...(r.revision ? { revision: r.revision } : {}),
+  ...(r.delivery_channel_json ? { deliveryChannel: JSON.parse(r.delivery_channel_json) as ChannelRef } : {}),
 });
 
 // --- durable inbound admission schema + row mapping (#180) -----------------
@@ -7451,6 +7561,8 @@ const mapElicitation = (row: ElicitationDbRow): ElicitationRow => ({
 });
 
 interface InboundAdmissionRow {
+  user_action: string | null;
+  interrupt_applied: number;
   message_id: string;
   platform: string;
   channel_ref: string;
@@ -7492,6 +7604,7 @@ function parseInboundAttachments(raw: string): InboundAdmission["attachments"] {
 }
 
 const mapInboundAdmission = (r: InboundAdmissionRow): InboundAdmission => ({
+  ...(r.user_action === "interrupt" ? { userMessageAction: "interrupt", interruptApplied: r.interrupt_applied === 1 } : {}),
   messageId: r.message_id,
   platform: r.platform,
   channelRef: r.channel_ref,

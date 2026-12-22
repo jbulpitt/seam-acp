@@ -72,6 +72,8 @@ export interface IncomingMessage {
   channel: ChannelRef;
   /** Reply destination when the session/FIFO is bound to a broader endpoint. */
   deliveryChannel?: ChannelRef;
+  /** Explicit user command; ordinary messages resolve the bound session setting. */
+  userMessageAction?: "queue" | "interrupt";
   /** False queues behind active work instead of replacing it. */
   preemptive?: boolean;
   authorId: string;

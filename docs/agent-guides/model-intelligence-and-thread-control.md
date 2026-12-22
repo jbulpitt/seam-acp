@@ -297,7 +297,8 @@ AGY_ADC_PROFILES='[{"id":"cloud-project-a","displayName":"Google Cloud A","proje
 
 `id`, `projectId`, `credentialsFile` and `home` are required. Paths must be
 absolute; each HOME must differ from subscription AGY and its peers. ADC files
-may be `authorized_user` or `service_account`. `displayName` defaults to the id,
+may be `authorized_user` or `service_account`, and multiple profiles may share
+one credentials file. `displayName` defaults to the id,
 `location` to `global`, and `defaultModel` to `gemini-4-neon-high`. An incomplete
 entry reports `configuration_incomplete` and its missing field names without
 removing correctly configured agents. Credentials are read by the execution
@@ -313,12 +314,17 @@ takes precedence over the environment, so a file naming a different quota
 project is refused rather than silently charging that project. See the official
 [Business authentication contract](https://antigravity.google/docs/business/authentication/).
 
-These agents offer the installed catalog's Gemini 4 Neon, Carbon, Hydrogen and
-Gemini 3.8 Flash variants, with the Google Cloud `vertex` brand. Claude entries
-are omitted. MCP and session operations use the configured id. `agent_quota`
+These agents offer the installed catalog's `gemini-*` models, with the Google
+Cloud `vertex` brand. Non-Gemini entries are omitted; Google decides whether a
+selected Gemini model is available to the project. MCP and session operations
+use the configured id. `agent_quota`
 returns unknown usage and reset values; consumer subscription limits do not
 describe Cloud billing or project quotas. Premium Discord compaction also uses
 the selected Cloud agent on its host, keeping its history on that account.
+
+Google also documents `gemini-pro-orchestrator` for ADC. It selects planner and
+executor roles from the project's enabled catalog; those roles can include
+partner models. See [Business models](https://antigravity.google/docs/business/models/).
 
 This does not enable Google APIs or change deployment defaults. Verify native
 ADC authentication, a tool call and same-conversation follow-up separately on

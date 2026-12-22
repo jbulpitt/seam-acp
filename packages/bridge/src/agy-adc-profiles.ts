@@ -19,7 +19,6 @@ export function readAgyAdcProfiles(raw: string | undefined, consumerHome: string
   const canonical = (p: string) => existsSync(p) ? realpathSync(p) : path.resolve(p);
   const usedIds = new Set(["agy", "claude", "copilot", "codex", "grok"]);
   const usedHomes = new Set([canonical(consumerHome)]);
-  const usedCredentials = new Set<string>();
   return values.map((value, i): AgyAdcProfileEntry => {
     const entry = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
     const str = (key: string) => typeof entry[key] === "string" ? entry[key].trim() : "";
@@ -32,9 +31,8 @@ export function readAgyAdcProfiles(raw: string | undefined, consumerHome: string
     const home = str("home");
     if (home && usedHomes.has(canonical(home))) missing.push(`AGY_ADC_PROFILES[${i}].home (separate HOME)`);
     const credentials = str("credentialsFile");
-    if (credentials && usedCredentials.has(canonical(credentials))) missing.push(`AGY_ADC_PROFILES[${i}].credentialsFile (separate credentials)`);
     if (missing.length) return { id, missing };
-    usedIds.add(id); usedHomes.add(canonical(home)); usedCredentials.add(canonical(credentials));
+    usedIds.add(id); usedHomes.add(canonical(home));
     return { profile: { id, projectId: str("projectId"), credentialsFile: credentials, home,
       location: str("location") || "global", defaultModel: str("defaultModel") || "gemini-4-neon-high",
       ...(str("displayName") ? { displayName: str("displayName") } : {}) } };

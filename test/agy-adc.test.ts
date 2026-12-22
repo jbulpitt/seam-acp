@@ -180,13 +180,22 @@ describe.sequential("configured ADC AGY profiles", () => {
     expect(parsed.every(entry => "profile" in entry)).toBe(true);
   });
 
+  it("allows a shared service account while preserving distinct ids and HOMEs", () => {
+    const f = setup();
+    const sameAccount = [f.configs[1]!, { ...f.configs[1]!, id: "shared-account-peer",
+      home: path.join(f.root, "shared-account-peer"), location: "eu", defaultModel: "gemini-helium" }];
+    expect(readAgyAdcProfiles(JSON.stringify(sameAccount), f.consumerHome).every(entry => "profile" in entry)).toBe(true);
+    expect(readAgyAdcProfiles(JSON.stringify([sameAccount[0], { ...sameAccount[1], home: sameAccount[0]!.home }]), f.consumerHome)[1]).toHaveProperty("missing");
+    expect(readAgyAdcProfiles(JSON.stringify([sameAccount[0], { ...sameAccount[1], id: sameAccount[0]!.id }]), f.consumerHome)[1]).toHaveProperty("missing");
+  });
+
   it("publishes unknown Cloud quota and retains arbitrary ids in capability, brand and canary paths", async () => {
     const f = setup(); const c = f.configs[0]!;
     const profile = makeAgyProfile({ id: c.id, runtime: f.fixture(c).runtime, defaultModel: "gemini-4-neon-high" });
     expect(profile).toMatchObject({ id: "cloud-one", harness: "agy", brand: "vertex", provider: "google-cloud", errorClassifier: "agy" });
     const catalog = await profile.catalog.fetch();
-    expect(catalog.models.map(x => x.id)).toEqual(expect.arrayContaining(["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high", "gemini-3.8-flash-high"]));
-    expect(catalog.models.some(x => x.id.startsWith("claude"))).toBe(false);
+    expect(catalog.models.map(x => x.id)).toEqual(expect.arrayContaining(["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high", "gemini-3.8-flash-high", "gemini-helium", "gemini-future-model", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"]));
+    expect(catalog.models.every(x => x.id.startsWith("gemini-"))).toBe(true);
     const usage = createUsageProviderPort({ profiles: [profile] });
     expect(usage.binding(c.id)).toMatchObject({ provider: null, quotaAvailable: false });
     await expect(usage.readUsage(usage.binding(c.id))).rejects.toThrow("does not expose usage");

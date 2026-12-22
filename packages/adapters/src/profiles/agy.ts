@@ -1063,7 +1063,7 @@ const DEFAULT_AGY_CONTEXT: AgyProfileContext = {
 };
 
 export function isAgyCloudModel(id: string): boolean {
-  return /^gemini-(?:4-(?:neon|carbon|hydrogen)|3\.8-flash)(?:-|$)/.test(id);
+  return /^gemini-/.test(id);
 }
 
 type FakeProc = ChildProcessByStdio<Writable, Readable, Readable>;

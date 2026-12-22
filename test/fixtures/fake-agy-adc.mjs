@@ -17,7 +17,7 @@ if (!args.includes("--version")) {
     process.exit(41);
   }
   if (args.includes("models")) {
-    process.stdout.write("gemini-4-neon-high\tGemini 4 Neon High\ngemini-4-carbon-high\tGemini 4 Carbon High\ngemini-4-hydrogen-high\tGemini 4 Hydrogen High\ngemini-3.8-flash-high\tGemini 3.8 Flash High\nclaude-opus-5-6\tClaude Opus\n");
+    process.stdout.write("gemini-4-neon-high\tGemini 4 Neon High\ngemini-4-carbon-high\tGemini 4 Carbon High\ngemini-4-hydrogen-high\tGemini 4 Hydrogen High\ngemini-3.8-flash-high\tGemini 3.8 Flash High\ngemini-helium\tGemini Helium\ngemini-future-model\tFuture Gemini\ngemini-pro-orchestrator\tOrchestrator\ngemini-pro-orchestrator-neon\tOrchestrator Neon\nclaude-opus-5-6\tClaude Opus\ngpt-future\tGPT Future\nother-orchestrator\tOther Orchestrator\n");
     process.exit(0);
   }
 }

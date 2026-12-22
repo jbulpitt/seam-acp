@@ -150,8 +150,9 @@ run normally. Changing this setting keeps ACP context, active work and pending
 text. The named field `queue-mode:on|off|default` on `/seam config set` uses
 that same setting: `on` queues, `off` interrupts, and `default` clears the
 thread override. It combines with other named fields; channel scope refuses it.
-`/seam new queue-mode:on` creates the thread with Queue already enabled before
-its first message. Replies and `/seam config show` report the resulting mode.
+`/seam new queue-mode:on` saves the settings as soon as the thread is created,
+before adding its member. A short gap remains between Discord creating the
+thread and saving the settings. Replies and `/seam config show` report the mode.
 With no thread override, an explicitly configured global cooperative inbox mode
 still applies.
 

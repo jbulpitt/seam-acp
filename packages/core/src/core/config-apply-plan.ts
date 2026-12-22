@@ -715,12 +715,16 @@ export class ConfigApplyPlan {
     if (prepared.kind === "overlay") {
       const before = this.router.describeConfig(record);
       const source = { ...(this.store.get(record.id) ?? record) };
-      const overlay = this.readThreadPresetEntry(threadPresetKey(channel.platform, channel.id));
+      const hasPreset = Object.keys(prepared.changes).length > 0;
+      const overlay = hasPreset ? this.readThreadPresetEntry(threadPresetKey(channel.platform, channel.id)) : undefined;
       try {
-        const result = this.applyThreadOverlay({ threadId: channel.id, parentRef: channel.parentId, changes: prepared.changes, actor,
-          ...(channel.platform !== "discord" ? { platform: channel.platform } : {}) });
-        if (!result.ok && !result.error.includes("No effective change")) throw new Error(result.error);
-        let current = this.clearLegacyOverrides(source, prepared.changes);
+        let current = source;
+        if (hasPreset) {
+          const result = this.applyThreadOverlay({ threadId: channel.id, parentRef: channel.parentId, changes: prepared.changes, actor,
+            ...(channel.platform !== "discord" ? { platform: channel.platform } : {}) });
+          if (!result.ok && !result.error.includes("No effective change")) throw new Error(result.error);
+          current = this.clearLegacyOverrides(source, prepared.changes);
+        }
         const changes = prepared.changes;
         if (prepared.messagesWhileBusy !== undefined || prepared.permission || changes.role != null || changes.statusCardStyle != null || changes.simpleCardGif != null) {
           const cfg = this.store.readConfig(current);
@@ -741,7 +745,7 @@ export class ConfigApplyPlan {
         const committed = this.store.get(record.id) ?? current;
         return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false };
       } catch (err) {
-        const restored = this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay);
+        const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
         this.store.upsert(source, { source: "ConfigApplyPlan.applyPreparedConfigSet",
           cause: `config rollback: ${err instanceof Error ? err.message : String(err)}` });
         return { ok: false, message: err instanceof Error ? err.message : String(err), rollbackError: restored.ok ? "" : ` Overlay rollback failed: ${restored.error}` };

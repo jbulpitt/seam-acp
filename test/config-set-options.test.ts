@@ -96,11 +96,11 @@ function interaction(
   return { i, replies, edits, order };
 }
 
-function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: string }; inbox?: boolean }) {
+function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: string }; inbox?: boolean; withoutPresets?: boolean }) {
   const harnessDir = path.join(dir, `harness-${++harnessSequence}`);
   fs.mkdirSync(harnessDir, { recursive: true });
   const presetsFile = path.join(harnessDir, "channel-presets.json");
-  fs.writeFileSync(
+  if (!opts?.withoutPresets) fs.writeFileSync(
     presetsFile,
     JSON.stringify({
       channels: opts?.channelPreset ? { [PARENT]: opts.channelPreset } : {},
@@ -136,7 +136,7 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
       SEAM_MIDTURN_REPLY_MODE: opts?.inbox ? "inbox" : "abort",
       DEFAULT_MODEL: "claude-opus-5",
       DEFAULT_AGENT: "claude",
-      CHANNEL_PRESETS_FILE: presetsFile,
+      CHANNEL_PRESETS_FILE: opts?.withoutPresets ? undefined : presetsFile,
       SEAM_CONFIG_MUTATION_TIER_C_ENABLED: false,
       channelPresets,
       threadPresets,
@@ -196,7 +196,7 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
     updatedUtc: "2026-09-04T00:00:00.000Z",
   };
   store.upsert(record);
-  return { orch, router, store, threadPresets, created, addedMembers, flushIdentity };
+  return { orch, router, store, threadPresets, created, addedMembers, flushIdentity, presetsFile };
 }
 
 function read(store: SessionStore) {
@@ -235,6 +235,42 @@ afterEach(() => {
 });
 
 describe("/seam config set named parameters", () => {
+  it.each(["on", "off", "default"])("queue-mode:%s does not require or touch a presets file", async mode => {
+    for (const existingFile of [false, true]) {
+      const h = makeHarness({ withoutPresets: true });
+      const sentinel = "unconfigured deployment file must stay untouched\n";
+      if (existingFile) fs.writeFileSync(h.presetsFile, sentinel);
+      const before = read(h.store);
+      h.store.upsert({ ...before.record, configJson: h.store.writeConfig({ ...before.cfg, messagesWhileBusy: "queue" }) });
+      const call = interaction({ "queue-mode": mode });
+      try {
+        await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
+        expect(call.edits.at(-1)).toContain("Updated");
+        expect(read(h.store).cfg.messagesWhileBusy).toBe(mode === "on" ? "queue" : mode === "off" ? "interrupt" : undefined);
+        expect(read(h.store).record.acpSessionId).toBe(before.record.acpSessionId);
+        expect(fs.existsSync(h.presetsFile)).toBe(existingFile);
+        if (existingFile) expect(fs.readFileSync(h.presetsFile, "utf8")).toBe(sentinel);
+      } finally { h.store.close(); }
+    }
+  });
+
+  it.each(["on", "off", "default"])("new queue-mode:%s works without creating a presets file", async mode => {
+    for (const existingFile of [false, true]) {
+      const h = makeHarness({ withoutPresets: true }), call = interaction({ "queue-mode": mode });
+      const sentinel = "unconfigured deployment file must stay untouched\n";
+      if (existingFile) fs.writeFileSync(h.presetsFile, sentinel);
+      try {
+        await acknowledgedHandler(call.i, () => (h.orch as any).cmdNew(call.i));
+        expect(call.edits.at(-1)).toContain("Created and configured thread");
+        const row = h.store.get(`discord:${NEW_THREAD}`)!;
+        expect(h.store.readConfig(row).messagesWhileBusy).toBe(mode === "on" ? "queue" : mode === "off" ? "interrupt" : undefined);
+        expect(fs.existsSync(h.presetsFile)).toBe(existingFile);
+        if (existingFile) expect(fs.readFileSync(h.presetsFile, "utf8")).toBe(sentinel);
+        expect(h.addedMembers).toHaveLength(1);
+      } finally { h.store.close(); }
+    }
+  });
+
   it.each([
     ["on", "queue"], ["off", "interrupt"], ["default", "inbox"],
   ] as const)("queue-mode:%s uses the shared setting and reports %s", async (mode, effective) => {
@@ -326,19 +362,39 @@ describe("/seam config set named parameters", () => {
     } finally { await active.close(); h.store.close(); }
   });
 
-  it("new queue-mode:on applies before first admission and queues the next ordinary message", async () => {
+  it("new saves queue mode before a held member add and queues the second message during that wait", async () => {
     const h = makeHarness(), call = interaction({ "queue-mode": "on" });
-    await acknowledgedHandler(call.i, () => (h.orch as any).cmdNew(call.i));
-    const row = h.store.get(`discord:${NEW_THREAD}`)!;
-    expect(h.store.readConfig(row).messagesWhileBusy).toBe("queue");
-    expect(call.edits.at(-1)).toContain("messages while busy `queue`");
-    const active = await holdIncoming(h, NEW_THREAD), abort = vi.spyOn(h.router, "abortTurn");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const member = vi.spyOn((h.orch as any).adapter, "addThreadMember").mockImplementation(async () => { await gate; });
+    const creation = acknowledgedHandler(call.i, () => (h.orch as any).cmdNew(call.i));
+    let active: Awaited<ReturnType<typeof holdIncoming>> | undefined;
     try {
+      await vi.waitFor(() => expect(member).toHaveBeenCalledOnce());
+      const row = h.store.get(`discord:${NEW_THREAD}`)!;
+      expect(row).toBeDefined(); expect(h.store.readConfig(row).messagesWhileBusy).toBe("queue");
+      active = await holdIncoming(h, NEW_THREAD);
+      const abort = vi.spyOn(h.router, "abortTurn");
       await active.message("synthetic-second", "SYNTHETIC SECOND MESSAGE");
       expect(h.store.getParkedByChannel("discord", NEW_THREAD)?.prompt).toBe("SYNTHETIC SECOND MESSAGE");
       expect(active.inner).toHaveBeenCalledOnce(); expect(abort).not.toHaveBeenCalled();
       expect(h.orch.isChannelBusy(active.target)).toBe(true);
-    } finally { await active.close(); h.store.close(); }
+    } finally { await active?.close(); release(); await creation; h.store.close(); }
+  });
+
+  it.each(["configured", "bare", "apply-failure"])("new still mentions its member after an add failure (%s)", async kind => {
+    const h = makeHarness();
+    (h.orch as any).openConfigEditorCard = vi.fn(async () => true);
+    const member = vi.spyOn((h.orch as any).adapter, "addThreadMember").mockRejectedValueOnce(new Error("synthetic member add failed"));
+    if (kind === "apply-failure") (h.orch as any).configMutation.applyThreadOverlay = () => ({ ok: false, error: "injected overlay failure" });
+    const call = interaction(kind === "bare" ? {} : kind === "configured" ? { "queue-mode": "on" } : { agent: "codex@local" });
+    try {
+      await acknowledgedHandler(call.i, () => (h.orch as any).cmdNew(call.i));
+      expect(h.created).toHaveLength(1); expect(member).toHaveBeenCalledOnce();
+      expect((h.orch as any).adapter.sendMessage).toHaveBeenCalledWith(
+        { platform: "discord", id: NEW_THREAD, parentId: PARENT }, `<@${USER}>`);
+      if (kind === "apply-failure") expect(call.edits.at(-1)).toContain("configuration was not applied");
+    } finally { h.store.close(); }
   });
 
   it("applies all named fields together and clears the old ACP binding on agent change", async () => {
@@ -893,7 +949,7 @@ describe("configured /seam new (#294)", () => {
   });
 
   it("retains a created thread but rolls back and reports actual state on a mid-apply failure", async () => {
-    const { orch, router, store, created, flushIdentity } = makeHarness();
+    const { orch, router, store, created, addedMembers, flushIdentity } = makeHarness();
     (orch as any).configMutation.applyThreadOverlay = () => ({
       ok: false,
       error: "injected overlay failure",
@@ -903,6 +959,7 @@ describe("configured /seam new (#294)", () => {
     await acknowledgedHandler(call.i, () => (orch as any).cmdNew(call.i));
 
     expect(created).toHaveLength(1);
+    expect(addedMembers).toEqual([{ channel: { platform: "discord", id: NEW_THREAD, parentId: PARENT }, userId: USER }]);
     const record = store.get(`discord:${NEW_THREAD}`)!;
     const effective = router.describeConfig(record);
     expect(record.agentId).toBe("claude");

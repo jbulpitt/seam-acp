@@ -14331,7 +14331,12 @@ export class Orchestrator {
     }
     const parent: ChannelRef = { platform: PLATFORM, id: parentChannelId };
     const thread = await this.adapter.createThread(parent, name);
-    if (addUserId && this.adapter.addThreadMember) {
+    if (addUserId) await this.addChildThreadMember(thread, addUserId);
+    return thread;
+  }
+
+  private async addChildThreadMember(thread: ChannelRef, addUserId: string): Promise<void> {
+    if (this.adapter.addThreadMember) {
       try {
         await this.adapter.addThreadMember(thread, addUserId);
       } catch (err) {
@@ -14349,7 +14354,6 @@ export class Orchestrator {
         }
       }
     }
-    return thread;
   }
 
   /** Bind a session record to a just-created thread (same path as `/seam new`). */
@@ -14418,7 +14422,7 @@ export class Orchestrator {
     // when one exists; a user-visible thread is never silently deleted.
     let thread: ChannelRef;
     try {
-      thread = await this.createChildThread(i.channelId, name, i.user.id);
+      thread = await this.createChildThread(i.channelId, name);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.warn({ err }, "/seam new thread creation failed");
@@ -14489,6 +14493,8 @@ export class Orchestrator {
       } catch {
         /* already replied */
       }
+    } finally {
+      await this.addChildThreadMember(thread, i.user.id);
     }
   }
 

@@ -83,7 +83,7 @@ function fixture(location = "local") {
       listProfiles: () => [source, target], assertAgentAllowedForRecord: vi.fn(), permissionOptions: () => ({}),
     },
     services: {
-      modelCatalog: { resolve }, reposRoot: "/srv/repos", compactionModel: () => "summarizer",
+      modelCatalog: { resolve, model: () => null }, reposRoot: "/srv/repos", compactionModel: () => "summarizer",
       compactionWindow: () => 100000, launch, cleanup, seed,
       buildSeed: vi.fn(async () => ({ seed: "SEED", keptTurns: 2, summarizedTurns: 3, pinnedCount: 1 })),
       rebuild: vi.fn(), compactFromThread: vi.fn(), premium: vi.fn(),
@@ -162,7 +162,7 @@ describe("SessionActions", () => {
   it("imports under the target cwd with the admission-time summarizer", async () => {
     const h = fixture();
     await h.actions.import("active", "/srv/repos/imported", "admitted-model", async () => {});
-    expect(runtime.sessions).toEqual([{ cwd: "/srv/repos/imported", model: "admitted-model", meta: { reasoningEffort: "low" } }]);
+    expect(runtime.sessions).toEqual([{ cwd: "/srv/repos/imported", model: "admitted-model" }]);
     expect(h.events).toEqual(["seed", "invalidate", "upsert"]);
     expect(h.current()).toMatchObject({ repoPath: "/srv/repos/imported", acpSessionId: "seeded" });
     expect(JSON.parse(h.current().configJson).sessionCwdExplicit).toBe(true);

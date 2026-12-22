@@ -322,8 +322,13 @@ export class SessionActions {
       if (!transcript.trim()) throw new Error("The session transcript is empty.");
       let sanitized = transcript.split("\n")
         .map((line) => line.length > 1000 ? line.substring(0, 1000) + " ... [Line truncated]" : line).join("\n");
-      const selection = kind === "summary" ? services.modelCatalog.resolve(binding, { model: "default" }) : undefined;
-      const model = selection ? selection.raw.model : compactionModel ?? services.compactionModel(binding);
+      const analysisModel = kind === "summary" ? "default" : compactionModel ?? services.compactionModel(binding);
+      // Import/Migrate summarize at low effort when the model offers it.
+      const low = kind !== "summary"
+        && services.modelCatalog.model(binding, analysisModel)?.effort.choices.some((choice) => choice.id === "low");
+      const selection = kind === "summary" || low
+        ? services.modelCatalog.resolve(binding, { model: analysisModel, ...(low ? { effort: "low" } : {}) }) : undefined;
+      const model = selection ? selection.raw.model : analysisModel;
       let prompt: string;
       if (kind === "summary") {
         if (sanitized.length > 50000) {
@@ -340,7 +345,7 @@ export class SessionActions {
         }
         const template = await fsp.readFile(path.join(services.reposRoot, "compact.md"), "utf8");
         sanitized = fitTranscriptToWindow(sanitized, template.length + "\n\nConversation Transcript:\n".length,
-          services.compactionWindow(binding, model));
+          services.compactionWindow(binding, analysisModel));
         prompt = `${template}\n\nConversation Transcript:\n${sanitized}`;
       }
       router.assertAgentAllowedForRecord(record, profile.id);
@@ -353,9 +358,8 @@ export class SessionActions {
         ...(selection?.model ? { effortDescriptor: selection.model.effort } : {}),
       });
       await runtime.start();
-      await runtime.newSession(kind === "summary"
-        ? { cwd, model, ...(effort ? { effort } : {}), strictModel: true }
-        : { cwd, model, meta: { reasoningEffort: "low" } });
+      await runtime.newSession({ cwd, model, ...(effort ? { effort } : {}),
+        ...(kind === "summary" ? { strictModel: true } : {}) });
       let summary = "";
       runtime.onEvent((event) => { if (event.kind === "agent-text") summary += event.text; });
       await runtime.prompt(prompt);

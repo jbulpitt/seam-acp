@@ -90,6 +90,14 @@ function rewriteAsLegacy(store: SessionStore, id: string, legacy = "a".repeat(64
     .run(JSON.stringify({ ...occurrence.execution, fingerprint: legacy }), id);
 }
 
+function retireFixtureBoot(store: SessionStore, id: string): void {
+  const db = (store as unknown as { db: import("better-sqlite3").Database }).db;
+  const row = db.prepare("SELECT process_json FROM turn_attempt_owners WHERE id=?").get(id) as { process_json: string };
+  // Synthetic PID reuse of this fixture's former boot; no process is touched.
+  db.prepare("UPDATE turn_attempt_owners SET process_json=? WHERE id=?")
+    .run(JSON.stringify({ ...JSON.parse(row.process_json), start: "0" }), id);
+}
+
 describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () => {
   it.each([
     "ownerless exit", "active continuation", "bridge-owned", "unclassified stop", "live mode",
@@ -344,6 +352,48 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(transport.prompt).toHaveBeenCalledTimes(2);
     expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
     expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+  });
+
+  it("a genuine cron retries an accepted sign-in after a pre-claim refusal clears", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(new Date("2026-12-22T03:00:00.000Z"));
+    const h = setup("isolated", "claude");
+    h.row.cwd = "/synthetic/cron-owned-folder";
+    h.row.model = "cron-owned-model";
+    h.store.upsertScheduled(h.row);
+    const old = h.make();
+    const first = scheduledOccurrenceKey(h.row.id, new Date().toISOString());
+    transport.prompt.mockRejectedValueOnce(new ReauthParked({ action: "park", reason: "Authentication required",
+      park: { errorKind: "auth_required" } }, new Error("Authentication required")))
+      .mockResolvedValue({ stopReason: "end_turn" });
+    await old.runScheduledPrompt(h.row.id, first);
+    const held = h.store.turnAttempts.get(first.id)!;
+    old.suspendForRestart();
+    const orch = h.make();
+    const manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }) as any,
+      resolveExecution: row => orch.scheduleExecution(row), onFire: (id, key) => orch.runScheduledPrompt(id, key),
+      reconcileOverlap: (pending, next, row) => orch.reconcileScheduledOverlap(pending, next, row) });
+    try {
+      manager.start();
+      await manager.drain();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await manager.drain(); await orch["settleTrackedContinuations"]();
+      expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "suspended", generation: held.generation,
+        stalledReason: expect.stringContaining("scheduled tick authorized") });
+      expect(transport.prompt).toHaveBeenCalledTimes(1);
+      retireFixtureBoot(h.store, held.ownerBoot);
+      await orch.reconcileRemoteRecoveries(); await orch["settleTrackedContinuations"]();
+      expect(transport.prompt).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await manager.drain(); await orch["settleTrackedContinuations"]();
+      expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
+        acpSessionId: held.acpSessionId, spec: { cwd: h.row.cwd, model: h.row.model } });
+      expect(transport.loadOptions.mock.calls.at(-1)![0]).toMatchObject({ cwd: h.row.cwd, model: h.row.model });
+      expect(transport.prompt).toHaveBeenCalledTimes(2);
+      expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
+      expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+      expect(h.store.scheduledOccurrences.get(first.id)?.settled).toBe(true);
+    } finally { manager.stop(); orch.suspendForRestart(); vi.useRealTimers(); }
   });
 
   it("a live-session schedule retries once on its next tick after normally completed inbound history", async () => {

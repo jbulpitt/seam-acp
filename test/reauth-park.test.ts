@@ -145,6 +145,15 @@ function resumeOutcome(h: ReturnType<typeof harness>, failed: boolean) {
   });
 }
 
+/** A submission that runs a tool and then loses sign-in. */
+function failAfterTool(h: ReturnType<typeof harness>) {
+  h.prompt.mockImplementationOnce(async () => {
+    await (h.runtime as unknown as { handleSessionUpdate(update: unknown): Promise<void> })
+      .handleSessionUpdate({ sessionUpdate: "tool_call", toolCallId: "fixture-tool", title: "Fixture tool" });
+    throw new RequestError(-32603, OAUTH, { errorKind: "authentication_failed" });
+  });
+}
+
 async function parkMessage(h: ReturnType<typeof harness>) {
   const messageId = "reauth-message";
   h.store.admitInbound({ messageId, platform: "discord", channelRef: h.record.channelRef,
@@ -169,7 +178,7 @@ describe("sign-in confirmation authorizes recovery", () => {
     h.prompt.mockRejectedValueOnce(new RequestError(-32603, "Authentication required", { errorKind: kind }));
     const id = await parkMessage(h);
     const held = h.store.turnAttempts.get(id)!;
-    expect(held.promptStarted).toBe(kind === "auth_expired");
+    expect(held.promptStarted).toBe(false);
     for (const wait of [10_000, 30_000, 120_000, 300_000, 420_000, 8 * 60 * 60_000]) {
       await vi.advanceTimersByTimeAsync(wait);
       await Promise.all([h.orch.reconcileRemoteRecoveries(), h.orch.recoverWaitingTurns("local")]);
@@ -184,7 +193,7 @@ describe("sign-in confirmation authorizes recovery", () => {
     await settleContinuations(h);
     expect(h.prompt).toHaveBeenCalledTimes(2);
     expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
-    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(kind === "auth_required" ? 2 : 1);
+    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(2);
     h.store.close();
   });
 
@@ -275,8 +284,8 @@ describe("reauth resume status-card settlement", () => {
       acpSessionId: "fixture-acp", statusCard: original.statusCard });
     expect(h.prompt).toHaveBeenCalledTimes(2);
     const calls = JSON.stringify(h.prompt.mock.calls);
-    expect(calls.match(/ORIGINAL-ONCE/g)).toHaveLength(1);
-    expect(calls).toContain("continue");
+    expect(calls.match(/ORIGINAL-ONCE/g)).toHaveLength(2);
+    expect(calls).not.toContain("being resumed in place");
     expect(h.cards.size).toBe(1);
     expect(h.cards.get(cardId)?.title).toContain(failed ? "Failed" : "Done");
     const settledEdits = h.edits.length;
@@ -300,7 +309,7 @@ describe("reauth resume status-card settlement", () => {
     expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 2,
       acpSessionId: "fixture-acp", statusCard: original.statusCard });
     expect(h.prompt).toHaveBeenCalledTimes(2);
-    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(1);
+    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(2);
     const settledEdits = h.edits.length;
     const settledObservations = h.observations.mock.calls.length;
     await vi.advanceTimersByTimeAsync(15_000);
@@ -360,7 +369,7 @@ describe("reauth resume status-card settlement", () => {
     expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 3,
       acpSessionId: "fixture-acp", statusCard: original.statusCard });
     expect(h.prompt).toHaveBeenCalledTimes(3);
-    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(1);
+    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(3);
     expect(h.cards.size).toBe(1);
     expect(h.cards.get(original.statusCard!.messageId)?.title).toContain("Done");
     const settledEdits = h.edits.length;
@@ -374,8 +383,24 @@ describe("reauth resume status-card settlement", () => {
 });
 
 describe("#454 prompt park", () => {
+  it("continues and quotes the request when a tool had already run", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    failAfterTool(h);
+    const id = await parkMessage(h);
+    expect(h.store.turnAttempts.get(id)?.promptStarted).toBe(true);
+    resumeOutcome(h, false);
+    await clickReauth(h);
+    await settleContinuations(h);
+    expect(h.prompt).toHaveBeenCalledTimes(2);
+    const resumed = JSON.stringify(h.prompt.mock.calls[1]);
+    expect(resumed).toContain("being resumed in place");
+    expect(resumed).toContain("> ORIGINAL-ONCE");
+    h.store.close();
+  });
+
   it("suspends a started turn instead of completing it, and does not send the prompt again", async () => {
     const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    failAfterTool(h);
     const messageId = "owned-message";
     h.store.admitInbound({
       messageId, platform: "discord", channelRef: h.record.channelRef, parentRef: null,
@@ -441,7 +466,7 @@ describe("#454 prompt park", () => {
     expect(sent).not.toContain("Device code");
     const row = h.store.turnAttempts.get(spec.id)!;
     expect(row.state).toBe("suspended");
-    expect(row.promptStarted).toBe(true);
+    expect(row.promptStarted).toBe(false);
     expect(row.outcome).toBeNull();
     expect(row.stalledReason?.startsWith("reauth-waiting:")).toBe(true);
     expect(row.stalledReason).toContain("code=ABCD-EFGH");

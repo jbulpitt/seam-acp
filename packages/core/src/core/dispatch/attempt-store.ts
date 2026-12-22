@@ -1046,8 +1046,8 @@ export class TurnAttemptStore {
       AND json_extract(resume_lookup_json, '$.waiting')=1`).all() as TurnAttemptRow[]).map(row => this.decode(row));
   }
 
-  /** A parked prompt the agent refused before any output was never delivered. */
-  unstartRejectedPrompt(id: string, now = new Date().toISOString()): boolean {
+  /** A parked prompt that did no work is still pending. */
+  unstartPrompt(id: string, now = new Date().toISOString()): boolean {
     return this.db.prepare(`UPDATE turn_attempts SET prompt_started=0, updated_utc=?
       WHERE id=? AND state='suspended' AND prompt_started=1`)
       .run(now, id).changes === 1;

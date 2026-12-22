@@ -65,6 +65,8 @@ export interface RecoveryStoryFacts {
   retryBudget?: number;
   backoffSeconds?: number;
   defaultBranch?: DefaultBranchHead;
+  /** Original request, quoted to the model only. */
+  request?: string;
 }
 
 export interface RecoveryAttemptSource {
@@ -75,7 +77,7 @@ export interface RecoveryAttemptSource {
   promptStarted?: boolean;
   providerIdentity?: string | null;
   identity?: string | null;
-  spec?: { cwd?: string };
+  spec?: { cwd?: string; prompt?: string };
   location?: string;
 }
 
@@ -150,6 +152,8 @@ export function recoveryFactsFromAttempt(
     ...(cwd ? { cwd } : {}),
     ...(provider ? { provider } : {}),
     promptStarted: source.promptStarted === true,
+    ...(cause === "reauthentication" && source.promptStarted && source.spec?.prompt
+      ? { request: source.spec.prompt } : {}),
   };
 }
 
@@ -281,7 +285,10 @@ function integer(value: number | undefined): number | undefined {
 /** Model prompt and human note from one fact set. */
 export function recoveryStory(facts: RecoveryStoryFacts): RecoveryRender {
   const body = situation(facts).join("\n");
-  const prompt = `${CONTINUE_PROMPT}\n\n${LEAD}\n\n${body}`;
+  const quoted = facts.request
+    ? `\n\nThe original request, quoted for reference only. Do not repeat work that is already finished:\n\n${facts.request.replace(/^/gm, "> ")}`
+    : "";
+  const prompt = `${CONTINUE_PROMPT}\n\n${LEAD}\n\n${body}${quoted}`;
   // After a restart the person sees one line; the details are for the model
   // and the log (#631).
   if (facts.cause === "process_restart") return { prompt, note: RESUME_ANNOUNCE };

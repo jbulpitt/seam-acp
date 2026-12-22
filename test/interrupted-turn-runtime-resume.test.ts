@@ -49,7 +49,7 @@ function modelOptions() {
 }
 
 type AcpMode = "ok" | "no-load" | "reject-load" | "reject-load-with-cause" | "reject-load-once" | "hang-load" | "hang-load-once" | "codex-auth"
-  | "claude-prompt-auth" | "claude-prompt-auth-after-output";
+  | "claude-prompt-auth" | "claude-prompt-auth-after-tool";
 function syntheticAcp(calls: AcpCalls, mode: AcpMode) {
   return () => {
     const stdin = new PassThrough();
@@ -93,11 +93,11 @@ function syntheticAcp(calls: AcpCalls, mode: AcpMode) {
         const text = params.prompt
           .filter((block): block is Extract<(typeof params.prompt)[number], { type: "text" }> => block.type === "text")
           .map((block) => block.text).join("");
-        if ((mode === "claude-prompt-auth" || mode === "claude-prompt-auth-after-output") && calls.authRequired) {
+        if ((mode === "claude-prompt-auth" || mode === "claude-prompt-auth-after-tool") && calls.authRequired) {
           calls.rejectedPrompts.push(text);
-          if (mode === "claude-prompt-auth-after-output") {
+          if (mode === "claude-prompt-auth-after-tool") {
             await client.notify(methods.client.session.update, { sessionId: params.sessionId,
-              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial work" } } });
+              update: { sessionUpdate: "tool_call", toolCallId: "synthetic-tool", title: "Synthetic tool" } });
           }
           // Production 2026-10-08, claude@plex-server: claude-agent-acp session/prompt.
           throw new RequestError(-32000, "Authentication required", null);
@@ -407,7 +407,7 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.calls.prompts).toHaveLength(1);
     if (promptStarted) {
       expect(h.calls.prompts[0]).toMatch(/^continue\n/);
-      expect(h.calls.prompts[0]).not.toContain(ORIGINAL);
+      expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
     } else {
       expect(h.calls.prompts[0]).toContain(ORIGINAL);
       expect(h.calls.prompts[0]).not.toMatch(/^continue\n/);
@@ -458,7 +458,7 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.calls.prompts).toHaveLength(1);
     if (promptStarted) {
       expect(h.calls.prompts[0]).toMatch(/^continue\n/);
-      expect(h.calls.prompts[0]).not.toContain(ORIGINAL);
+      expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
     } else {
       expect(h.calls.prompts[0]).toContain(ORIGINAL);
       expect(h.calls.prompts[0]).not.toMatch(/^continue\n/);
@@ -516,12 +516,12 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.calls.loads).toEqual([RECORDED, RECORDED]);
     expect(h.calls.prompts).toHaveLength(1);
     expect(h.calls.prompts[0]).toMatch(/^continue\n/);
-    expect(h.calls.prompts[0]).not.toContain(ORIGINAL);
+    expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
     expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
   });
 
-  it.each([false, true])("after a Claude session/prompt auth rejection (output first=%s), sign-in sends the brief once only if nothing was output", async outputFirst => {
-    const h = harness("local", outputFirst ? "claude-prompt-auth-after-output" : "claude-prompt-auth");
+  it.each([false, true])("after a Claude session/prompt auth rejection (tool first=%s), sign-in sends the brief again only if no tool ran", async toolFirst => {
+    const h = harness("local", toolFirst ? "claude-prompt-auth-after-tool" : "claude-prompt-auth");
     const spec = { id: "prompt-auth-dispatch", target: THREAD, prompt: ORIGINAL,
       session: "live" as const, kind: "handoff" as const, stream: false, reportBack: false };
 
@@ -530,21 +530,21 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.calls.rejectedPrompts[0]).toContain(ORIGINAL);
     expect(h.calls.prompts).toEqual([]);
     expect(h.store.turnAttempts.get(spec.id)).toMatchObject({
-      state: "suspended", acpSessionId: RECORDED, promptStarted: outputFirst, outcome: null,
+      state: "suspended", acpSessionId: RECORDED, promptStarted: toolFirst, outcome: null,
       stalledReason: expect.stringMatching(/^reauth-waiting:/),
     });
     const notice = h.adapter.sendMessage.mock.calls.map(call => String(call[1])).join("\n");
     expect(notice).toContain("Cause: Authentication required");
-    expect(notice).toContain(outputFirst ? "The original prompt will not be replayed." : "The pending prompt has not been sent; it will be sent once.");
+    expect(notice).toContain(toolFirst ? "The original prompt will not be replayed." : "The pending prompt has not been sent; it will be sent once.");
 
     h.calls.authRequired = false;
     expect(acceptReauthWait(h.store.turnAttempts, spec.id)).not.toBeNull();
     await h.orch.dispatchInjectTurn(spec);
     expect(h.calls.rejectedPrompts).toHaveLength(1);
     expect(h.calls.prompts).toHaveLength(1);
-    if (outputFirst) {
+    if (toolFirst) {
       expect(h.calls.prompts[0]).toMatch(/^continue\n/);
-      expect(h.calls.prompts[0]).not.toContain(ORIGINAL);
+      expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
     } else {
       expect(h.calls.prompts[0]).toContain(ORIGINAL);
       expect(h.calls.prompts[0]).not.toMatch(/^continue\n/);

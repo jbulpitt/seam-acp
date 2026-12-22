@@ -18,12 +18,12 @@ async function until(check: () => boolean, label: string) {
 }
 
 describe("terminal auth recovery handback", () => {
-  // A rejection with no output never delivered the brief, so accept sends it once.
-  // With output first, the brief was taken: accept continues and never replays it.
-  it.each([false, true].flatMap(authExpired => ["new", "retained-waiting", "retained-accepted", "output-first"].map(mode => ({ mode, authExpired }))))("continues in the recorded session: $mode, authExpired=$authExpired", async ({ mode, authExpired }) => {
+  // With no tool run the brief is still pending, so accept sends it once.
+  // After a tool, accept continues and only quotes the brief.
+  it.each([false, true].flatMap(authExpired => ["new", "retained-waiting", "retained-accepted", "tool-first"].map(mode => ({ mode, authExpired }))))("continues in the recorded session: $mode, authExpired=$authExpired", async ({ mode, authExpired }) => {
     const retained = mode === "retained-waiting" || mode === "retained-accepted";
-    const sendOnce = !authExpired && mode !== "output-first";
-    const h = await savedSessionHost({ authFailure: true, authExpired, oldAuthDisarm: retained, authOutputFirst: mode === "output-first" });
+    const sendOnce = mode !== "tool-first";
+    const h = await savedSessionHost({ authFailure: true, authExpired, oldAuthDisarm: retained, authToolFirst: mode === "tool-first" });
     const router = h.makeRouter();
     const orch = h.makeOrchestrator(router);
     Object.assign((orch as any).adapter, {
@@ -99,7 +99,7 @@ describe("terminal auth recovery handback", () => {
         expect(JSON.stringify(prompts[1])).toContain("ORIGINAL-BRIEF-711");
         expect(prompts[1].params.prompt[0].text).not.toMatch(/^continue\n/);
       } else {
-        expect(JSON.stringify(prompts[1])).not.toContain("ORIGINAL-BRIEF-711");
+        expect(prompts[1].params.prompt[0].text).toContain("> ORIGINAL-BRIEF-711");
         expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
       }
       expect(requests.filter(row => row.method === "session/new")).toEqual([]);
@@ -128,7 +128,7 @@ describe("terminal auth recovery handback", () => {
       await enqueueDispatchSpec(h.root, { id, target: h.record.channelRef, session: "live", location: "fixture",
         prompt: "ORIGINAL-1213", createdUtc: new Date().toISOString(), kind: "wake", reportBack: false }, h.store.turnAttempts);
       await watcher.tick();
-      expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", acpSessionId: SAVED_SESSION, promptStarted: true });
+      expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", acpSessionId: SAVED_SESSION, promptStarted: false });
       expect(h.store.turnAttempts.get(id)?.remoteRecovery).toBeUndefined();
       await fs.writeFile(path.join(h.root, "auth.failure"), "still expired");
       await orch.recoverWaitingTurns("fixture");
@@ -145,8 +145,8 @@ describe("terminal auth recovery handback", () => {
       const prompts = (await h.requests()).filter(row => row.method === "session/prompt");
       expect(prompts).toHaveLength(2);
       expect(prompts.map(row => row.params.sessionId)).toEqual([SAVED_SESSION, SAVED_SESSION]);
-      expect(JSON.stringify(prompts[1])).not.toContain("ORIGINAL-1213");
-      expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
+      expect(JSON.stringify(prompts[1])).toContain("ORIGINAL-1213");
+      expect(prompts[1].params.prompt[0].text).not.toMatch(/^continue\n/);
     } finally { watcher.stop(); requeue.mockRestore(); await h.close(); }
   }, 30_000);
 

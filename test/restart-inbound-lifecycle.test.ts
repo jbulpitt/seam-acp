@@ -156,7 +156,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       await click();
       expect(h.runtime.prompt).toHaveBeenCalledTimes(5);
       expect(h.runtime.prompt.mock.calls[4]![0]).toMatch(/^continue\n/);
-      expect(h.runtime.prompt.mock.calls[4]![0]).not.toContain("SYNTHETIC TASK 4");
+      expect(h.runtime.prompt.mock.calls[4]![0]).toContain("> SYNTHETIC TASK 4");
       expect(replies.join(" ")).toContain("Continuing the parked turn");
       expect(h.store.turnAttempts.get(parked.id)).toMatchObject({ state: "completed", generation: 2,
         acpSessionId: "recorded-acp" });
@@ -823,7 +823,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     await next.reconcileRemoteRecoveries();
     expect(h.runtime.prompt).toHaveBeenCalledTimes(1);
     expect(h.runtime.prompt.mock.calls[0]?.[0]).toMatch(/^continue\n/);
-    expect(h.runtime.prompt.mock.calls[0]?.[0]).not.toContain("ORIGINAL DISPOSABLE WORK");
+    expect(h.runtime.prompt.mock.calls[0]?.[0]).toContain("> ORIGINAL DISPOSABLE WORK");
     expect(h.router.getOrStartRuntime.mock.calls[0]?.[1]).toEqual({ resumeSessionId: "recorded-acp" });
     expect(h.store.turnAttempts.get(attempt.id)).toMatchObject({ generation: 2, acpSessionId: "recorded-acp",
       outcome: { status: "completed" } });

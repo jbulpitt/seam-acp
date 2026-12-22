@@ -212,6 +212,7 @@ import {
   isAwaitingReauth,
   parkReauthAttempt,
   ReauthParked,
+  continueFailedOnSignIn,
   reauthWaitNotice,
   reauthStalledReason,
   reauthWaitingSince,
@@ -9909,7 +9910,7 @@ export class Orchestrator {
           : this.router.describeConfig(record).agent.value);
       await this.waitForTurnHost(spec.id, workerLocation, phase, undefined, undefined, readinessAgent);
       if (effectiveSession === "live") {
-        if (spec.interrupt?.fresh && !isResume) {
+        if (spec.interrupt?.fresh && !isResume && !previousAttempt?.acpSessionId) {
           await this.router.invalidate(record.id, {
             clearAcpSession: true,
             bindingChange: { source: "Orchestrator.interruptRedirect", cause: "operator requested fresh interrupt" },
@@ -11216,7 +11217,7 @@ export class Orchestrator {
         cwd,
         ...isolatedSpawn,
         strictModel: true,
-        ...(isResume && resumeSessionId ? { resumeSessionId } : {}),
+        ...(resumeSessionId ? { resumeSessionId } : {}),
         lifecycle,
         ...(outputTo ? { outputTo } : {}),
         ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),
@@ -12761,7 +12762,8 @@ export class Orchestrator {
     if (saved?.settled) return;
     if (saved && prior?.state === "cancelled") { await this.settleScheduleCancellation(saved); return; }
     if (prior?.state === "suspended" && isAwaitingReauth(prior.stalledReason)) {
-      if (!key.reauthTick || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
+      if (!key.reauthTick || continueFailedOnSignIn(prior)
+        || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
         this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
         return;
       }
@@ -20662,7 +20664,7 @@ export class Orchestrator {
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,
-        scheduled: attempt?.source === "schedule",
+        scheduled: attempt?.source === "schedule" && !continueFailedOnSignIn(attempt),
         sharedSession: attempt ? !this.store.turnAttempts.canConfirmReauth(attempt.id) : false,
       };
       if (existing) {

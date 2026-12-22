@@ -15624,6 +15624,8 @@ export class Orchestrator {
   private async handBackReauthRecovery(attempt: TurnAttempt, resumeAccepted = true): Promise<boolean> {
     const binding = attempt.remoteRecovery;
     const accepted = attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
+    const automatic = attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT) === true
+      || attempt.stalledReason?.startsWith(REAUTH_PROVEN_REPLY_TEXT) === true;
     if (!binding || attempt.state !== "suspended") return false;
     if (isAwaitingReauth(attempt.stalledReason)) return true;
     if (!accepted) return false;
@@ -15645,9 +15647,7 @@ export class Orchestrator {
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot },
       "parked auth recovery handed back to its recorded session");
     if (accepted && resumeAccepted) {
-      this.trackContinuation(this.continueSuspendedTurn(attempt.id,
-        !(attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT)
-          || attempt.stalledReason?.startsWith(REAUTH_PROVEN_REPLY_TEXT)))
+      this.trackContinuation(this.continueSuspendedTurn(attempt.id, !automatic)
         .then(() => {}).catch(err => this.logger.warn({ err, attempt: attempt.id }, "reauth continuation deferred")));
     }
     return true;

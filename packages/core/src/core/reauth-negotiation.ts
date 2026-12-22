@@ -236,8 +236,9 @@ export function acceptReauthWait(
   trigger?: "schedule-tick" | "provider-reply",
 ): RecoveryRender | null {
   const before = store.get(attemptId);
+  const proofAccepted = before?.stalledReason?.startsWith(REAUTH_PROVEN_REPLY_TEXT) === true;
   if (!before || before.state !== "suspended" || !(isAwaitingReauth(before.stalledReason)
-    || (!trigger && before.stalledReason?.startsWith(REAUTH_PROVEN_REPLY_TEXT)))) return null;
+    || (!trigger && proofAccepted))) return null;
   if (store.canConfirmReauth?.(attemptId) === false) return null;
   store.markStalled(attemptId, trigger === "schedule-tick" ? REAUTH_SCHEDULE_RETRY_TEXT
     : trigger === "provider-reply" ? REAUTH_PROVEN_REPLY_TEXT : REAUTH_COMPLETED_TEXT);

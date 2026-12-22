@@ -229,6 +229,7 @@ describe("acceptReauthWait", () => {
     expect(acceptReauthWait(attempts, "proof-auth", new Date(), "provider-reply")).not.toBeNull();
     expect(isAwaitingReauth(attempts.get("proof-auth")?.stalledReason)).toBe(false);
     expect(acceptReauthWait(attempts, "proof-auth", new Date(), "provider-reply")).toBeNull();
+    // Genuine cadence reuses the accepted attempt without another auth grant.
     expect(acceptReauthWait(attempts, "proof-auth", new Date(), "schedule-tick")).toBeNull();
     expect(acceptReauthWait(attempts, "proof-auth")).not.toBeNull();
     expect(acceptReauthWait(attempts, "proof-auth")).toBeNull();

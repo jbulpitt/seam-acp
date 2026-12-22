@@ -20,7 +20,7 @@ import { acceptReauthWait, ReauthParked, REAUTH_WAITING_TEXT } from "../packages
 import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
-const transport = vi.hoisted(() => ({ prompt: vi.fn(), load: vi.fn(), fresh: vi.fn(), delete: vi.fn(), dispose: vi.fn() }));
+const transport = vi.hoisted(() => ({ prompt: vi.fn(), load: vi.fn(), loadOptions: vi.fn(), fresh: vi.fn(), delete: vi.fn(), dispose: vi.fn() }));
 const RIDERS = ["SCHEDULE_CHANNEL_RIDER", "SCHEDULE_THREAD_RIDER"];
 vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../packages/core/src/agents/agent-runtime.js")>();
@@ -28,7 +28,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     private sessionId = "new-disposable-session";
     async start() {} supportsSessionLoad() { return true; }
     async newSession() { transport.fresh(); return { sessionId: this.sessionId }; }
-    async loadSession(p: { sessionId: string }) { transport.load(p.sessionId); this.sessionId = p.sessionId; return { sessionId: p.sessionId }; }
+    async loadSession(p: { sessionId: string }) { transport.load(p.sessionId); transport.loadOptions(p); this.sessionId = p.sessionId; return { sessionId: p.sessionId }; }
     onEvent() {} async prompt(p: string) { return transport.prompt(p); } async idle() {}
     getSessionInfo() { return { sessionId: this.sessionId }; }
     getProviderIdentity() { return "synthetic-codex"; } getProcessId() { return undefined; }
@@ -296,6 +296,54 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(transport.prompt.mock.calls[1]![0]).toContain("continue");
     expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
     expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe("ok");
+  });
+
+  it.each([false, true])("a tick preserves job cwd/model through retained bridge handback; delayed=%s", async delayed => {
+    const h = setup("isolated", "claude");
+    h.row.cwd = "/synthetic/frozen-scheduled-folder";
+    h.row.model = "frozen-job-model";
+    h.store.upsertScheduled(h.row);
+    const orch = h.make();
+    const first = scheduledOccurrenceKey(h.row.id, "2026-12-22T01:00:00.000Z");
+    const binding = { version: 1 as const, location: "local", slot: 19,
+      submissionId: first.id, acpSessionId: "new-disposable-session", delegatedUtc: new Date().toISOString() };
+    transport.prompt.mockImplementationOnce(async () => {
+      expect(h.store.turnAttempts.recordRemoteRecovery(h.store.turnAttempts.get(first.id)!, binding)).toBe(true);
+      throw new ReauthParked({ action: "park", reason: "Authentication required",
+        park: { errorKind: "auth_required" } }, new Error("Authentication required"));
+    }).mockResolvedValue({ stopReason: "end_turn" });
+    await orch.runScheduledPrompt(h.row.id, first);
+    expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "suspended", remoteRecovery: binding });
+    let disarm = !delayed;
+    const sendCmd = vi.fn(async (action: string) => {
+      if (action === "listSlots") return { health: [{ slot: 19, alive: true, attached: true }] };
+      if (action === "disarmRung1Recovery") return { disarmed: disarm };
+      throw new Error(`unexpected retained-binding command: ${action}`);
+    });
+    const hub = orch["bridgeHub"]!;
+    const mux = hub.get("local")!.mux;
+    Object.assign(mux, { sendCmd });
+    Object.assign(hub, { muxFor: () => mux });
+    const manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }) as any,
+      resolveExecution: row => orch.scheduleExecution(row), onFire: (id, key) => orch.runScheduledPrompt(id, key) });
+    cleanups.push(() => manager.stop());
+    await manager["fire"](h.row.id, scheduledOccurrenceKey(h.row.id, "2026-12-22T01:01:00.000Z"));
+    await orch["settleTrackedContinuations"]();
+    if (delayed) {
+      expect(transport.prompt).toHaveBeenCalledTimes(1);
+      expect(h.store.turnAttempts.get(first.id)?.remoteRecovery).toMatchObject(binding);
+      disarm = true;
+      await orch.reconcileRemoteRecoveries();
+      await orch["settleTrackedContinuations"]();
+    }
+    expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
+      acpSessionId: binding.acpSessionId, spec: { cwd: h.row.cwd, model: h.row.model } });
+    expect(transport.loadOptions.mock.calls.at(-1)![0]).toMatchObject({ cwd: h.row.cwd, model: h.row.model });
+    expect(transport.fresh).toHaveBeenCalledOnce();
+    expect(transport.load).toHaveBeenCalledWith(binding.acpSessionId);
+    expect(transport.prompt).toHaveBeenCalledTimes(2);
+    expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
+    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
   });
 
   it("a live-session schedule retries once on its next tick after normally completed inbound history", async () => {

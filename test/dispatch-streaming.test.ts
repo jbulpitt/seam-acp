@@ -226,6 +226,7 @@ describe("completed dispatch voice replies", () => {
       data: ogg,
       filename: "reply.ogg",
       mimeType: "audio/ogg",
+      speech: true,
       voiceMessage: { durationSeconds: 2, waveform: "AQID" },
     });
   });

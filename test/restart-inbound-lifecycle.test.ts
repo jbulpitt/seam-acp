@@ -135,8 +135,9 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
         replyEphemeral: async () => {}, followUpEphemeral: async (text: string) => { replies.push(text); } });
       vi.setSystemTime(new Date("2026-12-22T02:00:00.000Z"));
       if (laterCompleted) {
+        // An ordinary message would replace the parked turn; queued input runs after it.
         await (h.orch as any).handleIncomingMessage({ messageId: "5", channel: { platform: "discord", id: "worker" },
-          authorId: "user", authorIsBot: false, text: "A LATER COMPLETED TASK" });
+          authorId: "user", authorIsBot: false, preemptive: false, text: "A LATER COMPLETED TASK" });
         await (h.orch as any).channelQueues.get("worker");
         expect(h.store.turnAttempts.get("inbound-5")?.state).toBe("completed");
         await click();

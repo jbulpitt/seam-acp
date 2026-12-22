@@ -119,7 +119,26 @@ describe("queued Rebuild lifecycle", () => {
     releaseSeed.resolve(); await work?.catch(() => {}); await action;
     expect(h.attach).not.toHaveBeenCalled(); expect(runtime.dispose).not.toHaveBeenCalled();
     expect(h.router.getRuntime(h.record().id)).toBe(runtime); expect(h.record().acpSessionId).toBe("old-conversation");
+    expect(h.interaction.followUp).toHaveBeenCalledOnce();
     releaseNext.resolve(); await next;
+  });
+
+  it("a waiting browser action preserves the conversation observed at its click", async () => {
+    const h = fixture(), entered = deferred(), release = deferred();
+    const peer = h.queue(async () => {
+      entered.resolve(); await release.promise;
+      h.store.compareAndSwapAcpSession(h.record().id, "old-conversation", "different-conversation",
+        { source: "test", cause: "earlier queued selection changed the browser binding" });
+    });
+    await entered.promise;
+    const action = h.invoke("browser");
+    cleanup.push(async () => { release.resolve(); await Promise.allSettled([peer, action]); });
+    await vi.waitFor(() => expect(h.adapter.sendMessage).toHaveBeenCalled());
+    release.resolve(); await peer;
+    const result = await action as { attachment: { attached: boolean } };
+    expect(result.attachment.attached).toBe(false);
+    expect(h.attach).toHaveBeenCalledWith(expect.objectContaining({ observedAtStart: "old-conversation" }));
+    expect(h.record().acpSessionId).toBe("different-conversation");
   });
 
   it("shared-session repair stays inline inside its caller's queue", async () => {

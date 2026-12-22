@@ -160,6 +160,7 @@ function makeOrch(over?: {
     store: testSessionStore({
       readConfig: () => over?.cfg ?? { model: "claude-opus-4.8", reasoningEffort: "high" },
       get: () => ({ ...rec, acpSessionId: bound.value }),
+      getByChannel: () => ({ ...rec, acpSessionId: bound.value }),
       compareAndSwapAcpSession: (_id: string, expected: string, next: string) => {
         const ok = bound.value === expected;
         if (ok) bound.value = next;

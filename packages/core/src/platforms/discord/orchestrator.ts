@@ -2607,11 +2607,13 @@ export class Orchestrator {
       }
     }
 
-    const waiting = this.isChannelBusy(msg.channel) || !!this.store.getParkedByChannel(msg.channel.platform, channelId);
+    const parkedPrompt = this.store.getParkedByChannel(msg.channel.platform, channelId);
+    const waiting = this.isChannelBusy(msg.channel) || !!parkedPrompt;
     const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
       : this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt";
-    if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" && busyMode === "queue" &&
-        waiting)) {
+    if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" &&
+        ((busyMode === "queue" && waiting) || (!recovered && !preemptive && parkedPrompt && msg.messageId &&
+          /^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
       await this.appendQueuedUserMessage(msg);
       return;
     }

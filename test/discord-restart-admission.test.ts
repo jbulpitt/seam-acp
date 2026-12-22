@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiscordAdapter } from "../packages/core/src/platforms/discord/adapter.js";
 import { userQueueFixture, deferred } from "./helpers/user-message-queue.js";
 import type { IncomingMessage } from "../packages/core/src/platforms/chat-adapter.js";
+import { loadParkedAttachmentBytes } from "../packages/core/src/core/parked-prompts/attachments.js";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -19,7 +20,7 @@ async function fixture(mode: Mode = "interrupt") {
   const logger = { child: vi.fn(), warn: vi.fn(), error: vi.fn(), info: vi.fn() };
   logger.child.mockReturnValue(logger);
   const input = new DiscordAdapter({ logger: logger as any, config: {
-    DISCORD_ALLOWED_USER_IDS: new Set(["42"]), DISCORD_USER_NAMES: new Map(), threadPresets: new Map(),
+    DISCORD_ALLOWED_USER_IDS: new Set(["42", "43"]), DISCORD_USER_NAMES: new Map(), threadPresets: new Map(),
   } as any });
   const fetch = vi.fn(async () => new Collection<string, any>());
   const thread = { id: h.channel.id, parentId: h.channel.parentId, name: "synthetic-thread",
@@ -31,8 +32,8 @@ async function fixture(mode: Mode = "interrupt") {
     const run = (h.host as any).handleIncomingMessage(message) as Promise<void>;
     runs.push(run); return run;
   });
-  const native = (id: string, text: string, attachments: IncomingMessage["attachments"] = [], type = MessageType.Default) => ({
-    id, content: text, type, channel: thread, author: { id: "42", bot: false, username: "Tester" },
+  const native = (id: string, text: string, attachments: IncomingMessage["attachments"] = [], type = MessageType.Default, authorId = "42") => ({
+    id, content: text, type, channel: thread, author: { id: authorId, bot: false, username: authorId === "42" ? "Tester" : "OtherTester" },
     attachments: new Collection(attachments.map((a, n) => [String(n), { ...a, name: a.filename }])),
   });
   const replay = async (message: ReturnType<typeof native>) => {
@@ -184,5 +185,70 @@ describe("Discord restart replay through real admission", () => {
     expect(batch.prompt).toBe("ONE_CONTRIBUTION"); expect(batch.attachments).toHaveLength(1);
     expect(h.posted.filter(p => p.panel?.title === "📥 Queued")).toHaveLength(1);
     expect(download).toHaveBeenCalledOnce();
+  });
+
+  async function offlineBatch(mode: Mode) {
+    const h = await fixture(mode);
+    h.setReady(false); h.manager.start();
+    const newer = { filename: "same.txt", contentType: "text/plain", size: 7, url: "data:text/plain;base64,Tl9CWVRFUw==" };
+    const older = { ...newer, url: "data:text/plain;base64,TV9CWVRFUw==" };
+    if (mode === "queue") {
+      await h.host.submitUserMessage({ messageId: "200", channel: h.channel, authorId: "42", authorName: "Tester",
+        authorIsBot: false, text: "NEWER_REQUEST", attachments: [newer], userMessageAction: "queue" });
+    } else await h.message("200", "NEWER_REQUEST", "topic-a", [newer]);
+    const first = h.store.getParkedByChannel("discord", h.channel.id)!;
+    expect(first.kind).toBe(mode === "queue" ? "user_queue" : "bridge_offline");
+    const notices = h.output.sendPanel.mock.calls.length;
+    await h.replay(h.native("100", "MISSED_REQUEST", [older], MessageType.Default, "43"));
+    await Promise.all(h.runs);
+
+    expect((await loadParkedAttachmentBytes(h.dir, first.id, first.attachments[0]!, true))?.toString()).toBe("N_BYTES");
+    const batch = h.store.getParkedByChannel("discord", h.channel.id)!;
+    expect(batch).toMatchObject({ id: first.id, kind: first.kind, noticeMessageId: first.noticeMessageId,
+      authorId: "42", authorName: "Tester",
+      prompt: "NEWER_REQUEST\n\n---\n\nMISSED_REQUEST" });
+    expect(batch.deliveryChannel).toEqual(first.deliveryChannel);
+    expect(batch.attachments).toHaveLength(2);
+    expect((await loadParkedAttachmentBytes(h.dir, batch.id, batch.attachments[1]!, true))?.toString()).toBe("M_BYTES");
+    expect(h.store.getInbound("200")).toMatchObject({ state: "completed", authorId: "42", authorName: "Tester" });
+    expect(h.store.getInbound("100")).toMatchObject({ state: "completed", authorId: "43", authorName: "OtherTester" });
+    expect(h.output.sendPanel).toHaveBeenCalledTimes(notices);
+    expect(h.output.editPanel).toHaveBeenLastCalledWith(expect.objectContaining({ id: first.noticeMessageId }), expect.anything());
+    expect(h.prompts).toEqual([]);
+
+    h.setReady(true); await h.manager.drain();
+    await wait(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
+    await h.watcher.tick();
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0]!.split("NEWER_REQUEST")).toHaveLength(2);
+    expect(h.prompts[0]!.split("MISSED_REQUEST")).toHaveLength(2);
+    const transfers = h.hub.writeAttachment.mock.calls as unknown as Array<[string, string, string, Buffer]>;
+    expect(transfers.map(call => call[3].toString())).toEqual(["N_BYTES", "M_BYTES"]);
+    expect(new Set(transfers.map(call => call[2])).size).toBe(2);
+    await h.manager.fireLocation("local"); await h.watcher.tick(); await h.replay(h.native("100", "MISSED_REQUEST", [older]));
+    await Promise.all(h.runs);
+    expect(h.prompts).toHaveLength(1); expect(h.hub.writeAttachment).toHaveBeenCalledTimes(2);
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
+  }
+
+  it.each<Mode>(["interrupt", "inbox"])("offline %s regression: keeps newer parked work and appends an older replay", offlineBatch);
+  it("control (already passed): offline Queue appends to a user_queue row", () => offlineBatch("queue"));
+
+  it.each<Mode>(["interrupt", "inbox"])("control (already passed): a genuinely newer offline message replaces parked work in %s mode", async mode => {
+    const h = await fixture(mode);
+    h.setReady(false); h.manager.start();
+    const attachment = { filename: "old.txt", contentType: "text/plain", size: 3, url: "data:text/plain;base64,T0xE" };
+    await h.message("100", "REPLACED_REQUEST", "topic-a", [attachment]);
+    const old = h.store.getParkedByChannel("discord", h.channel.id)!;
+    await h.replay(h.native("200", "NEWEST_REQUEST", [], MessageType.Default, "43"));
+    await Promise.all(h.runs);
+    const replacement = h.store.getParkedByChannel("discord", h.channel.id)!;
+    expect(replacement.id).not.toBe(old.id);
+    expect(replacement).toMatchObject({ prompt: "NEWEST_REQUEST", authorId: "43", attachments: [] });
+    expect(await loadParkedAttachmentBytes(h.dir, old.id, old.attachments[0]!)).toBeNull();
+    h.setReady(true); await h.manager.drain();
+    await wait(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1)); await h.watcher.tick();
+    expect(h.prompts).toHaveLength(1); expect(h.prompts[0]).toContain("NEWEST_REQUEST");
+    expect(h.prompts[0]).not.toContain("REPLACED_REQUEST");
   });
 });

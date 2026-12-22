@@ -26,7 +26,7 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 function setup(location = REMOTE, options: { agentId?: string; failPrompt?: boolean;
-  inspectPrompt?: (text: string) => Promise<void> } = {}) {
+  inspectPrompt?: (text: string) => Promise<void>; logger?: any } = {}) {
   const cwd = mkdtempSync(path.join(tmpdir(), "seam-480-"));
   cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
   const remoteCwd = path.join(cwd, "execution-host");
@@ -95,7 +95,7 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
       hostFiles.removeTemporaryHostAttachment(stagedPath)),
   };
   const make = () => {
-    const orch = new Orchestrator({ logger: silent, store, router: router as any, adapter: {} as any,
+    const orch = new Orchestrator({ logger: options.logger ?? silent, store, router: router as any, adapter: {} as any,
       renderer: discordRenderer, modelCatalog: fixtureModelCatalog([profile]),
       config: { DATA_DIR: cwd, REPOS_ROOT: cwd, TURN_TIMEOUT_SECONDS: 15,
         REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map(),
@@ -173,6 +173,29 @@ describe("#480 compaction execution boundary", () => {
     expect(h.hub.writeAttachment).not.toHaveBeenCalled();
     expect(h.hub.removeTemporaryAttachment).not.toHaveBeenCalled();
     expect(h.calls.prompts).toHaveLength(1);
+  });
+
+  it("keeps the completed summary and reports its owned path when cleanup fails", async () => {
+    const logger = { child: () => logger, info: vi.fn(), debug: vi.fn(), warn: vi.fn(),
+      error: vi.fn(), trace: vi.fn(), fatal: vi.fn() };
+    let stagedPath = "";
+    const text = "x".repeat(120 * 1024) + "PAID-SUMMARY-TAIL";
+    const h = setup(REMOTE, { logger, inspectPrompt: async prompt => {
+      stagedPath = /saved to the file: ([^\n]+)/.exec(prompt)?.[1] ?? "";
+    } });
+    const cleanupError = new Error("fixture cleanup unavailable");
+    h.hub.removeTemporaryAttachment.mockRejectedValueOnce(cleanupError);
+    const run = (h.make() as any).makeCompactionRunAgent(h.profile, h.manager, {
+      model: MODEL, cwd: h.cwd, location: REMOTE, restrictionChannelId: "parent",
+    });
+    expect(await run(text, "paid-stage")).toBe("synthetic result");
+    expect(h.calls.prompts).toHaveLength(1);
+    expect(existsSync(stagedPath)).toBe(true);
+    expect((await fs.stat(stagedPath)).mode & 0o777).toBe(0o600);
+    expect(logger.warn).toHaveBeenCalledWith({ err: cleanupError, compaction: "paid-stage", location: REMOTE,
+      stagedPath }, "compaction input cleanup failed");
+    expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({ analysisHost: REMOTE,
+      promptChars: text.length }), "compaction analysis stage started");
   });
 
   it("runs analysis and the write-back seed on the remote bridge even though local spawn would succeed", async () => {

@@ -53,7 +53,7 @@ function declareAccess(
  * fix. `test/commands.test.ts` guards both at 7,900.
  *
  *   /seam       (8 slots)  everyday surface — no admin verbs
- *     cancel · steer · new · workflows · queue
+ *     cancel · steer · new · workflows · queue · interrupt
  *     info   (6)  whoami usage avatar help sessions repos
  *     preset (7)  list create apply delete show edit thread
  *     config (18) model effort agent role mode repo tools card gif approve
@@ -79,7 +79,7 @@ export function buildSeamCommand(): SlashCommandBuilder {
     .setName(SEAM_COMMAND_NAME)
     .setDescription("Control the seam-acp agent");
 
-  // --- top-level (5): cancel, steer, new, workflows, queue ------------------
+  // --- top-level (6): cancel, steer, new, workflows, queue, interrupt ------------------
 
   cmd.addSubcommand((sub) =>
     declareAccess(sub, (option) => ({
@@ -221,13 +221,20 @@ export function buildSeamCommand(): SlashCommandBuilder {
   cmd.addSubcommand((sub) =>
     declareAccess(sub, { kind: "mutating", participantAllowed: true, lockExempt: true }, "public")
       .setName("queue")
-      .setDescription("Queue the next live turn in this thread (waits; does not abort the current one)")
+      .setDescription("Append to the next user-message batch; run when idle")
       .addStringOption((o) =>
         o
           .setName("prompt")
           .setDescription("The prompt to run when the current turn ends (or now, if idle)")
           .setRequired(true)
       )
+  );
+
+  cmd.addSubcommand((sub) =>
+    declareAccess(sub, { kind: "mutating", participantAllowed: true, lockExempt: true }, "public")
+      .setName("interrupt")
+      .setDescription("Replace active work and clear its waiting user-message batch")
+      .addStringOption(o => o.setName("prompt").setDescription("Replacement prompt").setRequired(true))
   );
 
   // --- core groups: config, info -------------------------------------------

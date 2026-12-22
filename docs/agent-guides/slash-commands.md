@@ -14,7 +14,7 @@ Discord has no aliases; old invocations simply disappear.
 
 ## `/seam` — everyday user + agent surface (8 slots)
 
-**Top-level (5):** `cancel`, `steer`, `new`, `workflows`, `queue`
+**Top-level (6):** `cancel`, `steer`, `new`, `workflows`, `queue`, `interrupt`
 
 **Groups (3):**
 - `config` (18): `model` `effort` `agent` `role` `mode` `repo` `tools` `card`
@@ -137,9 +137,35 @@ an oversized unprotected message can be omitted.
 **Moved by #151:** `/seam rebuild|schedule|project|upload|bridge|debug|voice`
 → `/seamadmin …`, and `/seam config rename|namer` → `/seamadmin naming …`.
 
-**Queue:** `/seam queue prompt:…` parks the next live turn (does not abort).
-Idle + host ready runs now. A later bare message still interrupts and
-cancels the queued prompt. Shares the `#88` parked row.
+**Queue:** `/seam queue prompt:…` appends to one durable user-message batch,
+without interrupting active work. Contributions keep arrival order, separated
+by a blank line, `---`, and a blank line. An idle, ready session runs it once;
+new contributions after its claim form the next batch. Attachments are retained,
+including distinct files sharing a filename.
+
+In the thread config editor, **Messages while busy** defaults to **Interrupt**.
+Choose **Queue** to add ordinary busy-session messages to that same batch;
+ordinary messages also append while a batch is already waiting. Idle messages
+run normally. Changing this setting keeps ACP context, active work and pending
+text. With no thread override, an explicitly configured global cooperative
+inbox mode still applies.
+
+The waiting batch card also has **Interrupt** and **Cancel**. Interrupt uses
+that batch's existing text and attachments as the replacement; there is no new
+prompt field. Cancel discards only that waiting batch and its files, leaving
+current execution, schedules, inbox items and other dispatches alone. Both
+controls use the normal queue-command access rules. They are bound to the shown
+batch revision: after an append, use the refreshed card. A consumed, cancelled
+or stale card cannot affect a later batch or running turn. Duplicate clicks do
+not repeat the action; interrupted batches retain their first reply destination.
+
+**Interrupt:** `/seam interrupt prompt:…` clears only the pending user-message
+batch, cancels active work using the normal preemptive path, then runs the
+replacement in the same session. It works in either mode, runs immediately
+when idle, and retains the replacement durably if the host is offline.
+Schedules, wakes, handoffs and cooperative inbox items keep their independent
+lifecycles. In default Interrupt mode, ordinary messages keep their existing
+preemptive behavior.
 
 **Workflows:** `/seam workflows` acknowledges before reading the inventory or
 cancelling an item. The default inventory is this thread, newest first;

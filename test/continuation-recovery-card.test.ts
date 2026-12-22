@@ -152,6 +152,17 @@ describe("refused automatic continuation controls", () => {
     expect(store.getChoiceCard(card.id)?.status).not.toBe("open");
   });
 
+  it.each(["discord", "google-chat"])("keeps #1243's concrete lookup cause on the %s recovery card", async platform => {
+    const orch = controller(platform), attempt = parked(platform);
+    const error = new Error("synthetic platform lookup failed temporarily");
+    orch.adapter.getThreadLiveState = async () => { throw error; };
+    await orch.postContinuationRecoveryCard(attempt, reason);
+    const card = store.listOpenChoiceCards(platform, "worker")[0]!;
+    expect(card?.body).toContain(error.message);
+    expect(card?.options.map(option => option.label)).toEqual(["Resume", "Rebuild", "Stop"]);
+    expect(store.turnAttempts.get(id)?.state).toBe("suspended");
+  });
+
   it.each(["discord", "google-chat"])("Rebuild uses the shared history path on %s, then retires this attempt", async platform => {
     const orch = controller(platform), card = await refusal(orch, parked(platform));
     const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async (...args: any[]) => {

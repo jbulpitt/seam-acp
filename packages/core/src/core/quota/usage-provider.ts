@@ -23,7 +23,7 @@ export interface UsageProviderPort {
 }
 
 export type QuotaProfile = Pick<AgentAdapter, "id" | "displayName"> &
-  Pick<Partial<AgentAdapter>, "configDir" | "runtime" | "accountUsage" | "brand">;
+  Pick<Partial<AgentAdapter>, "configDir" | "runtime" | "accountUsage" | "brand" | "harness">;
 
 /** Internal tier: account readers and live quota connections, never turn launchers. */
 export function createUsageProviderPort(options: {
@@ -37,7 +37,8 @@ export function createUsageProviderPort(options: {
   const profiles = new Map(options.profiles.map(profile => [profile.id, profile]));
   const binding = (agentId: string, sessionId?: string, location = "local"): Readonly<UsageBinding> => {
     const profile = profiles.get(agentId);
-    const provider = agentId === "agy" ? "agy"
+    const provider = profile?.harness === "agy" && profile.brand === "vertex" ? null
+      : agentId === "agy" ? "agy"
       : isOllamaCloudAgentId(agentId) ? "ollama-cloud"
       : (["claude", "codex", "copilot", "grok"] as const).find(id => agentId === id || agentId.startsWith(`${id}-`)) ?? null;
     return Object.freeze({ agentId, displayName: profile?.displayName ?? agentId, location,

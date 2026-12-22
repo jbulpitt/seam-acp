@@ -47,3 +47,5 @@ export * from "./profiles/grok.js";
 export * from "./profiles/ollama-cloud.js";
 
 export * from "./session-client-policy.js";
+
+export type { AgyAdcConfig } from "./agy-adc.js";

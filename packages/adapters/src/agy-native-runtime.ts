@@ -10,6 +10,7 @@ import path from "node:path";
 import type { AdapterRuntimeDescriptor } from "./agent-profile.js";
 import { AGY_MANAGED_EXECUTABLE_LABEL } from "./agy-pin-mode.js";
 import { registerOwnedProcessGroup } from "./process-group.js";
+import { agyAdcEnvironment, type AgyAdcConfig } from "./agy-adc.js";
 import { THREAD_ENV_KEYS } from "./thread-environment.js";
 
 const SAFE_ENV_KEYS = [
@@ -30,6 +31,7 @@ export interface AgyNativeRuntimeOptions {
   credentialScope: string;
   cwd: string;
   baseEnv?: NodeJS.ProcessEnv;
+  adc?: AgyAdcConfig;
 }
 
 export interface AgyNativeSpawnOptions {
@@ -366,11 +368,16 @@ function openVerifiedSnapshot(
 }
 
 export function buildApprovedEnvironment(
-  base: NodeJS.ProcessEnv
+  base: NodeJS.ProcessEnv,
+  adc?: AgyAdcConfig,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of SAFE_ENV_KEYS) {
     if (base[key] !== undefined) env[key] = base[key];
+  }
+  if (adc) {
+    Object.assign(env, agyAdcEnvironment(adc));
+    delete env.USERPROFILE;
   }
   const home = env.HOME ?? env.USERPROFILE;
   if (!home || !path.isAbsolute(home)) {
@@ -423,6 +430,7 @@ export function verifyAgyManagedRuntimeIdentity(options: {
 
 /** What catalog, quota, and turns call. Pinned and unpinned both satisfy it. */
 export interface AgyLaunchRuntime {
+  readonly adc?: AgyAdcConfig;
   readonly descriptor: AdapterRuntimeDescriptor;
   readonly identityKey: string;
   readonly credentialScope: string;
@@ -449,7 +457,10 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
   private readonly expectedSha256: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
 
+  readonly adc?: AgyAdcConfig;
+
   constructor(options: AgyNativeRuntimeOptions) {
+    this.adc = options.adc;
     this.executable = requireAbsolute("AGY_CLI_PATH", options.executable);
     this.runtimeRoot = requireAbsolute("AGY_RUNTIME_ROOT", options.runtimeRoot);
     this.expectedVersion = validateExpectedVersion(options.version);
@@ -458,7 +469,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
     this.credentialScope = credentialScope;
     const cwd = requireAbsolute("AGY runtime cwd", options.cwd);
     this.baseEnv = { ...(options.baseEnv ?? process.env) };
-    const env = buildApprovedEnvironment(this.baseEnv);
+    const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     const environmentFingerprint = createHash("sha256").update(JSON.stringify(
       Object.entries(env).sort(([a], [b]) => a.localeCompare(b))
     )).digest("hex");
@@ -502,7 +513,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
   ): AgyNativePreparedLaunch {
     const normalizedCwd = requireAbsolute("AGY launch cwd", cwd);
     if (argv.some((arg) => arg.includes("\0"))) throw new Error("AGY launch argv contains NUL");
-    const env = buildApprovedEnvironment(this.baseEnv);
+    const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     if (options.mcpHome) {
       const home = requireAbsolute("AGY MCP HOME", options.mcpHome);
       const homeStat = fs.lstatSync(home);
@@ -585,7 +596,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
 
   verify(cwd: string): void {
     const normalizedCwd = requireAbsolute("AGY verification cwd", cwd);
-    const env = buildApprovedEnvironment(this.baseEnv);
+    const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     verifyAgyManagedRuntimeIdentity({
       executable: this.executable,
       runtimeRoot: this.runtimeRoot,

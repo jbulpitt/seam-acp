@@ -50,6 +50,14 @@ describe("#495 explicit config inputs", () => {
     expect(config.CODEX_DEFAULT_MODEL).toBe("codex-override");
   });
 
+  it("preserves a legacy streaming override when the new Developer setting is absent", () => {
+    const env = Object.freeze({ ...fixture, SEAM_GEMINI_VERTEX_LIVE_STT_MODEL: "legacy-custom-live" });
+    const config = loadConfig({ env });
+    expect(config.SEAM_GEMINI_LIVE_STT_MODEL).toBe("legacy-custom-live");
+    expect(config.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL).toBe("legacy-custom-live");
+    expect(Object.hasOwn(env, "SEAM_GEMINI_LIVE_STT_MODEL")).toBe(false);
+  });
+
   it.each(["DISCORD_BOT_TOKEN", "DISCORD_ALLOWED_USER_IDS", "REPOS_ROOT"] as const)(
     "does not borrow a missing %s from ambient config", key => {
       const env: Record<string, string | undefined> = { ...fixture };

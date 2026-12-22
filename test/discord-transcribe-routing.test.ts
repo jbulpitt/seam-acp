@@ -1,9 +1,11 @@
 import { EventEmitter } from "node:events";
+import { tmpdir } from "node:os";
 import { afterEach, expect, it, vi } from "vitest";
 import pino from "pino";
 import { WebSocket } from "ws";
 import { DiscordAdapter } from "../packages/core/src/platforms/discord/adapter.js";
 import { GeminiLiveTranscribeClient } from "../packages/core/src/core/audio/gemini-live-transcribe.js";
+import { loadConfig } from "../packages/core/src/config.js";
 
 const fixture = vi.hoisted(() => ({ consoleOptions: [] as any[], connection: undefined as any }));
 vi.mock("@discordjs/voice", async original => ({
@@ -46,10 +48,11 @@ const clients: GeminiLiveTranscribeClient[] = [];
 afterEach(() => { for (const client of clients.splice(0)) client.close(); vi.restoreAllMocks(); fixture.consoleOptions.length = 0; });
 
 it.each([
-  { provider: "developer", developerModel: undefined, expected: "models/gemini-3.5-transcribe-live" },
-  { provider: "developer", developerModel: "developer-custom-live", expected: "models/developer-custom-live" },
-  { provider: "vertex", developerModel: "developer-custom-live", expected: "projects/fixture-project/locations/eu/publishers/google/models/vertex-custom-live" },
-])("routes both Discord streaming callers for $provider / $developerModel", async ({ provider, developerModel, expected }) => {
+  { provider: "developer", developerModel: undefined, vertexModel: undefined, expected: "models/gemini-3.5-transcribe-live" },
+  { provider: "developer", developerModel: undefined, vertexModel: "legacy-custom-live", expected: "models/legacy-custom-live" },
+  { provider: "developer", developerModel: "developer-custom-live", vertexModel: "vertex-custom-live", expected: "models/developer-custom-live" },
+  { provider: "vertex", developerModel: "developer-custom-live", vertexModel: "vertex-custom-live", expected: "projects/fixture-project/locations/eu/publishers/google/models/vertex-custom-live" },
+])("routes both Discord streaming callers for $provider / $developerModel / $vertexModel", async ({ provider, developerModel, vertexModel, expected }) => {
   const sockets: Socket[] = [];
   const connect = GeminiLiveTranscribeClient.connect.bind(GeminiLiveTranscribeClient);
   // Retain the real client and setup; substitute only its existing transport/auth seams.
@@ -63,14 +66,15 @@ it.each([
   fixture.connection = Object.assign(new EventEmitter(), {
     state: { status: "ready" }, destroy: vi.fn(),
   });
-  const adapter = new DiscordAdapter({ config: {
-    DISCORD_ALLOWED_USER_IDS: new Set(["owner"]),
+  const config = loadConfig({ env: {
+    DISCORD_BOT_TOKEN: "fixture-token", DISCORD_ALLOWED_USER_IDS: "123", REPOS_ROOT: tmpdir(),
     SEAM_GEMINI_SPEECH_PROVIDER: provider, SEAM_GEMINI_API_KEY: "fixture-key",
     SEAM_GEMINI_VERTEX_PROJECT_ID: "fixture-project", SEAM_GEMINI_VERTEX_LOCATION: "eu",
-    SEAM_GEMINI_VERTEX_LIVE_STT_MODEL: "vertex-custom-live", SEAM_GEMINI_LIVE_STT_MODEL: developerModel,
+    SEAM_GEMINI_VERTEX_LIVE_STT_MODEL: vertexModel, SEAM_GEMINI_LIVE_STT_MODEL: developerModel,
     SEAM_GEMINI_VERTEX_STT_MODEL: "vertex-custom-unary", SEAM_GEMINI_STT_MODEL: "gemini-transcribe-1",
-    SEAM_GEMINI_STT_CUSTOM_VOCABULARY: [" Seam ", "seam", "Taylor"],
-  } as any, logger: pino({ level: "silent" }) });
+    SEAM_GEMINI_STT_CUSTOM_VOCABULARY: " Seam ,seam,Taylor",
+  } });
+  const adapter = new DiscordAdapter({ config, logger: pino({ level: "silent" }) });
   vi.spyOn((adapter as any).client.channels, "fetch").mockResolvedValue({
     id: "voice", guild: { id: "guild", voiceAdapterCreator: {} }, isVoiceBased: () => true,
   });

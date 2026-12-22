@@ -1346,6 +1346,10 @@ export function loadConfig({ env = process.env, warn = (message) => logger.warn(
     warn(`${feature} disabled: ${cause}`);
   };
   const input = { ...env };
+  // Older Developer streaming callers used the Vertex-named override too.
+  if (input.SEAM_GEMINI_LIVE_STT_MODEL === undefined && input.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL !== undefined) {
+    input.SEAM_GEMINI_LIVE_STT_MODEL = input.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL;
+  }
   // Extra credentials are independent profiles; keep the valid siblings.
   for (const key of ["CLAUDE_PROFILES", "COPILOT_PROFILES"] as const) {
     const valid: string[] = [];

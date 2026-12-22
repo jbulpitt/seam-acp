@@ -24,8 +24,9 @@ Thread Voice and Voice Console select streaming models independently:
 - Developer: `SEAM_GEMINI_LIVE_STT_MODEL`, default `gemini-3.5-transcribe-live`.
 - Vertex: `SEAM_GEMINI_VERTEX_LIVE_STT_MODEL`, unchanged preview default.
 
-If a Developer streaming override was previously stored in the Vertex setting as
-a workaround, select it explicitly in `SEAM_GEMINI_LIVE_STT_MODEL` instead.
+If only `SEAM_GEMINI_VERTEX_LIVE_STT_MODEL` is explicitly set, Developer streaming
+keeps that legacy override. An explicit `SEAM_GEMINI_LIVE_STT_MODEL` takes
+precedence for Developer streaming; it does not change Vertex selection.
 
 `SEAM_GEMINI_STT_MODEL` also selects Developer unary fallback for streaming.
 Vertex retains its separate unary model, project, location and ADC configuration;

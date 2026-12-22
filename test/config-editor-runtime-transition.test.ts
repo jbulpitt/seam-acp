@@ -7,12 +7,13 @@ import { BridgeHub } from "../packages/core/src/core/bridge-hub.js";
 import { planIsolatedBridgeSpawn } from "../packages/core/src/core/location-bind.js";
 import { pino } from "pino";
 import type { AgentAdapter } from "@seam/adapters";
-import { PresetsFileSchema, type Config, type ThreadPreset } from "../packages/core/src/config.js";
+import { PresetsFileSchema, type ChannelPreset, type Config, type ThreadPreset } from "../packages/core/src/config.js";
 import { CONFIG_SET_FIELD_NAMES, createConfigFacades, type ConfigSetRequest } from "../packages/core/src/core/config-apply-plan.js";
 import { ConfigMutationService } from "../packages/core/src/core/config-mutation.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { snapshotFromDescribe, type DraftOverlay, type ThreadConfigDraft } from "../packages/core/src/platforms/discord/config-editor.js";
+import { saveConfigEditorCard } from "../packages/core/src/plugins/config-ui/view.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
 
@@ -28,6 +29,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     busy = false;
     lastActivityAtMs = Date.now();
     sessionId = "";
+    sessionCwd = "";
     finishPrompt?: () => void;
     rejectPrompt?: (err: Error) => void;
     constructor(readonly options: { profile: AgentAdapter }) {}
@@ -38,8 +40,8 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     getSlot() { return undefined; }
     getPromptCapabilities() { return undefined; }
     markActivity() { this.lastActivityAtMs = Date.now(); }
-    async loadSession(input: { sessionId: string }) { this.sessionId = input.sessionId; }
-    async newSession() { this.sessionId = `fresh-${this.options.profile.id}`; return { sessionId: this.sessionId }; }
+    async loadSession(input: { sessionId: string; cwd: string }) { this.sessionId = input.sessionId; this.sessionCwd = input.cwd; }
+    async newSession(input: { cwd: string }) { this.sessionCwd = input.cwd; this.sessionId = `fresh-${this.options.profile.id}`; return { sessionId: this.sessionId }; }
     getSessionInfo() { return { sessionId: this.sessionId, currentModelId: this.modelOverride }; }
     async dispose() {
       this.disposeCalls++;
@@ -97,6 +99,7 @@ afterEach(() => {
 
 async function fixture(agent = "claude", realHosts = false) {
   const modelCatalog = fixtureModelCatalog(profiles);
+  const channelPresets = new Map<string, ChannelPreset>();
   const threadPresets = new Map<string, ThreadPreset>();
   const presetsFile = path.join(dir, "presets.json");
   fs.writeFileSync(presetsFile, JSON.stringify({ channels: {}, threads: {} }));
@@ -118,7 +121,7 @@ async function fixture(agent = "claude", realHosts = false) {
     wiring.muxForLocation = location => hub.get(location)?.mux;
   }
   const router = new SessionRouter({
-    store, logger, profiles, modelCatalog, threadPresets, defaultAgentId: agent,
+    store, logger, profiles, modelCatalog, channelPresets, threadPresets, defaultAgentId: agent,
     defaultModel: "old", defaultPermissionMode: "ask", seamMcp: wiring,
   });
   const row = router.ensureSessionRecord({ platform: "discord", channelRef: threadId, parentRef, cwd: dir });
@@ -130,6 +133,8 @@ async function fixture(agent = "claude", realHosts = false) {
     isAgentAvailable: id => Boolean(router.getProfile(id)), ollamaCloudEnabled: true,
     reloadPresets: () => {
       const doc = PresetsFileSchema.parse(JSON.parse(fs.readFileSync(presetsFile, "utf8")));
+      channelPresets.clear();
+      for (const [id, preset] of Object.entries(doc.channels ?? {})) channelPresets.set(id, preset);
       threadPresets.clear();
       for (const [id, preset] of Object.entries(doc.threads ?? {})) threadPresets.set(id, preset);
       return { ok: true };
@@ -137,7 +142,7 @@ async function fixture(agent = "claude", realHosts = false) {
   });
   const { plan, runtime } = createConfigFacades({
     store, router, mutation, modelCatalog, logger, bridgeHub: hub ?? localBridgeHub(profiles, dir, wiring),
-    config: { REPOS_ROOT: dir, channelPresets: new Map(), threadPresets } as Config,
+    config: { REPOS_ROOT: dir, channelPresets, threadPresets } as Config,
     resolveRequestedRepoPath: async (_channel, requested) => requested,
     identityCommitted: async () => {}, persistConfig: (record, cfg) => { record.configJson = store.writeConfig(cfg); store.upsert(record); }, repoDisplay: repo => repo ?? "",
     unregisteredAgentMessage: (_id, fallback) => fallback, parkedSelectMessage: () => null,
@@ -153,7 +158,7 @@ async function fixture(agent = "claude", realHosts = false) {
     }),
   };
   return {
-    router, record, warm, plan, runtime, hub, modelCatalog,
+    router, record, warm, plan, runtime, hub, modelCatalog, mutation, presetsFile, channelPresets, threadPresets, draft,
     close: async () => { await router.disposeAll(); hub?.close(); http?.close(); },
     save: (overlay: DraftOverlay) => plan.saveEditor({ ...draft, overlay }, actor, () => true),
     next: () => router.getOrStartRuntime(store.get(record.id)!),
@@ -174,6 +179,202 @@ async function applySet(h: Awaited<ReturnType<typeof fixture>>, request: ConfigS
   return h.plan.applyPreparedConfigSet(record, channel, request, prepared.prepared, actor,
     { retireRuntime: true, applyName: true });
 }
+
+async function saveCard(h: Awaited<ReturnType<typeof fixture>>, overlay: DraftOverlay) {
+  const channel = { platform: "discord", id: threadId, parentId: parentRef };
+  const snapshot = h.plan.snapshot(channel);
+  const draft = { ...h.draft, messageId: "settings-card", overlay, snapshot: {
+    ...snapshotFromDescribe(snapshot.desc, snapshot.withoutThread),
+    channelPins: snapshot.channelPins, threadOverrides: snapshot.threadOverrides,
+  } };
+  const results: Array<Awaited<ReturnType<typeof h.plan.saveEditor>>> = [];
+  const followUp = vi.fn(async (_text: string) => {});
+  const edit = vi.fn(async (_channel: unknown, _message: string, _panel: any) => {});
+  const remove = vi.fn();
+  await saveConfigEditorCard(draft, { channel, userId: actor.id, userName: actor.name,
+    followUpEphemeral: followUp } as any, {
+    saveEditor: async (value, who) => {
+      const result = await h.plan.saveEditor(value, who, () => true);
+      results.push(result);
+      return result;
+    }, deleteDraft: remove, editCard: edit,
+  });
+  return { result: results[0]!, followUp, edit, remove };
+}
+
+describe("repo picks across typed settings and the settings card", () => {
+  it.each([
+    { busy: false, order: "typed-card" }, { busy: true, order: "typed-card" },
+    { busy: false, order: "typed-default" }, { busy: true, order: "typed-default" },
+    { busy: false, order: "card-typed" }, { busy: true, order: "card-typed" },
+  ])("keeps the last repo selection effective: $order, busy=$busy", async ({ busy, order }) => {
+    const h = await fixture();
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b"), inherited = path.join(dir, "channel-repo");
+    for (const repo of [a, b, inherited]) fs.mkdirSync(repo);
+    let running: Promise<unknown> | undefined;
+    let current = h.warm;
+    try {
+      expect(h.mutation.applyChannelOverlay({ channelId: parentRef, changes: { cwd: inherited }, actor }).ok).toBe(true);
+      if (order === "card-typed") expect((await saveCard(h, { cwd: b })).result.ok).toBe(true);
+      else expect((await applySet(h, setRequest({ repo: a }))).ok).toBe(true);
+      current = await h.next();
+      const originalCwd = (current as any).sessionCwd;
+      if (busy) { running = current.prompt("still working"); void running.catch(() => {}); }
+
+      const expected = order === "typed-card" ? b : order === "typed-default" ? inherited : a;
+      if (order === "card-typed") {
+        const saved = await applySet(h, setRequest({ repo: a }));
+        expect(saved.ok).toBe(true);
+        if (saved.ok) expect(saved.effective.cwd.value).toBe(a);
+      } else {
+        const card = await saveCard(h, { cwd: order === "typed-default" ? null : b });
+        expect(card.result.ok).toBe(true);
+        expect(card.followUp).not.toHaveBeenCalled();
+        const panel = card.edit.mock.calls[0]![2];
+        expect(panel.fields.find((field: any) => field.name === "Repo")?.value).toContain(expected);
+        expect(panel.footer).toContain("Saved");
+        expect(store.get(h.record.id)!.repoPath).toBeNull();
+        expect(store.readConfig(store.get(h.record.id)!).sessionCwdExplicit).toBeUndefined();
+      }
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(expected);
+      if (busy) {
+        expect((current as any).disposed).toBe(false);
+        expect((current as any).sessionCwd).toBe(originalCwd);
+        (current as any).finishPrompt(); await running;
+      }
+      const next = await h.next();
+      expect((next as any).sessionCwd).toBe(expected);
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+    } finally {
+      (current as any).finishPrompt?.(); await running?.catch(() => {}); await h.close();
+    }
+  });
+
+  it("lets a busy card revert to the typed repo without stopping the reply", async () => {
+    const h = await fixture();
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    let current = h.warm, running: Promise<unknown> | undefined;
+    try {
+      expect((await applySet(h, setRequest({ repo: a }))).ok).toBe(true);
+      current = await h.next(); running = current.prompt("still working"); void running.catch(() => {});
+      expect((await saveCard(h, { cwd: b })).result.ok).toBe(true);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(b);
+      expect((await saveCard(h, { cwd: a })).result.ok).toBe(true);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(a);
+      expect((current as any).disposed).toBe(false);
+      (current as any).finishPrompt(); await running;
+      expect((await h.next() as any).sessionCwd).toBe(a);
+    } finally { (current as any).finishPrompt?.(); await running?.catch(() => {}); await h.close(); }
+  });
+
+  it.each([false, true])("rolls the repo pin and overlay back together if the session write fails, busy=%s", async busy => {
+    const h = await fixture();
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    let current = h.warm, running: Promise<unknown> | undefined;
+    const upsert = vi.spyOn(store, "upsert");
+    try {
+      expect((await applySet(h, setRequest({ repo: a }))).ok).toBe(true);
+      current = await h.next();
+      if (busy) { running = current.prompt("still working"); void running.catch(() => {}); }
+      const before = store.get(h.record.id)!;
+      const overlayBefore = h.mutation.readThreadPresetEntry(threadId);
+      upsert.mockImplementationOnce(() => { throw new Error("fixture session write failed"); });
+      const failed = await saveCard(h, { cwd: b });
+      expect(failed.result).toMatchObject({ ok: false, error: expect.stringContaining("fixture session write failed") });
+      expect(failed.edit).not.toHaveBeenCalled(); expect(failed.remove).not.toHaveBeenCalled();
+      expect(failed.followUp).toHaveBeenCalledWith(expect.stringContaining("fixture session write failed"));
+      expect(store.get(h.record.id)).toEqual(before);
+      expect(h.mutation.readThreadPresetEntry(threadId)).toEqual(overlayBefore);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(a);
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+      expect((current as any).disposed).toBe(false);
+      if (busy) { (current as any).finishPrompt(); await running; }
+      expect((await saveCard(h, { cwd: b })).result.ok).toBe(true);
+      expect((await h.next() as any).sessionCwd).toBe(b);
+    } finally {
+      upsert.mockRestore(); (current as any).finishPrompt?.(); await running?.catch(() => {}); await h.close();
+    }
+  });
+
+  it("reports a masked effective repo instead of publishing Saved, restoring the prior overlay", async () => {
+    const h = await fixture();
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    const clear = vi.spyOn(h.plan, "clearLegacyOverrides");
+    try {
+      expect((await applySet(h, setRequest({ repo: a }))).ok).toBe(true);
+      const overlayBefore = h.mutation.readThreadPresetEntry(threadId);
+      clear.mockImplementationOnce(record => record);
+      const failed = await saveCard(h, { cwd: b });
+      expect(failed.result).toMatchObject({ ok: false, error: expect.stringContaining("effective") });
+      expect(failed.followUp).toHaveBeenCalledWith(expect.stringContaining(a));
+      expect(failed.edit).not.toHaveBeenCalled(); expect(failed.remove).not.toHaveBeenCalled();
+      expect(h.mutation.readThreadPresetEntry(threadId)).toEqual(overlayBefore);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(a);
+    } finally { clear.mockRestore(); await h.close(); }
+  });
+
+  it.each(["qa", "auto"])("replaces a typed role with card role %s instead of keeping the session pin", async role => {
+    const h = await fixture();
+    try {
+      expect((await applySet(h, setRequest({ role: "worker" }))).ok).toBe(true);
+      const card = await saveCard(h, { role });
+      expect(card.result.ok).toBe(true);
+      expect(card.followUp).not.toHaveBeenCalled();
+      expect(h.router.describeConfig(store.get(h.record.id)!).role.value).toBe(role === "auto" ? null : role);
+      expect(store.readConfig(store.get(h.record.id)!).role).toBeUndefined();
+    } finally { await h.close(); }
+  });
+
+  it("does not publish Saved when a stale effort choice is ignored by the current catalog", async () => {
+    const h = await fixture("codex");
+    const choices = vi.spyOn(h.modelCatalog, "effortChoices").mockReturnValue(["low"]);
+    try {
+      const failed = await saveCard(h, { effort: "high" });
+      expect(failed.result).toMatchObject({ ok: false, error: expect.stringContaining("selected effort") });
+      expect(failed.followUp).toHaveBeenCalledWith(expect.stringContaining("effective `low`"));
+      expect(failed.edit).not.toHaveBeenCalled(); expect(failed.remove).not.toHaveBeenCalled();
+      expect(h.threadPresets.get(threadId)?.effort).toBeUndefined();
+    } finally { choices.mockRestore(); await h.close(); }
+  });
+
+  it("checks the final snapshot before Saved without overwriting a later selection", async () => {
+    const h = await fixture();
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    const apply = h.runtime.applySavedSelection.bind(h.runtime);
+    const transition = vi.spyOn(h.runtime, "applySavedSelection");
+    try {
+      expect((await applySet(h, setRequest({ repo: a }))).ok).toBe(true);
+      transition.mockImplementationOnce(async (...args) => {
+        await apply(...args);
+        const current = store.get(h.record.id)!;
+        store.upsert({ ...current, repoPath: a,
+          configJson: store.writeConfig({ ...store.readConfig(current), sessionCwdExplicit: true }) });
+      });
+      const failed = await saveCard(h, { cwd: b });
+      expect(failed.result).toMatchObject({ ok: false, error: expect.stringContaining("selected repo") });
+      expect(failed.edit).not.toHaveBeenCalled(); expect(failed.remove).not.toHaveBeenCalled();
+      expect(failed.followUp).toHaveBeenCalledWith(expect.stringContaining(a));
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(a);
+    } finally { transition.mockRestore(); await h.close(); }
+  });
+
+  it.each([false, true])("clears a legacy prefix pin when the card selects the inherited prefix, channel pin=%s", async inherited => {
+    const h = await fixture();
+    try {
+      expect(h.mutation.applyChannelOverlay({ channelId: parentRef, changes: { disableThreadPrefix: inherited }, actor }).ok).toBe(true);
+      const record = store.get(h.record.id)!;
+      store.upsert({ ...record, configJson: store.writeConfig({ ...store.readConfig(record), disableThreadPrefix: true }) });
+      const card = await saveCard(h, { disableThreadPrefix: false });
+      expect(card.result.ok).toBe(true);
+      expect(h.router.describeConfig(store.get(h.record.id)!).disableThreadPrefix.value).toBe(inherited);
+      expect(store.readConfig(store.get(h.record.id)!).disableThreadPrefix).toBeUndefined();
+    } finally { await h.close(); }
+  });
+});
 
 describe("saved settings during an active reply", () => {
   it.each(["fields", "agent", "configure", "card"])("keeps real host routing on the running runtime after a %s host save", async entry => {

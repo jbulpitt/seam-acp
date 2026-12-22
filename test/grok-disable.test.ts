@@ -177,10 +177,12 @@ describe("controller Grok off switch", () => {
   it.each(["thread", "agent", "preset"] as const)("settles a saved %s handoff with the off message and no replacement submission", async selection => {
     const h = fixture();
     const id = `disabled-${selection}`;
-    await expect(h.orch.dispatchInjectTurn({ id, target: "worker", prompt: "synthetic input", kind: "handoff",
-      session: selection === "thread" ? "live" : "isolated", reportBack: false,
+    const spec = { id, target: "worker", prompt: "synthetic input", kind: "handoff" as const,
+      session: selection === "thread" ? "live" as const : "isolated" as const, reportBack: false,
       ...(selection === "agent" ? { agentId: "grok" } : {}),
-      ...(selection === "preset" ? { preset: h.preset.name } : {}), createdUtc: new Date().toISOString() }))
+      ...(selection === "preset" ? { preset: h.preset.name } : {}), createdUtc: new Date().toISOString() };
+    h.store.turnAttempts.admit(spec);
+    await expect(h.orch.dispatchInjectTurn(spec))
       .rejects.toThrow(GROK_DISABLED_MESSAGE);
     expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", deliveryDone: true,
       outcome: { status: "failed", error: GROK_DISABLED_MESSAGE }, submissions: [] });

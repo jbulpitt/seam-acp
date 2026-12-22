@@ -14885,7 +14885,7 @@ export class Orchestrator {
     );
   }
 
-  private async checkResumePreconditions(target: ChannelRef): Promise<ResumePrecondition> {
+  private async checkResumePreconditions(target: ChannelRef, onLookupFailure?: (err: unknown) => void): Promise<ResumePrecondition> {
     if (typeof this.adapter.getThreadLiveState !== "function") return "ok";
     try {
       const state = await this.adapter.getThreadLiveState(target);
@@ -14893,9 +14893,15 @@ export class Orchestrator {
       if (state.locked) return "locked";
       if (state.archived) return "archived";
       return "ok";
-    } catch {
+    } catch (err) {
+      this.logger.warn({ err, target }, "resume target lookup failed; work retained");
+      onLookupFailure?.(err);
       return "unreachable";
     }
+  }
+
+  private resumeLookupFailure(err: unknown): string {
+    return `target lookup failed temporarily: ${err instanceof Error ? err.message : String(err)}`;
   }
 
   private async postResumeNotice(channelRef: string, text: string, deliveryChannel?: ChannelRef): Promise<void> {
@@ -16441,17 +16447,21 @@ export class Orchestrator {
       row.actions = ["cancel"];
       if (attempt.source === "dispatch") {
         const spec = stale.get(row.id);
-        const refusal = await this.dispatchContinuationRefusal(spec ?? attempt.spec);
+        let lookupFailed = false;
+        const refusal = await this.dispatchContinuationRefusal(spec ?? attempt.spec, () => { lookupFailed = true; });
         if (refusal) row.resumeRefusal = refusal;
-        else row.actions = ["resume", "cancel"];
+        if (!refusal || lookupFailed) row.actions = ["resume", "cancel"];
       } else {
         const inbound = attempt.source === "inbound" ? this.store.getInbound(row.id.slice("inbound-".length)) : null;
         const backed = attempt.source === "inbound"
           ? inbound && inbound.state !== "completed"
           : this.store.scheduledOccurrences.get(row.id)?.settled === false;
-        if (backed && !isAwaitingReauth(attempt.stalledReason)
-          && await this.checkResumePreconditions({ platform: this.platformForChannel(row.channelRef), id: row.channelRef }) === "ok") {
-          row.actions = ["resume", "cancel"];
+        if (backed && !isAwaitingReauth(attempt.stalledReason)) {
+          let lookupError: unknown;
+          const pre = await this.checkResumePreconditions({ platform: this.platformForAttempt(attempt), id: row.channelRef },
+            err => { lookupError = err; });
+          if (pre === "ok" || pre === "unreachable") row.actions = ["resume", "cancel"];
+          if (pre === "unreachable") row.resumeRefusal = this.resumeLookupFailure(lookupError);
         }
       }
     }
@@ -16493,7 +16503,7 @@ export class Orchestrator {
 
   /** Availability shared by notices, inventory and explicit continuation.
    * Ownership and session/load still belong to the executor. */
-  private async dispatchContinuationRefusal(spec: DispatchSpec): Promise<string | null> {
+  private async dispatchContinuationRefusal(spec: DispatchSpec, onLookupFailure?: (err: unknown) => void): Promise<string | null> {
     if (spec.kind === "thread_voice") {
       return "this voice turn has no recorded execution, so Seam can't tell whether its prompt was sent";
     }
@@ -16512,7 +16522,12 @@ export class Orchestrator {
     // Isolated ingest owns an ACP session, not a Discord thread. Its optional
     // notify thread does not decide whether the HTTP job can continue.
     if (spec.kind === "ingest" && spec.session === "isolated") return null;
-    const pre = await this.checkResumePreconditions(this.dispatchChannel(spec));
+    let lookupError: unknown;
+    const pre = await this.checkResumePreconditions(this.dispatchChannel(spec), err => {
+      lookupError = err;
+      onLookupFailure?.(err);
+    });
+    if (pre === "unreachable") return this.resumeLookupFailure(lookupError);
     if (pre !== "ok") return `target thread is ${pre}; continuation cannot currently be admitted`;
     return null;
   }
@@ -16634,6 +16649,7 @@ export class Orchestrator {
   private async workflowActionRefusal(action: ParkedTurnAction, id: string, channelRef?: string): Promise<string | null> {
     const row = (await this.collectInterruptedRows(channelRef)).find(row => row.id === id);
     if (!row) return `No parked turn \`${id}\` in this scope; it may already have finished.`;
+    if (action === "resume" && row.resumeRefusal) return `Cannot resume \`${id}\` — ${row.resumeRefusal}.`;
     return interruptedRowActions(row).includes(action) ? null
       : `Cannot ${action} \`${id}\` — ${(action === "resume" ? row.resumeRefusal : null) ?? row.reason ?? "no action is currently available"}.`;
   }
@@ -20196,6 +20212,9 @@ export class Orchestrator {
     const platform = channelRef === attempt.spec.target ? this.platformForAttempt(attempt) : this.platformForChannel(channelRef);
     const notices = this.store.listOpenChoiceCards(platform, channelRef).filter(card =>
       card.options.some(option => parkedTurnAction(option.payload)?.attemptId === attempt.id));
+    if (current?.resumeRefusal && actions.includes("resume")) {
+      body += `\nResume is temporarily unavailable: ${current.resumeRefusal}. Try Resume again after the platform recovers.`;
+    }
     if (actions.length === 1 && actions[0] === "cancel" && !isAwaitingReauth(attempt.stalledReason)) {
       const cause = [attempt.stalledReason, current?.resumeRefusal].filter((value, index, values) => value && values.indexOf(value) === index).join("; ");
       const message = `🚫 Cancelled ${attempt.source === "dispatch" ? "dispatch" : "turn"} \`${attempt.id}\`: ${cause}.${attempt.promptStarted ? "" : " The prompt was never sent."}`;

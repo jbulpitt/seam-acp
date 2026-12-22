@@ -246,8 +246,8 @@ describe("text attachment delivery", () => {
         [attachment], true, false, "discord:owned-attachment-test", hostWriter, true
       );
       expect(hostWriter).toHaveBeenCalledOnce();
-      expect(hostWriter.mock.calls[0]![1]).toEqual(bytes);
-      expect(await fs.readFile(stagedPath)).toEqual(bytes);
+      expect(Buffer.compare(hostWriter.mock.calls[0]![1], bytes)).toBe(0);
+      expect(Buffer.compare(await fs.readFile(stagedPath), bytes)).toBe(0);
       expect(path.dirname(stagedPath)).toBe(path.join(cwd, ".seam-attachments"));
       expect(result.hint).toContain(`\`${stagedPath}\``);
       expect(result.hint).not.toContain("attachment://");

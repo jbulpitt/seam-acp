@@ -52,7 +52,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     const staged = h.hub.writeAttachment.mock.calls;
     expect(staged.map((c: any) => c[3]?.toString())).toEqual(embeddedContext ? ["binary"] : ["one", "binary", "two"]);
     expect(new Set(staged.map((c: any) => c[2])).size).toBe(staged.length);
-    const inline = (h.runtime.prompt.mock.calls[1] as any)[1] as Array<{ filename: string; url: string }>;
+    const inline = ((h.runtime.prompt.mock.calls[1] as any)[1] ?? []) as Array<{ filename: string; url: string }>;
     expect(inline.map(a => Buffer.from(a.url.split(",")[1]!, "base64").toString()).sort()).toEqual(embeddedContext ? ["one", "two"] : []);
     expect(new Set(inline.map(a => a.filename)).size).toBe(inline.length);
     expect(h.panels.get(card.messageId)?.panel.actions ?? []).toEqual([]);

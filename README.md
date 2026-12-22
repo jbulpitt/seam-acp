@@ -234,8 +234,11 @@ Interactive pickers use buttons for ≤15 choices (laid out across up to 3 rows 
 Free-form messages in a thread are sent straight to the agent. You can attach
 files to a message and they'll be forwarded as ACP content blocks: images and
 text-ish files (markdown, source code, JSON, CSV, logs, etc.) are inlined when
-the agent supports it; everything else is sent as a CDN link the agent can
-fetch. Limits per message: 8 attachments, 5 MB each, text inlined up to 256 KB.
+the agent supports it. Text is embedded only when the agent supports embedded
+context and the file is at most 256 KiB. Other files, including larger text,
+are saved on the agent host and passed by path (up to 100 MiB per file).
+The inline mapper accepts at most 8 attachments; its existing limits apply to
+inline images.
 
 If the agent emits an image, audio file, or embedded resource (in a tool
 result or its own message stream), the bot uploads it to the thread as a

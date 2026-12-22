@@ -262,6 +262,29 @@ describe("acceptReauthWait", () => {
     expect(acceptReauthWait(attempts, "parked")).toBeNull();
   });
 
+  it.each([
+    { bound: false, mixed: false }, { bound: true, mixed: false },
+    { bound: false, mixed: true }, { bound: true, mixed: true },
+  ])("a cancelled unsent peer is not missing chronology (bound=$bound, mixed=$mixed)", ({ bound, mixed }) => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    if (bound) attempts.recordRemoteRecovery(original, { version: 1, location: "local", slot: 7,
+      submissionId: "current-submission", acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
+    const peer = attempts.claim({ ...original.spec, id: "cancelled-before-send" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    for (let i = 0; i < 2; i++) expect(attempts.recordSubmission(peer, { ...newSubmissionEvidence("acp-1"),
+      intendedUtc: `2026-09-22T04:0${i}:00.000Z`, phase: "intent", outcome: "not_sent",
+      acceptance: { state: "not_accepted", scope: "provider_submission", reason: "rpc_never_invoked" },
+    })).toBe(true);
+    if (mixed) submission(peer.id, "2026-09-22T05:00:00.000Z");
+    attempts.cancel(peer.id, "cancelled before prompt submission");
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.get(peer.id)).toMatchObject({ state: "cancelled", promptStarted: true });
+    expect(attempts.canConfirmReauth("parked")).toBe(!mixed);
+    if (mixed) expect(acceptReauthWait(attempts, "parked")).toBeNull();
+    else expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
+  });
+
   it.each(["active", "suspended", "completed", "cancelled"] as const)
   ("a %s later submission blocks sign-in even after binding release", state => {
     started("parked");

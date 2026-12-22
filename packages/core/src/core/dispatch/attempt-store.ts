@@ -644,6 +644,8 @@ export class TurnAttemptStore {
           && peerBinding.slot === binding.slot && peerBinding.acpSessionId === binding.acpSessionId;
       if (!sameSession) return false;
       if (peer.state === "active" || peer.state === "suspended") return true;
+      const receipts = peer.submissions?.filter(entry => entry.acpSessionId === peer.acpSessionId);
+      if (receipts?.length && receipts.every(entry => entry.outcome === "not_sent")) return false;
       const peerStarted = firstSubmission(peer);
       // Missing or tied legacy times cannot establish that a terminal peer was earlier.
       return started === undefined || peerStarted === undefined || peerStarted >= started;

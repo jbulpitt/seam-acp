@@ -5774,6 +5774,7 @@ export class Orchestrator {
             profile,
             location,
             cwd,
+            startupRecovery: opts.lifecycle?.startupRecovery,
             model: selection.raw.model,
             ...(selection.raw.effort ? { effort: selection.raw.effort } : {}),
             mcpServers,
@@ -6504,6 +6505,7 @@ export class Orchestrator {
    */
   private launchForLocation(args: {
     profile: AgentAdapter;
+    startupRecovery?: NonNullable<InjectTurnOptions["lifecycle"]>["startupRecovery"];
     location: string;
     cwd: string;
     model?: string;
@@ -6522,6 +6524,7 @@ export class Orchestrator {
     const planned = planIsolatedBridgeSpawn({
       ...(record ? { threadIdentity: () => this.router.threadIdentity(record, { agentId: args.profile.id, location: args.location }) } : {}),
       hub: this.bridgeHub,
+      startupRecovery: args.startupRecovery,
       sessionId: args.sessionId,
       location: args.location,
       agentId: args.profile.id,
@@ -6895,9 +6898,14 @@ export class Orchestrator {
   }
 
   private async waitForTurnHost(attemptId: string, location: string, acquisition?: DispatchAcquisitionPhase,
-    onWaiting?: () => Promise<void>): Promise<void> {
+    onWaiting?: () => Promise<void>, transportReady?: () => boolean): Promise<void> {
     const hub = this.bridgeHub;
-    if (!hub || hub.isBridgeReady(location)) return;
+    if (!hub) return;
+    const readiness = transportReady ? {
+      isBridgeReady: (id: string) => hub.isBridgeReady(id) && transportReady(),
+      onBridgeReady: (listener: (id: string) => void) => hub.onBridgeReady(listener),
+    } : hub;
+    if (readiness.isBridgeReady(location)) return;
     if (location !== LOCAL_LOCATION && !this.config.bridgePresets?.has(location)) {
       throw new Error(`Unknown bridge location "${location}"`);
     }
@@ -6916,13 +6924,13 @@ export class Orchestrator {
         if (this.restartCutoff) throw DispatchSuspendedError.shutdown(attemptId, "shutdown interrupted the bridge wait");
         await onWaiting?.();
         assertCurrent?.();
-        const result = await waitUntilBridgeReady(hub, location, { deadlineMs: 15 * 60_000, signal });
+        const result = await waitUntilBridgeReady(readiness, location, { deadlineMs: 15 * 60_000, signal });
         if (result === "timeout") {
           // Optional analysis has no durable attempt and retains its fallback.
           if (!owner) throw DispatchSuspendedError.defect(attemptId,
             `bridge "${location}" did not reconnect within 15 minutes`);
           this.logger.warn({ id: attemptId, location }, "bridge still offline after 15 minutes; continuing to wait");
-          await waitUntilBridgeReady(hub, location, { deadlineMs: Number.POSITIVE_INFINITY, signal });
+          await waitUntilBridgeReady(readiness, location, { deadlineMs: Number.POSITIVE_INFINITY, signal });
         }
       });
     } finally {
@@ -6931,8 +6939,8 @@ export class Orchestrator {
     }
   }
 
-  private runtimeAcquisitionFence(attemptId: string): () => void {
-    const owner = this.store.turnAttempts.get(attemptId);
+  private runtimeAcquisitionFence(attemptId: string,
+    owner: TurnAttempt | null = this.store.turnAttempts.get(attemptId)): () => void {
     return (): void => {
       if (this.restartCutoff) {
         throw DispatchSuspendedError.shutdown(attemptId, "shutdown interrupted provider acquisition; the next boot owns the turn");
@@ -12960,11 +12968,14 @@ export class Orchestrator {
     };
   }): Promise<InjectTurnResult> {
     const { profile, cwd, model, effort, channel, promptText } = args;
+    const owned = args.owned;
+    const attempt = owned?.attempt;
+    const assertCurrent = attempt ? this.runtimeAcquisitionFence(attempt.id, attempt) : undefined;
+    assertCurrent?.();
     const record = args.record.parentRef ? args.record : await this.bindThreadRecord({
       platform: args.record.platform, id: args.record.channelRef,
     });
-    const owned = args.owned;
-    const attempt = owned?.attempt;
+    assertCurrent?.();
     const resume = attempt?.promptStarted === true;
     const location = owned?.occurrence.execution.location
       ?? this.router.describeConfig(record).location.value;
@@ -12985,6 +12996,17 @@ export class Orchestrator {
         onSession: (sessionId: string) => this.store.turnAttempts.bind(attempt!, sessionId),
         lifecycle: {
           isCurrent: () => !this.restartCutoff && this.store.turnAttempts.isCurrent(attempt!),
+          startupRecovery: {
+            assertCurrent: assertCurrent!,
+            waitForReconnect: async (cause, transportReady) => {
+              assertCurrent!();
+              this.logger.warn({ id: attempt!.id, err: cause, outcomeUnknown: cause.outcomeUnknown },
+                "scheduled: slot configuration interrupted; retaining the same held slot");
+              await this.waitForTurnHost(attempt!.id, location, undefined,
+                async () => { await this.adapter.sendMessage(channel, "Reconnecting to session…"); }, transportReady);
+              assertCurrent!();
+            },
+          },
           onStdoutFallback: (code: string) => this.recordStdoutFallback(attempt!, code),
           onSubmissionEvidence: (evidence: SubmissionEvidence) => this.recordSubmissionEvidence(attempt!, evidence),
           onRemoteRecovery: (binding) => {

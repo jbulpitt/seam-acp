@@ -71,6 +71,14 @@ function click(card: ChoiceCard, optionIndex: number) {
     replyEphemeral: vi.fn(async () => {}), followUpEphemeral: vi.fn(async () => {}) };
 }
 
+function otherActive(attempt: TurnAttempt): TurnAttempt {
+  const other = store.turnAttempts.claim({ ...attempt.spec, id: "unrelated-current-work", prompt: "CURRENT_ONLY" },
+    attempt.identity, attempt.ownerBoot);
+  store.turnAttempts.bind(other, "recorded-acp");
+  store.turnAttempts.startPrompt(other);
+  return store.turnAttempts.get(other.id)!;
+}
+
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-recovery-card-"));
   store = new SessionStore(path.join(dir, "seam.db"));
@@ -238,15 +246,13 @@ describe("refused automatic continuation controls", () => {
     expect(store.getChoiceCard(card.id)?.clickCount).toBe(1);
   });
 
-  it.each(["recovered", "cancelled", "rebound", "new-generation", "replacement-turn"])("a %s binding makes an old click inert", async change => {
+  it.each(["recovered", "cancelled", "new-generation"])("a %s binding makes an old click inert", async change => {
     const orch = controller(), attempt = parked(), card = await refusal(orch, attempt);
     if (change === "cancelled") store.turnAttempts.cancel(id);
     if (change === "recovered" || change === "new-generation") {
       store.turnAttempts.claim(attempt.spec, attempt.identity, attempt.ownerBoot, "dispatch", true);
       if (change === "new-generation") store.turnAttempts.markStalled(id, reason);
     }
-    if (change === "rebound") store.upsert({ ...store.get("discord:worker")!, acpSessionId: "other-conversation" });
-    if (change === "replacement-turn") store.turnAttempts.claim({ ...attempt.spec, id: "newer-work" }, attempt.identity, attempt.ownerBoot);
     const before = store.turnAttempts.get(id);
     const resume = vi.spyOn(orch, "continueSuspendedTurn"), cancel = vi.spyOn(orch, "cancelTurnManually");
     const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord");
@@ -256,6 +262,77 @@ describe("refused automatic continuation controls", () => {
     expect(store.turnAttempts.get(id)).toEqual(before);
     expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringMatching(/already|changed|no longer|replaced/i));
     expect(store.getChoiceCard(card.id)?.status).not.toBe("open");
+  });
+
+  describe.each(["discord", "google-chat"])("%s temporary recovery refusals", platform => {
+    it.each([0, 1])("action %s leaves controls unused while busy and works after the other turn finishes", async action => {
+      const orch = controller(platform), attempt = parked(platform), card = await refusal(orch, attempt);
+      const other = otherActive(attempt);
+      const resume = vi.spyOn(orch, "continueSuspendedTurn").mockResolvedValue(null);
+      const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async (...args: any[]) => {
+        args[0].assertCurrent();
+        store.upsert({ ...store.get(`${platform}:worker`)!, acpSessionId: "rebuilt-acp" });
+        return { newSessionId: "rebuilt-acp", attachment: { attached: true, reason: "swapped" } };
+      });
+      const busy = click(card, action);
+      await orch.handleChoiceCardInteraction(busy);
+      expect(busy.followUpEphemeral).toHaveBeenCalledWith(expect.stringMatching(/another turn is running/i));
+      expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+      expect(resume).not.toHaveBeenCalled(); expect(rebuild).not.toHaveBeenCalled();
+      expect(store.turnAttempts.get(id)).toEqual(attempt);
+      expect(store.turnAttempts.get(other.id)).toEqual(other);
+      store.turnAttempts.complete(other, { id: other.id, target: "worker", status: "completed", output: "CURRENT_DONE" });
+      await orch.handleChoiceCardInteraction(click(card, action));
+      expect(action === 0 ? resume : rebuild).toHaveBeenCalledOnce();
+      expect(store.getChoiceCard(card.id)?.clickCount).toBe(1);
+    });
+
+    it("Stop cancels only the suspended attempt while another turn is active", async () => {
+      const orch = controller(platform), attempt = parked(platform), card = await refusal(orch, attempt);
+      const other = otherActive(attempt);
+      const resume = vi.spyOn(orch, "continueSuspendedTurn"), rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord");
+      await orch.handleChoiceCardInteraction(click(card, 2));
+      expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
+      expect(store.turnAttempts.get(other.id)).toEqual(other);
+      expect(store.get(`${platform}:worker`)?.acpSessionId).toBe("recorded-acp");
+      expect(resume).not.toHaveBeenCalled(); expect(rebuild).not.toHaveBeenCalled();
+      expect(orch.stopLingeringSlot).not.toHaveBeenCalled();
+    });
+
+    it("a changed conversation keeps Resume/Rebuild refused but Stop available", async () => {
+      const orch = controller(platform), attempt = parked(platform), card = await refusal(orch, attempt);
+      store.upsert({ ...store.get(`${platform}:worker`)!, acpSessionId: "new-conversation" });
+      const other = otherActive(attempt);
+      const resume = vi.spyOn(orch, "continueSuspendedTurn"), rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord");
+      for (const action of [0, 1]) {
+        const evt = click(card, action);
+        await orch.handleChoiceCardInteraction(evt);
+        expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringMatching(/conversation has changed/i));
+        expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+      }
+      await orch.handleChoiceCardInteraction(click(card, 2));
+      expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
+      expect(store.turnAttempts.get(other.id)).toEqual(other);
+      expect(store.get(`${platform}:worker`)?.acpSessionId).toBe("new-conversation");
+      expect(resume).not.toHaveBeenCalled(); expect(rebuild).not.toHaveBeenCalled();
+    });
+
+    it("boot refresh keeps a busy card open and a later click works", async () => {
+      const first = controller(platform), attempt = parked(platform), card = await refusal(first, attempt);
+      const other = otherActive(attempt);
+      store.close(); store = new SessionStore(path.join(dir, "seam.db"));
+      const next = controller(platform);
+      await next.refreshContinuationRecoveryCards();
+      expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+      expect(next.adapter.sendChoiceCard).not.toHaveBeenCalled();
+      const resume = vi.spyOn(next, "continueSuspendedTurn").mockResolvedValue(null);
+      await next.handleChoiceCardInteraction(click(card, 0));
+      expect(resume).not.toHaveBeenCalled();
+      expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+      store.turnAttempts.complete(other, { id: other.id, target: "worker", status: "completed", output: "CURRENT_DONE" });
+      await next.handleChoiceCardInteraction(click(card, 0));
+      expect(resume).toHaveBeenCalledOnce();
+    });
   });
 
   it("deduplicates the refusal and handles Stop after reopening the database", async () => {
@@ -428,14 +505,17 @@ describe("refused automatic continuation controls", () => {
     expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
   });
 
-  it("does not restore controls after a failed action loses its binding", async () => {
+  it("restores Stop after a failed action changes the thread conversation", async () => {
     const orch = controller(), card = await refusal(orch, parked());
     vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async () => {
       store.upsert({ ...store.get("discord:worker")!, acpSessionId: "a-newer-conversation" });
       throw new Error("synthetic attach failed after another binding won");
     });
     await orch.handleChoiceCardInteraction(click(card, 1));
-    expect(store.listOpenChoiceCards("discord", "worker")).toEqual([]);
+    const retry = store.listOpenChoiceCards("discord", "worker")[0]!;
+    expect(retry).toMatchObject({ status: "open", clickCount: 0, messageId: card.messageId });
+    await orch.handleChoiceCardInteraction(click(retry, 2));
+    expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
     expect(store.get("discord:worker")?.acpSessionId).toBe("a-newer-conversation");
   });
 });

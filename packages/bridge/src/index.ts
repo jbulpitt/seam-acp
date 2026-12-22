@@ -65,7 +65,7 @@ import {
 } from "./inventory.js";
 import { createReleaseReceiptWriter, readRunningReleaseSha, type ReleaseReceiptWriter } from "./release-receipt.js";
 import { connectSessiond } from "./sessiond-connect.js";
-import type { SessiondClient } from "./sessiond-client.js";
+import { SessiondClientError, type SessiondClient } from "./sessiond-client.js";
 import { SupervisedSlots, forwardInput, type SupervisedBridgeFrame } from "./supervised-slots.js";
 import { bridgeHello } from "./hello.js";
 import { acquireProcessLease } from "./process-lease.js";
@@ -573,7 +573,8 @@ async function makeSlotManager(opts: {
       activateReplay?.();
     } catch (err: any) {
       console.error(`[bridge] Error handling cmd ${action}:`, err);
-      wsSend({ type: "cmd_reply", cmdId, error: err.message });
+      wsSend({ type: "cmd_reply", cmdId, error: err.message,
+        ...(err instanceof SessiondClientError ? { errorCode: err.code } : {}) });
     }
   }
 

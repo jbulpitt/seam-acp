@@ -77,6 +77,51 @@ async function runtimeFixture(fault: "before" | "accepted" | "effect" | "update"
 }
 
 describe("#536 evidence with #467's acceptance-scoped retry policy", () => {
+  it("never invokes the real ACP prompt after cancellation while RPC evidence is pending", async () => {
+    const h = await runtimeFixture("none");
+    let entered!: () => void, resume!: () => void;
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    h.runtime.onEvent(async event => {
+      if (event.kind !== "submission-evidence") return;
+      h.store.turnAttempts.recordSubmission(h.attempt, event.evidence);
+      if (event.evidence.phase === "rpc_invoked") { entered(); await gate; }
+    });
+    const turn = h.runtime.prompt("PRIVATE ORIGINAL").catch(error => error);
+    await reached;
+    await h.runtime.cancel();
+    resume();
+    await turn;
+    expect(h.prompts).toHaveLength(0);
+    expect(h.store.turnAttempts.get("job")!.submissions).toMatchObject([
+      { phase: "intent", outcome: "not_sent", acceptance: { state: "not_accepted", reason: "rpc_never_invoked" } },
+    ]);
+    expect(h.store.turnAttempts.get("job")!.submissions![0]!.rpcInvokedUtc).toBeUndefined();
+    expect(h.runtime.getSessionInfo()?.sessionId).toBe("session");
+  });
+
+  it("does not call an already queued SDK request unsent when cancellation arrives during write evidence", async () => {
+    const h = await runtimeFixture("none");
+    let entered!: () => void, resume!: () => void;
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    h.runtime.onEvent(async event => {
+      if (event.kind !== "submission-evidence") return;
+      h.store.turnAttempts.recordSubmission(h.attempt, event.evidence);
+      if (event.evidence.phase === "local_write_started") { entered(); await gate; }
+    });
+    const turn = h.runtime.prompt("PRIVATE ORIGINAL");
+    await reached;
+    const cancelled = h.runtime.cancel();
+    resume();
+    await cancelled;
+    await turn;
+    expect(h.prompts).toHaveLength(1);
+    expect(h.store.turnAttempts.get("job")!.submissions).toMatchObject([
+      { phase: "local_write_completed", acceptance: { state: "unknown", reason: "no_correlated_provider_ack" } },
+    ]);
+  });
+
   // Without the pre-call receipt, a crash before runtime.prompt disappears from the inventory.
   it("retains intent/unknown before submission and survives reopening", () => {
     const h = storeFixture(), evidence = newSubmissionEvidence("session");

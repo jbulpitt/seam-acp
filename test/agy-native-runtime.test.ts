@@ -311,6 +311,34 @@ if (fs.existsSync(${JSON.stringify(flag)})) {
     }
   });
 
+  it("redacts a synthetic secret in successful version-probe output when the version mismatches", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "seam-agy-version-mismatch-"));
+    const source = path.join(root, "probe.mjs"), flag = path.join(root, "changed");
+    const secret = "synthetic-mismatch-secret-1222";
+    const baseEnv = { ...process.env, AGY_DIAGNOSTIC_SECRET: secret };
+    fs.writeFileSync(source, `#!/usr/bin/env node\nimport fs from 'node:fs';
+process.stdout.write(fs.existsSync(${JSON.stringify(flag)})
+  ? 'agy changed ' + process.env.AGY_DIAGNOSTIC_SECRET + '\\n' : 'probe-version\\n');\n`);
+    const fixture = createManagedAgyFixture({ source, version: "probe-version", baseEnv });
+    try {
+      fs.writeFileSync(flag, "changed");
+      let failure: unknown;
+      try {
+        makeAgyNativeRuntime({ executable: fixture.executable, runtimeRoot: fixture.runtimeRoot, sha256: fixture.sha256,
+          version: "expected-next-version", credentialScope: "synthetic-mismatch-redaction", cwd: root, baseEnv });
+      } catch (error) { failure = error; }
+      expect(failure).toBeInstanceOf(Error);
+      const message = (failure as Error).message;
+      expect(message).toContain('version does not match AGY_VERSION: expected "expected-next-version"');
+      expect(message).toContain('observed "agy changed [redacted]"');
+      expect(message).not.toContain(secret);
+      expect(message).not.toContain("exit=");
+    } finally {
+      fixture.cleanup();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("does not share cached evidence across semantic credential scopes", () => {
     const fixture = createManagedAgyFixture();
     const alternate = createManagedAgyFixture();

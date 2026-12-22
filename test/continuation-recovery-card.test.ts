@@ -11,6 +11,7 @@ import { executionIdentity } from "../packages/core/src/core/dispatch/execution-
 import { makeChoiceCustomId, type ChoiceCard } from "../packages/core/src/core/choice/types.js";
 import type { TurnAttempt } from "../packages/core/src/core/dispatch/attempt-store.js";
 import type { ScheduledPrompt } from "../packages/core/src/core/scheduled-prompts/types.js";
+import { parkedTurnChoiceSpec } from "../packages/core/src/core/parked-turn-card.js";
 
 let dir: string;
 let store: SessionStore;
@@ -89,6 +90,20 @@ afterEach(() => {
 });
 
 describe("refused automatic continuation controls", () => {
+  it.each(["discord", "google-chat"])("keeps a saved legacy Resume/Cancel card usable on %s", async platform => {
+    const orch = controller(platform), attempt = parked(platform);
+    const posted = await orch.publishChoiceCard(store.get(`${platform}:worker`),
+      parkedTurnChoiceSpec(attempt.id, reason, { resume: "Resume", cancel: "Cancel" }));
+    expect(posted.ok).toBe(true);
+    const card = store.getChoiceCard(posted.choiceId)!;
+    store.close(); store = new SessionStore(path.join(dir, "seam.db"));
+    const next = controller(platform);
+    await next.handleChoiceCardInteraction(click(card, 1));
+    expect(store.turnAttempts.get(attempt.id)?.state).toBe("cancelled");
+    expect(store.get(`${platform}:worker`)?.acpSessionId).toBe("recorded-acp");
+    expect(store.getChoiceCard(card.id)?.status).not.toBe("open");
+  });
+
   it.each(["deleted", "locked"])("settles a target that becomes %s during the real boot bridge wait without a click", async state => {
     const attempt = parked(), orch = controller();
     const origin = "1543323221439414374";

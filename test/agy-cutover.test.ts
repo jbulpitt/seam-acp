@@ -8,7 +8,7 @@ import { pino } from "pino";
 import type { AgentAdapter } from "@seam/adapters";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
-import type { ModelCatalogService } from "../packages/core/src/core/model-catalog/service.js";
+import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
 
 const logger = pino({ level: "silent" }) as unknown as Logger;
@@ -41,7 +41,7 @@ describe("agy public identity cutover", () => {
       logger,
       store,
       profiles,
-      modelCatalog: {} as ModelCatalogService,
+      modelCatalog: fixtureModelCatalog(profiles),
       defaultAgentId: "agy",
       defaultModel: "raw-model-high",
       threadPresets: new Map(),

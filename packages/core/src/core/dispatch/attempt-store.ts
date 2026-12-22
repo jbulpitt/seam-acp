@@ -3,10 +3,10 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import type { DispatchResult, DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity } from "./execution-identity.js";
+import { compareExecutionIdentity, parseExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
-import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX } from "./recovery-story.js";
+import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
 
 export interface ReplyAudio {
   requestKey: string;
@@ -91,6 +91,7 @@ export interface TurnAttempt {
   stdoutFallback?: { count: number; reasons: Record<string, number>; lastUtc: string };
   submissions?: Array<SubmissionEvidence & { generation: number }>;
   remoteRecovery?: RemoteRecoveryBinding & { generation: number };
+  automaticReauthProof?: string | null;
   providerIdentity: string | null;
   source: "dispatch" | "inbound" | "schedule";
   /** The one Discord status card owned by this logical attempt. It survives
@@ -113,6 +114,7 @@ export interface TurnAttempt {
    * this evidence. Unresolved safety failures remain quarantined. */
   stalledUtc: string | null;
   stalledReason: string | null;
+  resumeLookupFailure?: { firstFailedUtc: string; cause: string; reason: string | null; waiting: boolean };
   stallNoticeUtc: string | null;
   /** Reason paired with the last delivered notice. Unlike the active stall
    * reason, this survives a reclaim so an identical boot refusal deduplicates. */
@@ -184,8 +186,8 @@ export class DispatchSuspendedError extends Error {
   }
 
   /** A resume cannot safely proceed and nobody else will finish it. */
-  static defect(dispatchId: string, reason: string): DispatchSuspendedError {
-    return new DispatchSuspendedError(dispatchId, reason, "defect");
+  static defect(dispatchId: string, reason: string, cause?: unknown): DispatchSuspendedError {
+    return new DispatchSuspendedError(dispatchId, reason, "defect", cause);
   }
 
   /**
@@ -216,7 +218,8 @@ interface TurnAttemptRow {
   stalled_utc: string | null; stalled_reason: string | null;
   stall_notice_utc: string | null; stall_notice_reason: string | null;
   status_card_channel: string | null; status_card_message: string | null; status_card_state_json: string | null;
-  reply_audio_json: string | null;
+  reply_audio_json: string | null; automatic_reauth_proof: string | null;
+  resume_lookup_json: string | null;
 }
 
 export class TurnAttemptStore {
@@ -259,6 +262,8 @@ export class TurnAttemptStore {
       "ALTER TABLE turn_attempts ADD COLUMN status_card_message TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN status_card_state_json TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN reply_audio_json TEXT",
+      "ALTER TABLE turn_attempts ADD COLUMN automatic_reauth_proof TEXT",
+      "ALTER TABLE turn_attempts ADD COLUMN resume_lookup_json TEXT",
     ]) {
       try { db.exec(ddl); } catch (err) {
         if (!(err instanceof Error) || !err.message.includes("duplicate column name")) throw err;
@@ -346,6 +351,7 @@ export class TurnAttemptStore {
       stdoutFallback: runtime?.stdoutFallback,
       submissions: runtime?.submissions,
       remoteRecovery: runtime?.remoteRecovery,
+      automaticReauthProof: row.automatic_reauth_proof ?? null,
       providerIdentity: row.provider_identity,
       source: row.source,
       statusCard: row.status_card_channel && row.status_card_message
@@ -364,6 +370,7 @@ export class TurnAttemptStore {
       updatedUtc: row.updated_utc,
       stalledUtc: row.stalled_utc,
       stalledReason: row.stalled_reason,
+      resumeLookupFailure: row.resume_lookup_json ? JSON.parse(row.resume_lookup_json) : undefined,
       stallNoticeUtc: row.stall_notice_utc,
       stallNoticeReason: row.stall_notice_reason,
     };
@@ -377,11 +384,12 @@ export class TurnAttemptStore {
       }
       if (old && old.generation === 0 && (old.state === "pending" || old.state === "suspended") && old.source === source) {
         this.db.prepare(`UPDATE turn_attempts SET generation=1, owner_boot=?, state='active',
-          identity=?, stalled_reason=NULL,
+          identity=?, stalled_reason=NULL, resume_lookup_json=?,
           stall_notice_reason=CASE WHEN stall_notice_utc IS NOT NULL
             THEN COALESCE(stall_notice_reason, stalled_reason) ELSE stall_notice_reason END,
           updated_utc=? WHERE id=? AND generation=0 AND state IN ('pending','suspended')`)
-          .run(ownerBoot, identity, new Date().toISOString(), spec.id);
+          .run(ownerBoot, identity, source === "schedule" && !operatorResume && old.resumeLookupFailure?.waiting
+            ? JSON.stringify(old.resumeLookupFailure) : null, new Date().toISOString(), spec.id);
       } else if (old) {
         // Two different events wore one throw: a live attempt somebody else is
         // still running, and an id whose recorded origin disagrees with the
@@ -432,12 +440,14 @@ export class TurnAttemptStore {
             "the previous provider process for this attempt is still running");
         }
         this.db.prepare(`UPDATE turn_attempts SET generation=generation+1,
-          owner_boot=?, identity=?, spec_json=?, state='active', stalled_reason=NULL,
+          owner_boot=?, identity=?, spec_json=?, state='active', stalled_reason=NULL, resume_lookup_json=?,
           stall_notice_reason=CASE WHEN stall_notice_utc IS NOT NULL
             THEN COALESCE(stall_notice_reason, stalled_reason) ELSE stall_notice_reason END,
           updated_utc=? WHERE id=? AND state='suspended'`)
           .run(ownerBoot, operatorResume ? identity : old.identity,
-            JSON.stringify(operatorResume ? spec : old.spec), new Date().toISOString(), spec.id);
+            JSON.stringify(operatorResume ? spec : old.spec),
+            source === "schedule" && !operatorResume && old.resumeLookupFailure?.waiting
+              ? JSON.stringify(old.resumeLookupFailure) : null, new Date().toISOString(), spec.id);
       } else {
         this.db.prepare(`INSERT INTO turn_attempts
           (id,generation,owner_boot,state,identity,spec_json,updated_utc,source,delivery_protocol)
@@ -617,18 +627,79 @@ export class TurnAttemptStore {
     }).immediate();
   }
 
+  /** Require a recorded provider message, not a wrapper-only completion. */
+  successfulReauthProof(held: TurnAttempt, proofId?: string): string | null {
+    if (held.automaticReauthProof || !isAwaitingReauth(held.stalledReason) || !held.stalledUtc) return null;
+    const parkedUtc = held.stalledUtc;
+    const target = parseExecutionIdentity(held.identity);
+    if (!target?.agent || !target.location) return null;
+    const rows = this.db.prepare(`SELECT * FROM turn_attempts WHERE state='completed'
+      AND prompt_started=1 AND json_extract(outcome_json, '$.status')='completed'
+      AND json_extract(outcome_json, '$.finishedUtc') > ? ${proofId ? "AND id=?" : ""}
+      ORDER BY updated_utc DESC`)
+      .all(...(proofId ? [held.stalledUtc, proofId] : [held.stalledUtc])) as TurnAttemptRow[];
+    for (const row of rows) {
+      const proof = this.decode(row), identity = parseExecutionIdentity(proof.identity);
+      if (proof.id === held.id || proof.outcome?.error || proof.outcome?.workerError
+        || identity?.agent !== target.agent || identity?.location !== target.location) continue;
+      if (proof.submissions?.some(entry => entry.generation === proof.generation
+        && entry.outcome === "completed" && entry.rpcInvokedUtc && entry.rpcInvokedUtc > parkedUtc
+        && entry.providerMessage?.state === "accepted" && entry.providerMessage.observations > 0
+        && entry.providerMessage.lastId)) return proof.id;
+    }
+    return null;
+  }
+
+  /** Spend the proof and record acceptance atomically, including after restart. */
+  claimReauthProof(held: TurnAttempt, proofId: string): boolean {
+    return this.db.transaction(() => {
+      const current = this.get(held.id);
+      if (!current || current.generation !== held.generation || current.state !== "suspended"
+        || current.stalledReason !== held.stalledReason || !this.canConfirmReauth(held.id)
+        || this.successfulReauthProof(current, proofId) !== proofId) return false;
+      return this.db.prepare(`UPDATE turn_attempts SET automatic_reauth_proof=?,
+        stalled_reason=?, updated_utc=?,
+        stall_notice_utc=CASE WHEN COALESCE(stall_notice_reason, stalled_reason) IS ? THEN stall_notice_utc ELSE NULL END
+        WHERE id=? AND generation=? AND state='suspended' AND automatic_reauth_proof IS NULL`)
+        .run(proofId, REAUTH_PROVEN_REPLY_TEXT, new Date().toISOString(), REAUTH_PROVEN_REPLY_TEXT,
+          held.id, held.generation).changes === 1;
+    }).immediate();
+  }
+
   /** Sign-in cannot select an older submitted task from a shared session. */
   canConfirmReauth(id: string): boolean {
     const current = this.get(id);
     const binding = current?.remoteRecovery;
-    if (!current?.promptStarted || !binding) return true;
-    // Terminal peers still changed the session head; settling them is not task evidence.
-    return !this.db.prepare(`SELECT 1 FROM turn_attempts
-      WHERE acp_session_id=? AND id<>? AND prompt_started=1
-        AND json_extract(runtime_json, '$.remoteRecovery.location')=?
-        AND json_extract(runtime_json, '$.remoteRecovery.slot')=?
-        AND json_extract(runtime_json, '$.remoteRecovery.acpSessionId')=? LIMIT 1`)
-      .get(binding.acpSessionId, id, binding.location, binding.slot, binding.acpSessionId);
+    if (!current?.promptStarted) return true;
+    const identity = parseExecutionIdentity(current.identity);
+    if (!current.acpSessionId) return true;
+    // Intent time is recorded at submission, unlike later settlement/reconciliation.
+    const firstSubmission = (attempt: TurnAttempt): number | undefined => {
+      const times = (attempt.submissions ?? []).filter(entry => entry.acpSessionId === attempt.acpSessionId
+        && entry.outcome !== "not_sent").map(entry => Date.parse(entry.intendedUtc)).filter(Number.isFinite);
+      return times.length ? Math.min(...times) : undefined;
+    };
+    const started = firstSubmission(current);
+    const peers = this.db.prepare(`SELECT * FROM turn_attempts
+      WHERE acp_session_id=? AND id<>? AND prompt_started=1`)
+      .all(current.acpSessionId, id) as TurnAttemptRow[];
+    return !peers.some(row => {
+      const peer = this.decode(row);
+      const other = parseExecutionIdentity(peer.identity);
+      const peerBinding = peer.remoteRecovery;
+      const sameSession = identity && other
+        ? other.agent === identity.agent && other.location === identity.location
+        : binding && peerBinding && peerBinding.location === binding.location
+          && peerBinding.slot === binding.slot && peerBinding.acpSessionId === binding.acpSessionId;
+      if (!sameSession) return false;
+      if (peer.state === "active" || peer.state === "suspended") return true;
+      const receipts = peer.submissions?.filter(entry => entry.acpSessionId === peer.acpSessionId);
+      if (receipts?.length && receipts.every(entry => entry.outcome === "not_sent")) return false;
+      const peerStarted = firstSubmission(peer);
+      // A terminal row's last update bounds its settlement, not its submission order.
+      if (peerStarted === undefined && started !== undefined && Date.parse(peer.updatedUtc) < started) return false;
+      return started === undefined || peerStarted === undefined || peerStarted >= started;
+    });
   }
 
   /** Adopt a bridge-completed result without claiming or prompting again. */
@@ -887,12 +958,16 @@ export class TurnAttemptStore {
     return { nonce, startedUtc };
   }
 
-  /** Acknowledges captured output after Discord evidence or enforced replay. */
-  markDeliveryDone(id: string): void {
-    this.db.prepare(`UPDATE turn_attempts SET delivery_done=1,
+  /** Acknowledges only the captured payload; concurrent prefix ACKs may advance. */
+  markDeliveryDone(id: string, expected?: Pick<TurnAttempt, "generation" | "ownerBoot" | "deliveryNonce" | "deliveryPayload">): boolean {
+    return this.db.prepare(`UPDATE turn_attempts SET delivery_done=1,
       delivery_abandoned_reason=NULL, delivery_uncertain_reason=NULL,
-      updated_utc=? WHERE id=? AND state='completed'`)
-      .run(new Date().toISOString(), id);
+      updated_utc=? WHERE id=? AND state='completed'
+        AND (? IS NULL OR (generation=? AND owner_boot=? AND delivery_nonce=?
+          AND json_remove(delivery_payload_json, '$.stream.delivered')=json_remove(?, '$.stream.delivered')))`)
+      .run(new Date().toISOString(), id, expected?.generation ?? null, expected?.generation ?? null,
+        expected?.ownerBoot ?? null, expected?.deliveryNonce ?? null,
+        expected ? JSON.stringify(expected.deliveryPayload) : null).changes === 1;
   }
 
   /** Terminal refusal for a completed payload whose delivery cannot be proven safely. */
@@ -923,13 +998,11 @@ export class TurnAttemptStore {
 
   /** Lifecycle disposition only. Never use this as done-artifact deletion proof. */
   isDeliveryDispositionTerminal(id: string): boolean {
-    const row = this.get(id);
-    return Boolean(
-      row &&
-      (row.state === "cancelled" ||
-        (row.state === "completed" &&
-          (row.deliveryDone || row.deliveryAbandonedReason || row.deliveryUncertainReason)))
-    );
+    const row = this.db.prepare(`SELECT state,delivery_done,delivery_abandoned_reason,delivery_uncertain_reason
+      FROM turn_attempts WHERE id=?`).get(id) as Pick<TurnAttemptRow,
+        "state" | "delivery_done" | "delivery_abandoned_reason" | "delivery_uncertain_reason"> | undefined;
+    return Boolean(row && (row.state === "cancelled" || (row.state === "completed"
+      && (row.delivery_done === 1 || row.delivery_abandoned_reason || row.delivery_uncertain_reason))));
   }
 
   /** Preserve quarantine until successful reclaim. A newly determined cause
@@ -940,10 +1013,37 @@ export class TurnAttemptStore {
       SET state='suspended',
           stalled_utc=COALESCE(stalled_utc,?),
           stall_notice_utc=CASE WHEN COALESCE(stall_notice_reason, stalled_reason) IS ? THEN stall_notice_utc ELSE NULL END,
-          stalled_reason=?, updated_utc=?
+          stalled_reason=?,
+          resume_lookup_json=CASE WHEN ? IS NOT json_extract(resume_lookup_json, '$.cause')
+            THEN json_set(resume_lookup_json, '$.waiting', json('false')) ELSE resume_lookup_json END,
+          updated_utc=?
       WHERE id=? AND state IN ('pending','active','suspended')
         AND (state != 'suspended' OR stalled_utc IS NULL OR stalled_reason IS NOT ?)`)
-      .run(now, reason, reason, now, id, reason).changes === 1;
+      .run(now, reason, reason, reason, now, id, reason).changes === 1;
+  }
+
+  recordResumeLookupFailure(a: TurnAttempt, cause: string, now = new Date().toISOString()): TurnAttempt["resumeLookupFailure"] {
+    const current = this.get(a.id);
+    if (!current || current.state !== "suspended" || current.generation !== a.generation
+      || current.ownerBoot !== a.ownerBoot || current.stalledReason !== a.stalledReason) return;
+    const failure = { firstFailedUtc: current.resumeLookupFailure?.firstFailedUtc ?? now,
+      cause, reason: current.stalledReason, waiting: true };
+    const changed = this.db.prepare(`UPDATE turn_attempts SET resume_lookup_json=?
+      WHERE id=? AND generation=? AND owner_boot=? AND state='suspended'`)
+      .run(JSON.stringify(failure), a.id, a.generation, a.ownerBoot).changes;
+    return changed ? failure : undefined;
+  }
+
+  resolveResumeLookupFailure(a: TurnAttempt): void {
+    this.db.prepare(`UPDATE turn_attempts SET resume_lookup_json=json_set(resume_lookup_json, '$.waiting', json('false'))
+      WHERE id=? AND generation=? AND owner_boot=? AND state IN ('active','suspended') AND resume_lookup_json IS NOT NULL`)
+      .run(a.id, a.generation, a.ownerBoot);
+  }
+
+  /** Boot hydration only; the reconciliation tick uses its in-memory index. */
+  listResumeLookupFailures(): TurnAttempt[] {
+    return (this.db.prepare(`SELECT * FROM turn_attempts WHERE state='suspended'
+      AND json_extract(resume_lookup_json, '$.waiting')=1`).all() as TurnAttemptRow[]).map(row => this.decode(row));
   }
 
   /** A parked prompt the agent refused before any output was never delivered. */
@@ -1159,15 +1259,77 @@ export class TurnAttemptStore {
       LIMIT 1`).get(acpSessionId, target, submissionId) !== undefined;
   }
 
-  list(state: TurnAttempt["state"], onUnreadable: (id: string, err: unknown) => void =
+  /** Workflow rows that can actually be displayed; delivered history stays in SQL. */
+  listWorkflowAttempts(state: "completed" | "suspended", target?: string, id?: string): TurnAttempt[] {
+    return this.readSelected(this.db.prepare(`SELECT id FROM turn_attempts WHERE state=?
+      ${state === "completed" ? `AND CASE
+        WHEN delivery_abandoned_reason IS NOT NULL THEN delivery_abandoned_reason != ''
+        WHEN delivery_uncertain_reason IS NOT NULL THEN delivery_uncertain_reason != ''
+        ELSE delivery_done IS NOT 1 END` : ""}
+      ${target ? "AND (NOT json_valid(spec_json) OR json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.target')=?)" : ""}
+      ${id ? "AND id=?" : ""}
+      ORDER BY id`).all(state, ...(target ? [target] : []), ...(id ? [id] : [])) as { id: string }[]);
+  }
+
+  /** Completed SQL attempts also suppress obsolete legacy ledger rows. */
+  hasWorkflowAttempt(id: string, target?: string): boolean {
+    const exists = this.db.prepare(`SELECT 1 FROM turn_attempts WHERE id=? AND state IN ('completed','suspended')
+      ${target ? "AND json_valid(spec_json) AND json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.target')=?" : ""}`)
+      .get(id, ...(target ? [target] : []));
+    if (!exists) return false;
+    // Only overlapping legacy rows need this read; unreadable modern rows did
+    // not suppress them in the original inventory either.
+    try { return this.get(id) !== null; }
+    catch (err) {
+      console.error("dispatch: unreadable SQL attempt; other attempts remain available", id, err);
+      return false;
+    }
+  }
+
+  listScheduledOutputCandidates(state: "cancelled" | "completed"): TurnAttempt[] {
+    return this.readSelected(this.db.prepare(`SELECT a.id FROM turn_attempts a
+      JOIN scheduled_occurrences o ON o.id=a.id
+      WHERE a.source='schedule' AND a.state=? AND ${state === "cancelled" ? "o.settled IS NOT 1"
+        : `(o.settled IS NOT 1 OR (a.delivery_done IS NOT 1 AND COALESCE(a.delivery_abandoned_reason,'')=''
+          AND COALESCE(a.delivery_uncertain_reason,'')=''))`}
+      ORDER BY a.id`).all(state) as { id: string }[]);
+  }
+
+  listInboundOutputCandidates(state: "cancelled" | "completed", unfinished: readonly string[] = []): TurnAttempt[] {
+    return this.readSelected(this.db.prepare(`SELECT a.id FROM turn_attempts a
+      JOIN inbound_admissions i ON i.message_id=substr(a.id,9)
+      WHERE a.source='inbound' AND a.state=? AND ${state === "cancelled"
+        ? "(i.state IN ('pending','running') OR a.id IN (SELECT value FROM json_each(?)))"
+        : `a.delivery_done IS NOT 1 AND a.outcome_json IS NOT NULL
+          AND (NOT json_valid(a.spec_json) OR i.channel_ref=json_extract(CASE WHEN json_valid(a.spec_json) THEN a.spec_json END,'$.target'))`}
+      ORDER BY a.id`).all(state, ...(state === "cancelled" ? [JSON.stringify(unfinished)] : [])) as { id: string }[]);
+  }
+
+  /** Check the caller's SQL ledger predicate before reading private outcome JSON. */
+  listCompletionProjections(needsProjection: (id: string) => boolean,
+    onUnreadable: (id: string, err: unknown) => void): TurnAttempt[] {
+    const ids = this.db.prepare(`SELECT id FROM turn_attempts
+      WHERE source='dispatch' AND state IN ('completed','cancelled')
+      ORDER BY CASE state WHEN 'completed' THEN 0 ELSE 1 END,id`).all() as { id: string }[];
+    const selected = ids.filter(({ id }) => {
+      try { return needsProjection(id); }
+      catch (err) { onUnreadable(id, err); return false; }
+    });
+    return this.readSelected(selected, onUnreadable);
+  }
+
+  private readSelected(ids: { id: string }[], onUnreadable: (id: string, err: unknown) => void =
     (id, err) => console.error("dispatch: unreadable SQL attempt; other attempts remain available", id, err)): TurnAttempt[] {
     const attempts: TurnAttempt[] = [];
-    for (const { id } of this.db.prepare("SELECT id FROM turn_attempts WHERE state=? ORDER BY id").all(state) as { id: string }[]) {
-      // Refuse only the unreadable row, never the entire recovery inventory.
-      // Its SQL record remains available for inspection; other rows proceed.
+    for (const { id } of ids) {
       try { const a = this.get(id); if (a) attempts.push(a); }
       catch (err) { onUnreadable(id, err); }
     }
     return attempts;
+  }
+
+  list(state: TurnAttempt["state"], onUnreadable?: (id: string, err: unknown) => void): TurnAttempt[] {
+    return this.readSelected(this.db.prepare("SELECT id FROM turn_attempts WHERE state=? ORDER BY id")
+      .all(state) as { id: string }[], onUnreadable);
   }
 }

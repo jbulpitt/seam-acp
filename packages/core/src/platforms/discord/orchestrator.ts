@@ -12,7 +12,7 @@ import { matchesContextBudget, validContextUsage, type ContextBudgetIdentity, ty
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { ActionCardManager } from "../../core/action-cards/manager.js";
 import { SessionActions, attachCompactedSession, fitTranscriptToWindow } from "../../core/session-actions.js";
@@ -99,10 +99,9 @@ import {
 import { parseSessionCoverage, detectGaps, type TimeRange, type GapReport } from "../../core/compaction/gap-detector.js";
 import { runPremiumCompaction, type PremiumCompactionResult, type RunAgent } from "../../core/compaction/pipeline.js";
 import {
-  DISCORD_COMPACTION_EXECUTOR_LABEL,
   DISCORD_COMPACTION_MODEL,
   discordCompactionExecutor,
-  requireExactCatalogModel,
+  selectDiscordCompactionModel,
   resolveDiscordCompactionProfile,
 } from "../../core/compaction/discord-executor.js";
 import { pinnedFactsPrompt, parseJsonOutput, mergePinnedFacts, coercePinnedFacts, PINNED_FACTS_JSON_SCHEMA, assembleNewSession, type PinnedFacts } from "../../core/compaction/prompts.js";
@@ -117,7 +116,8 @@ import { rebuildMigratedAgySession } from "../../core/agy-identity-migration.js"
 import type { WakeManager } from "../../core/wake/manager.js";
 import type { WakeEvent, WakeScheduleRequest } from "../../core/wake/types.js";
 import type { ParkedPromptManager } from "../../core/parked-prompts/manager.js";
-import type { ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
+import { QUEUED_BATCH_COMPONENT, queuedBatchActions, parseQueuedBatchAction } from "../../core/parked-prompts/controls.js";
+import type { ParkedAttachment, ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
   saveParkedAttachment,
@@ -344,10 +344,10 @@ import type { SessionStore } from "../../core/session-store.js";
 import { makeSessionId } from "../../core/session-store.js";
 import {
   ElicitationManager,
-  type CodexAsyncAnswerDelivery,
 } from "../../core/elicitation/manager.js";
 import type { InboundAdmission } from "../../core/inbound-admission/types.js";
 import { CANCEL_SIGNAL_TIMEOUT_MS, DefaultAgentUnavailableError, SessionRouter, simpleCardGifForRender, statusCardStyleForRender } from "../../core/session-router.js";
+import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "../../core/parked-agents.js";
 import {
   describeFastModeOutcome,
 } from "../../core/fast-mode.js";
@@ -469,6 +469,7 @@ import { isWithinRoot } from "../../core/path-utils.js";
 import {
   applyVoiceNoteTranscriptions,
   formatHeardMessage,
+  voiceNoteSourceUrl,
   isVoiceNoteAttachment,
   withoutVoiceNotes,
 } from "../../core/audio/voice-notes.js";
@@ -838,6 +839,7 @@ export class Orchestrator {
   private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
+  private reauthProofBootChecked = false;
   private readonly dispatchAcquisitions = new Set<DispatchAcquisitionPhase>();
 
   /** Final restart cutoff, NOT ordinary drain/admission or intentional cancel.
@@ -961,6 +963,8 @@ export class Orchestrator {
   private readonly remoteAdoptionFinishers = new Map<string, (retainChild?: boolean) => void>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
+  private resumeLookupRetries?: Map<string, { generation: number; nextCheck: number; expiresAt: number; running?: boolean }>;
+  private resumeLookupRetriesLoaded = false;
   private readonly remoteRecoveryLogFailures = new Map<string, {
     cause: string; err: unknown; sinceMs: number; lastLoggedMs: number;
   }>();
@@ -1051,8 +1055,6 @@ export class Orchestrator {
       adapter: this.adapter,
       logger: this.logger,
       currentUserId: (channelRef) => this.currentAuthorIds.get(channelRef),
-      isTurnActive: (channelRef) => this.channelQueues.has(this.queueChannelRef(channelRef)),
-      onCodexAsyncAnswer: (delivery) => this.admitCodexAsyncAnswer(delivery),
       owner: async (row, response) => {
         const record = this.store.get(row.sessionRecordId);
         if (!record || record.acpSessionId !== row.acpSessionId) return {
@@ -1240,6 +1242,8 @@ export class Orchestrator {
       },
     });
     this.store.turnAttempts.onSettled(id => {
+      this.trackContinuation(this.confirmProvenSignins(id).catch(err =>
+        this.logger.warn({ err, attemptId: id }, "completed-turn sign-in confirmation failed")));
       this.trackContinuation(this.retireParkedTurnCards(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "parked-turn card retirement failed")));
       this.trackContinuation(this.actionCards.finishAttempt(id).catch(err =>
@@ -1342,6 +1346,7 @@ export class Orchestrator {
       ? this.modelCatalog.knownBindings()
       : [];
     for (const { agentId, location } of knownBindings) {
+      if (isGrokDisabled(agentId, this.config.GROK_ENABLED)) continue;
       if (this.bridgeHub?.get(location)) continue;
       const ids = out.get(location) ?? new Set<string>();
       ids.add(agentId);
@@ -1831,6 +1836,8 @@ export class Orchestrator {
       { namespace: "seam-elicit:", types: ["button", "select", "modal"], lifetime: "persistent", access: "read-only", authorization: "user",
         acknowledgement: evt => evt.kind === "button" && evt.customId.startsWith("seam-elicit:answer:") ? "modal" : "update",
         handle: evt => this.elicitations.handleComponent(evt) },
+      { namespace: QUEUED_BATCH_COMPONENT, types: ["button"], lifetime: "persistent", access: "mutating", authorization: "user",
+        acknowledgement: "update", handle: evt => this.handleQueuedBatchComponent(evt) },
       { namespace: "seam-tts:", types: ["button", "select", "modal"], lifetime: "persistent", access: "read-only", authorization: "user",
         acknowledgement: "update", handle: evt => this.handleTtsEditorComponent(evt) },
       { namespace: "tvc:", types: ["button", "select", "modal"], lifetime: "persistent", access: "read-only", authorization: "user",
@@ -1871,10 +1878,12 @@ export class Orchestrator {
           await this.loadPlugins();
           const contribution = this.plugins.components.get(evt.customId, evt.kind);
           if (contribution) {
-            const access = { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
+            const queueControl = contribution.namespace === QUEUED_BATCH_COMPONENT;
+            const access = queueControl ? Orchestrator.slashAccess("queue")
+              : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
             const scope = evt.channel.parentId ?? evt.channel.id;
             const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
-            const refusal = !this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId) ? "This user is not allowed to use Seam."
+            const refusal = !(queueControl ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
               : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
               : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
               : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
@@ -1912,6 +1921,7 @@ export class Orchestrator {
     this.adapter.setActiveChannelCheck?.((ref) => this.store.isChannelActive(ref));
     this.watchSentinel();
     this.watchQueueWedges();
+    this.trackContinuation(this.recoverBatchCancellations());
   }
 
   /** Rebind cards to their surviving requests; retire only requests that ended. */
@@ -2030,9 +2040,11 @@ export class Orchestrator {
 
   /** True when this thread has admitted work, including a tail whose runtime
    * has gone idle while its renderer/finalizer remains wedged (#180). */
-  isChannelBusy(channelRef: string): boolean {
-    if (this.channelQueues.has(this.queueChannelRef(channelRef))) return true;
-    return this.store.listInboundNonterminal(channelRef).length > 0;
+  isChannelBusy(channel: string | ChannelRef): boolean {
+    const id = typeof channel === "string" ? channel : channel.id;
+    const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
+    if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
+    return this.store.listInboundNonterminal(id).some(row => row.platform === platform && !row.commandResult);
   }
 
   private queueEpoch(channelRef: string): number {
@@ -2471,18 +2483,141 @@ export class Orchestrator {
     throw error;
   }
 
-  private async handleIncomingMessage(msg: IncomingMessage): Promise<void> {
+  /** A refused input cannot supersede the thread's executing turn. */
+  private async refuseDisabledGrokInput(msg: IncomingMessage): Promise<boolean> {
+    if (this.config.GROK_ENABLED !== false) return false;
+    const record = this.store.getByChannel(msg.channel.platform, msg.channel.id)
+      ?? this.router.previewSessionRecord({ platform: msg.channel.platform, channelRef: msg.channel.id,
+        ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
+    const described = this.router.describeConfig(record);
+    if (!isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)) return false;
+    if (!msg.messageId) {
+      await this.adapter.sendMessage(msg.channel, GROK_DISABLED_MESSAGE);
+      return true;
+    }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(msg.messageId)) throw new Error(`invalid ${msg.channel.platform} message id`);
+    const now = new Date().toISOString();
+    if (!this.store.get(record.id)) this.store.upsert(record);
+    // Admission must not cancel earlier inbound work for a refused prompt.
+    const admitted = this.store.admitInbound({ messageId: msg.messageId, platform: msg.channel.platform,
+      channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, sessionRecordId: record.id,
+      authorId: msg.authorId, authorName: msg.authorName ?? null, text: msg.text, attachments: msg.attachments ?? [],
+      preemptive: false, deliveryChannel: msg.deliveryChannel, createdUtc: now });
+    msg.onAdmitted?.();
+    if (!admitted) return true;
+    const epoch = this.queueEpoch(this.queueChannelRef(msg.channel.id, msg.channel.platform));
+    if (!this.store.claimInbound(msg.messageId, epoch, now)) return true;
+    const { lastContextUsage: _usage, ...config } = this.store.readConfig(record);
+    const identity = executionIdentity({ agent: described.agent.value, location: described.location.value,
+      model: described.model.value, effort: described.effort.value, cwd: described.cwd.value, config });
+    this.store.turnAttempts.registerOwner(this.attemptBoot);
+    const attempt = this.store.turnAttempts.claim({ id: inboundAttemptId(msg.messageId), target: msg.channel.id,
+      targetPlatform: msg.channel.platform, prompt: msg.text, session: "live", kind: "parked", createdUtc: now },
+      identity, this.attemptBoot, "inbound");
+    if (!this.store.turnAttempts.complete(attempt, { id: attempt.id, target: msg.channel.id,
+      status: "failed", error: GROK_DISABLED_MESSAGE, output: "", finishedUtc: now })) return true;
+    await this.sendTerminalAttemptDelivery(attempt.id, msg.channel, { kind: "message", text: GROK_DISABLED_MESSAGE });
+    this.store.turnAttempts.markDeliveryDone(attempt.id);
+    this.store.completeInbound(msg.messageId, epoch, new Date().toISOString());
+    return true;
+  }
+
+  private readonly userAdmissionTails = new Map<string, Promise<void>>();
+
+  messagesWhileBusy(channel: ChannelRef): "interrupt" | "queue" | "inbox" {
+    const record = this.store.getByChannel(channel.platform, channel.id);
+    const mode = record && this.store.readConfig(record).messagesWhileBusy;
+    return mode ?? (this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt");
+  }
+
+  setMessagesWhileBusy(channel: ChannelRef, mode: "interrupt" | "queue"): void {
+    const record = this.router.ensureSessionRecord({ platform: channel.platform, channelRef: channel.id,
+      ...(channel.parentId ? { parentRef: channel.parentId } : {}), cwd: this.config.REPOS_ROOT });
+    const cfg = this.store.readConfig(record);
+    record.configJson = this.store.writeConfig({ ...cfg, messagesWhileBusy: mode });
+    record.updatedUtc = new Date().toISOString();
+    this.store.upsert(record);
+  }
+
+  /** Commands wait for admission, not for the agent's eventual completion. */
+  async submitUserMessage(msg: IncomingMessage, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
+    let admit!: () => void;
+    let refuse!: (cause: unknown) => void;
+    const admitted = new Promise<void>((resolve, reject) => { admit = resolve; refuse = reject; });
+    void this.handleIncomingMessage({ ...msg, onAdmitted: () => { msg.onAdmitted?.(); admit(); } }, undefined, batch)
+      .then(admit, refuse);
+    await admitted;
+  }
+
+  private async handleIncomingMessage(msg: IncomingMessage, recovered?: InboundAdmission, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
+    if (!msg.messageId) return this.handleAdmittedUserMessage(msg);
+    const key = this.queueChannelRef(msg.channel.id, msg.channel.platform);
+    const previous = this.userAdmissionTails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const tail = previous.then(() => gate);
+    this.userAdmissionTails.set(key, tail);
+    await previous;
+    try {
+      if (!recovered && this.store.getInbound(msg.messageId)) { msg.onAdmitted?.(); return; }
+      const interrupt = msg.userMessageAction === "interrupt";
+      await this.handleAdmittedUserMessage({ ...msg, onAdmitted: () => {
+        msg.onAdmitted?.();
+        // The durable response can be acknowledged before the replacement is placed.
+        if (!interrupt) release();
+      } }, recovered, interrupt ? release : undefined, batch);
+    } finally {
+      release();
+      if (this.userAdmissionTails.get(key) === tail) this.userAdmissionTails.delete(key);
+    }
+  }
+
+  private async handleAdmittedUserMessage(msg: IncomingMessage, recovered?: InboundAdmission,
+    releaseInterruptAdmission?: () => void, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
+    // Refuse before interrupt/queue admission can change existing work.
+    if (!msg.userMessageAction && await this.tryConsumeConfigEditorRiderUpload(msg)) return;
+    if (!recovered) {
+      try {
+        if (await this.refuseDisabledGrokInput(msg)) return;
+      } catch (error) {
+        return this.reportDefaultAgentRefusal(msg, error);
+      }
+    }
     const channelId = msg.channel.id;
     const preemptive = msg.preemptive !== false;
+    let admissionId = recovered?.messageId;
+    let record = recovered ? this.store.get(recovered.sessionRecordId) ?? undefined : undefined;
+    if (recovered) msg.onAdmitted?.();
+    if (msg.userMessageAction === "interrupt" && !recovered) {
+      record = this.router.ensureSessionRecord({ platform: msg.channel.platform, channelRef: channelId,
+        ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
+      const accepted = this.store.admitUserInterrupt({ messageId: msg.messageId!, platform: msg.channel.platform,
+        channelRef: channelId, parentRef: msg.channel.parentId, sessionRecordId: record.id,
+        authorId: msg.authorId, authorName: msg.authorName, text: msg.text,
+        attachments: msg.attachments, deliveryChannel: msg.deliveryChannel, createdUtc: new Date().toISOString() }, batch);
+      if (batch && !accepted) throw new Error("This batch changed or is no longer waiting. No running turn was interrupted.");
+      msg.onAdmitted?.();
+      if (!accepted) return;
+      admissionId = msg.messageId;
+      if (accepted.parked) {
+        await this.editParkedNotice(accepted.parked, "🚫 Cancelled — an explicit interrupt is replacing this batch.");
+        await this.cleanupParkedAttachments(accepted.parked);
+      }
+    }
 
-    // Config editor: next file from the editor owner becomes the draft rider.
-    // Must run before abort / park so the upload is not treated as a new turn.
-    if (await this.tryConsumeConfigEditorRiderUpload(msg)) return;
+    const waiting = this.isChannelBusy(msg.channel) || !!this.store.getParkedByChannel(msg.channel.platform, channelId);
+    const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
+      : this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt";
+    if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" && busyMode === "queue" &&
+        waiting)) {
+      await this.appendQueuedUserMessage(msg);
+      return;
+    }
 
     // Supersede the live ACP's request before admission; isolated permissions
     // keep their own owner. A typed answer is a new turn, not a form reply.
     let supersededElicitation = 0;
-    if (msg.raw && preemptive) {
+    if ((msg.raw || msg.messageId) && preemptive) {
       const existing = this.store.getByChannel(msg.channel.platform, channelId);
       if (existing) {
         supersededElicitation = await this.elicitations.cancelForSession(
@@ -2497,7 +2632,7 @@ export class Orchestrator {
     // Inbox mode routes replies before generation changes or aborts; the agent
     // reads them cooperatively. Abort mode continues through the interrupt path.
     if (
-      this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" &&
+      busyMode === "inbox" && msg.userMessageAction !== "interrupt" &&
       preemptive &&
       this.channelQueues.has(this.queueChannelRef(channelId, msg.channel.platform)) &&
       supersededElicitation === 0
@@ -2519,20 +2654,19 @@ export class Orchestrator {
 
     // Clear superseded parked work before abort so turn-end cannot fire it.
     // Offline-bridge parking replaces the row instead.
-    if (msg.raw && preemptive && !this.wouldParkForOfflineBridge(msg)) {
+    if ((msg.raw || msg.messageId) && preemptive && msg.userMessageAction !== "interrupt" && !this.wouldParkForOfflineBridge(msg)) {
       this.lastUserMessageAt.set(channelId, Date.now());
+      this.store.cancelUnstartedUserBatches(msg.channel.platform, channelId);
       await this.clearParkedForChannel(
         channelId,
-        "🚫 Cancelled — a newer message is running instead."
+        "🚫 Cancelled — a newer message is running instead.", msg.channel.platform
       );
     }
 
     // Make a real Discord prompt durable BEFORE it waits on an in-memory tail.
     // Synthetic turns intentionally have no messageId and keep using their
     // existing durable owner (dispatch/wake/schedule/parked).
-    let admissionId: string | undefined;
-    let record: SessionRecord | undefined;
-    if (msg.messageId && !this.wouldParkForOfflineBridge(msg)) {
+    if (!admissionId && msg.messageId) {
       // Also a file name (inbound-<id>.json); adapters emit a safe encoding.
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(msg.messageId)) {
         throw new Error(`invalid ${msg.channel.platform} message id`);
@@ -2627,6 +2761,8 @@ export class Orchestrator {
       }
     }
 
+    if (msg.userMessageAction === "interrupt" && admissionId) this.store.markInboundInterruptApplied(admissionId);
+
     // Park offline bridges after interruption, before runtime acquisition.
     // Recover fenced dispatches on exit so interrupted work is not stranded.
     let parked = false;
@@ -2637,6 +2773,7 @@ export class Orchestrator {
       throw err;
     }
     if (parked) {
+      releaseInterruptAdmission?.();
       await resumeQueuedDispatches();
       return;
     }
@@ -2665,6 +2802,7 @@ export class Orchestrator {
         }
       }
     });
+    releaseInterruptAdmission?.();
     await resumeQueuedDispatches();
     await turn;
   }
@@ -2774,6 +2912,8 @@ export class Orchestrator {
         }
         endTurn();
         if (inboundMessageId) meta.inboundMessageIds?.delete(inboundMessageId);
+        // FIFO may release before finalization completes its inbound receipt.
+        if (!this.channelQueues.has(channelId)) this.trackContinuation(this.tryFireParked(channelId));
       }
     });
     // Keep the stored link nonrejecting so later tasks run without unhandled
@@ -2802,6 +2942,7 @@ export class Orchestrator {
       ...(row.authorName ? { authorName: row.authorName } : {}),
       authorIsBot: false,
       text: row.text,
+      ...(row.userMessageAction ? { userMessageAction: row.userMessageAction } : {}),
       ...(row.deliveryChannel ? { deliveryChannel: row.deliveryChannel } : {}),
       ...(!row.preemptive ? { preemptive: false } : {}),
       ...(row.attachments.length > 0 ? { attachments: row.attachments } : {}),
@@ -2911,6 +3052,9 @@ export class Orchestrator {
   private startRecoveredInbound(row: InboundAdmission, operatorResume = false,
     queueFence?: ChannelQueueFence, assertCurrent?: () => void): Promise<void> {
     const msg = this.inboundMessage(row);
+    if (row.userMessageAction === "interrupt" && !row.interruptApplied && !queueFence) {
+      return this.handleIncomingMessage(msg, row);
+    }
     const run = async (fence: ChannelQueueFence) => {
       if (this.restartCutoff) return;
       assertCurrent?.();
@@ -2946,37 +3090,6 @@ export class Orchestrator {
         );
       }
     });
-  }
-
-  private async admitCodexAsyncAnswer(delivery: CodexAsyncAnswerDelivery): Promise<boolean> {
-    const { row } = delivery;
-    if (!/^\d+$/.test(delivery.interactionId) || !row.acpSessionId) return false;
-    const current = this.store.get(row.sessionRecordId);
-    if (!current || current.platform !== row.platform || current.channelRef !== row.channelRef ||
-        current.acpSessionId !== row.acpSessionId) return false;
-    const input = {
-      messageId: delivery.interactionId,
-      platform: row.platform,
-      channelRef: row.channelRef,
-      parentRef: row.parentRef,
-      sessionRecordId: row.sessionRecordId,
-      authorId: row.authorizedUserId,
-      authorName: delivery.authorName ?? null,
-      text: delivery.prompt,
-      attachments: [],
-      expectedAcpSessionId: row.acpSessionId,
-      preemptive: false,
-      createdUtc: new Date().toISOString(),
-    };
-    const inserted = this.store.admitInbound(input);
-    const admission = this.store.getInbound(delivery.interactionId);
-    if (!admission || admission.platform !== input.platform ||
-        admission.channelRef !== input.channelRef ||
-        admission.sessionRecordId !== input.sessionRecordId ||
-        admission.authorId !== input.authorId || admission.text !== input.text ||
-        admission.expectedAcpSessionId !== input.expectedAcpSessionId || admission.preemptive) return false;
-    if (inserted || admission.state === "pending") this.startRecoveredInbound(admission);
-    return true;
   }
 
   /** Fence and repair exactly one thread at an operator's explicit request. */
@@ -3257,7 +3370,8 @@ export class Orchestrator {
         prompt: "",
         attachments: msg.attachments ?? [],
         ...(channel.platform !== PLATFORM && this.adapter.downloadAttachment ? {
-          downloadFn: (_url: string, attachment: MessageAttachment) => this.adapter.downloadAttachment!(attachment),
+          downloadFn: (url: string, attachment: MessageAttachment) => attachment.platform
+            ? this.adapter.downloadAttachment!(attachment) : this.downloadAttachmentBytes(url),
         } : {}),
         provider: this.config.SEAM_GEMINI_SPEECH_PROVIDER,
         apiKey: this.config.SEAM_GEMINI_API_KEY,
@@ -4041,7 +4155,7 @@ export class Orchestrator {
         status.setState("Waiting");
         status.setAction("Reconnecting to session…");
         await refresh(true);
-      });
+      }, undefined, described.agent.value);
       this.assertQueueFence(queueFence);
       const refusal = humanRefusal();
       if (refusal) throw refusal;
@@ -4148,10 +4262,6 @@ export class Orchestrator {
           }
           case "recovery": {
             await this.adapter.sendMessage(msg.channel, event.message);
-            return;
-          }
-          case "async-user-input": {
-            await this.elicitations.createCodexAsync(record, event);
             return;
           }
           case "agent-text": {
@@ -4366,7 +4476,7 @@ export class Orchestrator {
             // A corrected window can clear an earlier conservative estimate.
             agyAutoCompactNeeded =
               this.config.AGY_AUTO_COMPACT_THRESHOLD > 0 &&
-              described.agent.value.startsWith("agy") &&
+              (described.agent.value.startsWith("agy") || this.router.getProfile(described.agent.value, described.location.value)?.harness === "agy") &&
               used / size >= this.config.AGY_AUTO_COMPACT_THRESHOLD;
             void refresh();
             return;
@@ -4381,7 +4491,7 @@ export class Orchestrator {
       // Voice notes are transcribed before the first card post so the Heard:
       // line lands above the status card, in the order the user reads them.
       const voiceNoteText = msg.attachments?.length
-        ? await this.transcribeVoiceNotes(msg, channel)
+        ? await this.transcribeVoiceNotes(msg, msg.deliveryChannel ?? channel)
         : undefined;
       let downloadRejected: RejectedAttachment[] = [];
       if (msg.attachments?.length && this.adapter.downloadAttachment) {
@@ -4497,8 +4607,9 @@ export class Orchestrator {
           { agentId: described.agent.value, location: described.location.value },
           selectedModel
         )?.visionMode;
+        const promptCapabilities = activeRuntime.getPromptCapabilities();
         const visionRouting = resolveModelVisionRouting(
-          activeRuntime.getPromptCapabilities()?.image,
+          promptCapabilities?.image,
           visionMode
         );
         const { inline, hint } = await this.partitionAndStageAttachments(
@@ -4511,7 +4622,8 @@ export class Orchestrator {
                 effectiveCwd,
                 filename,
                 bytes
-              ).then((result) => result.path)
+              ).then((result) => result.path),
+          promptCapabilities?.embeddedContext
         );
         if (hint) promptText = promptText ? `${promptText}${hint}` : hint.trimStart();
         promptAttachments = inline.length > 0 ? withoutVoiceNotes(inline) : undefined;
@@ -4928,7 +5040,8 @@ export class Orchestrator {
       status.setState("Failed");
       status.setAction(this.renderer.trimShort(isSessionGoneError(err) ? "Session lost — please resend your message." : errMsg, 120));
       if (humanAttempt && humanOutcomeOwned && !humanDelivered) {
-        await this.adapter.sendMessage(channel, `The turn failed before its response was delivered.${
+        await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
+          ? GROK_DISABLED_MESSAGE : `The turn failed before its response was delivered.${
           readErrorClassification(err)?.errorKind === "output_overflow" ? ` ${errMsg}` : ""
         }`);
         // A captured successful output must remain deliverable even if a
@@ -5351,6 +5464,8 @@ export class Orchestrator {
         return this.cmdSteer(interaction);
       case "queue":
         return this.cmdQueue(interaction);
+      case "interrupt":
+        return this.cmdInterrupt(interaction);
       case "workflows":
         return this.cmdWorkflows(interaction);
       case "rebuild":
@@ -5376,6 +5491,7 @@ export class Orchestrator {
   ): Promise<void> {
     let captured = "";
     runtime.onEvent(async (event) => {
+      if (event.kind === "submission-evidence") return;
       if (event.kind === "agent-text") {
         captured += event.text;
         return;
@@ -5688,12 +5804,13 @@ export class Orchestrator {
     };
     const acquire = <T>(operation: () => Promise<T>): Promise<T> =>
       opts.lifecycle?.acquire ? opts.lifecycle.acquire(operation) : operation();
-    const waitForHost = (location: string): Promise<void> => this.waitForTurnHost(
+    const waitForHost = (location: string, agentId = activityBinding?.agentId): Promise<void> => this.waitForTurnHost(
       typeof opts.logContext?.dispatch === "string" ? opts.logContext.dispatch
         : opts.correlationId ?? (target && isSessionRecord(target) ? target.id : activityTurnId),
       location, undefined, outputTo
         ? async () => { await this.adapter.sendMessage(outputTo, "Reconnecting to session…"); }
         : undefined,
+      undefined, agentId,
     );
     const runPrompt = async (rt: AgentRuntime): Promise<PromptOutcome | "timeout"> => {
       if (activityBinding) await waitForHost(activityBinding.location);
@@ -5937,7 +6054,8 @@ export class Orchestrator {
           cwd: opts.cwd ?? this.config.REPOS_ROOT,
         });
     try {
-      await waitForHost(this.router.describeConfig(record).location.value);
+      const binding = this.router.describeConfig(record);
+      await waitForHost(binding.location.value, binding.agent.value);
       if (!opts.resumeSessionId) await this.ensureOwnSession(record, target);
       const liveConfig = this.router.describeConfig(record);
       const resumeSessionId = opts.resumeSessionId || record.acpSessionId;
@@ -6097,11 +6215,19 @@ export class Orchestrator {
     const LARGE_PROMPT_THRESHOLD = 100 * 1024; // 100 KB
     return async (prompt: string, label: string, runOpts?: { jsonSchema?: Record<string, unknown> }): Promise<string> => {
       let tempFile: string | undefined;
+      const location = opts?.location ?? "local";
+      const hub = this.bridgeHub;
+      const stageContext = { compaction: label, analysisAgent: profile.id, analysisModel: model,
+        analysisHost: location, promptChars: prompt.length, structured: Boolean(runOpts?.jsonSchema) };
+      this.logger.info(stageContext, "compaction analysis stage started");
       try {
         let actualPrompt = prompt;
         if (prompt.length > LARGE_PROMPT_THRESHOLD) {
-          tempFile = path.join(os.tmpdir(), `compaction-prompt-${label}-${Date.now()}.txt`);
-          await fsp.writeFile(tempFile, prompt, "utf8");
+          if (!hub) throw new Error("bridge hub is not ready");
+          await this.waitForTurnHost(`compaction-${randomUUID()}`, location);
+          const staged = await hub.writeAttachment(location, cwd, `compaction-prompt-${randomUUID()}.txt`,
+            Buffer.from(prompt, "utf8"), { temporary: true });
+          tempFile = staged.path;
           actualPrompt =
             `Your full instructions and content have been saved to the file: ${tempFile}\n` +
             `Read that file NOW and follow all instructions in it. ` +
@@ -6126,20 +6252,18 @@ export class Orchestrator {
           ...(effort ? { effort } : {}),
           ...(runOpts?.jsonSchema ? { jsonSchema: runOpts.jsonSchema } : {}),
           awaitIdle: true,
-          logContext: {
-            compaction: label,
-            analysisAgent: profile.id,
-            analysisModel: model,
-            structured: Boolean(runOpts?.jsonSchema),
-          },
+          logContext: stageContext,
         });
         // The pipeline treats a rejected stage as a recoverable per-chunk
         // failure, so propagate the ORIGINAL error, not a re-wrapped one.
         if (result.error) throw result.cause ?? new Error(result.error);
         return result.text;
       } finally {
-        if (tempFile) {
-          await fsp.unlink(tempFile).catch(() => {});
+        if (tempFile && hub) {
+          try { await hub.removeTemporaryAttachment(location, tempFile); }
+          catch (error) {
+            this.logger.warn({ err: error, compaction: label, location, stagedPath: tempFile }, "compaction input cleanup failed");
+          }
         }
       }
     };
@@ -6273,10 +6397,15 @@ export class Orchestrator {
     cwd: string;
     channel?: ChannelRef;
     restrictionChannelId?: string;
+    location?: string;
     onProgress?: (msg: string) => void;
   }): Promise<PremiumCompactionResult> {
     const { sessionId, channel, onProgress } = args;
-    const analysisExecutor = discordCompactionExecutor();
+    const cloud = args.profile.harness === "agy" && args.profile.provider === "google-cloud";
+    const analysisExecutor = cloud
+      ? { id: args.profile.id, displayName: args.profile.displayName, model: DISCORD_COMPACTION_MODEL }
+      : discordCompactionExecutor();
+    const location = cloud ? args.location ?? "local" : "local";
     const log = (m: string) => {
       onProgress?.(m);
       this.logger.debug(
@@ -6289,18 +6418,20 @@ export class Orchestrator {
       );
     };
 
-    const { profile: analysisProfile, manager: analysisManager } =
-      resolveDiscordCompactionProfile((id) => this.router.getProfile(id));
+    const { profile: analysisProfile, manager: analysisManager } = cloud
+      ? { profile: args.profile, manager: args.manager }
+      : resolveDiscordCompactionProfile((id) => this.router.getProfile(id));
     const catalog = this.modelCatalog.models({
       agentId: analysisProfile.id,
-      location: "local",
+      location,
     }, { includeHidden: true }).map((model) => ({
       modelId: model.id,
       name: model.displayName,
       ...(model.context.effective ? { contextLimit: model.context.effective } : {}),
     }));
-    requireExactCatalogModel(catalog, DISCORD_COMPACTION_MODEL);
-    log(`analysis executor: ${DISCORD_COMPACTION_EXECUTOR_LABEL}`);
+    const analysisModel = selectDiscordCompactionModel(catalog);
+    analysisExecutor.model = analysisModel;
+    log(`analysis executor: ${analysisExecutor.displayName} · ${analysisModel}`);
 
     if (!channel) {
       throw new Error("Discord compaction requires an active channel context.");
@@ -6355,9 +6486,10 @@ export class Orchestrator {
 
     const runAgent = this.makeCompactionRunAgent(analysisProfile, analysisManager, {
       bindingThread: channel,
-      model: DISCORD_COMPACTION_MODEL,
+      location,
+      model: analysisModel,
       strictModel: true,
-      effort: this.compactionEffortFor(analysisProfile, DISCORD_COMPACTION_MODEL, "premium"),
+      effort: this.compactionEffortFor(analysisProfile, analysisModel, "premium"),
       ...(args.restrictionChannelId ? { restrictionChannelId: args.restrictionChannelId } : {}),
     });
     return runPremiumCompaction({
@@ -6723,6 +6855,7 @@ export class Orchestrator {
             manager,
             sessionId,
             cwd,
+            location,
             channel,
             restrictionChannelId: record.parentRef ?? record.channelRef,
             ...(onProgress ? { onProgress } : {}),
@@ -6901,7 +7034,8 @@ export class Orchestrator {
   }
 
   private async waitForTurnHost(attemptId: string, location: string, acquisition?: DispatchAcquisitionPhase,
-    onWaiting?: () => Promise<void>, transportReady?: () => boolean): Promise<void> {
+    onWaiting?: () => Promise<void>, transportReady?: () => boolean, agentId?: string): Promise<void> {
+    assertGrokEnabled(agentId, this.config.GROK_ENABLED);
     const hub = this.bridgeHub;
     if (!hub) return;
     const readiness = transportReady ? {
@@ -7518,11 +7652,13 @@ export class Orchestrator {
    * starts or cancels a turn; the agent reads it at its next `poll_inbox`. The
    * ledger row (kind "inbox") is best-effort, same as the agent push above.
    */
-  pushHumanInbox(record: SessionRecord, from: string, message: string): { queued: number } {
+  pushHumanInbox(record: SessionRecord, from: string, message: string,
+    inbound?: Parameters<SessionStore["admitInbound"]>[0]): { queued: number } {
     const resolved = this.router.describeConfig(record);
     const activeProfile = this.router.getProfile(resolved.agent.value, resolved.location.value);
     const body = activeProfile?.restrictDiscordAccess ? scrubDiscordUrls(message) : message;
-    const stored = this.store.pushInbox(record.id, from, body);
+    const stored = inbound ? this.store.pushInboundInbox(inbound, record.id, from, body) : this.store.pushInbox(record.id, from, body);
+    if (!stored) return { queued: this.store.countInbox(record.id) };
     try {
       this.store.recordDelegation({
         id: stored.id,
@@ -7562,7 +7698,12 @@ export class Orchestrator {
       return;
     }
     const from = humanInboxFrom(msg.authorName, msg.authorId);
-    const { queued } = this.pushHumanInbox(record, from, body);
+    const { queued } = this.pushHumanInbox(record, from, body, msg.messageId ? {
+      messageId: msg.messageId, platform: channel.platform, channelRef: channel.id,
+      parentRef: channel.parentId, sessionRecordId: record.id, authorId: msg.authorId,
+      authorName: msg.authorName, text: msg.text, attachments: msg.attachments,
+      deliveryChannel: msg.deliveryChannel, createdUtc: new Date().toISOString(), preemptive: false,
+    } : undefined);
     msg.onAdmitted?.();
     this.logger.info(
       { channelId: channel.id, sessionId: record.id, from, queued },
@@ -7621,13 +7762,13 @@ export class Orchestrator {
    */
   async fireWake(wake: WakeEvent, consume = () => this.store.deleteWake(wake.id)): Promise<void> {
     const target: ChannelRef = {
-      platform: PLATFORM,
+      platform: wake.platform,
       id: wake.channelRef,
       ...(wake.parentRef ? { parentId: wake.parentRef } : {}),
     };
 
     // Preconditions: is the thread postable? (deleted → drop; Discord-locked → drop.)
-    if (typeof this.adapter.getThreadLiveState === "function") {
+    if (target.platform === PLATFORM && typeof this.adapter.getThreadLiveState === "function") {
       let state: { locked: boolean; archived: boolean } | undefined;
       let lookupFailed = false;
       try {
@@ -7657,6 +7798,7 @@ export class Orchestrator {
     const spec: DispatchSpec = {
       id: `wake-${wake.id}`,
       target: wake.channelRef,
+      targetPlatform: wake.platform,
       prompt: wake.prompt,
       originPrompt: wake.prompt,
       harnessProvenance: this.wakeHarnessProvenance(wake),
@@ -7702,9 +7844,11 @@ export class Orchestrator {
    * clear uses this so it does not wipe a row we are about to replace.
    */
   private wouldParkForOfflineBridge(msg: IncomingMessage): boolean {
-    if (msg.channel.platform !== PLATFORM || !msg.raw) return false;
+    if (!msg.messageId && !msg.raw) return false;
     if (!this.bridgeHub) return false;
     const location = resolveThreadLocation(this.config, msg.channel.id);
+    // Let normal acquisition report an unknown binding with its real cause.
+    if (location !== LOCAL_LOCATION && !this.config.bridgePresets?.has(location)) return false;
     if (this.bridgeHub.isBridgeReady(location)) return false;
     return true;
   }
@@ -7780,9 +7924,140 @@ export class Orchestrator {
       authorName: msg.authorName ?? null,
       kind: "bridge_offline",
       attachments: msg.attachments,
-      busy: this.channelQueues.has(this.queueChannelRef(msg.channel.id)),
+      deliveryChannel: msg.deliveryChannel,
+      busy: this.channelQueues.has(this.queueChannelRef(msg.channel.id, msg.channel.platform)),
       ...(inboundAdmissionId ? { inboundAdmissionId } : {}),
     });
+  }
+
+  private async appendQueuedUserMessage(msg: IncomingMessage): Promise<void> {
+    if (!msg.messageId) throw new Error("Queued user messages require an admission id");
+    const record = this.router.ensureSessionRecord({ platform: msg.channel.platform, channelRef: msg.channel.id,
+      ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
+    const location = resolveThreadLocation(this.config, record.channelRef);
+    const contributionId = randomUUID();
+    const attachments: ParkedAttachment[] = [];
+    try {
+      for (const a of msg.attachments ?? []) {
+        const bytes = a.platform && this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
+          const response = await fetch(a.url);
+          if (!response.ok) throw new Error(`download ${response.status} ${response.statusText}`);
+          return Buffer.from(await response.arrayBuffer());
+        })();
+        if (bytes.length > PARKED_ATTACH_MAX_BYTES) throw new Error(`${a.filename} exceeds the parked attachment limit (${PARKED_ATTACH_MAX_BYTES} bytes)`);
+        attachments.push(await saveParkedAttachment(this.config.DATA_DIR, contributionId, {
+          filename: a.filename, mime: a.contentType ?? "application/octet-stream", bytes, unique: true,
+          voiceSourceUrl: voiceNoteSourceUrl(a),
+        }));
+      }
+      const now = new Date().toISOString();
+      const result = this.store.appendParkedBatch({ id: contributionId, platform: msg.channel.platform,
+        channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, location, kind: "user_queue",
+        prompt: msg.text, authorId: msg.authorId, authorName: msg.authorName ?? null, attachments,
+        noticeMessageId: null, createdUtc: now, ...(msg.deliveryChannel ? { deliveryChannel: msg.deliveryChannel } : {}),
+      }, { messageId: msg.messageId, platform: msg.channel.platform, channelRef: msg.channel.id,
+        parentRef: msg.channel.parentId, sessionRecordId: record.id, authorId: msg.authorId,
+        authorName: msg.authorName, text: msg.text, attachments: msg.attachments, createdUtc: now,
+        deliveryChannel: msg.deliveryChannel, preemptive: false });
+      if (result.duplicate) {
+        await deleteParkedAttachmentDir(this.config.DATA_DIR, contributionId);
+        msg.onAdmitted?.();
+        return;
+      }
+      const parked = result.parked!;
+      const body = "📥 Queued — waiting for the session and its host. New queued messages append to this batch.";
+      if (parked.noticeMessageId) await this.editParkedNotice(parked, body);
+      else {
+        const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, body, parked.prompt, parked);
+        if (ref) {
+          await this.recordParkedNotice(parked, ref);
+        }
+      }
+      msg.onAdmitted?.();
+      this.onParkedChange?.();
+      await this.tryFireParked(msg.channel.id, msg.channel.platform);
+    } catch (error) {
+      // Once admitted, the manifest owns these bytes through reconnect/restart.
+      if (!this.store.getInbound(msg.messageId)) await deleteParkedAttachmentDir(this.config.DATA_DIR, contributionId);
+      throw error;
+    }
+  }
+
+  private async recordParkedNotice(batch: ParkedPrompt, ref: MessageRef): Promise<void> {
+    this.store.setParkedNotice(batch.id, ref.id);
+    if (!this.store.getParked(batch.id)) await this.editParkedNotice({ ...batch, noticeMessageId: ref.id },
+      "ℹ️ This batch is no longer waiting.");
+  }
+
+  private async finishBatchCancellation(row: InboundAdmission): Promise<void> {
+    const batch = row.commandResult?.batchCancellation;
+    if (!batch) return;
+    await this.editParkedNotice(batch, "🚫 Cancelled — the waiting batch was discarded. Current execution is unchanged.");
+    await this.cleanupParkedAttachments(batch);
+    this.store.finishBatchCancellation(row.messageId);
+  }
+
+  private async recoverBatchCancellations(): Promise<void> {
+    for (const row of this.store.pendingBatchCancellations()) {
+      try { await this.finishBatchCancellation(row); }
+      catch (err) { this.logger.error({ err, messageId: row.messageId }, "queued batch attachment cleanup failed"); }
+    }
+  }
+
+  private async handleQueuedBatchComponent(evt: ComponentEvent): Promise<void> {
+    const action = parseQueuedBatchAction(evt.customId);
+    if (!action) return;
+    const record = this.store.getByChannel(evt.channel.platform, evt.channel.id);
+    if (action.action === "interrupt" && record
+      && isGrokDisabled(this.router.describeConfig(record).agent.value, this.config.GROK_ENABLED)) {
+      await evt.replyEphemeral(GROK_DISABLED_MESSAGE);
+      return;
+    }
+    const messageId = `batch_${createHash("sha256").update(`${evt.channel.platform}:${evt.interactionId}`).digest("base64url")}`;
+    const prior = this.store.getInbound(messageId);
+    if (prior) {
+      await this.finishBatchCancellation(prior);
+      await evt.replyEphemeral("This batch action was already accepted. No additional work was changed.");
+      return;
+    }
+    const batch = this.store.getParkedByChannel(evt.channel.platform, evt.channel.id);
+    if (!batch || batch.id !== action.id || (batch.revision ?? 0) !== action.revision || batch.noticeMessageId !== evt.messageId) {
+      await evt.replyEphemeral("This batch changed or is no longer waiting. No current work was changed.");
+      return;
+    }
+    const input = { messageId, channel: { platform: batch.platform, id: batch.channelRef,
+      ...(batch.parentRef ? { parentId: batch.parentRef } : {}) },
+      authorId: evt.userId, authorName: evt.userName, authorIsBot: false, text: batch.prompt,
+      deliveryChannel: batch.deliveryChannel };
+    if (action.action === "cancel") {
+      const record = this.router.ensureSessionRecord({ platform: batch.platform, channelRef: batch.channelRef,
+        ...(batch.parentRef ? { parentRef: batch.parentRef } : {}), cwd: this.config.REPOS_ROOT });
+      const cancelled = this.store.cancelParkedBatch(batch, { ...input, platform: batch.platform,
+        channelRef: batch.channelRef, sessionRecordId: record.id, createdUtc: new Date().toISOString() });
+      if (!cancelled) { await evt.replyEphemeral("This batch is no longer waiting. No current work was changed."); return; }
+      try { await this.finishBatchCancellation(this.store.getInbound(messageId)!); }
+      catch (err) {
+        this.logger.error({ err, batch: batch.id }, "cancelled batch attachment cleanup failed");
+        await evt.replyEphemeral(`The waiting batch was cancelled; current execution is unchanged. File cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+      this.onParkedChange?.();
+      await evt.replyEphemeral("Cancelled the waiting batch. Current execution, schedules and inbox items were left unchanged.");
+      return;
+    }
+    const attachments = await Promise.all(batch.attachments.map(async file => {
+      const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, batch.id, file, true))!;
+      return { filename: file.storageName ?? file.filename, contentType: file.mime, size: bytes.length,
+        ...(file.voiceSourceUrl ? { voiceSourceUrl: file.voiceSourceUrl } : {}),
+        url: `data:${file.mime};base64,${bytes.toString("base64")}` };
+    }));
+    await this.submitUserMessage({ ...input, attachments, userMessageAction: "interrupt" }, batch);
+    await evt.replyEphemeral("Interrupt accepted for this batch. Its replacement is durably retained in the same session.");
+  }
+
+  private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {
+    await Promise.all([...new Set([parked.id, ...parked.attachments.map(a => a.storageId ?? parked.id)])]
+      .map(id => deleteParkedAttachmentDir(this.config.DATA_DIR, id)));
   }
 
   /**
@@ -7791,6 +8066,7 @@ export class Orchestrator {
    */
   private async parkPrompt(args: {
     channel: ChannelRef;
+    deliveryChannel?: ChannelRef;
     location: string;
     prompt: string;
     authorId: string;
@@ -7800,10 +8076,10 @@ export class Orchestrator {
     busy?: boolean;
     inboundAdmissionId?: string;
   }): Promise<ParkedPrompt> {
-    const previous = this.store.getParkedByChannel(PLATFORM, args.channel.id);
+    const previous = this.store.getParkedByChannel(args.channel.platform, args.channel.id);
     if (previous) {
       await this.editParkedNotice(previous, `🚫 Cancelled — replaced by a newer parked prompt.`);
-      await deleteParkedAttachmentDir(this.config.DATA_DIR, previous.id).catch(() => {});
+      await this.cleanupParkedAttachments(previous).catch(() => {});
       this.store.deleteParked(previous.id);
     }
 
@@ -7815,11 +8091,11 @@ export class Orchestrator {
       busy: args.busy === true,
       skipped,
     });
-    const noticeRef = await this.postParkedNotice(args.channel, body, args.prompt);
 
     const row: ParkedPrompt = {
       id,
-      platform: PLATFORM,
+      ...(args.deliveryChannel ? { deliveryChannel: args.deliveryChannel } : {}),
+      platform: args.channel.platform,
       channelRef: args.channel.id,
       parentRef: args.channel.parentId ?? null,
       location: args.location,
@@ -7827,11 +8103,14 @@ export class Orchestrator {
       prompt: args.prompt,
       authorId: args.authorId,
       authorName: args.authorName,
-      noticeMessageId: noticeRef?.id ?? null,
+      noticeMessageId: null,
       attachments: kept,
       createdUtc: new Date().toISOString(),
     };
     this.store.upsertParked(row, args.inboundAdmissionId);
+    const noticeRef = await this.postParkedNotice(args.deliveryChannel ?? args.channel, body, args.prompt, row);
+    if (noticeRef) { row.noticeMessageId = noticeRef.id; await this.recordParkedNotice(row, noticeRef); }
+
     this.logger.info(
       {
         id,
@@ -7862,9 +8141,11 @@ export class Orchestrator {
         continue;
       }
       try {
-        const res = await fetch(a.url);
-        if (!res.ok) throw new Error(`download ${res.status} ${res.statusText}`);
-        const buf = Buffer.from(await res.arrayBuffer());
+        const buf = a.platform && this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
+          const res = await fetch(a.url);
+          if (!res.ok) throw new Error(`download ${res.status} ${res.statusText}`);
+          return Buffer.from(await res.arrayBuffer());
+        })();
         if (buf.length > PARKED_ATTACH_MAX_BYTES) {
           skipped.push(`${a.filename} (${buf.length} B)`);
           continue;
@@ -7873,6 +8154,8 @@ export class Orchestrator {
           filename: a.filename,
           mime: a.contentType || "application/octet-stream",
           bytes: buf,
+          unique: true,
+          voiceSourceUrl: voiceNoteSourceUrl(a),
         });
         kept.push(saved);
       } catch (err) {
@@ -7888,15 +8171,17 @@ export class Orchestrator {
   private async postParkedNotice(
     channel: ChannelRef,
     description: string,
-    prompt: string
+    prompt: string,
+    parked?: ParkedPrompt,
   ): Promise<MessageRef | undefined> {
     try {
       const fields = this.promptField(prompt);
       const p: StructuredPanel = {
         color: PARKED_COLOR,
-        title: "📥 Parked",
+        title: description.startsWith("📥 Queued") ? "📥 Queued" : "📥 Parked",
         description,
         fields,
+        ...(parked ? { actions: queuedBatchActions(parked) } : {}),
       };
       if (this.adapter.sendPanel) return await this.adapter.sendPanel(channel, p);
       const excerpt = fields[0]?.value;
@@ -7915,7 +8200,7 @@ export class Orchestrator {
   private async editParkedNotice(parked: ParkedPrompt, text: string): Promise<void> {
     if (!parked.noticeMessageId) return;
     const ref: MessageRef = {
-      channel: {
+      channel: parked.deliveryChannel ?? {
         platform: parked.platform,
         id: parked.channelRef,
         ...(parked.parentRef ? { parentId: parked.parentRef } : {}),
@@ -7926,10 +8211,11 @@ export class Orchestrator {
       const fields = this.promptField(parked.prompt);
       const p: StructuredPanel = {
         color: PARKED_COLOR,
-        title: text.startsWith("▶️") ? "▶️ Running" : "🚫 Cancelled",
+        title: text.startsWith("▶️") ? "▶️ Running" : text.startsWith("📥") ? "📥 Queued"
+          : text.startsWith("ℹ️") ? "Batch no longer waiting" : "🚫 Cancelled",
         description: text,
         fields,
-        actions: [],
+        actions: text.startsWith("📥") ? queuedBatchActions(parked) : [],
       };
       if (this.adapter.editPanel) await this.adapter.editPanel(ref, p);
       else await this.adapter.editMessage(ref, text);
@@ -7947,20 +8233,23 @@ export class Orchestrator {
     parked: ParkedPrompt,
     consume = () => this.store.deleteParked(parked.id)
   ): Promise<void> {
+    const latest = this.store.getParkedByChannel(parked.platform, parked.channelRef);
+    if (!latest || latest.id !== parked.id) return;
+    parked = latest;
     // Leave the row cancellable while the thread is busy.
-    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef))) {
+    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
       this.logger.info(
         { id: parked.id, channel: parked.channelRef },
         "parked: thread still busy; not firing"
       );
       return;
     }
-    const target: ChannelRef = {
-      platform: PLATFORM,
+    const target: ChannelRef = parked.deliveryChannel ?? {
+      platform: parked.platform,
       id: parked.channelRef,
       ...(parked.parentRef ? { parentId: parked.parentRef } : {}),
     };
-    if (typeof this.adapter.getThreadLiveState === "function") {
+    if (parked.platform === PLATFORM && typeof this.adapter.getThreadLiveState === "function") {
       let state: { locked: boolean; archived: boolean } | undefined;
       let lookupFailed = false;
       try {
@@ -7972,14 +8261,14 @@ export class Orchestrator {
       if (state === undefined && !lookupFailed) {
         this.logger.info({ id: parked.id, channel: parked.channelRef }, "parked: thread deleted; dropping");
         consume();
-        await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+        await this.cleanupParkedAttachments(parked).catch(() => {});
         this.onParkedChange?.();
         return;
       }
       if (state?.locked) {
         this.logger.info({ id: parked.id, channel: parked.channelRef }, "parked: thread is Discord-locked; dropping");
         consume();
-        await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+        await this.cleanupParkedAttachments(parked).catch(() => {});
         this.onParkedChange?.();
         return;
       }
@@ -7991,14 +8280,14 @@ export class Orchestrator {
         "parked: superseded by a newer user message; dropping"
       );
       consume();
-      await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+      await this.cleanupParkedAttachments(parked).catch(() => {});
       this.onParkedChange?.();
       return;
     }
-    if (this.store.getParkedByChannel(PLATFORM, parked.channelRef)?.id !== parked.id) return;
+    if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
     const record = this.router.ensureSessionRecord({
-      platform: PLATFORM,
+      platform: parked.platform,
       channelRef: parked.channelRef,
       ...(parked.parentRef ? { parentRef: parked.parentRef } : {}),
       cwd: this.config.REPOS_ROOT,
@@ -8009,10 +8298,17 @@ export class Orchestrator {
     bindSessionLocation(this.bridgeHub, record.id, parked.location);
     const cwd = this.effectiveCwd(record);
     const pathLines: string[] = [];
+    const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
     for (const a of parked.attachments) {
-      const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a);
+      const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a, !!parked.revision);
       if (!bytes) {
         pathLines.push(`- \`${a.filename}\` — could not be loaded from parked storage`);
+        continue;
+      }
+      if (isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })) {
+        voiceNotes.push({ filename: a.filename, contentType: a.mime, size: bytes.length,
+          ...(a.voiceSourceUrl ? { voiceSourceUrl: a.voiceSourceUrl } : {}),
+          url: `data:${a.mime};base64,${bytes.toString("base64")}` });
         continue;
       }
       try {
@@ -8020,7 +8316,7 @@ export class Orchestrator {
         const result = await this.bridgeHub.writeAttachment(
           parked.location,
           cwd,
-          a.filename,
+          a.storageName ?? a.filename,
           bytes
         );
         const written = result?.path;
@@ -8031,6 +8327,7 @@ export class Orchestrator {
         );
       } catch (err) {
         this.logger.warn({ err, filename: a.filename, id: parked.id }, "parked: writeAttachment failed");
+        if (parked.revision) throw err;
         pathLines.push(`- \`${a.filename}\` — could not be transferred to the agent host`);
       }
     }
@@ -8042,7 +8339,7 @@ export class Orchestrator {
       prompt = prompt ? `${prompt}${hint}` : hint.trimStart();
     }
 
-    if (this.store.getParkedByChannel(PLATFORM, parked.channelRef)?.id !== parked.id) return;
+    if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
     const queued = parked.kind === "user_queue";
     const runningText = queued
@@ -8071,13 +8368,13 @@ export class Orchestrator {
         "parked: superseded before enqueue; dropping"
       );
       consume();
-      await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+      await this.cleanupParkedAttachments(parked).catch(() => {});
       this.onParkedChange?.();
       return;
     }
     // Cancellation or replacement during attachment transfer must still win.
-    if (this.store.getParkedByChannel(PLATFORM, parked.channelRef)?.id !== parked.id) return;
-    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef))) {
+    if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
+    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
       this.logger.info(
         { id: parked.id, channel: parked.channelRef },
         "parked: thread became busy before enqueue; not firing"
@@ -8088,15 +8385,25 @@ export class Orchestrator {
     const spec: DispatchSpec = {
       id: `parked-${parked.id}`,
       target: parked.channelRef,
-      prompt,
+      targetPlatform: parked.platform,
+      ...(parked.deliveryChannel ? { deliveryChannel: parked.deliveryChannel } : {}),
+      prompt: prompt || (voiceNotes.length ? "_Queued voice note:_" : prompt),
+      ...(voiceNotes.length ? { voiceNotes: { speakerLabel: parked.authorName ?? "user", attachments: voiceNotes } } : {}),
       session: "live",
       kind: "parked",
       location: parked.location,
       correlationId: parked.id,
       createdUtc: new Date().toISOString(),
     };
-    await this.admitTriggeredDispatch(spec, consume);
-    await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+    const admitted = this.store.admitParkedBatch(parked, spec, consume);
+    if (!admitted) {
+      const updated = this.store.getParked(parked.id);
+      if (updated) await this.fireParked(updated, consume);
+      return;
+    }
+    try { await enqueueDispatchSpec(this.config.DATA_DIR, admitted); }
+    catch (err) { this.logger.warn({ err, id: spec.id }, "trigger dispatch admitted; ingress publication failed"); }
+    await this.cleanupParkedAttachments(parked).catch(() => {});
     this.logger.info(
       { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: parked.location },
       "parked: fired (dispatch enqueued)"
@@ -8105,6 +8412,8 @@ export class Orchestrator {
   }
 
   private parkedSupersededByNewerUser(parked: ParkedPrompt): boolean {
+    // Batches are superseded by durable cancellation, never a timestamp tie.
+    if (parked.revision) return false;
     const lastUser = this.lastUserMessageAt.get(parked.channelRef);
     const parkedAt = Date.parse(parked.createdUtc);
     return (
@@ -8120,8 +8429,11 @@ export class Orchestrator {
    * (wait for `onBridgeReady`), or a newer user message already took over.
    * Admission consumes the row, as in the manager's location sweep.
    */
-  async tryFireParked(channelRef: string): Promise<void> {
-    if (this.channelQueues.has(this.queueChannelRef(channelRef))) return;
+  async tryFireParked(channelRef: string, platform = this.platformForChannel(channelRef)): Promise<void> {
+    const record = this.recordForChannel(channelRef, platform) ?? this.store.get(channelRef);
+    channelRef = record?.channelRef ?? channelRef;
+    platform = record?.platform ?? platform;
+    if (this.isChannelBusy({ platform, id: channelRef })) return;
     // #174: once admission is closed, RETAIN the parked row instead of
     // deleting it and starting a turn. Firing here would admit a brand-new
     // channel turn after the quiesce snapshot; deleting without firing would
@@ -8131,12 +8443,12 @@ export class Orchestrator {
       this.logger.info({ channelRef }, "parked fire deferred to next boot; shutting down");
       return;
     }
-    const parked = this.store.getParkedByChannel(PLATFORM, channelRef);
+    const parked = this.store.getParkedByChannel(platform, channelRef);
     if (!parked) return;
     if (this.parkedSupersededByNewerUser(parked)) {
       await this.clearParkedForChannel(
         channelRef,
-        "🚫 Cancelled — a newer message is running instead."
+        "🚫 Cancelled — a newer message is running instead.", platform
       );
       return;
     }
@@ -8159,12 +8471,13 @@ export class Orchestrator {
 
   private async clearParkedForChannel(
     channelRef: string,
-    notice = "🚫 Cancelled parked prompt."
+    notice = "🚫 Cancelled parked prompt.",
+    platform = this.platformForChannel(channelRef)
   ): Promise<ParkedPrompt | null> {
-    const parked = this.store.deleteParkedByChannel(this.platformForChannel(channelRef), channelRef);
+    const parked = this.store.deleteParkedByChannel(platform, channelRef);
     if (!parked) return null;
     await this.editParkedNotice(parked, notice);
-    await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+    await this.cleanupParkedAttachments(parked).catch(() => {});
     this.onParkedChange?.();
     return parked;
   }
@@ -8173,7 +8486,7 @@ export class Orchestrator {
     const rows = this.store.deleteAllParked();
     for (const parked of rows) {
       await this.editParkedNotice(parked, "🚫 Cancelled parked prompt.");
-      await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+      await this.cleanupParkedAttachments(parked).catch(() => {});
     }
     if (rows.length > 0) this.onParkedChange?.();
     return rows;
@@ -8182,7 +8495,7 @@ export class Orchestrator {
   private async dropParkedForDeletedThread(channelRef: string): Promise<void> {
     const parked = this.store.deleteParkedByChannel(PLATFORM, channelRef);
     if (!parked) return;
-    await deleteParkedAttachmentDir(this.config.DATA_DIR, parked.id).catch(() => {});
+    await this.cleanupParkedAttachments(parked).catch(() => {});
     this.onParkedChange?.();
     this.logger.info({ channelRef, id: parked.id }, "thread deleted; dropping parked prompt");
   }
@@ -8949,89 +9262,31 @@ export class Orchestrator {
   }
 
   private async cmdQueue(i: ChatInputCommandInteraction): Promise<void> {
+    return this.cmdUserMessage(i, "queue");
+  }
+
+  private async cmdInterrupt(i: ChatInputCommandInteraction): Promise<void> {
+    return this.cmdUserMessage(i, "interrupt");
+  }
+
+  private async cmdUserMessage(i: ChatInputCommandInteraction, action: "queue" | "interrupt"): Promise<void> {
     const prompt = (i.options.getString("prompt", true) ?? "").trim();
-    if (!prompt) {
-      await replyToInteraction(i, {
-        content: "Pass a `prompt:` to queue.",
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
+    if (!prompt) { await replyToInteraction(i, { content: "Pass a `prompt:`.", flags: MessageFlags.Ephemeral }); return; }
     const record = this.recordFromInteraction(i);
-    if (!record) {
-      await replyToInteraction(i, { content: "Use inside a thread.", flags: MessageFlags.Ephemeral });
+    if (!record) { await replyToInteraction(i, { content: "Use inside a thread.", flags: MessageFlags.Ephemeral }); return; }
+    if (isGrokDisabled(this.router.describeConfig(record).agent.value, this.config.GROK_ENABLED)) {
+      await replyToInteraction(i, { content: GROK_DISABLED_MESSAGE, flags: MessageFlags.Ephemeral }); return;
+    }
+    if (action === "queue" && this.store.hasThreadVoiceBufferedSegments(record.platform, record.channelRef)) {
+      await replyToInteraction(i, { content: "Thread Voice already has buffered or batched text for this thread. Wait for it to dispatch, or stop with `discard-pending:true`, before using `/seam queue`.", flags: MessageFlags.Ephemeral });
       return;
     }
-    if (this.store.hasThreadVoiceBufferedSegments(PLATFORM, record.channelRef)) {
-      await replyToInteraction(i, {
-        content: "Thread Voice already has buffered or batched text for this thread. Wait for it to dispatch, or stop with `discard-pending:true`, before using `/seam queue`.",
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
-    const channelId = record.channelRef;
-    const location = resolveThreadLocation(this.config, channelId);
-    const busy = this.channelQueues.has(this.queueChannelRef(channelId));
-    const ready = !!this.bridgeHub?.isBridgeReady(location);
-    const channel: ChannelRef = {
-      platform: PLATFORM,
-      id: channelId,
-      ...(record.parentRef ? { parentId: record.parentRef } : {}),
-    };
-
-    if (!busy && ready) {
-      // D2/D4: a sitting #88/#89 row must not survive this run-now, or it
-      // surprise-fires when this turn ends. Stamp lastUser so an in-flight
-      // fireParked of the old row is also treated as superseded.
-      this.lastUserMessageAt.set(channelId, Date.now());
-      await this.clearParkedForChannel(
-        channelId,
-        "🚫 Cancelled — replaced by a newer parked prompt."
-      );
-      try {
-        await this.sendResultCard(
-          channel,
-          "▶️ queued prompt",
-          "Running now.",
-          PARKED_COLOR,
-          // #154: identifiable from the card alone.
-          this.promptField(prompt)
-        );
-      } catch (err) {
-        this.logger.warn({ err, channel: channelId }, "queue: run-now notice failed");
-      }
-      const spec: DispatchSpec = {
-        id: randomUUID(),
-        target: channelId,
-        prompt,
-        session: "live",
-        kind: "parked",
-        location,
-        createdUtc: new Date().toISOString(),
-      };
-      await enqueueDispatchSpec(this.config.DATA_DIR, spec, this.store.turnAttempts);
-      await replyToInteraction(i, "▶️ Running now — nothing was in flight.");
-      return;
-    }
-
-    await this.parkPrompt({
-      channel,
-      location,
-      prompt,
-      authorId: i.user.id,
-      authorName: i.user.globalName || i.user.username || null,
-      kind: "user_queue",
-      busy,
-    });
-    const host = this.parkedHostLabel(location);
-    const wait = busy
-      ? ready
-        ? "when the current turn ends"
-        : `when the current turn ends, or when **${host}** reconnects`
-      : `when **${host}** reconnects`;
-    await replyToInteraction(i,
-      `📥 Queued — will run ${wait}. A normal message runs now and cancels this queue.`
-    );
+    await this.submitUserMessage({ messageId: `${action}_${i.id ?? randomUUID()}`,
+      channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
+      authorId: i.user.id, authorName: i.user.globalName || i.user.username, authorIsBot: false,
+      text: prompt, userMessageAction: action });
+    await replyToInteraction(i, action === "queue" ? "📥 Queued — added to the user-message batch; it runs when the session is ready."
+      : "Interrupt accepted — replacing the active turn and clearing the pending user-message batch.");
   }
 
   // --- agent-defined watches (#60) ------------------------------------------
@@ -9402,8 +9657,9 @@ export class Orchestrator {
     // These executors own different cards, outside the injected-turn path.
     if (spec.kind === "compact" || spec.kind === "thread_voice"
       || (spec.kind === "ingest" && spec.session !== "live")) return;
-    const target: ChannelRef = this.dispatchChannel(spec);
-    const record = await this.bindThreadRecord(target, spec.cwd);
+    const bindingTarget = this.dispatchChannel(spec);
+    const target = spec.deliveryChannel ?? bindingTarget;
+    const record = await this.bindThreadRecord(bindingTarget, spec.cwd);
     const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
     const isolated = spec.session === "isolated" || Boolean(preset || spec.agentId);
     const described = this.router.describeConfig(record, isolated ? {
@@ -9558,7 +9814,7 @@ export class Orchestrator {
         // Unclassified setup failures refuse only this dispatch. Acquisition
         // handoffs carry their explicit phase above; other jobs keep running.
         throw DispatchSuspendedError.defect(spec.id,
-          `execution failed before the provider took the turn and the attempt is ${current.state}`);
+          `execution failed before the provider took the turn and the attempt is ${current.state}: ${err instanceof Error ? err.message : String(err)}`, err);
       }
       throw err;
     } finally {
@@ -9594,53 +9850,14 @@ export class Orchestrator {
       statusCardDone: false,
     };
 
-    const target: ChannelRef = this.dispatchChannel(spec);
-    let record = await this.bindThreadRecord(target, spec.cwd);
+    const bindingTarget = this.dispatchChannel(spec);
+    const target = spec.deliveryChannel ?? bindingTarget;
+    let record = await this.bindThreadRecord(bindingTarget, spec.cwd);
 
-    // Preset worker (#23): dispatch to a reusable stateless identity instead of
-    // the target thread's own session. Resolve the preset, force an isolated run
-    // under its agent/model/effort/cwd, and prepend its instructions as cold-start
-    // identity. `target` remains where output is posted for visibility.
-    const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
     const threadLocation = this.router.describeConfig(record).location?.value
       ?? resolveThreadLocation(this.config, spec.target);
-    const requestedWorkerLocation = spec.location ?? threadLocation;
-    const restrictionChannelId = record.parentRef ?? record.channelRef;
-    // #308: protects handoff, forward, steer, parked, wake, and chain dispatch
-    // identities; deleting it lets that durable dispatch source run a barred agent.
-    const agentOverride =
-      spec.agentId ??
-      (!preset && spec.preset && this.router.resolveProfileForChannel(
-        spec.preset,
-        restrictionChannelId,
-        requestedWorkerLocation
-      )
-        ? spec.preset
-        : undefined);
-    if (spec.preset && !preset && !agentOverride) {
-      throw new Error(`dispatch: unknown preset "${spec.preset}"`);
-    }
-    const effectiveSession = preset || agentOverride ? "isolated" : spec.session;
+    const effectiveSession = spec.preset || spec.agentId ? "isolated" : spec.session;
     const workerLocation = effectiveSession === "live" ? threadLocation : spec.location ?? threadLocation;
-    const requestedAgentId = preset?.agentId ?? agentOverride;
-    const presetProfile = requestedAgentId
-      ? this.router.resolveProfileForChannel(requestedAgentId, restrictionChannelId, workerLocation)
-      : operatorResume && effectiveSession === "isolated"
-        ? this.router.getProfile(this.router.describeConfig(record).agent.value, workerLocation)
-        : undefined;
-    if (requestedAgentId && !presetProfile) {
-      throw new Error(`dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`);
-    }
-    const isolatedWorkerCwd = effectiveSession === "isolated"
-      ? this.isolatedDispatchCwd({ spec, preset, record, workerLocation })
-      : undefined;
-    const isolatedConfig = effectiveSession === "isolated"
-      ? this.router.describeConfig(record, { agent: requestedAgentId, location: workerLocation,
-          model: preset?.model ?? spec.model, effort: preset?.effort ?? spec.effort })
-      : undefined;
-    const workerProfile = isolatedConfig
-      ? this.router.resolveProfileForChannel(isolatedConfig.agent.value, restrictionChannelId, workerLocation)
-      : presetProfile;
     // #76: a resume is the SAME spec with two substitutions — prompt →
     // "continue", session acquisition → loadSession(recorded id). Everything
     // else (returnTo / correlationId / kind / chainId) rides along untouched
@@ -9683,7 +9900,10 @@ export class Orchestrator {
         await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
           (next, resume) => this.dispatchInjectTurn(next, resume, queueFence));
       }
-      await this.waitForTurnHost(spec.id, workerLocation, phase);
+      const readinessAgent = spec.agentId
+        ?? (spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef)?.agentId ?? spec.preset
+          : this.router.describeConfig(record).agent.value);
+      await this.waitForTurnHost(spec.id, workerLocation, phase, undefined, undefined, readinessAgent);
       if (effectiveSession === "live") {
         if (spec.interrupt?.fresh && !isResume) {
           await this.router.invalidate(record.id, {
@@ -9697,6 +9917,55 @@ export class Orchestrator {
     };
     // Keep the FIFO position while the host is away; execution clocks start after readiness.
     if (effectiveSession === "isolated") await prepareRun();
+    // Preset worker (#23): dispatch to a reusable stateless identity instead of
+    // the target thread's own session. Resolve the preset, force an isolated run
+    // under its agent/model/effort/cwd, and prepend its instructions as cold-start
+    // identity. `target` remains where output is posted for visibility.
+    const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
+    const restrictionChannelId = record.parentRef ?? record.channelRef;
+    // #308: protects handoff, forward, steer, parked, wake, and chain dispatch
+    // identities; deleting it lets that durable dispatch source run a barred agent.
+    const agentOverride =
+      spec.agentId ??
+      (!preset && spec.preset && this.router.resolveProfileForChannel(
+        spec.preset,
+        restrictionChannelId,
+        workerLocation
+      )
+        ? spec.preset
+        : undefined);
+    if (spec.preset && !preset && !agentOverride) {
+      const retained = this.store.turnAttempts.get(spec.id);
+      if (retained?.state === "suspended" && !retained.promptStarted
+        && !retained.acpSessionId && !retained.remoteRecovery) {
+        // Claim only the unsent owner so the ordinary failure path can settle it.
+        this.store.turnAttempts.registerOwner(this.attemptBoot);
+        this.store.turnAttempts.claim(spec, retained.identity, this.attemptBoot, "dispatch", operatorResume);
+      } else if (retained?.state === "suspended") {
+        throw DispatchSuspendedError.defect(spec.id, `dispatch: unknown preset "${spec.preset}"`);
+      }
+      throw new Error(this.router.unregisteredAgentMessage(spec.preset, `dispatch: unknown preset "${spec.preset}"`));
+    }
+    const requestedAgentId = preset?.agentId ?? agentOverride;
+    const presetProfile = requestedAgentId
+      ? this.router.resolveProfileForChannel(requestedAgentId, restrictionChannelId, workerLocation)
+      : operatorResume && effectiveSession === "isolated"
+        ? this.router.getProfile(this.router.describeConfig(record).agent.value, workerLocation)
+        : undefined;
+    if (requestedAgentId && !presetProfile) {
+      throw new Error(this.router.unregisteredAgentMessage(requestedAgentId,
+        `dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`));
+    }
+    const isolatedWorkerCwd = effectiveSession === "isolated"
+      ? this.isolatedDispatchCwd({ spec, preset, record, workerLocation })
+      : undefined;
+    const isolatedConfig = effectiveSession === "isolated"
+      ? this.router.describeConfig(record, { agent: requestedAgentId, location: workerLocation,
+          model: preset?.model ?? spec.model, effort: preset?.effort ?? spec.effort })
+      : undefined;
+    const workerProfile = isolatedConfig
+      ? this.router.resolveProfileForChannel(isolatedConfig.agent.value, restrictionChannelId, workerLocation)
+      : presetProfile;
     const isolatedSpawn =
       effectiveSession === "isolated"
         ? this.remoteDispatchSpawnOpts({
@@ -10002,6 +10271,13 @@ export class Orchestrator {
       let toolSeen = false;
       let statusCardDone = false;
       let statusCardFinalizeTimeout: SelfCanaryDispatchResult["statusCardFinalizeTimeout"];
+      let promptForExecution = effectivePrompt;
+      if (!isResume && spec.kind === "parked" && spec.voiceNotes) {
+        const transcript = await this.transcribeVoiceNotes({ channel: target, authorId: "user",
+          authorName: spec.voiceNotes.speakerLabel, authorIsBot: false,
+          text: spec.prompt, attachments: spec.voiceNotes.attachments }, target);
+        if (transcript) promptForExecution += `\n\n${transcript}`;
+      }
 
       // STATUS PANEL: post the traditional live panel FIRST (above the answer),
       // driven from injectTurn's onEvent below. Resolve the panel's model/effort/
@@ -10105,8 +10381,13 @@ export class Orchestrator {
               return;
             }
             if (attempt && effectiveSession === "live") {
-              await this.sendStreamAttemptText(attempt, target, text, streamIndex);
-              streamIndex += 1;
+              try {
+                await this.sendStreamAttemptText(attempt, target, text, streamIndex);
+                streamIndex += 1;
+              } catch (err) {
+                if (err instanceof DispatchSuspendedError && err.suspension === "superseded") msgRenderer!.stop();
+                throw err;
+              }
             } else await this.adapter.sendMessage(target, text);
             deliveredOutput += text;
           },
@@ -10206,7 +10487,7 @@ export class Orchestrator {
       if (dispatchSpeech) this.voiceConsoleSpeechByChannel.set(spec.target, dispatchSpeech);
       let result: InjectTurnResult | undefined;
       try {
-        result = await this.injectTurn(record, effectivePrompt, {
+        result = await this.injectTurn(record, promptForExecution, {
           session: effectiveSession,
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
           ...(effectiveSession === "isolated" ? { cwd: isolatedWorkerCwd! } : {}),
@@ -10257,15 +10538,6 @@ export class Orchestrator {
             }
             if (event.kind === "recovery") {
               await this.adapter.sendMessage(target, event.message);
-              return;
-            }
-            // Questions are interactive control events, not optional status
-            // output. Refuse only an unanswerable question; keep work running.
-            if (event.kind === "async-user-input") {
-              await this.elicitations.createCodexAsync(record, event, {
-                session: isLiveDispatch ? "live" : "isolated",
-                responderUserId: spec.responderUserId,
-              });
               return;
             }
             if (event.kind === "agent-text") {
@@ -11082,7 +11354,7 @@ export class Orchestrator {
    * but never silent). A self-scoped compaction has actor == target.
    */
   private async dispatchCompact(spec: DispatchSpec): Promise<{ output: string; stopReason: string }> {
-    const target: ChannelRef = this.dispatchChannel(spec);
+    const target = this.dispatchChannel(spec);
     const record = await this.bindThreadRecord(target, spec.cwd);
     const actor = spec.returnTo ?? spec.target;
 
@@ -11181,7 +11453,7 @@ export class Orchestrator {
       // #179: state the attachment outcome explicitly, including the cases
       // where the binding was deliberately left alone. Silence used to be the
       // only signal that the seeded session had nothing pointing at it.
-      const summary =
+      let summary =
         `✅ Compacted into a new session \`${res.newSessionId}\` via the multi-agent pipeline ` +
         `(${res.stats.chunks} chunk(s)` +
         (res.analysisExecutor
@@ -11193,7 +11465,13 @@ export class Orchestrator {
       await finalize(summary);
       await statusPanel?.finalize("Done", `Compacted (${res.stats.chunks} chunk(s))`).catch(() => {});
       // Attach the full premium report for review, alongside the panel.
-      await this.sendResultFile(target, res.originalSessionId, res.reportMarkdown, "premium-compaction").catch(() => {});
+      await this.sendResultFile(target, res.originalSessionId, res.reportMarkdown, "premium-compaction").catch(async err => {
+        const warning = `Compaction succeeded, but its report was not delivered: ${err instanceof Error ? err.message : String(err)}`;
+        summary += `\n\n⚠️ ${warning}`;
+        this.logger.warn({ err, dispatch: spec.id }, "compact-dispatch: report delivery failed");
+        await this.adapter.sendMessage(target, `⚠️ ${warning}`).catch(noticeError =>
+          this.logger.warn({ err: noticeError, dispatch: spec.id }, "compact-dispatch: report warning delivery failed"));
+      });
       try { this.store.updateDelegationStatus(spec.id, "completed"); } catch { /* best-effort */ }
       this.logger.info(
         { dispatch: spec.id, actor, target: spec.target, newSessionId: res.newSessionId, attachment: res.attachment },
@@ -12474,15 +12752,20 @@ export class Orchestrator {
   private async runDurableScheduledPrompt(row: ScheduledPrompt, key: ScheduledOccurrenceKey, manualResume = false,
     queueFence?: ChannelQueueFence): Promise<void> {
     const saved = this.store.scheduledOccurrences.get(key.id);
-    const prior = this.store.turnAttempts.get(key.id);
-    const reauthAccepted = prior?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
+    let prior = this.store.turnAttempts.get(key.id);
     if (saved && prior?.state === "completed") { await this.deliverScheduledCompletion(saved, prior); return; }
     if (saved?.settled) return;
     if (saved && prior?.state === "cancelled") { await this.settleScheduleCancellation(saved); return; }
     if (prior?.state === "suspended" && isAwaitingReauth(prior.stalledReason)) {
-      this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
-      return;
+      if (!key.reauthTick || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
+        this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
+        return;
+      }
+      this.logger.info({ scheduleId: row.id, occurrenceId: prior.id, scheduledFor: key.reauthTick },
+        "scheduled tick authorized one parked sign-in retry");
+      prior = this.store.turnAttempts.get(key.id);
     }
+    const reauthAccepted = prior?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
     if (saved && prior?.state === "suspended" && prior.remoteRecovery) {
       await this.adoptRemoteRecovery(prior);
       return;
@@ -12518,6 +12801,7 @@ export class Orchestrator {
         agentId: execution.agentId, location: execution.location, model: execution.model,
         cwd: execution.cwd, ...(execution.effort ? { effort: execution.effort } : {}),
       }, execution.fingerprint, this.attemptBoot, "schedule", manualResume);
+      if (attempt.resumeLookupFailure?.waiting) this.indexResumeLookupFailure(attempt);
       try {
         const execute = () => this.runScheduledPromptInner(executionRow, {
           occurrence: { ...occurrence, row: executionRow, execution },
@@ -12736,16 +13020,43 @@ export class Orchestrator {
       this.store.turnAttempts.markDeliveryDone(a.id);
     };
 
+    const lookupExpired = (): boolean => {
+      assertOwned();
+      const failure = owned?.attempt.resumeLookupFailure;
+      if (!owned?.operatorResume && failure?.waiting
+        && (this.config.SEAM_TURN_RESUME_ENABLED !== true
+          || Date.now() >= Date.parse(failure.firstFailedUtc) + 15 * 60_000)) {
+        this.store.turnAttempts.markStalled(owned!.attempt.id, failure.cause);
+        return true;
+      }
+      return false;
+    };
     // 1. Can we post to the output target? run / skip-locked / drop-deleted.
     if (typeof this.adapter.getThreadLiveState === "function") {
+      if (lookupExpired()) return;
       let state: { locked: boolean; archived: boolean } | undefined;
       try {
         state = await this.adapter.getThreadLiveState(target);
       } catch (err) {
+        if (lookupExpired()) return;
+        if (owned?.attempt.promptStarted && !owned.operatorResume) {
+          const cause = this.resumeLookupFailure(err);
+          this.store.turnAttempts.markStalled(owned.attempt.id, cause);
+          const parked = this.store.turnAttempts.get(owned.attempt.id)!;
+          this.recordAutomaticResumeLookupFailure(parked, err);
+          this.patchScheduledStatus(id, `retained: ${cause}`);
+          await this.notifyParkedTurn(parked);
+          return;
+        }
         this.logger.warn({ id, err }, "scheduled: target state check failed (transient); skipping");
         this.patchScheduledStatus(id, "skipped: target unreachable");
         skip(err instanceof Error ? err.message : String(err));
         return;
+      }
+      if (lookupExpired()) return;
+      if (owned?.attempt.resumeLookupFailure?.waiting) {
+        this.store.turnAttempts.resolveResumeLookupFailure(owned.attempt);
+        this.resumeLookupRetries?.delete(owned.attempt.id);
       }
       if (state === undefined) {
         if (target.id === row.channelRef) {
@@ -12852,6 +13163,15 @@ export class Orchestrator {
     });
     if (!identity.ok) {
       this.patchScheduledStatus(id, `error: ${identity.error}`);
+      if (isGrokDisabled(identity.agentId, this.config.GROK_ENABLED)) {
+        if (owned && !this.store.turnAttempts.complete(owned.attempt, { id: owned.attempt.id,
+          target: row.channelRef, status: "failed", error: identity.error, finishedUtc: new Date().toISOString() })) {
+          throw DispatchSuspendedError.superseded(owned.attempt.id, "another generation owns this occurrence");
+        }
+        await this.sendResultCard(target, `⏰ ${row.name} — failed`, identity.error, 0xe74c3c, [], owned?.attempt.id);
+        if (owned) this.store.turnAttempts.markDeliveryDone(owned.attempt.id);
+        return;
+      }
       skip(identity.error);
       return;
     }
@@ -13320,7 +13640,8 @@ export class Orchestrator {
     agentHasVision?: boolean,
     toolVision = false,
     stagingOwnerId?: string,
-    hostWriter?: (filename: string, bytes: Buffer) => Promise<string>
+    hostWriter?: (filename: string, bytes: Buffer) => Promise<string>,
+    embeddedContext?: boolean
   ): Promise<{ inline: MessageAttachment[]; hint: string | null }> {
     const STAGE_MAX = 100 * 1024 * 1024; // don't fill /tmp with huge files
     const inline: MessageAttachment[] = [];
@@ -13333,7 +13654,10 @@ export class Orchestrator {
     for (const a of attachments) {
       // Voice notes are transcribed into the prompt; never stage or inline audio.
       if (isVoiceNoteAttachment(a)) continue;
-      if (isInlineableForAgent(a.contentType ?? "", a.filename, agentHasVision)) {
+      if (isInlineableForAgent(a.contentType ?? "", a.filename, agentHasVision, {
+        size: a.size,
+        embeddedContext,
+      })) {
         inline.push(a);
         continue;
       }
@@ -13369,9 +13693,7 @@ export class Orchestrator {
     if (stagedLines.length === 0) return { inline, hint: null };
     if (!hostWriter) void sweepStagedAttachments();
     const one = stagedLines.length === 1;
-    const action = toolVision && !hostWriter
-      ? "call `inspect_image` for staged PNG/JPEG/WebP images and use file tools for other files"
-      : `read ${one ? "it" : "them"} with your file tools`;
+    const action = `read ${one ? "it" : "them"} with your file tools`;
     const location = hostWriter
       ? "on the agent host"
       : "to a temporary directory (auto-cleaned after ~48h)";
@@ -14698,7 +15020,7 @@ export class Orchestrator {
   async cancelChannel(channel: ChannelRef) {
     const record = this.router.ensureSessionRecord({ platform: channel.platform, channelRef: channel.id,
       ...(channel.parentId ? { parentRef: channel.parentId } : {}), cwd: this.config.REPOS_ROOT });
-    const parked = await this.clearParkedForChannel(record.channelRef);
+    const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
     let outcome: Awaited<ReturnType<SessionRouter["abortTurn"]>>;
     try {
@@ -14723,7 +15045,7 @@ export class Orchestrator {
     await this.voiceConsoleControl?.cancelBindingSpeech(record.channelRef).catch((err) =>
       this.logger.warn({ err, channelRef: record.channelRef }, "force cancel binding speech failed")
     );
-    const parked = await this.clearParkedForChannel(record.channelRef);
+    const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
     if (!this.router.hasRuntime(record.id)) {
       const queue = this.inspectChannelQueue(record.channelRef);
@@ -14826,6 +15148,10 @@ export class Orchestrator {
         }
       }
     }
+    if (!opts?.cancelLiveOnly && !opts?.preserveDispatch && this.store.cancelUnstartedUserBatches(platform, channelRef)) {
+      cancelled = true;
+      starting = true;
+    }
     const now = new Date().toISOString();
     if (liveId) this.liveTurnByChannel.delete(channelRef);
     const markers = await this.liveTurnInventory();
@@ -14902,6 +15228,91 @@ export class Orchestrator {
 
   private resumeLookupFailure(err: unknown): string {
     return `target lookup failed temporarily: ${err instanceof Error ? err.message : String(err)}`;
+  }
+
+  private indexResumeLookupFailure(attempt: TurnAttempt): void {
+    const failure = attempt.resumeLookupFailure;
+    if (!failure?.waiting || Date.now() - Date.parse(failure.firstFailedUtc) >= 15 * 60_000) return;
+    const retries = this.resumeLookupRetries ??= new Map();
+    if (retries.get(attempt.id)?.generation !== attempt.generation) {
+      const next = { generation: attempt.generation, nextCheck: Date.now() + 60_000,
+        expiresAt: Date.parse(failure.firstFailedUtc) + 15 * 60_000 };
+      retries.set(attempt.id, Object.assign(retries.get(attempt.id) ?? next, next));
+    }
+  }
+
+  private loadResumeLookupRetries(): void {
+    if (this.resumeLookupRetriesLoaded) return;
+    this.resumeLookupRetriesLoaded = true;
+    for (const attempt of this.store.turnAttempts.listResumeLookupFailures()) this.indexResumeLookupFailure(attempt);
+  }
+
+  private recordAutomaticResumeLookupFailure(attempt: TurnAttempt, err: unknown): void {
+    const failure = this.store.turnAttempts.recordResumeLookupFailure(attempt, this.resumeLookupFailure(err));
+    if (failure) this.indexResumeLookupFailure({ ...attempt, resumeLookupFailure: failure });
+  }
+
+  private checkAutomaticResumePreconditions(attempt: TurnAttempt, target: ChannelRef): Promise<ResumePrecondition> {
+    return this.checkResumePreconditions(target, err => this.recordAutomaticResumeLookupFailure(attempt, err));
+  }
+
+  /** No lookup work means no SQL or platform calls on the reconciliation tick. */
+  private retryResumeLookups(): void {
+    if (this.restartCutoff || this.config.SEAM_TURN_RESUME_ENABLED !== true || !this.resumeLookupRetries?.size) return;
+    for (const [id, retry] of this.resumeLookupRetries) {
+      if (Date.now() >= retry.expiresAt) {
+        if (retry.running) {
+          const attempt = this.store.turnAttempts.get(id);
+          if (attempt?.source === "schedule" && attempt.state === "active"
+            && attempt.generation === retry.generation && attempt.ownerBoot === this.attemptBoot
+            && attempt.resumeLookupFailure?.waiting) {
+            this.store.turnAttempts.markStalled(id, attempt.resumeLookupFailure.cause);
+          }
+        }
+        this.resumeLookupRetries.delete(id);
+        continue;
+      }
+      if (retry.running || Date.now() < retry.nextCheck) continue;
+      retry.nextCheck = Date.now() + 60_000;
+      retry.running = true;
+      this.trackContinuation(this.retryResumeLookup(id, retry).catch(err => {
+        this.logger.warn({ err, attempt: id }, "automatic resume lookup check failed");
+      }).finally(() => { retry.running = false; }));
+    }
+  }
+
+  private async retryResumeLookup(id: string, retry: { generation: number; expiresAt: number }): Promise<void> {
+    const attempt = this.store.turnAttempts.get(id);
+    const failure = attempt?.resumeLookupFailure;
+    if (!attempt || attempt.state !== "suspended" || attempt.generation !== retry.generation
+      || !failure?.waiting || isAwaitingReauth(attempt.stalledReason)
+      || (attempt.stalledReason !== failure.reason && attempt.stalledReason !== failure.cause)) {
+      this.resumeLookupRetries?.delete(id);
+      return;
+    }
+    // Schedules own target selection and archived-thread policy in their executor.
+    if (attempt.source === "schedule") {
+      const refusal = await this.continueSuspendedTurn(id, false);
+      if (refusal) this.logger.info({ attempt: id, refusal }, "lookup retry remains suspended");
+      return;
+    }
+    let lookupError: unknown;
+    const pre = await this.checkResumePreconditions(
+      { platform: this.platformForAttempt(attempt), id: attempt.spec.target }, err => { lookupError = err; });
+    if (this.restartCutoff || this.config.SEAM_TURN_RESUME_ENABLED !== true || Date.now() >= retry.expiresAt) return;
+    const current = this.store.turnAttempts.get(id);
+    if (!current || current.state !== "suspended" || current.generation !== attempt.generation
+      || current.ownerBoot !== attempt.ownerBoot || !current.resumeLookupFailure?.waiting
+      || (current.stalledReason !== failure.reason && current.stalledReason !== failure.cause)) {
+      this.resumeLookupRetries?.delete(id);
+      return;
+    }
+    if (pre === "unreachable") { this.recordAutomaticResumeLookupFailure(current, lookupError); return; }
+    this.store.turnAttempts.resolveResumeLookupFailure(current);
+    this.resumeLookupRetries?.delete(id);
+    if (pre !== "ok") { await this.notifyParkedTurn(current); return; }
+    const refusal = await this.continueSuspendedTurn(id, false);
+    if (refusal) this.logger.info({ attempt: id, refusal }, "lookup recovered; continuation remains suspended");
   }
 
   private async postResumeNotice(channelRef: string, text: string, deliveryChannel?: ChannelRef): Promise<void> {
@@ -15208,7 +15619,7 @@ export class Orchestrator {
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;
-        const profile = this.router.getProfile(identity.agent, binding.location)!;
+        const profile = this.router.getProfile(identity.agent, binding.location, true)!;
         const platform = this.platformForAttempt(attempt);
         const source = this.recordForChannel(attempt.spec.target, platform);
         const record: SessionRecord = {
@@ -15290,9 +15701,6 @@ export class Orchestrator {
           case "recovery":
             await this.adapter.sendMessage(target, event.message);
             return;
-          case "async-user-input":
-            await this.elicitations.createCodexAsync(recoveryRecord!, event);
-            return;
           case "cwd-fallback":
           case "tool-update":
           case "agent-thought":
@@ -15363,7 +15771,11 @@ export class Orchestrator {
       if (result.status === "failed" && result.errorKind === "connection_closed") {
         // The agent process died mid-turn. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
-        this.continueLostRemoteTurn(current, "the agent process exited before the turn finished");
+        const cause = result.error || "the agent process exited before the turn finished";
+        if (this.continueLostRemoteTurn(current, cause)) {
+          void this.postResumeNotice(current.spec.target,
+            `⚠️ ${cause}\nContinuing the interrupted turn in its recorded session.`, target);
+        }
         return;
       }
       if (recoveryRuntime) {
@@ -15486,6 +15898,12 @@ export class Orchestrator {
   reconcileRemoteRecoveries(): Promise<void> {
     if (this.remoteRecoveryReconciliation) return this.remoteRecoveryReconciliation;
     const run = this.reconcileRemoteRecoveriesInner().then(() => this.retryAdoptedDeliveries())
+      .then(async () => {
+        if (this.reauthProofBootChecked) return;
+        await this.confirmProvenSignins();
+        this.reauthProofBootChecked = true;
+      })
+      .then(() => this.retryResumeLookups())
       .finally(() => { this.remoteRecoveryReconciliation = undefined; });
     this.remoteRecoveryReconciliation = run;
     return run;
@@ -15578,6 +15996,7 @@ export class Orchestrator {
     }
     for (const attempt of pending) {
       if (!attempt.remoteRecovery || !attempt.deliveryNonce
+        || [...this.dispatchAcquisitions].some(phase => phase.dispatchId === attempt.id)
         || this.adoptingRemoteResults.has(attempt.id) || this.remoteAdoptionFinishers.has(attempt.id)
         || this.liveTurnByChannel.get(attempt.spec.target) === attempt.id
         || this.activeLiveDispatch.get(attempt.spec.target) === attempt.id) continue;
@@ -15608,6 +16027,25 @@ export class Orchestrator {
   }
 
   /** Parked auth failures release ownership, never adopt their terminal result. */
+  private async confirmProvenSignins(completedId?: string): Promise<void> {
+    if (this.restartCutoff) return;
+    const completed = completedId ? this.store.turnAttempts.get(completedId) : undefined;
+    const completedIdentity = completed && parseExecutionIdentity(completed.identity);
+    if (completedId && (completed?.state !== "completed" || !completedIdentity)) return;
+    for (const held of this.store.turnAttempts.list("suspended")) {
+      if (!isAwaitingReauth(held.stalledReason)) continue;
+      const heldIdentity = parseExecutionIdentity(held.identity);
+      if (completedIdentity && (completedIdentity.agent !== heldIdentity?.agent
+        || completedIdentity.location !== heldIdentity?.location)) continue;
+      const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
+      if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
+      this.logger.info({ attempt: held.id, proof }, "confirming sign-in after a completed turn on the same agent and host");
+      this.trackContinuation(this.continueSuspendedTurn(held.id, false).then(refusal => {
+        if (refusal) this.logger.warn({ attempt: held.id, cause: refusal }, "proven sign-in continuation deferred");
+      }).catch(err => this.logger.warn({ err, attempt: held.id }, "proven sign-in continuation failed")));
+    }
+  }
+
   private async handBackReauthRecovery(attempt: TurnAttempt, resumeAccepted = true): Promise<boolean> {
     const binding = attempt.remoteRecovery;
     const accepted = attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
@@ -15632,7 +16070,7 @@ export class Orchestrator {
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot },
       "parked auth recovery handed back to its recorded session");
     if (accepted && resumeAccepted) {
-      this.trackContinuation(this.continueSuspendedTurn(attempt.id)
+      this.trackContinuation(this.continueSuspendedTurn(attempt.id, false)
         .then(() => {}).catch(err => this.logger.warn({ err, attempt: attempt.id }, "reauth continuation deferred")));
     }
     return true;
@@ -15722,18 +16160,19 @@ export class Orchestrator {
   }
 
   /** Continue the recorded ACP session when its bridge owner cannot return a result. */
-  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string): void {
+  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string): boolean {
     const binding = attempt.remoteRecovery;
-    if (isAwaitingReauth(attempt.stalledReason)) return;
+    if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The SQL release is the single gate: exactly one caller gets past it.
-    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding)) return;
+    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding)) return false;
     this.remoteAdoptionFinishers.get(attempt.id)?.();
     this.remoteAdoptionWaiters.get(attempt.id)?.();
     this.logger.warn({ attempt: attempt.id, location: binding.location, slot: binding.slot, cause },
       "delegated turn lost its bridge owner; continuing it in its recorded session");
-    if (attempt.spec.session === "live" && this.adoptingRemoteResults.has(attempt.id)) return;
+    if (attempt.spec.session === "live" && this.adoptingRemoteResults.has(attempt.id)) return true;
     void this.requestLostRemoteContinuation(attempt, binding).catch((err) =>
       this.logger.error({ err, attempt: attempt.id }, "lost remote turn continuation failed"));
+    return true;
   }
 
   private async requestLostRemoteContinuation(attempt: TurnAttempt,
@@ -15904,6 +16343,7 @@ export class Orchestrator {
   /** Reconciliation still runs with auto-resume disabled.
    * Recovery assumes one controller per DATA_DIR to avoid duplicate continuations. */
   async recoverInterruptedTurns(): Promise<void> {
+    this.loadResumeLookupRetries();
     await this.refreshContinuationRecoveryCards();
     // A pre-prompt Cancel may commit while its controller is exiting.
     for (const attempt of this.store.turnAttempts.list("cancelled")) {
@@ -15939,7 +16379,7 @@ export class Orchestrator {
         }
         if (isAwaitingReauth(a.stalledReason)) continue;
         if (a.state !== "suspended" || (a.promptStarted && !enabled)) continue;
-        if (await this.checkResumePreconditions(this.inboundMessage(row).channel) !== "ok") continue;
+        if (await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel) !== "ok") continue;
       } else if (row.state !== "pending" || (row.preemptive && live.some(m => m.channelRef === row.channelRef))) {
         // Legacy ambiguous execution is inventory, not original-task replay.
         continue;
@@ -15998,7 +16438,8 @@ export class Orchestrator {
         // Disabling auto-resume leaves never-started work available.
         if (owned.promptStarted && !enabled) continue;
         // Session-bound continuation shares the operator Resume path.
-        const refusal = await this.dispatchContinuationRefusal(spec);
+        const onLookupFailure = (err: unknown) => this.recordAutomaticResumeLookupFailure(owned, err);
+        const refusal = await this.dispatchContinuationRefusal(spec, onLookupFailure);
         if (refusal) {
           await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
           continue;
@@ -16012,7 +16453,7 @@ export class Orchestrator {
           }
           bindSessionLocation(this.bridgeHub, this.recordForChannel(spec.target, spec.targetPlatform)?.id
             ?? makeSessionId(this.platformForDispatch(spec), spec.target), loc);
-          const refusal = await this.requestDispatchContinuation(spec);
+          const refusal = await this.requestDispatchContinuation(spec, false, onLookupFailure);
           if (refusal) await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
         })());
       }
@@ -16298,15 +16739,13 @@ export class Orchestrator {
       }
     }
     await this.deliverReplyAudio(attempt.id, channel, file, propagateError ? undefined : sinceMs);
-    this.store.turnAttempts.markDeliveryDone(attempt.id);
-    return "delivered";
+    return this.store.turnAttempts.markDeliveryDone(attempt.id, attempt) ? "delivered" : "deferred";
   }
 
   /** Release terminal occurrences before timers start; delivery remains recoverable. */
   private async recoverScheduledOutput(): Promise<void> {
     for (const state of ["cancelled", "completed"] as const) {
-      for (const attempt of this.store.turnAttempts.list(state)) {
-        if (attempt.source !== "schedule") continue;
+      for (const attempt of this.store.turnAttempts.listScheduledOutputCandidates(state)) {
         const occurrence = this.store.scheduledOccurrences.get(attempt.id);
         if (!occurrence) continue;
         if (state === "cancelled") {
@@ -16326,19 +16765,17 @@ export class Orchestrator {
 
   /** Deliver the captured winner, never re-enter a provider. */
   private async recoverInboundOutput(): Promise<void> {
-    const unfinished = new Set((await listLiveMarkers(this.config.DATA_DIR)).map(marker => marker.id));
-    for (const a of this.store.turnAttempts.list("cancelled")) {
-      if (a.source !== "inbound") continue;
+    const unfinished = (await listLiveMarkers(this.config.DATA_DIR)).map(marker => marker.id);
+    for (const a of this.store.turnAttempts.listInboundOutputCandidates("cancelled", unfinished)) {
       const row = this.store.getInbound(a.id.slice("inbound-".length));
-      if (!row || (row.state !== "pending" && row.state !== "running" && !unfinished.has(a.id))) continue;
+      if (!row) continue;
       await this.renderPersistedAttemptCard(a);
       this.store.settleInboundExecution(row.messageId);
       await finishLiveTurn(this.config.DATA_DIR, { id: a.id, status: "cancelled",
         channelRef: a.spec.target, finishedUtc: new Date().toISOString(), reason: "durable cancellation" });
     }
-    for (const a of this.store.turnAttempts.list("completed")) {
-      if (a.source !== "inbound" || a.deliveryDone || !a.outcome) continue;
-      if (this.adoptingRemoteResults.has(a.id)) continue;
+    for (const a of this.store.turnAttempts.listInboundOutputCandidates("completed")) {
+      if (!a.outcome || this.adoptingRemoteResults.has(a.id)) continue;
       const row = this.store.getInbound(a.id.slice("inbound-".length));
       if (!row || row.channelRef !== a.spec.target) continue;
       const channel = this.inboundMessage(row).channel;
@@ -16366,27 +16803,21 @@ export class Orchestrator {
   }
 
   /** Unified interrupted/abandoned inventory for `/seam workflows`. */
-  private async collectInterruptedRows(channelRef?: string, displayChannelRef = channelRef): Promise<InterruptedTurnRow[]> {
+  private async collectInterruptedRows(channelRef?: string, displayChannelRef = channelRef,
+    action?: ParkedTurnAction, attemptId?: string): Promise<InterruptedTurnRow[]> {
     const rows: InterruptedTurnRow[] = [];
     const seen = new Set<string>();
     const inScope = (target: string) => !channelRef || target === channelRef;
-    for (const attempt of this.store.turnAttempts.list("completed")) {
-      if (!inScope(attempt.spec.target)) continue;
-      seen.add(attempt.id);
-      const row = interruptedRowForCompletedAttempt(attempt);
-      if (row) rows.push({ ...row, channelRef: attempt.spec.target });
-    }
-    for (const attempt of this.store.turnAttempts.list("suspended")) {
-      if (!inScope(attempt.spec.target)) continue;
-      seen.add(attempt.id);
-      rows.push({ id: attempt.id, source: attempt.source === "dispatch" ? "dispatch" : "live",
-        channelRef: attempt.spec.target, correlationId: attempt.spec.correlationId ?? null,
-        status: "interrupted", startedUtc: attempt.updatedUtc, acpSessionId: attempt.acpSessionId,
-        targetRef: attempt.spec.target, reason: attempt.stalledReason,
-        context: this.parkedAttemptContext(attempt, displayChannelRef) });
+    for (const state of ["completed", "suspended"] as const) {
+      for (const attempt of this.store.turnAttempts.listWorkflowAttempts(state, channelRef, attemptId)) {
+        seen.add(attempt.id);
+        const row = this.interruptedAttemptRow(attempt, displayChannelRef);
+        if (row) rows.push(row);
+      }
     }
     for (const e of this.store.listDelegationsByStatus(["interrupted", "abandoned"], channelRef)) {
-      if (seen.has(e.id)) continue;
+      if ((attemptId && e.id !== attemptId) || seen.has(e.id)
+        || this.store.turnAttempts.hasWorkflowAttempt(e.id, channelRef)) continue;
       seen.add(e.id);
       rows.push({
         id: e.id,
@@ -16404,7 +16835,7 @@ export class Orchestrator {
     }
     const live = await this.liveTurnInventory();
     for (const m of live) {
-      if (seen.has(m.id) || !inScope(m.channelRef) || this.store.turnAttempts.get(m.id)) continue;
+      if ((attemptId && m.id !== attemptId) || seen.has(m.id) || !inScope(m.channelRef) || this.store.turnAttempts.get(m.id)) continue;
       rows.push({
         id: m.id,
         source: "live",
@@ -16420,7 +16851,8 @@ export class Orchestrator {
       () => [] as Awaited<ReturnType<typeof listAbandonedLiveTurns>>
     );
     for (const r of abandonedLive) {
-      if (seen.has(r.id) || !inScope(r.channelRef)) continue;
+      if ((attemptId && r.id !== attemptId) || seen.has(r.id) || !inScope(r.channelRef)
+        || this.store.turnAttempts.hasWorkflowAttempt(r.id, channelRef)) continue;
       rows.push({
         id: r.id,
         source: "live",
@@ -16436,36 +16868,69 @@ export class Orchestrator {
     }
     const stale = new Map(((await this.dispatchWatcher?.listStaleRunning()) ?? []).map(spec => [spec.id, spec]));
     for (const row of rows) {
-      if (row.actions) continue;
-      const attempt = this.store.turnAttempts.get(row.id);
-      if (!attempt) {
-        row.actions = row.source === "live" ? interruptedRowActions(row) : [];
-        continue;
-      }
-      row.actions = [];
-      if (attempt.state !== "suspended") continue;
-      row.actions = ["cancel"];
-      if (attempt.source === "dispatch") {
-        const spec = stale.get(row.id);
-        let lookupFailed = false;
-        const refusal = await this.dispatchContinuationRefusal(spec ?? attempt.spec, () => { lookupFailed = true; });
-        if (refusal) row.resumeRefusal = refusal;
-        if (!refusal || lookupFailed) row.actions = ["resume", "cancel"];
-      } else {
-        const inbound = attempt.source === "inbound" ? this.store.getInbound(row.id.slice("inbound-".length)) : null;
-        const backed = attempt.source === "inbound"
-          ? inbound && inbound.state !== "completed"
-          : this.store.scheduledOccurrences.get(row.id)?.settled === false;
-        if (backed && !isAwaitingReauth(attempt.stalledReason)) {
-          let lookupError: unknown;
-          const pre = await this.checkResumePreconditions({ platform: this.platformForAttempt(attempt), id: row.channelRef },
-            err => { lookupError = err; });
-          if (pre === "ok" || pre === "unreachable") row.actions = ["resume", "cancel"];
-          if (pre === "unreachable") row.resumeRefusal = this.resumeLookupFailure(lookupError);
-        }
-      }
+      if (!row.actions) await this.resolveInterruptedRowActions(row, this.store.turnAttempts.get(row.id), action, stale.get(row.id) ?? null);
     }
     return rows.sort((a, b) => b.startedUtc.localeCompare(a.startedUtc) || a.id.localeCompare(b.id));
+  }
+
+  private interruptedAttemptRow(attempt: TurnAttempt, displayChannelRef?: string): InterruptedTurnRow | null {
+    if (attempt.state === "completed") {
+      const row = interruptedRowForCompletedAttempt(attempt);
+      return row ? { ...row, channelRef: attempt.spec.target } : null;
+    }
+    if (attempt.state !== "suspended") return null;
+    return { id: attempt.id, source: attempt.source === "dispatch" ? "dispatch" : "live",
+      channelRef: attempt.spec.target, correlationId: attempt.spec.correlationId ?? null,
+      status: "interrupted", startedUtc: attempt.updatedUtc, acpSessionId: attempt.acpSessionId,
+      targetRef: attempt.spec.target, reason: attempt.stalledReason,
+      context: this.parkedAttemptContext(attempt, displayChannelRef) };
+  }
+
+  private async interruptedRow(id: string, channelRef?: string, action?: ParkedTurnAction): Promise<InterruptedTurnRow | null> {
+    const attempt = this.store.turnAttempts.get(id);
+    if (attempt && (attempt.state === "completed" || attempt.state === "suspended")) {
+      if (channelRef && attempt.spec.target !== channelRef) return null;
+      const row = this.interruptedAttemptRow(attempt, channelRef);
+      if (row) await this.resolveInterruptedRowActions(row, attempt, action);
+      return row;
+    }
+    // Legacy markers/ledger rows keep their existing availability rules.
+    return (await this.collectInterruptedRows(channelRef, channelRef, action, id)).find(row => row.id === id) ?? null;
+  }
+
+  private async resolveInterruptedRowActions(row: InterruptedTurnRow, attempt: TurnAttempt | null,
+    action?: ParkedTurnAction, staleSpec?: DispatchSpec | null): Promise<void> {
+    if (row.actions) return;
+    if (!attempt) {
+      row.actions = row.source === "live" ? interruptedRowActions(row) : [];
+      return;
+    }
+    row.actions = [];
+    if (attempt.state !== "suspended") return;
+    row.actions = ["cancel"];
+    if (action === "cancel") return;
+    if (attempt.source === "dispatch") {
+      const spec = staleSpec === undefined
+        ? ((await this.dispatchWatcher?.listStaleRunning()) ?? []).find(spec => spec.id === row.id) : staleSpec;
+      let lookupFailed = false;
+      const refusal = await this.dispatchContinuationRefusal(spec ?? attempt.spec, () => { lookupFailed = true; });
+      if (refusal) row.resumeRefusal = refusal;
+      if (!refusal || lookupFailed) row.actions = ["resume", "cancel"];
+    } else {
+      const inbound = attempt.source === "inbound" ? this.store.getInbound(row.id.slice("inbound-".length)) : null;
+      const backed = attempt.source === "inbound"
+        ? inbound && inbound.state !== "completed"
+        : this.store.scheduledOccurrences.get(row.id)?.settled === false;
+      if (backed && !isAwaitingReauth(attempt.stalledReason) && attempt.source === "schedule") {
+        row.actions = ["resume", "cancel"];
+      } else if (backed && !isAwaitingReauth(attempt.stalledReason)) {
+        let lookupError: unknown;
+        const pre = await this.checkResumePreconditions({ platform: this.platformForAttempt(attempt), id: row.channelRef },
+          err => { lookupError = err; });
+        if (pre === "ok" || pre === "unreachable") row.actions = ["resume", "cancel"];
+        if (pre === "unreachable") row.resumeRefusal = this.resumeLookupFailure(lookupError);
+      }
+    }
   }
 
   /** Modern live inventory is derived from SQL. Only genuinely legacy,
@@ -16533,10 +16998,10 @@ export class Orchestrator {
   }
 
   private async requestDispatchContinuation(spec: DispatchSpec, operatorResume = false,
-    assertCurrent?: () => void): Promise<string | null> {
+    onLookupFailure?: (err: unknown) => void, assertCurrent?: () => void): Promise<string | null> {
     // Recheck after any boot host-readiness wait, just as operator admission
     // does. A change during that wait cannot authorize an unsafe continuation.
-    const refusal = await this.dispatchContinuationRefusal(spec);
+    const refusal = await this.dispatchContinuationRefusal(spec, onLookupFailure);
     assertCurrent?.();
     if (refusal) return refusal;
     const admitted = assertCurrent
@@ -16647,7 +17112,7 @@ export class Orchestrator {
   }
 
   private async workflowActionRefusal(action: ParkedTurnAction, id: string, channelRef?: string): Promise<string | null> {
-    const row = (await this.collectInterruptedRows(channelRef)).find(row => row.id === id);
+    const row = await this.interruptedRow(id, channelRef, action);
     if (!row) return `No parked turn \`${id}\` in this scope; it may already have finished.`;
     if (action === "resume" && row.resumeRefusal) return `Cannot resume \`${id}\` — ${row.resumeRefusal}.`;
     return interruptedRowActions(row).includes(action) ? null
@@ -18891,7 +19356,7 @@ export class Orchestrator {
     }
     if (!id) {
       await replyToInteraction(i, {
-        content: ["codex", "agy", "grok"].includes(profile.id)
+        content: ["codex", "agy", "grok"].includes(profile.harness) || ["codex", "agy", "grok"].includes(profile.id)
           ? `Agent \`${profile.id}\` (${profile.displayName}) does not expose account info.`
           :
           `Agent \`${profile.id}\` (${profile.displayName}) — no logged-in account found. ` +
@@ -19993,7 +20458,7 @@ export class Orchestrator {
     body = `⚠️ Turn \`${attempt.id}\` is parked: ${attempt.stalledReason}.`): Promise<void> {
     if (attempt.state !== "suspended" || !attempt.stalledUtc || isAwaitingReauth(attempt.stalledReason)) return;
     try {
-      await this.postParkedTurnNotice(channelRef, attempt, body, true);
+      await this.postParkedTurnNotice(channelRef, attempt, body);
       this.store.turnAttempts.markStallNoticeDelivered(attempt.id);
     } catch (err) {
       this.logger.warn({ err, id: attempt.id, channelRef, reason: attempt.stalledReason },
@@ -20006,7 +20471,7 @@ export class Orchestrator {
     const current = this.store.turnAttempts.get(attempt.id);
     if (!current || current.state !== "suspended" || current.generation !== attempt.generation
       || isAwaitingReauth(current.stalledReason)) return;
-    await this.postParkedTurnNotice(channelRef, current, cause, true);
+    await this.postParkedTurnNotice(channelRef, current, cause);
   }
 
   private async publishContinuationRecoveryCard(attempt: TurnAttempt, cause: string,
@@ -20158,7 +20623,7 @@ export class Orchestrator {
     let result: string, retry = false;
     try {
       if (request.action === "resume") {
-        const refusal = await this.continueSuspendedTurn(attempt.id, true, assertCurrent);
+        const refusal = await this.continueSuspendedTurn(attempt.id, true, true, assertCurrent);
         retry = !!refusal;
         result = refusal ? `The attempt could not continue: ${refusal}` : "Continuation requested for this attempt. "
           + (attempt.promptStarted ? "The original prompt is not replayed." : "Its unstarted prompt can be sent once.");
@@ -20200,14 +20665,13 @@ export class Orchestrator {
     }, channelRef);
   }
 
-  private async postParkedTurnNotice(channelRef: string, attempt: TurnAttempt, body: string,
-    continuationControls = false): Promise<(MessageLink & { messageId: string }) | undefined> {
+  private async postParkedTurnNotice(channelRef: string, attempt: TurnAttempt, body: string): Promise<(MessageLink & { messageId: string }) | undefined> {
     let recoveryCause = body;
     const isolatedIngest = attempt.spec.kind === "ingest" && attempt.spec.session === "isolated";
     const notifyThread = isolatedIngest && isDiscordSnowflake(attempt.spec.target) ? attempt.spec.target : null;
     if (isolatedIngest && notifyThread) channelRef = notifyThread;
     body = [...this.parkedAttemptContext(attempt, channelRef), body].join("\n");
-    const current = (await this.collectInterruptedRows(attempt.spec.target)).find(item => item.id === attempt.id);
+    const current = await this.interruptedRow(attempt.id, attempt.spec.target);
     const actions = current ? interruptedRowActions(current) : [];
     const platform = channelRef === attempt.spec.target ? this.platformForAttempt(attempt) : this.platformForChannel(channelRef);
     const notices = this.store.listOpenChoiceCards(platform, channelRef).filter(card =>
@@ -20246,7 +20710,7 @@ export class Orchestrator {
     // The pending HTTP result and recorded stalled reason survive a park.
     // Only a configured notify thread also receives a Discord notice.
     if (isolatedIngest && !notifyThread) return;
-    if (continuationControls && attempt.spec.session === "live" && actions.includes("resume")
+    if (attempt.spec.session === "live" && actions.includes("resume")
       && this.adapter.sendChoiceCard && !isAwaitingReauth(attempt.stalledReason)) {
       return this.publishContinuationRecoveryCard(attempt, recoveryCause, channelRef);
     }
@@ -20318,6 +20782,8 @@ export class Orchestrator {
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,
+        scheduled: attempt?.source === "schedule",
+        sharedSession: attempt ? !this.store.turnAttempts.canConfirmReauth(attempt.id) : false,
       };
       if (existing) {
         this.store.setChoiceBody(existing.id, reauthWaitNotice(park, context));
@@ -20380,7 +20846,8 @@ export class Orchestrator {
       return;
     }
     const promptStarted = this.store.turnAttempts.get(attemptId)?.promptStarted === true;
-    const refusal = await this.continueSuspendedTurn(attemptId);
+    // Keep job overrides while acknowledging the click before the run settles.
+    const refusal = await this.continueSuspendedTurn(attemptId, false, false);
     await evt.followUpEphemeral(
       refusal
         ? `Authentication was recorded. The parked turn did not continue: ${refusal}`
@@ -20392,7 +20859,7 @@ export class Orchestrator {
   }
 
   /** Shared executors retain session, identity and submission checks. */
-  private async continueSuspendedTurn(attemptId: string, manualResume = true,
+  private async continueSuspendedTurn(attemptId: string, manualResume: boolean, waitForSchedule = true,
     assertCurrent?: () => void): Promise<string | null> {
     assertCurrent?.();
     let attempt = this.store.turnAttempts.get(attemptId);
@@ -20412,9 +20879,11 @@ export class Orchestrator {
     if (attempt.source === "schedule") {
       const occurrence = this.store.scheduledOccurrences.get(attemptId);
       if (!occurrence) return "no suspended occurrence";
-      this.trackContinuation(this.runScheduledPrompt(occurrence.scheduleId, occurrence, manualResume).catch((err) => {
+      const run = this.runScheduledPrompt(occurrence.scheduleId, occurrence, manualResume).catch((err) => {
         this.logger.warn({ err, id: attemptId }, "parked schedule continuation failed");
-      }));
+      });
+      if (manualResume || !waitForSchedule) this.trackContinuation(run);
+      else await run;
       return null;
     }
     if (attempt.source === "inbound") {
@@ -20431,7 +20900,8 @@ export class Orchestrator {
     assertCurrent?.();
     const spec = stale.find((item) => item.id === attemptId);
     if (!spec) return "no suspended dispatch execution is recorded";
-    return this.requestDispatchContinuation(spec, assertCurrent ? manualResume : false, assertCurrent);
+    return this.requestDispatchContinuation(spec, assertCurrent ? manualResume : false, manualResume ? undefined
+      : err => this.recordAutomaticResumeLookupFailure(attempt!, err), assertCurrent);
   }
 
   /** Bridge readiness resumes transport waits, not provider sign-in waits. */

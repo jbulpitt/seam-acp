@@ -1,5 +1,5 @@
 import { testSessionRouter, testSessionStore } from "./helpers/session-fixture.js";
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -524,6 +524,21 @@ describe("Orchestrator.dispatchInjectTurn — compact branch", () => {
     // The premium report is still attached as a file.
     expect(t.calls.sendFile.length).toBe(1);
     expect(out.output).toContain("sess-new");
+  });
+
+  it("reports a failed report upload without repeating or failing successful compaction", async () => {
+    const t = makeDispatchOrch();
+    const cause = new Error("synthetic report upload failed: connection reset by peer");
+    vi.spyOn(t.orch as any, "sendResultFile").mockRejectedValue(cause);
+    const out = await t.orch.dispatchInjectTurn(compactSpec());
+    expect(out.stopReason).toBe("compacted");
+    expect(out.output).toContain("Compaction succeeded, but its report was not delivered");
+    expect(out.output).toContain(cause.message);
+    expect(t.calls.sendMessage.some(text => text.includes(cause.message))).toBe(true);
+    expect(t.compactArgs).toHaveLength(1);
+    expect(t.injectCalled()).toBe(false);
+    expect(t.statuses.at(-1)).toBe("completed");
+    expect(t.statuses).not.toContain("failed");
   });
 
   it("forwards compactSource discord into compactThread so MCP and the button share the primitive", async () => {

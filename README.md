@@ -45,7 +45,7 @@ Copy `.env.example` to `.env` and fill it in.
 | `DEFAULT_MODEL` | no | Defaults to `gpt-6.1-sol` for **all** Copilot profiles (including extras from `COPILOT_PROFILES`). Select overrides from the host's live catalog. |
 | `AGENT_LOCATION_DENY` | no | Comma-separated `agentId@location` pairs withheld from pickers and spawn. The profile stays registered. Empty = nobody is withheld. Example: `copilot@local`. |
 | `COPILOT_ENABLED` | no | Host entitlement. `false` removes Copilot only from the bridge reading this flag; the controller ignores it. Other bridges keep serving Copilot. Default `true`. |
-| `COPILOT_CLI_PATH` | no | If `copilot` is not on `PATH` |
+| `COPILOT_CMD` | no | Bridge environment: Copilot command, default `copilot` |
 | `CODEX_ENABLED` / `CODEX_CLI_PATH` | no | Enable the optional Codex profile (default `false`); executable defaults to `codex-acp` on `PATH`. |
 | `CODEX_DEFAULT_MODEL` | no | Defaults to `gpt-6.1-sol`. Explicit overrides take precedence; use an id offered by the configured `codex-acp` catalog. |
 | `AA_API_KEY` | no | Artificial Analysis Data API key. The coordinated model-intelligence refresh retains its independent source LKG when absent or unavailable. |
@@ -227,15 +227,18 @@ Session history recovery (four distinct operations):
 - `/seam config reset` — blank ACP session, no history loaded.
 - **Rebuild** (`/seamadmin rebuild` or the sessions-card Rebuild button) — deterministic Discord reconstruction. No summarizer/model calls except the one destination seed turn. The seed can use up to 60% of the destination model's context window.
 - **Compact from Thread** (`/seamadmin compact-thread` or the sessions-card Compact from Thread button) — the former Rebuild: Discord history summarized by a model, then seeded.
-- **Premium Compact (Discord)** — multi-stage AGY analysis, then a destination seed.
+- **Premium Compact (Discord)** — multi-stage AGY analysis, selecting `gemini-helium-high` or `gemini-3.8-flash-high` in that order from the executor’s own catalog, then a destination seed.
 
 Interactive pickers use buttons for ≤15 choices (laid out across up to 3 rows of 5) and a select menu for 16–25.
 
 Free-form messages in a thread are sent straight to the agent. You can attach
 files to a message and they'll be forwarded as ACP content blocks: images and
 text-ish files (markdown, source code, JSON, CSV, logs, etc.) are inlined when
-the agent supports it; everything else is sent as a CDN link the agent can
-fetch. Limits per message: 8 attachments, 5 MB each, text inlined up to 256 KB.
+the agent supports it. Text is embedded only when the agent supports embedded
+context and the file is at most 256 KiB. Other files, including larger text,
+are saved on the agent host and passed by path (up to 100 MiB per file).
+The inline mapper accepts at most 8 attachments; its existing limits apply to
+inline images.
 
 If the agent emits an image, audio file, or embedded resource (in a tool
 result or its own message stream), the bot uploads it to the thread as a
@@ -317,29 +320,23 @@ reports which profile id you're on.
 
 #### ⚠️ Claude model verification
 
-Older `claude-agent-acp` releases resolved some aliases and full IDs to the
-wrong model or context window. The current integration avoids that historical
-surface by exposing only verified, native-context canonical IDs.
+Claude choices come from the selected host's operational catalog: direct
+Anthropic uses `/v1/models` when a catalog credential is configured, otherwise
+live ACP discovery plus scoped verified overlay rows. Discovery alone does not
+prove served identity or context capacity.
 
-Because of this:
+- Verify `entry.message.model` and top-level `effort` in assistant JSONL, for
+  fresh and resumed sessions. Do not trust labels or self-reports.
+- Canonical IDs are forwarded through `ANTHROPIC_MODEL`; no local wrapper patch
+  is required. The stack inspected on 2026-12-22 is claude-agent-acp 0.119.0 /
+  ACP SDK 2.15.0.
+- Use bare IDs, without `[1m]`. Matching ACP usage budgets take precedence over
+  verified scoped catalog capacity. Native Claude Code owns compaction.
+- The status card shows resolved model and effort each turn.
 
-- The `CLAUDE_MODELS` picker in `.env` contains only **empirically verified**
-  entries (each one checked against JSONL ground truth, not the model's
-  self-report). It contains only native-1M models and does not expose context
-  variants. Don't add a model without verifying it.
-- On the current `claude-agent-acp` 0.73.0 / ACP SDK 1.4.0 stack, no local patch is needed:
-  model selection goes through `setSessionConfigOption`, which exact-matches full
-  canonical `claude-*` IDs against the advertised list before the fuzzy resolver.
-  Native windows are recorded in the scoped catalog, with matching ACP usage
-  budgets taking precedence — no `[1m]` suffix. Native Claude Code manages compaction.
-- The status card shows the **resolved** API model id and the current reasoning
-  effort on every turn, so a wrong-model regression is visible immediately.
-
-**Anyone updating `claude-agent-acp` / `@anthropic-ai/claude-code`, changing the
-model picker, or touching effort handling must follow
-[`docs/model-management-runbook.md`](docs/model-management-runbook.md)** — the
-authoritative, step-by-step empirical process (pull versions → read changelogs →
-update → verify the pristine install → verify against JSONL → confirm new/resumed sessions).
+Follow the [model management runbook](docs/model-management-runbook.md) before
+changing model choices, effort, or wrapper/CLI versions. Keep its dated evidence
+and verify each affected host and credential scope.
 
 ### Remote agents
 

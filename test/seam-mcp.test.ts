@@ -446,7 +446,6 @@ describe("SeamMcpServer", () => {
       "forward",
       "get_choice",
       "handoff",
-      "inspect_image",
       "list_choices",
       "migrate_self",
       "model_metadata_get",
@@ -1202,6 +1201,8 @@ describe("SeamMcpServer", () => {
       observations: `${record.channelRef}: ${req.question ?? "general"}`,
     }));
     h = await makeHarness({ inspectImage });
+    expect((await h.call("tools/list")).body.result.tools.map((t: { name: string }) => t.name)).toContain("inspect_image");
+    expect((await h.call("initialize")).body.result.instructions).toContain("inspect_image");
     const { body } = await h.call(
       "tools/call",
       {
@@ -1221,6 +1222,7 @@ describe("SeamMcpServer", () => {
 
   it("inspect_image fails as a tool result when the sidecar is not configured", async () => {
     h = await makeHarness();
+    expect((await h.call("initialize")).body.result.instructions).not.toContain("inspect_image");
     const { body } = await h.call(
       "tools/call",
       { name: "inspect_image", arguments: { path: "/tmp/seam-attachments/a/screen.png" } },
@@ -1473,8 +1475,8 @@ describe("SeamMcpServer", () => {
     h = await makeHarness();
     const { body } = await h.call("tools/list", undefined, { "X-Seam-Session": "good-token" });
     const byName = new Map(body.result.tools.map((t: any) => [t.name, t]));
-    // Options do not add tools; service status is supplied by its plugin.
-    expect(body.result.tools).toHaveLength(41);
+    // Options do not add tools; the unwired image inspector is not mounted.
+    expect(body.result.tools).toHaveLength(40);
     expect(byName.get("handoff").inputSchema.properties.watchFeedback.type).toBe("boolean");
   });
 
@@ -2758,7 +2760,7 @@ describe("SeamMcpServer", () => {
     h = await makeHarness();
     const { body } = await h.call("tools/list", undefined, { "X-Seam-Session": "good-token" });
     // Params on `send` must not add a tool.
-    expect(body.result.tools).toHaveLength(41);
+    expect(body.result.tools).toHaveLength(40);
     const byName = new Map(body.result.tools.map((t: any) => [t.name, t]));
     expect(byName.get("send").inputSchema.properties.interrupt.type).toBe("boolean");
     expect(byName.get("send").inputSchema.properties.fresh.type).toBe("boolean");

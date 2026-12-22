@@ -25,6 +25,7 @@ import {
 } from "./mcp-url.js";
 import { tokenMatchesHash } from "./bridge-pairing.js";
 import type { BridgeHostConfig, Config } from "../config.js";
+import { isGrokDisabled } from "./parked-agents.js";
 import type { Logger } from "../lib/logger.js";
 import {
   safeNativeAgyRuntimeProvenance,
@@ -105,6 +106,8 @@ export interface ConnectedBridge {
     runtime?: AdapterRuntimeDescriptor;
     metadata?: AgentClientMetadata;
   }>;
+  /** Retained children still need hidden host identities and optional metadata. */
+  retainedAgents?: ReadonlyMap<string, { metadata?: AgentClientMetadata }>;
   mux: ReturnType<typeof makeMux>;
   connectedAt: number;
 }
@@ -216,18 +219,25 @@ export class BridgeHub {
     return [...this.connections.values()];
   }
 
+  agentMetadata(bridgeId: string, agentId: string, retained = false): AgentClientMetadata | undefined {
+    const connection = this.connections.get(bridgeId);
+    return connection?.agents.get(agentId)?.metadata
+      ?? (retained ? connection?.retainedAgents?.get(agentId)?.metadata : undefined);
+  }
+
   connectedIds(): Set<string> {
     return new Set(this.connections.keys());
   }
 
   /** Installed agent ids per connected bridge (hello inventory). */
-  installedAgentsByHost(): Map<string, Set<string>> {
+  installedAgentsByHost(retained = false): Map<string, Set<string>> {
     const out = new Map<string, Set<string>>();
     for (const c of this.connections.values()) {
       const ids = new Set<string>();
       for (const [id, info] of c.agents) {
         if (info.installed) ids.add(id);
       }
+      if (retained) for (const id of c.retainedAgents?.keys() ?? []) ids.add(id);
       out.set(c.bridgeId, ids);
     }
     return out;
@@ -433,16 +443,24 @@ export class BridgeHub {
     location: string,
     cwd: string,
     filename: string,
-    bytes: Uint8Array
+    bytes: Uint8Array,
+    options?: { temporary?: boolean },
   ): Promise<{ path: string }> {
     const id = normalizeLocation(location);
     const conn = this.connections.get(id);
     if (!conn) throw new Error(`bridge "${id}" is not connected`);
-    return conn.mux.sendCmd("writeAttachment", {
+    return conn.mux.sendCmd(options?.temporary ? "writeTemporaryAttachment" : "writeAttachment", {
       cwd,
       filename,
       base64: Buffer.from(bytes).toString("base64"),
     }) as Promise<{ path: string }>;
+  }
+
+  async removeTemporaryAttachment(location: string, stagedPath: string): Promise<void> {
+    const id = normalizeLocation(location);
+    const conn = this.connections.get(id);
+    if (!conn) throw new Error(`bridge "${id}" is not connected`);
+    await conn.mux.sendCmd("removeTemporaryAttachment", { path: stagedPath });
   }
 
   async writeSecret(
@@ -586,7 +604,7 @@ export class BridgeHub {
       return;
     }
     for (const a of hello.agents ?? []) {
-      if (a.agentId === "agy" && a.runtime?.topology === "virtual-acp-native-cli") {
+      if ((a.agentId === "agy" || a.metadata?.harness === "agy") && a.runtime?.topology === "virtual-acp-native-cli") {
         try {
           safeNativeAgyRuntimeProvenance(a.runtime);
         } catch {
@@ -605,7 +623,12 @@ export class BridgeHub {
       runtime?: AdapterRuntimeDescriptor;
       metadata?: AgentClientMetadata;
     }>();
+    const retainedAgents = new Map<string, { metadata?: AgentClientMetadata }>();
     for (const a of hello.agents ?? []) {
+      if (isGrokDisabled(a.agentId, this.config.GROK_ENABLED)) {
+        if (a.installed) retainedAgents.set(a.agentId, { ...(a.metadata ? { metadata: a.metadata } : {}) });
+        continue;
+      }
       agents.set(a.agentId, {
         version: a.version,
         installed: a.installed,
@@ -614,7 +637,7 @@ export class BridgeHub {
         ...(a.runtime ? { runtime: a.runtime } : {}),
         ...(a.metadata ? { metadata: a.metadata } : {}),
       });
-      if (a.agentId === "agy" && a.runtime?.topology === "virtual-acp-native-cli") {
+      if ((a.agentId === "agy" || a.metadata?.harness === "agy") && a.runtime?.topology === "virtual-acp-native-cli") {
         this.mutation.recordRuntimeProvenance({
           agentId: a.agentId,
           location: expectedId,
@@ -631,6 +654,7 @@ export class BridgeHub {
       releaseSha,
       ...(hello.sessiond ? { sessiond: { ...hello.sessiond, releaseSha: releaseShaFromHello(hello.sessiond.releaseSha) } } : {}),
       agents,
+      retainedAgents,
       mux,
       connectedAt: Date.now(),
     };

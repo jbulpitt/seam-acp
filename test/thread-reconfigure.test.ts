@@ -63,6 +63,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     async setConfigOption(_id: string, value: string) { this.effortOverride = value; }
     fast = false;
     getFastModeOutcome() { return { requested: this.fast, applied: this.fast }; }
+    getLastModelFallbackNotice() { return undefined; }
     getConfigSelectValues(id: string) { return id === "fast-mode" ? ["off", "on"] : []; }
     async setFastMode(value: boolean) { this.fast = value; }
   } };
@@ -115,11 +116,106 @@ async function fixture(count = 3, profileCapabilities: Record<string, Pick<Agent
   const preview = async (request: BulkRequest = { scope: "all", targetModel: "new" }): Promise<BulkPlan> => ({
     id: "plan", actor, origin: "origin", request, ...await service.preview(actor, request) });
   closers.push(async () => { await router.disposeAll(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  return { store, router, service, preview, config, dir, meta, live, adapter, occupied, denied, identity, ...facades,
+  return { store, router, service, preview, config, dir, meta, live, adapter, occupied, denied, identity, catalog, ...facades,
     row: (id = "1000") => store.getByChannel("discord", id)! };
 }
 
 describe("bulk thread configuration production facade", () => {
+  it("applies effort alone while preserving each agent, host, model and ACP context", async () => {
+    const h = await fixture(2);
+    expect(h.plan.applyTargetIdentity(h.row("1001"), { agent: "codex", location: "fixture-host", model: "new", effort: "low" }, actor).ok).toBe(true);
+    const runtime = await h.router.getOrStartRuntime(h.row());
+    const contexts = new Map(["1000", "1001"].map(id => [id, h.row(id).acpSessionId]));
+    const repos = new Map(["1000", "1001"].map(id => [id, h.row(id).repoPath]));
+    const model = vi.spyOn(runtime, "setModel"); const effort = vi.spyOn(runtime, "setConfigOption");
+    const starts = vi.spyOn(h.router, "getOrStartRuntime");
+    const p = await h.preview({ scope: "all", targetEffort: "high" });
+    expect(p.rows.find(r => r.before.id === "1000")).toMatchObject({ status: "eligible", consequence: "live-apply" });
+    expect(p.rows.find(r => r.before.id === "1001")).toMatchObject({ status: "eligible", consequence: "reload" });
+    for (const row of p.rows) expect(row.after).toEqual({ ...row.before.identity, effort: "high" });
+    expect(p.rows.find(r => r.before.id === "1001")!.before.identity).toMatchObject({ agent: "codex", location: "fixture-host", model: "new" });
+    const results = await h.service.apply(actor, p);
+    expect(results.map(r => r.status), JSON.stringify(results)).toEqual(["changed", "changed"]);
+    for (const row of results) {
+      const record = h.row(row.before.id);
+      expect(h.router.describeConfig(record).effort.value).toBe("high");
+      expect(record.acpSessionId).toBe(contexts.get(row.before.id));
+      expect(record.repoPath).toBe(repos.get(row.before.id));
+    }
+    expect(effort).toHaveBeenCalledWith("effort", "high"); expect(model).not.toHaveBeenCalled();
+    expect(starts).not.toHaveBeenCalled(); expect((runtime as any).disposed).toBe(false);
+    expect((await h.preview(p.request)).rows.every(r => r.status === "unchanged")).toBe(true);
+  });
+  it.each([undefined, "codex"])("freezes explicit effort with a model change and target agent %s", async targetAgent => {
+    const h = await fixture(1);
+    const p = await h.preview({ scope: "all", targetAgent, targetModel: "new", targetEffort: "high" });
+    expect(p.rows[0]).toMatchObject({ status: "eligible", after: { agent: targetAgent ?? "claude", model: "new", effort: "high" },
+      consequence: targetAgent ? "reset" : "live-apply" });
+    expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "changed", saved: true });
+    expect(h.router.describeConfig(h.row())).toMatchObject({ model: { value: "new" }, effort: { value: "high" } });
+    if (targetAgent) expect(h.row().acpSessionId).toBe("");
+  });
+  it("uses the destination agent's inherited model when only agent and effort are supplied", async () => {
+    const h = await fixture(1);
+    const expected = await h.runtime.prepareSelection(h.row(), { agent: "codex", effort: "high" });
+    expect(expected.ok).toBe(true);
+    const p = await h.preview({ scope: "all", targetAgent: "codex", targetEffort: "high" });
+    expect(p.rows[0]).toMatchObject({ status: "eligible", consequence: "reset",
+      after: expected.ok ? expected.plannedIdentity : {} });
+    expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "changed", saved: true });
+    expect(h.router.describeConfig(h.row())).toMatchObject({ agent: { value: "codex" }, effort: { value: "high" } });
+  });
+  it("reports mixed model effort support without substituting a supported tier", async () => {
+    const h = await fixture(2);
+    h.store.upsert({ ...h.row("1001"), configJson: JSON.stringify({ model: "new", reasoningEffort: "low" }) });
+    const model = h.catalog.model.bind(h.catalog);
+    vi.spyOn(h.catalog, "model").mockImplementation((binding, id) => {
+      const found = model(binding, id);
+      return found && id === "new" ? { ...found, effort: { ...found.effort, choices: [{ id: "low" }] } } : found;
+    });
+    const p = await h.preview({ scope: "all", targetEffort: "high" });
+    expect(p.rows.find(r => r.before.id === "1000")).toMatchObject({ status: "eligible", after: { model: "old", effort: "high" } });
+    expect(p.rows.find(r => r.before.id === "1001")).toMatchObject({ status: "failed", before: { identity: { effort: "low" } },
+      reason: 'Effort "high" is not supported for claude/new. Valid values: low.' });
+    const result = await h.service.apply(actor, p);
+    expect(result.find(r => r.before.id === "1000")!.status).toBe("changed");
+    expect(result.find(r => r.before.id === "1001")!.status).toBe("failed");
+    expect(h.router.describeConfig(h.row("1001")).effort.value).toBe("low");
+  });
+  it("rechecks effort support at apply and leaves busy and already-matching rows alone", async () => {
+    const h = await fixture(3);
+    h.occupied.add("1001");
+    h.store.upsert({ ...h.row("1002"), configJson: JSON.stringify({ model: "old", reasoningEffort: "high" }) });
+    const p = await h.preview({ scope: "all", targetEffort: "high" });
+    expect(Object.fromEntries(p.rows.map(r => [r.before.id, r.status]))).toEqual({ "1000": "eligible", "1001": "skipped", "1002": "unchanged" });
+    const model = h.catalog.model.bind(h.catalog);
+    vi.spyOn(h.catalog, "model").mockImplementation((binding, id) => {
+      const found = model(binding, id);
+      return found ? { ...found, effort: { ...found.effort, choices: [{ id: "low" }] } } : found;
+    });
+    h.occupied.clear();
+    const result = await h.service.apply(actor, p);
+    expect(result.find(r => r.before.id === "1000")).toMatchObject({ status: "skipped", reason: expect.stringContaining('Effort "high" is not supported') });
+    expect(Object.fromEntries(result.map(r => [r.before.id, r.status]))).toEqual({ "1000": "skipped", "1001": "skipped", "1002": "unchanged" });
+    expect(h.store.listConfigMutations()).toEqual([]);
+  });
+  it("keeps the actual effort setter failure and still applies an independent sibling", async () => {
+    const h = await fixture(2); const runtime = await h.router.getOrStartRuntime(h.row());
+    vi.spyOn(runtime, "setConfigOption").mockRejectedValue(new Error("native effort rejected"));
+    const result = await h.service.apply(actor, await h.preview({ scope: "all", targetEffort: "high" }));
+    expect(result[0]).toMatchObject({ status: "failed", saved: true, reason: "native effort rejected" });
+    expect(result[1]).toMatchObject({ status: "changed", saved: true, after: { effort: "high" } });
+  });
+  it("uses the single-thread auto-effort selection and rejects an empty target request", async () => {
+    const h = await fixture(1);
+    const expected = await h.runtime.prepareSelection(h.row(), { effort: "auto" });
+    expect(expected.ok).toBe(true);
+    const p = await h.preview({ scope: "all", targetEffort: "auto" });
+    expect(p.rows[0].after?.effort).toBe(expected.ok ? expected.plannedIdentity.effort : undefined);
+    expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "changed", saved: true });
+    expect(h.router.describeConfig(h.row()).effort.value).toBe(p.rows[0].after?.effort);
+    await expect(h.preview({ scope: "all" })).rejects.toThrow(/target model or effort/);
+  });
   it("previews uncapped multi-guild rows, intersects every selector and never starts a provider or writes config/audit", async () => {
     const h = await fixture(104); const starts = vi.spyOn(h.router, "getOrStartRuntime");
     const bytes = fs.readFileSync(h.config.CHANNEL_PRESETS_FILE!, "utf8");
@@ -163,15 +259,17 @@ describe("bulk thread configuration production facade", () => {
     const handler = (event: unknown) => events.push(event); runtime.onEvent = handler as never;
     const running = runtime.prompt("fixture");
     const original = h.store.get(h.row().id);
-    expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "skipped", reason: "busy or changed during preparation" });
-    expect(h.store.get(h.row().id)).toEqual(original); expect(h.router.getRuntime(h.row().id)).toBe(runtime);
-    expect(runtime.onEvent).toBe(handler); expect((runtime as any).disposed).toBe(false);
-    (runtime as any).finishPrompt(); expect(await running).toMatchObject({ cancelled: false, stopReason: "end_turn" });
+    try {
+      expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "skipped", saved: false, reason: "busy or changed during preparation" });
+      expect(h.store.get(h.row().id)).toEqual(original); expect(h.router.getRuntime(h.row().id)).toBe(runtime);
+      expect(runtime.onEvent).toBe(handler); expect((runtime as any).disposed).toBe(false);
+    } finally { (runtime as any).finishPrompt?.(); await running; }
+    expect(await running).toMatchObject({ cancelled: false, stopReason: "end_turn" });
     expect(events).toEqual([{ type: "agent-text", text: "before" }, { type: "tool-start", title: "read fixture" }, { type: "agent-text", text: "after" }]);
   });
   it("does not revisit preview-busy rows after they become idle", async () => {
     const h = await fixture(1); h.occupied.add("1000"); const p = await h.preview();
-    h.occupied.clear(); expect((await h.service.apply(actor, p))[0].status).toBe("skipped");
+    h.occupied.clear(); expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "skipped", saved: false });
     expect(h.router.describeConfig(h.row()).model.value).toBe("old"); expect(h.store.listConfigMutations()).toEqual([]);
   });
   it("uses D10 when a prompt starts immediately after the audited save, then resets agent context only on next acquisition", async () => {
@@ -215,7 +313,13 @@ describe("bulk thread configuration production facade", () => {
   it("skips stale previews and per-target policy changes at commit", async () => {
     const h = await fixture(2); const p = await h.preview();
     h.meta.get("1000")!.name = "Renamed"; h.denied.add("201");
-    expect((await h.service.apply(actor, p)).map(r => r.status)).toEqual(["skipped", "skipped"]);
+    expect((await h.service.apply(actor, p)).every(r => r.status === "skipped" && r.saved === false)).toBe(true);
+    expect(h.store.listConfigMutations()).toEqual([]);
+  });
+  it("reports a discovery failure before the write with its real cause and no saved change", async () => {
+    const h = await fixture(1); const p = await h.preview();
+    h.adapter.configurationThread.mockRejectedValueOnce(new Error("Discord read failed"));
+    expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "failed", saved: false, reason: "Discord read failed" });
     expect(h.store.listConfigMutations()).toEqual([]);
   });
   it("records exact last named-preset application at the shared successful boundary; later edits preserve history", async () => {

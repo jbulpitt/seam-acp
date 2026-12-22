@@ -2,7 +2,12 @@ import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import type { ScheduledPrompt } from "./types.js";
 
-export interface ScheduledOccurrenceKey { id: string; scheduledFor: string | null }
+export interface ScheduledOccurrenceKey {
+  id: string;
+  scheduledFor: string | null;
+  /** A later genuine tick may retry this schedule's parked occurrence once. */
+  reauthTick?: string;
+}
 export const scheduledOccurrenceKey = (scheduleId: string, scheduledFor?: string): ScheduledOccurrenceKey => ({
   id: `scheduled-${scheduledFor ? createHash("sha256").update(JSON.stringify([scheduleId, scheduledFor])).digest("hex") : randomUUID()}`,
   scheduledFor: scheduledFor ?? null,

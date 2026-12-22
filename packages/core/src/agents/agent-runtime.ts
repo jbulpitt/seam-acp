@@ -108,11 +108,6 @@ interface PromptOptions {
 }
 
 /** Events surfaced from the ACP `session/update` stream. */
-export interface AsyncUserInputQuestion {
-  title: string;
-  options: string[] | null;
-}
-
 export type AgentEvent =
   | ({ kind: "notice"; agent: string } & Notice)
   | { kind: "submission-evidence"; evidence: SubmissionEvidence }
@@ -120,13 +115,6 @@ export type AgentEvent =
   | { kind: "recovery"; message: string }
   | { kind: "cwd-fallback"; requested: string; used: string }
   | { kind: "agent-text"; text: string; messageId?: string }
-  | {
-      kind: "async-user-input";
-      itemId: string;
-      threadId: string;
-      turnId: string;
-      questions: AsyncUserInputQuestion[];
-    }
   | { kind: "agent-thought"; text: string }
   | {
       kind: "tool-start";
@@ -312,12 +300,6 @@ export const ACP_CLIENT_CAPABILITIES = Object.freeze({
   _meta: SESSION_FAILURE_CAPABILITIES,
 }) satisfies ClientCapabilities;
 
-const ASYNC_INPUT_MAX_QUESTIONS = 20;
-const ASYNC_INPUT_MAX_TITLE = 100;
-const ASYNC_INPUT_MAX_OPTIONS = 25;
-const ASYNC_INPUT_MAX_ID = 256;
-const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
-
 function objectRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -354,62 +336,6 @@ function toolActivityLabel(update: unknown): string | undefined {
   }
 
   return title ?? kind;
-}
-
-function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
-  return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
-}
-
-/** Decode the reviewed codex-acp async-question extension. Fail closed on any
- * extra/sensitive field or malformed correlation so opaque provider metadata
- * can never become a Discord form accidentally. */
-export function codexAsyncUserInputFromUpdate(update: SessionUpdate): {
-  itemId: string;
-  threadId: string;
-  turnId: string;
-  questions: AsyncUserInputQuestion[];
-} | null {
-  if (update.sessionUpdate !== "agent_message_chunk") return null;
-  const root = objectRecord((update as unknown as { _meta?: unknown })._meta);
-  const codex = objectRecord(root?.codex);
-  const input = objectRecord(codex?.asyncUserInput);
-  if (!input) return null;
-  if (!exactKeys(input, ["delivery", "threadId", "turnId", "itemId", "questions"]) ||
-      input.delivery !== "async") return null;
-  const printableId = (value: unknown): value is string =>
-    typeof value === "string" && value.length > 0 && value.length <= ASYNC_INPUT_MAX_ID &&
-    !CONTROL_CHARACTER.test(value);
-  if (!printableId(input.threadId) || !printableId(input.turnId) || !printableId(input.itemId) ||
-      update.messageId !== input.itemId || !Array.isArray(input.questions) ||
-      input.questions.length < 1 || input.questions.length > ASYNC_INPUT_MAX_QUESTIONS) return null;
-  const questions: AsyncUserInputQuestion[] = [];
-  for (const raw of input.questions) {
-    const question = objectRecord(raw);
-    if (!question || !exactKeys(question, ["title", "options"]) ||
-        typeof question.title !== "string" || !question.title.trim() ||
-        question.title.length > ASYNC_INPUT_MAX_TITLE || CONTROL_CHARACTER.test(question.title)) return null;
-    if (question.options === null) {
-      questions.push({ title: question.title, options: null });
-      continue;
-    }
-    if (!Array.isArray(question.options) || question.options.length < 2 ||
-        question.options.length > ASYNC_INPUT_MAX_OPTIONS) return null;
-    const options: string[] = [];
-    for (const option of question.options) {
-      if (typeof option !== "string" || !option.trim() || option.length > 100 ||
-          CONTROL_CHARACTER.test(option) || options.includes(option)) return null;
-      options.push(option);
-    }
-    questions.push({ title: question.title, options });
-  }
-  return {
-    itemId: input.itemId,
-    threadId: input.threadId,
-    turnId: input.turnId,
-    questions,
-  };
 }
 
 function withTimeout<T = never>(ms: number, message: string): Promise<T> {
@@ -1082,7 +1008,7 @@ export class AgentRuntime {
           if (opts.acquisitionModelFallback && readErrorClassification(err)?.errorKind === "model_not_found") throw err;
           if (opts.strictModel) {
             const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`failed to set initial model "${wantedModel}": ${detail}`);
+            throw new Error(`failed to set initial model "${wantedModel}" for agent "${this.profile.id}": ${detail}`);
           }
           this.logger.warn({ err, wantedModel }, "failed to set initial model");
           this.queueRejectedModelNotice(wantedModel, err);
@@ -1191,7 +1117,7 @@ export class AgentRuntime {
           if (opts.strictModel) {
             const detail = err instanceof Error ? err.message : String(err);
             throw new Error(
-              `failed to re-apply model "${wantedModel}" on session load: ${detail}`
+              `failed to re-apply model "${wantedModel}" for agent "${this.profile.id}" on session load: ${detail}`
             );
           }
           this.logger.warn({ err, wantedModel }, "failed to re-apply model on session load");
@@ -1564,7 +1490,7 @@ export class AgentRuntime {
         new Promise<{ stopReason: string }>((resolve, reject) => {
           this.rejectInFlightPrompt = reject;
           this.providerReplyGate = this.profile.id === "codex" && !this.sessionFailuresSupported ? new CodexReplyGate() : undefined;
-          const context = this.profile.id === "agy" ? this.catalogContext?.(
+          const context = (this.profile.harness === "agy" || this.profile.id === "agy") ? this.catalogContext?.(
             this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel ?? "default") : undefined;
           const meta = {
             ...(opts?.jsonSchema ? { [SEAM_AGY_JSON_SCHEMA_META]: opts.jsonSchema } : {}),
@@ -1916,7 +1842,7 @@ export class AgentRuntime {
     const codeDetail = typeof code === "number" || typeof code === "string" ? ` (code ${code})` : "";
     const selected = this.sessionInfo?.currentModelId;
     this.pendingModelNotices.push(
-      `⚠️ Could not apply requested model \`${modelId}\`: ${errorMessage(error) || String(error)}${codeDetail}. ` +
+      `⚠️ Could not apply requested model \`${modelId}\` for agent \`${this.profile.id}\`: ${errorMessage(error) || String(error)}${codeDetail}. ` +
       `Continuing with ${selected ? `the provider-selected model \`${selected}\`` : "the provider's current model"}.`
     );
   }
@@ -1946,7 +1872,14 @@ export class AgentRuntime {
         // Only a rejected model selection can advance this list. Auth, transport,
         // cancellation and unknown failures retain their cause and session. No
         // prompt is retried and no process/session is replaced here (#448/#467).
-        if (readErrorClassification(err)?.errorKind !== "model_not_found" || i + 1 === candidates.length) throw err;
+        if (readErrorClassification(err)?.errorKind !== "model_not_found" || i + 1 === candidates.length) {
+          const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+          if (readErrorClassification(err)?.errorKind === "model_not_found" || code === -32602) {
+            const message = `Agent "${this.profile.id}" rejected model "${candidate.model}": ${errorMessage(err) || String(err)}`;
+            throw Object.assign(new Error(message, { cause: err }), err, { message, cause: err });
+          }
+          throw err;
+        }
         continue;
       }
       selected = candidate.model;
@@ -2530,7 +2463,7 @@ export class AgentRuntime {
     const fallback = objectRecord(objectRecord(update._meta)?.[SEAM_AGY_STDOUT_FALLBACK_META]);
     // Refuse only malformed/foreign telemetry. The answer and existing caveat
     // still flow; neither prose nor an unrelated adapter can assert this fact.
-    if (this.profile.id === "agy" &&
+    if ((this.profile.harness === "agy" || this.profile.id === "agy") &&
         (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
         typeof fallback?.code === "string" && permitsAgyStdoutFallback(fallback.code)) {
       await this.emit({ kind: "agy-stdout-fallback", code: fallback.code });
@@ -2549,11 +2482,6 @@ export class AgentRuntime {
         return;
       }
       case "agent_message_chunk": {
-        const asyncInput = codexAsyncUserInputFromUpdate(update);
-        if (asyncInput) {
-          await this.emit({ kind: "async-user-input", ...asyncInput });
-          return;
-        }
         const content = update.content.type === "text" && this.providerReplyGate
           ? { ...update.content, text: this.providerReplyGate.push(update.content.text) } : update.content;
         if (content.type === "text" && !content.text) return;

@@ -20,9 +20,24 @@
  * `~/.codex-ollama-cloud` layout stay in the tree.
  */
 
+import { attachErrorClassification, classified } from "@seam/adapters";
+
 export const OLLAMA_CLOUD_AGENT_ID = "ollama-cloud";
 export const OLLAMA_CLOUD_ENABLE_FLAG = "OLLAMA_CLOUD_ENABLED";
 export const LINKWORKS_OLLAMA_SOURCE_ID = "linkworks-ollama";
+
+export const GROK_DISABLED_MESSAGE = "Grok is turned off on this Seam. Pick another agent with /agent.";
+
+export function isGrokDisabled(agentId: string, enabled: boolean | undefined): boolean {
+  return agentId === "grok" && enabled === false;
+}
+
+export function assertGrokEnabled(agentId: string | undefined, enabled: boolean | undefined): void {
+  if (!agentId || !isGrokDisabled(agentId, enabled)) return;
+  const error = new Error(GROK_DISABLED_MESSAGE);
+  attachErrorClassification(error, classified(agentId, "invalid_request", { details: error.message }));
+  throw error;
+}
 
 /** Fail-closed copy for a leftover session still bound to ollama-cloud. */
 export const PARKED_OLLAMA_CLOUD_SESSION_MESSAGE =

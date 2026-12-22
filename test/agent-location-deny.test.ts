@@ -318,7 +318,7 @@ describe("#474 wiring is not decoration — index.ts actually installs the gates
 
   it("the router wrapper still contains the execution-boundary assert", () => {
     const src = fs.readFileSync(path.join(repoRoot, "packages/core/src/core/location.ts"), "utf8");
-    expect(src).toMatch(/router\.planRuntimeSpawn = \(record\)[\s\S]*assertAgentLocationAllowed\(plan\.agentId, plan\.location/);
+    expect(src).toMatch(/router\.planRuntimeSpawn = \(record, retained\)[\s\S]*const plan = origPlan\(record, retained\);[\s\S]*assertAgentLocationAllowed\(plan\.agentId, plan\.location/);
   });
 
   it("denied copy names the setting and does not substitute", () => {

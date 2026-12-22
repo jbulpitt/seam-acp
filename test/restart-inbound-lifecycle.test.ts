@@ -9,7 +9,8 @@ import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrato
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
-import { acceptReauthWait, REAUTH_WAITING_TEXT, REAUTH_COMPLETED_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
+import { acceptReauthWait, ReauthParked, REAUTH_WAITING_TEXT, REAUTH_COMPLETED_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
+import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import { listLiveMarkers } from "../packages/core/src/core/dispatch/turn-resume.js";
 import type { DeliveryNonceLookup } from "../packages/core/src/platforms/chat-adapter.js";
 import { EventEmitter } from "node:events";
@@ -95,6 +96,73 @@ function setup(logger = pino({ level: "silent" }), recoverySleep?: (ms: number) 
 }
 
 describe("#250 human turn production pipeline, synthetic transport only", () => {
+  it.each([false, true])("sign-in after completed inbound history (a later completed task=%s)", async laterCompleted => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-22T01:00:00.000Z"));
+    try {
+      const h = setup();
+      Object.assign(h.adapter, { sendChoiceCard: vi.fn(async (channel: unknown) => ({ channel, id: "auth-card" })),
+        editChoiceCard: vi.fn(async () => {}) });
+      (h.orch as any).config.DISCORD_ALLOWED_USER_IDS = new Set(["user"]);
+      let ordinal = 0;
+      h.runtime.prompt.mockImplementation(async () => {
+        ordinal++;
+        await h.emit(`synthetic response ${ordinal}`);
+        if (ordinal === 4) throw new ReauthParked({ action: "park", reason: "Authentication required",
+          park: { errorKind: "auth_required" } }, new Error("Authentication required"));
+        return { stopReason: "end_turn" };
+      });
+      await h.run();
+      expect(h.store.turnAttempts.get("inbound-1")?.state).toBe("completed");
+      for (const messageId of ["2", "3", "4"]) {
+        vi.setSystemTime(new Date(`2026-12-22T01:0${messageId}:00.000Z`));
+        await (h.orch as any).handleIncomingMessage({ messageId, channel: { platform: "discord", id: "worker" },
+          authorId: "user", authorIsBot: false, text: `SYNTHETIC TASK ${messageId}` });
+        await (h.orch as any).channelQueues.get("worker");
+      }
+      expect(h.runtime.prompt).toHaveBeenCalledTimes(4);
+      for (const id of ["1", "2", "3"]) expect(h.store.turnAttempts.get(`inbound-${id}`)?.state).toBe("completed");
+      const parked = h.store.turnAttempts.get("inbound-4")!;
+      expect(parked).toMatchObject({ state: "suspended", promptStarted: true, acpSessionId: "recorded-acp" });
+      expect(h.store.turnAttempts.canConfirmReauth(parked.id)).toBe(true);
+      const card = h.store.listOpenChoiceCards("discord", "worker")
+        .find(card => card.options.some(option => option.payload === `reauth-accept:${parked.id}`))!;
+      expect(card).toBeDefined();
+      const replies: string[] = [];
+      const click = () => (h.orch as any).handleChoiceCardInteraction({ kind: "button",
+        channel: { platform: "discord", id: "worker" }, customId: makeChoiceCustomId(card.id, 0),
+        messageId: card.messageId, userId: "user", userName: "Fixture", deferUpdate: async () => {},
+        replyEphemeral: async () => {}, followUpEphemeral: async (text: string) => { replies.push(text); } });
+      vi.setSystemTime(new Date("2026-12-22T02:00:00.000Z"));
+      if (laterCompleted) {
+        // An ordinary message would replace the parked turn; queued input runs after it.
+        await (h.orch as any).handleIncomingMessage({ messageId: "5", channel: { platform: "discord", id: "worker" },
+          authorId: "user", authorIsBot: false, preemptive: false, text: "A LATER COMPLETED TASK" });
+        await (h.orch as any).channelQueues.get("worker");
+        expect(h.store.turnAttempts.get("inbound-5")?.state).toBe("completed");
+        await click();
+        expect(h.runtime.prompt).toHaveBeenCalledTimes(5);
+        expect(replies.join(" ")).toContain("shared session");
+        expect(replies.join(" ")).toContain("Cancel parked turn");
+        expect(replies.join(" ")).toContain("new message");
+        expect(h.store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+        expect(h.store.turnAttempts.get(parked.id)).toMatchObject({ state: "suspended", generation: 1,
+          acpSessionId: "recorded-acp", submissions: parked.submissions });
+        return;
+      }
+      await click();
+      await (h.orch as any).channelQueues.get("worker");
+      await click();
+      expect(h.runtime.prompt).toHaveBeenCalledTimes(5);
+      expect(h.runtime.prompt.mock.calls[4]![0]).toMatch(/^continue\n/);
+      expect(h.runtime.prompt.mock.calls[4]![0]).not.toContain("SYNTHETIC TASK 4");
+      expect(replies.join(" ")).toContain("Continuing the parked turn");
+      expect(h.store.turnAttempts.get(parked.id)).toMatchObject({ state: "completed", generation: 2,
+        acpSessionId: "recorded-acp" });
+      expect(h.store.getInbound("4")?.state).toBe("completed");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("logs the shutdown cause below error, then reattaches and completes the recovered turn", async () => {
     const lines: string[] = [];
     const logger = pino({ level: "debug" }, { write(line: string) { lines.push(line); } });
@@ -135,7 +203,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       .filter(log => log.level >= 50 && log.err?.suspension === "shutdown")).toEqual([]);
   });
 
-  it.each(["inventory", "exit", "error", "connection result"].flatMap(loss =>
+  it.each(["inventory", "exit", "error", "connection result", "connection result without cause"].flatMap(loss =>
     ["before loss", "during retirement"].map(arrival => ({ loss, arrival }))))(
     "lost owner FIFO ($loss) continues before a successor queued $arrival", async ({ loss, arrival }) => {
     const h = setup();
@@ -161,6 +229,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     await restarted.recoverInterruptedTurns();
     await vi.waitFor(() => expect(mux.adopt).toHaveBeenCalledOnce());
     await restarted.reconcileRemoteRecoveries();
+    const lost = vi.spyOn(restarted as any, "continueLostRemoteTurn");
     let retire!: () => void;
     const retiring = new Promise<boolean>(resolve => { retire = () => resolve(true); });
     vi.spyOn(restarted as any, "stopLingeringSlot").mockReturnValue(retiring);
@@ -184,14 +253,27 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       if (loss === "inventory") await restarted.reconcileRemoteRecoveries();
       else if (loss === "exit") adopted.emit("exit", 1, null);
       else if (loss === "error") adopted.emit("error", new Error("bridge replay disconnected"));
-      else adopted.emit("remoteRecoveryResult", { version: 1, submissionId: "submission-6",
-        acpSessionId: "recorded-acp", status: "failed", text: "", errorKind: "connection_closed",
-        error: "agent child exited", finishedUtc: new Date().toISOString() });
+      else {
+        const result = { version: 1, submissionId: "submission-6", acpSessionId: "recorded-acp",
+          status: "failed", text: "", errorKind: "connection_closed", finishedUtc: new Date().toISOString(),
+          ...(loss === "connection result" ? { error: "recovery input unavailable: write EPIPE" } : {}) };
+        adopted.emit("remoteRecoveryResult", result);
+        adopted.emit("remoteRecoveryResult", result);
+      }
       if (arrival === "during retirement") queueSuccessor();
       for (let i = 0; i < 20; i++) await new Promise<void>(resolve => setImmediate(resolve));
       expect(prompts).toEqual([]);
       retire();
       await vi.waitFor(() => expect(prompts).toHaveLength(1));
+      if (loss.startsWith("connection result")) {
+        const cause = loss === "connection result" ? "recovery input unavailable: write EPIPE"
+          : "the agent process exited before the turn finished";
+        expect(lost).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: attempt.id }), cause);
+        expect(adopted.kill).toHaveBeenCalledOnce();
+        const notices = h.adapter.sendMessage.mock.calls.map(([, text]) => text)
+          .filter(text => text.includes(cause));
+        expect(notices).toEqual([`⚠️ ${cause}\nContinuing the interrupted turn in its recorded session.`]);
+      }
       expect(prompts[0]).toMatch(/^continue\n/);
       expect(prompts[0]).not.toContain("ORIGINAL DISPOSABLE WORK");
       expect(h.router.getOrStartRuntime.mock.calls.at(-1)?.[1]).toEqual({ resumeSessionId: "recorded-acp" });
@@ -654,8 +736,17 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       .mockReturnValueOnce(record).mockImplementationOnce(() => { throw new Error("synthetic pre-attempt failure"); });
     if (stage === "config") vi.spyOn(h.router, "describeConfig")
       .mockImplementationOnce(() => { throw new Error("synthetic pre-attempt failure"); });
-    if (stage === "read-config") vi.spyOn(h.store, "readConfig")
-      .mockImplementationOnce(() => { throw new Error("synthetic pre-attempt failure"); });
+    if (stage === "read-config") {
+      const readConfig = h.store.readConfig.bind(h.store);
+      let failed = false;
+      vi.spyOn(h.store, "readConfig").mockImplementation(record => {
+        if (!failed && h.store.getInbound("2")) {
+          failed = true;
+          throw new Error("synthetic pre-attempt failure");
+        }
+        return readConfig(record);
+      });
+    }
     const msg = { messageId: "2", channel: { platform: "discord", id: "worker" },
       authorId: "user", authorIsBot: false, text: "NEW NEVER-SUBMITTED DISPOSABLE WORK" };
     await (h.orch as any).handleIncomingMessage(msg);
@@ -724,7 +815,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       expect(h.router.getOrStartRuntime).not.toHaveBeenCalled();
       expect(resume).not.toHaveBeenCalled();
       expect(acceptReauthWait(h.store.turnAttempts, attempt.id)).not.toBeNull();
-      await (next as any).continueSuspendedTurn(attempt.id);
+      await (next as any).continueSuspendedTurn(attempt.id, true);
     }
     await vi.waitFor(() => expect(h.store.turnAttempts.get(attempt.id)?.state).toBe("completed"));
     await next.reconcileRemoteRecoveries();

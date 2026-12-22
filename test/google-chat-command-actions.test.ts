@@ -56,7 +56,8 @@ function harness() {
       effort: { before: "low", after: "high", changed: true } },
     sessionReset: false, runtimeReloaded: true, warnings: [] }));
   const effortChoices = vi.fn(() => ["low", "high", "provider-special"]);
-  const router = { ensureSessionRecord, describeConfig, bindRecordLocation: vi.fn(() => "local"), listProfiles: () => [] };
+  const router = { ensureSessionRecord, describeConfig, bindRecordLocation: vi.fn(() => "local"), listProfiles: () => [],
+    unregisteredAgentMessage: (_id: string, fallback: string) => fallback };
   const deps: GoogleChatCommandDeps = {
     channelFor, router, store: { getByChannel: () => record },
     mutation: { readThreadPresetEntry: () => undefined,

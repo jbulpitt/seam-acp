@@ -154,6 +154,9 @@ describe("refused automatic continuation controls", () => {
 
   it.each(["discord", "google-chat"])("keeps #1243's concrete lookup cause on the %s recovery card", async platform => {
     const orch = controller(platform), attempt = parked(platform);
+    const exact = vi.spyOn(orch, "interruptedRow");
+    const actions = vi.spyOn(orch, "resolveInterruptedRowActions");
+    vi.spyOn(orch, "collectInterruptedRows").mockRejectedValue(new Error("unrelated history must not be loaded"));
     const error = new Error("synthetic platform lookup failed temporarily");
     orch.adapter.getThreadLiveState = async () => { throw error; };
     await orch.postContinuationRecoveryCard(attempt, reason);
@@ -161,6 +164,8 @@ describe("refused automatic continuation controls", () => {
     expect(card?.body).toContain(error.message);
     expect(card?.options.map(option => option.label)).toEqual(["Resume", "Rebuild", "Stop"]);
     expect(store.turnAttempts.get(id)?.state).toBe("suspended");
+    expect(exact).toHaveBeenCalledWith(id, attempt.spec.target);
+    expect(actions).toHaveBeenCalledOnce();
   });
 
   it.each(["discord", "google-chat"])("Rebuild uses the shared history path on %s, then retires this attempt", async platform => {

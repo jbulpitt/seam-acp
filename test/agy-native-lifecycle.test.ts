@@ -3,16 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import Database from "better-sqlite3";
 import { pino } from "pino";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { AgySessionStore, makeAgyProfile, readErrorClassification } from "@seam/adapters";
 import { AgentRuntime, type AgentEvent } from "../packages/core/src/agents/agent-runtime.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
-import { createOrdinaryAgyFixture } from "./helpers/agy-runtime-fixture.js";
+import { createManagedAgyFixture, createOrdinaryAgyFixture } from "./helpers/agy-runtime-fixture.js";
+import { createRung1Recovery } from "../packages/bridge/src/rung1-recovery.js";
+import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
 import { ModelCatalogService } from "../packages/core/src/core/model-catalog/service.js";
 import { ModelCatalogStore } from "../packages/core/src/core/model-catalog/store.js";
-import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
 import * as processGroup from "../packages/adapters/src/process-group.js";
 
 const fixtures = fileURLToPath(new URL("./fixtures/agy-native-capabilities/", import.meta.url));
@@ -35,10 +37,10 @@ vi.mock("../packages/core/src/core/recovery-directive.js", async importOriginal 
 });
 
 async function fixture(timeoutSeconds = 10, fixtureLogger: Logger = logger, stopAfterNativeFailure = false,
-  replay?: { stored: number; database?: number }) {
+  replay?: { stored: number; database?: number }, managed = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "seam-agy-r5-"));
   const log = path.join(root, "invocations");
-  const ordinary = createOrdinaryAgyFixture({
+  const ordinary = (managed ? createManagedAgyFixture : createOrdinaryAgyFixture)({
     source: path.join(fixtures, "fake-native-agy.mjs"), version: "agy fixture 1.1.28", cwd: root,
     environment: { SEAM_AGY_CAPABILITY_FIXTURE_DIR: fixtures, SEAM_AGY_CAPABILITY_INVOCATIONS: log },
   });
@@ -97,6 +99,79 @@ async function fixture(timeoutSeconds = 10, fixtureLogger: Logger = logger, stop
 }
 
 describe.sequential("R5 native production lifecycle", () => {
+  it("#1215 snapshots the phase at exit before close drains the diagnostic", async () => {
+    const f = await fixture();
+    const run = new AgyTurnLifecycle("fixture-exit-phase", 5_000);
+    try {
+      const prepared = f.ordinary.runtime.prepare(["-p", "r5-exit"], f.root, {
+        detached: true, stdio: ["ignore", "pipe", "pipe"],
+      });
+      const proc = prepared.spawn();
+      run.attach(proc, false, false, [], prepared.provenance);
+      proc.once("exit", () => { run.streaming = true; });
+      await once(proc, "close");
+      expect(run.abort.signal.reason).toMatchObject({ code: "exited_early", nativeExit: { phase: "startup" } });
+    } finally { await run.close(); await f.close(); }
+  }, 15_000);
+
+  it.each([
+    { managed: false, prompt: "r5-exit", phase: "startup", exitCode: 3 },
+    { managed: true, prompt: "r5-exit", phase: "startup", exitCode: 3 },
+    { managed: false, prompt: "r5-turn-unknown-exit", phase: "streaming", exitCode: 52 },
+    { managed: true, prompt: "r5-turn-unknown-exit", phase: "streaming", exitCode: 52 },
+  ])("#1215 retains actual launch facts through ACP and recovery: $phase managed=$managed", async ({ managed, prompt, phase, exitCode }) => {
+    const f = await fixture(10, logger, true, undefined, managed);
+    const writes: string[] = [];
+    const recovery = createRung1Recovery({
+      policyFor: () => ({ version: 1, retryCount: 1, backoffMs: [1], retryableErrorKinds: ["unclassified"] }),
+      classify: (_slot, error) => readErrorClassification(error)?.errorKind ?? "unclassified",
+      write: (_slot, value) => { writes.push(value); return true; },
+      publishSnapshot: () => {}, publishResult: () => {}, publishOutput: () => {},
+    });
+    try {
+      const caught = await f.runtime.prompt(prompt, undefined, { recoveryScope: "ephemeral" }).catch(error => error);
+      const turns = f.rows().filter(row => row.args?.includes("-p"));
+      expect(turns).toHaveLength(1);
+      expect(alive(turns[0]!.pid!)).toBe(false);
+      const saved = JSON.parse(fs.readFileSync(path.join(f.root, "agy-sessions.json"), "utf8"));
+      const bound = !!saved.sessions[f.runtime.getSessionInfo()!.sessionId].cascadeId;
+      expect(bound).toBe(phase === "streaming");
+      expect(readErrorClassification(caught)).toMatchObject({ agentId: "agy", errorKind: "unclassified", exitCode, signal: null });
+      const launch = managed
+        ? { mode: expect.stringMatching(/^(descriptor|immutable-path)$/), version: "agy fixture 1.1.28", sha256: "sha256" in f.ordinary ? f.ordinary.sha256 : undefined }
+        : { mode: "ordinary-path", version: null, sha256: null };
+      expect(caught.data).toMatchObject({ code: "exited_early", nativeExit: { phase, launch } });
+      expect(caught.message).toContain(`phase=${phase}`);
+      expect(caught.message).toContain(`version=${managed ? "agy fixture 1.1.28" : "unknown"}`);
+      if (!managed) expect(caught.message).not.toContain("agy fixture 1.1.28");
+
+      // Feed the real ACP failure into the bridge's existing continuation owner.
+      recovery.arm(4, { submissionId: "fixture-submission", acpSessionId: "fixture-session", continuation: "continue" });
+      recovery.observeInput(4, JSON.stringify({ id: 17, method: "session/prompt", params: {
+        sessionId: "fixture-session", prompt: [{ type: "text", text: "fixture brief" }],
+      } }) + "\n");
+      const frame = (id: string | number) => JSON.stringify({ id, error: { code: caught.code, message: caught.message, data: caught.data } }) + "\n";
+      const first = recovery.observeOutput(4, frame(17));
+      let forwarded = first.forward;
+      if (bound) {
+        expect(forwarded).toBeNull();
+        await vi.waitFor(() => expect(writes).toHaveLength(1));
+        const retry = JSON.parse(writes[0]!);
+        expect(retry.params).toEqual({ sessionId: "fixture-session", prompt: [{ type: "text", text: "continue" }] });
+        forwarded = recovery.observeOutput(4, frame(retry.id)).forward;
+      } else expect(writes).toEqual([]);
+      expect(JSON.parse(forwarded!)).toMatchObject({ id: 17, error: { data: caught.data, message: caught.message } });
+      const cached = JSON.parse(JSON.stringify(recovery.terminalResult(4)));
+      expect(cached).toMatchObject({ status: "failed", errorKind: "unclassified", error: caught.message });
+      expect(cached).not.toHaveProperty("nativeExit");
+      expect(cached).not.toHaveProperty("data");
+      const exposed = JSON.stringify({ caught, message: String(caught), events: f.events, forwarded, cached });
+      for (const secret of ["synthetic-password", "synthetic-secret-token-491", "future AGY child failure", f.root, f.ordinary.executable]) {
+        expect(exposed).not.toContain(secret);
+      }
+    } finally { recovery.drop(4); await f.close(); }
+  }, 15_000);
+
   it.each([
     { prompt: "r5-replay-fresh", replay: undefined, floor: -1 },
     { prompt: "r5-replay-large", replay: { stored: 512 }, floor: 512 },
@@ -164,6 +239,7 @@ describe.sequential("R5 native production lifecycle", () => {
       const error = await f.runtime.prompt("r5-oversized-frame", undefined, { recoveryScope: "ephemeral" }).catch(error => error);
       expect(error.data).toMatchObject({ code: "output_overflow", errorKind: "output_overflow",
         overflow: { limit: "StreamAgentStateUpdates frame", observedBytes: 64 * 1024 * 1024 + 1, limitBytes: 64 * 1024 * 1024 } });
+      expect(error.data).not.toHaveProperty("nativeExit");
       expect(error.message).toBe("Internal error: native AGY output_overflow: StreamAgentStateUpdates frame 64.0 MiB exceeds 64.0 MiB limit");
       expect(error.message.length).toBeLessThanOrEqual(120);
       expect(error.message).not.toContain(f.root);

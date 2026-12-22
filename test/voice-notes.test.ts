@@ -258,7 +258,7 @@ describe("transcribeAudioWithGemini", () => {
 });
 
 describe("applyVoiceNoteTranscriptions", () => {
-  it("leaves the prompt unchanged when the API key is missing", async () => {
+  it("returns the same fail-visible voice outcome when speech is unavailable, without downloading or calling a provider", async () => {
     let called = 0;
     const fetchFn = geminiFetch(async () => {
       called += 1;
@@ -272,8 +272,9 @@ describe("applyVoiceNoteTranscriptions", () => {
       speakerLabel: "Alex",
       fetchFn,
     });
-    expect(out.prompt).toBe(prompt);
-    expect(out.notes).toEqual([]);
+    expect(out.prompt).toContain(prompt);
+    expect(out.prompt).toContain("transcription failed: Speech-to-text is not configured.");
+    expect(out.notes).toMatchObject([{ filename: "voice-message.ogg", error: "Speech-to-text is not configured." }]);
     expect(called).toBe(0);
   });
 

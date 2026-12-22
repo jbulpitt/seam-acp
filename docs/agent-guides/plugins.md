@@ -274,16 +274,31 @@ components remain available with MCP off. Configuration-admin, participant,
 managed-channel, lock and agent-channel policy stay in the controller facade.
 Existing single-thread tools retain their same-channel scope.
 
-Choose `all`, `guild` or `channel` (the latter two require `scope-id`), a
-`target-model` and optional bare `target-agent`. Agent, model, role, preset ID
+Choose `all`, `guild` or `channel` (the latter two require `scope-id`),
+`target-model` or `target-effort` (or both), and optional bare `target-agent`. Agent, model, role, preset ID
 (and its project scope), and literal case-insensitive name filters intersect.
-Each thread keeps its host. Preview pages show every matched row's proposed
-identity, incidental effort/Fast changes, context consequence and skip reason.
+Each thread keeps its host. Effort alone also keeps each thread's agent and
+model. The existing single-thread selection rules validate effort against each
+resulting agent/model; unsupported tiers fail that row with the requested tier
+and cause, without substituting another tier. `auto` uses the model's default.
+Omitting effort preserves the existing model/agent selection behavior, including
+incidental effort changes. Preview pages show every matched row's proposed
+identity, before/requested effort, Fast changes, context consequence and skip reason.
 Apply uses that exact preview ID and rechecks each target; it never adds new
 matches. Busy/archived/detached targets are skipped, quiet active targets have no
 age cutoff, and defaults, named bundles and schedules are unchanged. Read all
 pages before Apply. Results distinguish saved changes, pending/next-acquisition
 runtime application and failures, retaining the underlying cause.
+
+For example, `/seamadmin threads preview scope:channel scope-id:<project-id>
+role:worker target-effort:high` previews high effort for that project's eligible
+workers while keeping their agents and models. The MCP equivalent is
+`preview_thread_reconfiguration({scope:"channel", scopeId:"<project-id>",
+role:"worker", targetEffort:"high"})`. Add `target-model` / `targetModel` and
+`target-agent` / `targetAgent` to change those in the same frozen preview.
+Read every page, then apply its ID with `/seamadmin threads apply id:<id>` or
+`apply_thread_reconfiguration({id:"<id>"})`. Effort-only changes keep ACP context
+and use the existing live setter or process reload for that model.
 
 Named preset selection means the last successful explicit application, not a
 subscription or a configuration-equality guess. The preset repository owns an

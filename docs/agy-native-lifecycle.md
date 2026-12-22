@@ -43,6 +43,22 @@ All timers/listeners/readers created by the turn are released at completion.
 Local filesystem work and ACP notification delivery remain cooperative IO; this
 does not claim JavaScript can forcibly cancel an arbitrary uncooperative promise.
 
+## Native exit diagnostics
+
+An `exited_early` prompt error carries `data.nativeExit`: the lifecycle phase
+(`startup` or `streaming`) and launch mode, verified version and SHA-256.
+`streaming` means the language server was discovered and a native conversation
+was bound; neither phase identifies the native failure's cause. Pinned launches
+use the prepared snapshot's identity. Ordinary PATH launches leave version and
+digest null because their registration-time version probe cannot verify the
+later child. A runtime without launch evidence leaves the launch null.
+
+The ACP terminal error preserves these structured fields through bridge retries.
+String-only application errors and cached bridge results retain the brief phase,
+launch mode and version summary; the cached result contract does not carry the
+structured fields or digest. Raw stderr is still discarded, and exit diagnostics
+do not replace an earlier callback, overflow or cancellation failure.
+
 ## Durable session ownership (R7)
 
 `agy-sessions.json` is the native adapter's ownership record for ACP session

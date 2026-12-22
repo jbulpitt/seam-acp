@@ -284,6 +284,52 @@ offered. The manifest does not borrow direct-Anthropic context-window evidence;
 verify each model on the real host from assistant JSONL `message.model` and
 top-level `effort`, following the [model runbook](../model-management-runbook.md).
 
+## Google Cloud AGY agents
+
+The execution bridge can advertise any number of extra AGY agents alongside
+subscription `agy`. Set `AGY_ADC_PROFILES` to a JSON array in that bridge's
+environment. Each entry needs its own id, Google project, ADC credentials file
+and HOME; the same installed AGY executable and existing pin settings are used:
+
+```dotenv
+AGY_ADC_PROFILES='[{"id":"cloud-project-a","displayName":"Google Cloud A","projectId":"example-project-a","credentialsFile":"/absolute/path/a-adc.json","home":"/absolute/path/agy-cloud-a"},{"id":"cloud-project-b","projectId":"example-project-b","credentialsFile":"/absolute/path/b-adc.json","home":"/absolute/path/agy-cloud-b"}]'
+```
+
+`id`, `projectId`, `credentialsFile` and `home` are required. Paths must be
+absolute; each HOME must differ from subscription AGY and its peers. ADC files
+may be `authorized_user` or `service_account`, and multiple profiles may share
+one credentials file. `displayName` defaults to the id,
+`location` to `global`, and `defaultModel` to `gemini-4-neon-high`. An incomplete
+entry reports `configuration_incomplete` and its missing field names without
+removing correctly configured agents. Credentials are read by the execution
+host; they are not sent to the controller.
+
+Only these agents' native processes receive `AGY_ADC_AUTH=true`,
+`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_QUOTA_PROJECT` and
+`GOOGLE_CLOUD_LOCATION`. Each has separate login/settings, conversations, brain,
+session records and per-session MCP homes. No subscription state is imported.
+An unreadable/invalid ADC file or failed Cloud sign-in fails that operation;
+Seam never retries it using consumer login. Google's ADC `quota_project_id`
+takes precedence over the environment, so a file naming a different quota
+project is refused rather than silently charging that project. See the official
+[Business authentication contract](https://antigravity.google/docs/business/authentication/).
+
+These agents offer the installed catalog's `gemini-*` models, with the Google
+Cloud `vertex` brand. Non-Gemini entries are omitted; Google decides whether a
+selected Gemini model is available to the project. MCP and session operations
+use the configured id. `agent_quota`
+returns unknown usage and reset values; consumer subscription limits do not
+describe Cloud billing or project quotas. Premium Discord compaction also uses
+the selected Cloud agent on its host, keeping its history on that account.
+
+Google also documents `gemini-pro-orchestrator` for ADC. It selects planner and
+executor roles from the project's enabled catalog; those roles can include
+partner models. See [Business models](https://antigravity.google/docs/business/models/).
+
+This does not enable Google APIs or change deployment defaults. Verify native
+ADC authentication, a tool call and same-conversation follow-up separately on
+the intended host. Catalog discovery alone does not prove a successful turn.
+
 ## Related, FYI
 
 - The Artificial Analysis benchmark data is also exposed as its own MCP server

@@ -6,8 +6,8 @@ import type { Actor, BulkPlan, BulkPorts, BulkRequest, BulkRow } from "./ports.j
 
 interface SavedPlan extends BulkPlan { result?: BulkRow[]; applying?: boolean }
 const ns = "seam-thread-reconfigure:";
-const fields = ["scope", "scope-id", "target-model", "target-agent", "agent", "model", "preset", "preset-scope", "role", "name"] as const;
-const keys = ["scope", "scopeId", "targetModel", "targetAgent", "agent", "model", "preset", "presetScope", "role", "name"] as const;
+const fields = ["scope", "scope-id", "target-model", "target-agent", "target-effort", "agent", "model", "preset", "preset-scope", "role", "name"] as const;
+const keys = ["scope", "scopeId", "targetModel", "targetAgent", "targetEffort", "agent", "model", "preset", "presetScope", "role", "name"] as const;
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
@@ -37,13 +37,27 @@ export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
     const rows = plan.result ?? plan.rows;
     const unconfirmed = !plan.result && plan.applying;
     const count = (status: string) => rows.filter(r => r.status === status).length;
+    const outcome = (r: BulkRow) => {
+      // Older saved results omitted saved=false on pre-write skips.
+      const noWrite = r.saved === false || r.status === "skipped" || r.status === "unchanged";
+      const reset = r.consequence !== "reset" ? ""
+        : unconfirmed ? " — planned reset; reset unconfirmed"
+        : !plan.result ? r.status === "eligible" ? " — would reset context" : ""
+        : noWrite ? ""
+        : r.status !== "changed" || r.saved !== true ? " — reset unconfirmed"
+        : r.runtime === "pending" ? " — context reset pending"
+        : r.runtime === "applied" || r.runtime === "next-acquisition" ? " — context reset" : " — reset unconfirmed";
+      const saved = unconfirmed ? "UNKNOWN" : !plan.result ? "not attempted" : noWrite ? false : r.saved ?? "unknown";
+      const runtime = unconfirmed ? "UNKNOWN" : !plan.result || noWrite ? "not applied" : r.runtime ?? "unverified";
+      return `${r.status}: ${r.reason ?? (plan.result && noWrite ? "no change" : r.consequence ?? "no change")}${reset}; verification ${r.verification ?? "not evaluated"}; saved ${saved}; runtime ${runtime}`;
+    };
     const observation = (r: BulkRow) => {
       if (!r.runtimeSelection) return "";
       const fast = r.runtimeSelection.fastMode;
       return `\nACP-selected model: ${r.runtimeSelection.model ?? "UNKNOWN"} (not API served-model verification). Fast: ${fast ? `requested ${fast.requested}; applied ${fast.applied ?? "UNKNOWN"}${fast.error ? `; ${fast.error}` : ""}` : "UNKNOWN"}`;
     };
     const lines = [`${unconfirmed ? "Started/unconfirmed" : plan.result ? "Result" : "Preview"} ${plan.id}: ${rows.length} matches; ${unconfirmed ? "PLANNED only — rows may have committed; saved/runtime outcomes UNKNOWN." : `${count("eligible")} eligible, ${count("changed")} changed, ${count("unchanged")} unchanged, ${count("skipped")} skipped, ${count("failed")} failed.`}`,
-      ...plan.notes, ...rows.map(r => `${r.before.id} · ${r.before.name} · guild ${r.before.guildId} / channel ${r.before.parentId}\n${unconfirmed ? "PLANNED only" : "Configuration (before → requested)"}: ${JSON.stringify(r.before.identity)} → ${JSON.stringify(r.after ?? r.before.identity)}\nPreset: ${r.before.preset ? `${r.before.preset.name} (${r.before.preset.id}, scope ${r.before.preset.projectRef ?? "global"})` : "UNKNOWN"}\n${r.status}: ${r.reason ?? r.consequence ?? "no change"}${r.consequence === "reset" ? " — context resets" : ""}; verification ${r.verification ?? "not evaluated"}; saved ${unconfirmed ? "UNKNOWN" : plan.result ? r.saved === undefined ? "unknown" : r.saved : "not attempted"}; runtime ${unconfirmed ? "UNKNOWN" : r.runtime ?? (plan.result ? "unverified" : "not applied")}${observation(r)}${r.warnings?.length ? `\n${r.warnings.join("\n")}` : ""}`)];
+      ...plan.notes, ...rows.map(r => `${r.before.id} · ${r.before.name} · guild ${r.before.guildId} / channel ${r.before.parentId}\n${unconfirmed ? "PLANNED only" : "Configuration (before → requested)"}: ${JSON.stringify(r.before.identity)} → ${JSON.stringify(r.after ?? r.before.identity)}${plan.request.targetEffort !== undefined ? `\nEffort (before → requested): ${r.before.identity.effort} → ${plan.request.targetEffort}` : ""}\nPreset: ${r.before.preset ? `${r.before.preset.name} (${r.before.preset.id}, scope ${r.before.preset.projectRef ?? "global"})` : "UNKNOWN"}\n${outcome(r)}${observation(r)}${r.warnings?.length ? `\n${r.warnings.join("\n")}` : ""}`)];
     const out: string[] = []; let text = "";
     for (const line of lines) {
       for (let offset = 0; offset < line.length; offset += 1700) {
@@ -68,8 +82,8 @@ export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
   const group = { name: "threads", description: "Preview and apply thread selections" };
   const previewLeaf = new SlashCommandSubcommandBuilder().setName("preview").setDescription("Preview a bulk thread change")
     .addStringOption(o => o.setName("scope").setDescription("Scope").setRequired(true).addChoices({ name: "All managed guilds", value: "all" }, { name: "Guild", value: "guild" }, { name: "Channel", value: "channel" }))
-    .addStringOption(o => o.setName("target-model").setDescription("New model").setRequired(true));
-  for (const field of fields.filter(f => f !== "scope" && f !== "target-model")) previewLeaf.addStringOption(o => o.setName(field).setDescription(field === "preset" ? "Last applied preset ID" : field === "preset-scope" ? "Preset project ID (omit for global)" : field));
+    .addStringOption(o => o.setName("target-model").setDescription("New model (omit to keep each model when changing effort)"));
+  for (const field of fields.filter(f => f !== "scope" && f !== "target-model")) previewLeaf.addStringOption(o => o.setName(field).setDescription(field === "target-effort" ? "Requested reasoning effort, validated per resulting agent/model; auto uses its default" : field === "preset" ? "Last applied preset ID" : field === "preset-scope" ? "Preset project ID (omit for global)" : field));
   const idLeaf = (name: string) => new SlashCommandSubcommandBuilder().setName(name).setDescription(name === "apply" ? "Apply an exact preview" : "Read the complete preview/result")
     .addStringOption(o => o.setName("id").setDescription("Preview ID").setRequired(true));
   const pageLeaf = idLeaf("page").addStringOption(o => o.setName("page").setDescription("Page number (starts at 1)"));
@@ -79,12 +93,12 @@ export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
     activate: context => { file = context.storage?.path("previews.json"); if (file && fs.existsSync(file)) for (const plan of JSON.parse(fs.readFileSync(file, "utf8")) as SavedPlan[]) plans.set(plan.id, plan); },
     contributions: {
       slash: [
-        { command: "seamadmin", group, leaf: previewLeaf.toJSON(), access: { kind: "read-only" }, authorization: "config-admin", acknowledgement: "ephemeral", help: "`/seamadmin threads preview` — preview exact bulk thread changes", handle: async i => i.reply(page(await preview(i.actor, i.threadId, requestFrom(i.string)))) },
+        { command: "seamadmin", group, leaf: previewLeaf.toJSON(), access: { kind: "read-only" }, authorization: "config-admin", acknowledgement: "ephemeral", help: "`/seamadmin threads preview scope: target-effort:high` — preview effort alone or with target-model/target-agent", handle: async i => i.reply(page(await preview(i.actor, i.threadId, requestFrom(i.string)))) },
         { command: "seamadmin", group, leaf: idLeaf("apply").toJSON(), access: { kind: "mutating" }, authorization: "config-admin", acknowledgement: "ephemeral", help: "`/seamadmin threads apply id:` — apply the preview, skipping busy or changed targets", handle: async i => i.reply(page(await apply(get(i.string("id")!, i.actor, i.threadId), i.actor))) },
         { command: "seamadmin", group, leaf: pageLeaf.toJSON(), access: { kind: "read-only" }, authorization: "config-admin", acknowledgement: "ephemeral", help: "`/seamadmin threads page id: page:` — read every preview/result row", handle: async i => i.reply(page(get(i.string("id")!, i.actor, i.threadId), Number(i.string("page") ?? 1) - 1)) },
       ],
       mcp: [
-        { descriptor: { name: "preview_thread_reconfiguration", description: "Preview exact thread changes across managed guilds, a guild or a channel. Read every page before applying. Busy threads are skipped; agent changes reset context. Preset filters mean last explicit application, not subscriptions.", inputSchema: { type: "object", properties, required: ["scope", "targetModel"] } }, access: "read-only", authorization: "config-admin", available: () => true, instruction: "- preview_thread_reconfiguration: read-only bulk model/agent preview; read every page before apply.", handle: async i => result(await preview(actorRequired(i.actor), i.threadId, i.args as unknown as BulkRequest)) },
+        { descriptor: { name: "preview_thread_reconfiguration", description: "Preview exact thread changes across managed guilds, a guild or a channel. Supply targetModel or targetEffort, or both, with optional targetAgent. Effort alone keeps each agent/host/model; tiers are validated per resulting model. Read every page before applying. Busy threads are skipped; agent changes reset context. Preset filters mean last explicit application, not subscriptions.", inputSchema: { type: "object", properties, required: ["scope"], anyOf: [{ required: ["targetModel"] }, { required: ["targetEffort"] }] } }, access: "read-only", authorization: "config-admin", available: () => true, instruction: "- preview_thread_reconfiguration: read-only bulk model/agent/effort preview; targetEffort alone keeps agents, hosts and models. Read every page before apply.", handle: async i => result(await preview(actorRequired(i.actor), i.threadId, i.args as unknown as BulkRequest)) },
         { descriptor: { name: "thread_reconfiguration_page", description: "Read one complete preview/result page.", inputSchema: { type: "object", properties: { id: { type: "string" }, page: { type: "integer", minimum: 1 } }, required: ["id"] } }, access: "read-only", authorization: "config-admin", available: () => true, instruction: "- thread_reconfiguration_page(id,page): inspect all matches, changes, skips and results.", handle: async i => result(get(String(i.args.id), actorRequired(i.actor), i.threadId), Number(i.args.page ?? 1) - 1) },
         { descriptor: { name: "apply_thread_reconfiguration", description: "Apply only an exact previously previewed thread set. Preserves busy work and reports per-thread results. Does not change defaults or named presets.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } }, access: "mutating", authorization: "config-admin", available: () => true, instruction: "- apply_thread_reconfiguration(id): apply the frozen preview and inspect result pages; no automatic context migration.", handle: async i => result(await apply(get(String(i.args.id), actorRequired(i.actor), i.threadId), actorRequired(i.actor))) },
       ],

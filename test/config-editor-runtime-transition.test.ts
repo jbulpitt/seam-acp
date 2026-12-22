@@ -111,7 +111,7 @@ async function fixture(agent = "claude") {
   const { plan } = createConfigFacades({
     store, router, mutation, modelCatalog, logger,
     config: { REPOS_ROOT: dir, channelPresets: new Map(), threadPresets } as Config,
-    identityCommitted: async () => {}, persistConfig: () => {}, repoDisplay: repo => repo ?? "",
+    identityCommitted: async () => {}, persistConfig: (record, cfg) => { record.configJson = store.writeConfig(cfg); store.upsert(record); }, repoDisplay: repo => repo ?? "",
     unregisteredAgentMessage: (_id, fallback) => fallback, parkedSelectMessage: () => null,
   });
   const d = router.describeConfig(record);
@@ -248,4 +248,23 @@ describe("warm config editor Save", () => {
     expect(await h.next()).toBe(h.warm);
     expect(store.listConfigMutations()).toHaveLength(1);
   });
+});
+
+
+it("Messages while busy saves preserve active ACP work and a pending user batch", async () => {
+  const h = await fixture("codex");
+  const prompt = h.warm.prompt("synthetic active work");
+  const parked = { id: "pending-user-batch", platform: "discord", channelRef: threadId, parentRef,
+    location: "local", kind: "user_queue" as const, prompt: "WAITING", authorId: actor.id, authorName: null,
+    noticeMessageId: null, attachments: [], createdUtc: new Date().toISOString() };
+  store.upsertParked(parked);
+  try {
+    expect((await h.save({ messagesWhileBusy: "queue" })).ok).toBe(true);
+    expect(store.readConfig(store.get(h.record.id)!).messagesWhileBusy).toBe("queue");
+    expect((await h.save({ messagesWhileBusy: "interrupt" })).ok).toBe(true);
+    expect(store.getParked(parked.id)).toEqual(parked);
+    expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+    expect((h.warm as any).disposed).toBe(false);
+    expect(h.warm.busy).toBe(true);
+  } finally { (h.warm as any).finishPrompt(); await prompt; }
 });

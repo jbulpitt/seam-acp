@@ -17,7 +17,7 @@ import type { DeliveryNonceLookup } from "../packages/core/src/platforms/chat-ad
 import { attachLocalBridge } from "./local-bridge-fixture.js";
 import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
 import { acceptReauthWait, ReauthParked, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
-import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
+import { newSubmissionEvidence, observeClaudeSubmission } from "../packages/core/src/agents/submission-evidence.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
 const transport = vi.hoisted(() => ({ prompt: vi.fn(), load: vi.fn(), loadOptions: vi.fn(), fresh: vi.fn(), delete: vi.fn(), dispose: vi.fn() }));
@@ -354,7 +354,67 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
   });
 
-  it("a genuine cron retries an accepted sign-in after a pre-claim refusal clears", async () => {
+  it.each(["unbound", "immediate", "delayed"] as const)("proven sign-in preserves job model/folder through %s handback", async mode => {
+    const h = setup("isolated", "claude");
+    h.row.cwd = "/synthetic/proven-job-folder";
+    h.row.model = "proven-job-model";
+    h.store.upsertScheduled(h.row);
+    const orch = h.make();
+    const first = scheduledOccurrenceKey(h.row.id, "2026-12-22T02:00:00.000Z");
+    const binding = { version: 1 as const, location: "local", slot: 29,
+      submissionId: first.id, acpSessionId: "new-disposable-session", delegatedUtc: new Date().toISOString() };
+    transport.prompt.mockImplementationOnce(async () => {
+      if (mode !== "unbound") expect(h.store.turnAttempts.recordRemoteRecovery(h.store.turnAttempts.get(first.id)!, binding)).toBe(true);
+      throw new ReauthParked({ action: "park", reason: "Authentication required",
+        park: { errorKind: "auth_required" } }, new Error("Authentication required"));
+    }).mockResolvedValue({ stopReason: "end_turn" });
+    await orch.runScheduledPrompt(h.row.id, first);
+    const held = h.store.turnAttempts.get(first.id)!;
+    expect(held).toMatchObject({ state: "suspended", promptStarted: true });
+    let disarm = mode !== "delayed";
+    const hub = orch["bridgeHub"]!;
+    const mux = hub.get("local")!.mux;
+    Object.assign(mux, { sendCmd: async (action: string) => {
+      if (action === "listSlots") return { health: [{ slot: 29, alive: true, attached: true }] };
+      if (action === "disarmRung1Recovery") return { disarmed: disarm };
+      throw new Error(`unexpected retained-binding command: ${action}`);
+    } });
+    Object.assign(hub, { muxFor: () => mux });
+    const a = h.store.turnAttempts;
+    a.registerOwner("proof-owner");
+    const proof = a.claim({ id: "independent-real-reply", target: "proof-thread", session: "live",
+      prompt: "SYNTHETIC INDEPENDENT REPLY", kind: "handoff", createdUtc: new Date().toISOString() }, held.identity, "proof-owner");
+    a.bind(proof, "independent-proof-acp"); a.startPrompt(proof);
+    const finished = new Date(Date.now() + 1).toISOString();
+    const evidence = { ...newSubmissionEvidence("independent-proof-acp"), phase: "rpc_invoked" as const,
+      outcome: "completed" as const, rpcInvokedUtc: finished, finishedUtc: finished };
+    observeClaudeSubmission(evidence, { sessionId: "independent-proof-acp", message: { type: "stream_event",
+      parent_tool_use_id: null, event: { type: "message_start", message: { id: "synthetic-provider-message", model: "claude-fixture" } } } });
+    expect(a.recordSubmission(proof, evidence)).toBe(true);
+    expect(a.complete(proof, { id: proof.id, target: proof.spec.target, status: "completed",
+      output: "SYNTHETIC REPLY", finishedUtc: finished })).toBe(true);
+    await orch["settleTrackedContinuations"]();
+    if (mode === "delayed") {
+      expect(transport.prompt).toHaveBeenCalledTimes(1);
+      expect(a.get(first.id)?.remoteRecovery).toMatchObject(binding);
+      disarm = true;
+      await orch.reconcileRemoteRecoveries();
+      await orch["settleTrackedContinuations"]();
+    }
+    expect(a.get(first.id)).toMatchObject({ state: "completed", generation: 2,
+      automaticReauthProof: proof.id, spec: { cwd: h.row.cwd, model: h.row.model } });
+    expect(transport.loadOptions.mock.calls.at(-1)![0]).toMatchObject({ cwd: h.row.cwd, model: h.row.model });
+    expect(transport.fresh).toHaveBeenCalledOnce();
+    expect(transport.load).toHaveBeenCalledWith(binding.acpSessionId);
+    expect(transport.prompt).toHaveBeenCalledTimes(2);
+    expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
+    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+    for (let tick = 0; tick < 3; tick++) await orch.reconcileRemoteRecoveries();
+    await orch["settleTrackedContinuations"]();
+    expect(transport.prompt).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["scheduled tick", "provider reply"] as const)("a genuine cron retries accepted %s after a pre-claim refusal clears", async source => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(new Date("2026-12-22T03:00:00.000Z"));
     const h = setup("isolated", "claude");
@@ -376,10 +436,29 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     try {
       manager.start();
       await manager.drain();
+      let proofId: string | null = null;
+      if (source === "provider reply") {
+        const a = h.store.turnAttempts;
+        a.registerOwner("cadence-proof-owner");
+        const proof = a.claim({ id: "cadence-proof", target: "proof-thread", session: "live",
+          prompt: "SYNTHETIC INDEPENDENT REPLY", kind: "handoff", createdUtc: new Date().toISOString() }, held.identity, "cadence-proof-owner");
+        a.bind(proof, "cadence-proof-acp"); a.startPrompt(proof);
+        const finished = new Date(Date.now() + 1).toISOString();
+        const evidence = { ...newSubmissionEvidence("cadence-proof-acp"), phase: "rpc_invoked" as const,
+          outcome: "completed" as const, rpcInvokedUtc: finished, finishedUtc: finished };
+        observeClaudeSubmission(evidence, { sessionId: "cadence-proof-acp", message: { type: "stream_event",
+          parent_tool_use_id: null, event: { type: "message_start", message: { id: "synthetic-cadence-message", model: "claude-fixture" } } } });
+        expect(a.recordSubmission(proof, evidence)).toBe(true);
+        expect(a.complete(proof, { id: proof.id, target: proof.spec.target, status: "completed",
+          output: "SYNTHETIC REPLY", finishedUtc: finished })).toBe(true);
+        await orch["settleTrackedContinuations"]();
+        proofId = proof.id;
+        expect(a.get(first.id)).toMatchObject({ generation: held.generation, state: "suspended", automaticReauthProof: proofId });
+      }
       await vi.advanceTimersByTimeAsync(60_000);
       await manager.drain(); await orch["settleTrackedContinuations"]();
       expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "suspended", generation: held.generation,
-        stalledReason: expect.stringContaining("scheduled tick authorized") });
+        stalledReason: expect.stringContaining(source === "provider reply" ? "provider reply confirmed" : "scheduled tick authorized") });
       expect(transport.prompt).toHaveBeenCalledTimes(1);
       retireFixtureBoot(h.store, held.ownerBoot);
       await orch.reconcileRemoteRecoveries(); await orch["settleTrackedContinuations"]();
@@ -387,7 +466,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       await vi.advanceTimersByTimeAsync(60_000);
       await manager.drain(); await orch["settleTrackedContinuations"]();
       expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
-        acpSessionId: held.acpSessionId, spec: { cwd: h.row.cwd, model: h.row.model } });
+        acpSessionId: held.acpSessionId, automaticReauthProof: proofId, spec: { cwd: h.row.cwd, model: h.row.model } });
       expect(transport.loadOptions.mock.calls.at(-1)![0]).toMatchObject({ cwd: h.row.cwd, model: h.row.model });
       expect(transport.prompt).toHaveBeenCalledTimes(2);
       expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);

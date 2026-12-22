@@ -203,6 +203,7 @@ import {
 import {
   REAUTH_COMPLETED_PREFIX,
   REAUTH_SCHEDULE_RETRY_TEXT,
+  REAUTH_PROVEN_REPLY_TEXT,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -838,6 +839,7 @@ export class Orchestrator {
   private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
+  private reauthProofBootChecked = false;
   private readonly dispatchAcquisitions = new Set<DispatchAcquisitionPhase>();
 
   /** Final restart cutoff, NOT ordinary drain/admission or intentional cancel.
@@ -1240,6 +1242,8 @@ export class Orchestrator {
       },
     });
     this.store.turnAttempts.onSettled(id => {
+      this.trackContinuation(this.confirmProvenSignins(id).catch(err =>
+        this.logger.warn({ err, attemptId: id }, "completed-turn sign-in confirmation failed")));
       this.trackContinuation(this.retireParkedTurnCards(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "parked-turn card retirement failed")));
       this.trackContinuation(this.actionCards.finishAttempt(id).catch(err =>
@@ -15799,6 +15803,11 @@ export class Orchestrator {
   reconcileRemoteRecoveries(): Promise<void> {
     if (this.remoteRecoveryReconciliation) return this.remoteRecoveryReconciliation;
     const run = this.reconcileRemoteRecoveriesInner().then(() => this.retryAdoptedDeliveries())
+      .then(async () => {
+        if (this.reauthProofBootChecked) return;
+        await this.confirmProvenSignins();
+        this.reauthProofBootChecked = true;
+      })
       .finally(() => { this.remoteRecoveryReconciliation = undefined; });
     this.remoteRecoveryReconciliation = run;
     return run;
@@ -15922,10 +15931,30 @@ export class Orchestrator {
   }
 
   /** Parked auth failures release ownership, never adopt their terminal result. */
+  private async confirmProvenSignins(completedId?: string): Promise<void> {
+    if (this.restartCutoff) return;
+    const completed = completedId ? this.store.turnAttempts.get(completedId) : undefined;
+    const completedIdentity = completed && parseExecutionIdentity(completed.identity);
+    if (completedId && (completed?.state !== "completed" || !completedIdentity)) return;
+    for (const held of this.store.turnAttempts.list("suspended")) {
+      if (!isAwaitingReauth(held.stalledReason)) continue;
+      const heldIdentity = parseExecutionIdentity(held.identity);
+      if (completedIdentity && (completedIdentity.agent !== heldIdentity?.agent
+        || completedIdentity.location !== heldIdentity?.location)) continue;
+      const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
+      if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
+      this.logger.info({ attempt: held.id, proof }, "confirming sign-in after a completed turn on the same agent and host");
+      this.trackContinuation(this.continueSuspendedTurn(held.id, false).then(refusal => {
+        if (refusal) this.logger.warn({ attempt: held.id, cause: refusal }, "proven sign-in continuation deferred");
+      }).catch(err => this.logger.warn({ err, attempt: held.id }, "proven sign-in continuation failed")));
+    }
+  }
+
   private async handBackReauthRecovery(attempt: TurnAttempt, resumeAccepted = true): Promise<boolean> {
     const binding = attempt.remoteRecovery;
     const accepted = attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
-    const scheduleRetry = attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT) === true;
+    const automatic = attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT) === true
+      || attempt.stalledReason?.startsWith(REAUTH_PROVEN_REPLY_TEXT) === true;
     if (!binding || attempt.state !== "suspended") return false;
     if (isAwaitingReauth(attempt.stalledReason)) return true;
     if (!accepted) return false;
@@ -15947,7 +15976,7 @@ export class Orchestrator {
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot },
       "parked auth recovery handed back to its recorded session");
     if (accepted && resumeAccepted) {
-      this.trackContinuation(this.continueSuspendedTurn(attempt.id, !scheduleRetry)
+      this.trackContinuation(this.continueSuspendedTurn(attempt.id, !automatic)
         .then(() => {}).catch(err => this.logger.warn({ err, attempt: attempt.id }, "reauth continuation deferred")));
     }
     return true;

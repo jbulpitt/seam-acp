@@ -136,7 +136,7 @@ describe("terminal auth recovery handback", () => {
       expect(requeue).not.toHaveBeenCalled();
       expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1);
       expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
-      expect(await (orch as any).continueSuspendedTurn(id)).toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(id, true)).toBeNull();
       await until(() => requeue.mock.results.length > 0, "explicit auth confirmation admission");
       await requeue.mock.results[0]!.value;
       await watcher.tick();

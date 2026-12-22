@@ -96,7 +96,7 @@ function interaction(
   return { i, replies, edits, order };
 }
 
-function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: string } }) {
+function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: string }; inbox?: boolean }) {
   const harnessDir = path.join(dir, `harness-${++harnessSequence}`);
   fs.mkdirSync(harnessDir, { recursive: true });
   const presetsFile = path.join(harnessDir, "channel-presets.json");
@@ -120,6 +120,7 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
     defaultAgentId: "claude",
     defaultModel: "claude-opus-5",
     defaultPermissionMode: "ask",
+    midturnReplyMode: opts?.inbox ? "inbox" : "abort",
     channelPresets,
     threadPresets,
     seamMcp: localBridgeWiring(profiles),
@@ -132,6 +133,7 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
       DATA_DIR: harnessDir,
       REPOS_ROOT: reposRoot,
       TURN_TIMEOUT_SECONDS: 60,
+      SEAM_MIDTURN_REPLY_MODE: opts?.inbox ? "inbox" : "abort",
       DEFAULT_MODEL: "claude-opus-5",
       DEFAULT_AGENT: "claude",
       CHANNEL_PRESETS_FILE: presetsFile,
@@ -202,6 +204,25 @@ function read(store: SessionStore) {
   return { record, cfg: store.readConfig(record) };
 }
 
+async function holdIncoming(h: ReturnType<typeof makeHarness>, threadId = THREAD) {
+  let running = false, release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const inner = vi.spyOn(h.orch as any, "handleIncomingMessageInner").mockImplementation(async () => {
+    if (!running) { running = true; await gate; }
+  });
+  const target = { platform: "discord", id: threadId, parentId: PARENT };
+  const message = (messageId: string, text: string) => (h.orch as any).handleIncomingMessage({
+    messageId, text, channel: target, authorId: USER, authorIsBot: false,
+  }) as Promise<void>;
+  const first = message("synthetic-first", "SYNTHETIC ACTIVE TURN");
+  try { await vi.waitFor(() => expect(running).toBe(true)); }
+  catch (error) { h.orch.stopIntake(); release(); await first; inner.mockRestore(); throw error; }
+  return { target, inner, message, async close() {
+    h.orch.stopIntake(); release(); await first;
+    await (h.orch as any).settleTrackedContinuations(); h.orch.suspendForRestart(); inner.mockRestore();
+  } };
+}
+
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-config-set-"));
   harnessSequence = 0;
@@ -214,6 +235,106 @@ afterEach(() => {
 });
 
 describe("/seam config set named parameters", () => {
+  it.each([
+    ["on", "queue"], ["off", "interrupt"], ["default", "inbox"],
+  ] as const)("queue-mode:%s uses the shared setting and reports %s", async (mode, effective) => {
+    const h = makeHarness({ inbox: true });
+    const row = read(h.store).record;
+    const original = h.store.readConfig(row);
+    h.store.upsert({ ...row, configJson: h.store.writeConfig({ ...original, messagesWhileBusy: "queue" }) });
+    const call = interaction({ "queue-mode": mode });
+    try {
+      await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
+      const after = read(h.store);
+      expect(after.cfg).toEqual(mode === "default" ? original : { ...original, messagesWhileBusy: effective });
+      expect(after.record.acpSessionId).toBe(row.acpSessionId);
+      expect(h.router.describeConfig(after.record).messagesWhileBusy?.value).toBe(effective);
+      expect(call.edits.at(-1)).toContain(`messages while busy \`${effective}\``);
+      const show = interaction({});
+      Object.assign(show.i, { commandName: "seam" });
+      Object.assign(show.i.options, { getSubcommand: () => "show", getSubcommandGroup: () => "config" });
+      await h.orch.handleSlashInteraction(show.i as never);
+      expect(show.edits.at(-1)).toContain(`Messages while busy: \`${effective}\``);
+    } finally { h.store.close(); }
+  });
+
+  it("combines queue-mode with named changes and inherited-field clears", async () => {
+    const h = makeHarness();
+    try {
+      for (const values of [{ "queue-mode": "on", role: "qa" }, { "queue-mode": "off", role: "auto" }]) {
+        const call = interaction(values);
+        await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
+        expect(call.edits.at(-1)).toContain("Updated");
+        expect(read(h.store).cfg.messagesWhileBusy).toBe(values["queue-mode"] === "on" ? "queue" : "interrupt");
+      }
+      expect(h.router.describeConfig(read(h.store).record).role.value).toBeNull();
+    } finally { h.store.close(); }
+  });
+
+  it.each([
+    [{ "queue-mode": "invalid", role: "qa" }, /queue-mode.*on.*off.*default/],
+    [{ "queue-mode": "on", permissions: "invalid" }, /permissions.*always.*ask.*deny/],
+    [{ "queue-mode": "on", scope: "channel", role: "qa" }, /queue-mode.*thread.*channel/],
+  ] as const)("refuses %j without partially applying another field", async (values, cause) => {
+    const h = makeHarness();
+    const before = read(h.store).record, presets = new Map(h.threadPresets);
+    const call = interaction(values);
+    try {
+      await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
+      expect(call.edits.at(-1)).toMatch(cause);
+      expect(read(h.store).record).toEqual(before);
+      expect(h.threadPresets).toEqual(presets);
+    } finally { h.store.close(); }
+  });
+
+  it("offers the same canonical on/off/default autocomplete on set and new", async () => {
+    const h = makeHarness();
+    try {
+      await (h.orch as any).configUi.ready;
+      for (const group of ["config", null]) {
+        const responder = (h.orch as any).autocomplete.get(group, group ? "set" : "new", "queue-mode");
+        expect(responder).toBeTypeOf("function");
+        expect((await responder({ group, subcommand: group ? "set" : "new", optionName: "queue-mode",
+          focusedValue: "", projectScopeId: PARENT })).map((o: { value: string }) => o.value)).toEqual(["on", "off", "default"]);
+      }
+    } finally { h.store.close(); }
+  });
+
+  it("changes only queue mode while an admitted turn and a durable batch are waiting", async () => {
+    const h = makeHarness(), active = await holdIncoming(h);
+    const abort = vi.spyOn(h.router, "abortTurn"), invalidate = vi.spyOn(h.router, "invalidate");
+    try {
+      const queue = interaction({ prompt: "SYNTHETIC WAITING BATCH" });
+      await acknowledgedHandler(queue.i, () => (h.orch as any).cmdQueue(queue.i));
+      const batch = h.store.getParkedByChannel("discord", THREAD);
+      expect(batch?.prompt).toBe("SYNTHETIC WAITING BATCH");
+      const before = read(h.store);
+      const call = interaction({ "queue-mode": "on" });
+      await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
+      expect(read(h.store).record.acpSessionId).toBe(before.record.acpSessionId);
+      expect(read(h.store).cfg).toEqual({ ...before.cfg, messagesWhileBusy: "queue" });
+      expect(h.store.getParkedByChannel("discord", THREAD)).toEqual(batch);
+      expect(h.orch.isChannelBusy(active.target)).toBe(true);
+      expect(active.inner).toHaveBeenCalledOnce();
+      expect(abort).not.toHaveBeenCalled(); expect(invalidate).not.toHaveBeenCalled();
+    } finally { await active.close(); h.store.close(); }
+  });
+
+  it("new queue-mode:on applies before first admission and queues the next ordinary message", async () => {
+    const h = makeHarness(), call = interaction({ "queue-mode": "on" });
+    await acknowledgedHandler(call.i, () => (h.orch as any).cmdNew(call.i));
+    const row = h.store.get(`discord:${NEW_THREAD}`)!;
+    expect(h.store.readConfig(row).messagesWhileBusy).toBe("queue");
+    expect(call.edits.at(-1)).toContain("messages while busy `queue`");
+    const active = await holdIncoming(h, NEW_THREAD), abort = vi.spyOn(h.router, "abortTurn");
+    try {
+      await active.message("synthetic-second", "SYNTHETIC SECOND MESSAGE");
+      expect(h.store.getParkedByChannel("discord", NEW_THREAD)?.prompt).toBe("SYNTHETIC SECOND MESSAGE");
+      expect(active.inner).toHaveBeenCalledOnce(); expect(abort).not.toHaveBeenCalled();
+      expect(h.orch.isChannelBusy(active.target)).toBe(true);
+    } finally { await active.close(); h.store.close(); }
+  });
+
   it("applies all named fields together and clears the old ACP binding on agent change", async () => {
     const { orch, router, store } = makeHarness();
     const { i, edits, order } = interaction({
@@ -771,7 +892,7 @@ describe("configured /seam new (#294)", () => {
       ok: false,
       error: "injected overlay failure",
     });
-    const call = interaction({ agent: "codex@local", model: "gpt-5.4", permissions: "always" });
+    const call = interaction({ agent: "codex@local", model: "gpt-5.4", permissions: "always", "queue-mode": "on" });
 
     await acknowledgedHandler(call.i, () => (orch as any).cmdNew(call.i));
 
@@ -781,6 +902,7 @@ describe("configured /seam new (#294)", () => {
     expect(record.agentId).toBe("claude");
     expect(effective.model.value).toBe("claude-opus-5");
     expect(effective.permission.value).toBe("ask");
+    expect(store.readConfig(record).messagesWhileBusy).toBeUndefined();
     expect(call.edits.at(-1)).toMatch(
       /Created thread <#444444444444444444>, but configuration was not applied: injected overlay failure.*Actual: agent `claude`/
     );

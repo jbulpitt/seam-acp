@@ -120,6 +120,17 @@ describe("/seam — everyday surface", () => {
     expect(commandStringSize(seam())).toBeLessThanOrEqual(7_900);
   });
 
+  it("adds queue-mode to both shared option surfaces within the registration budget", () => {
+    const after = seam(), before = structuredClone(after);
+    const removeMode = (options: Opt[] = []): Opt[] => options.filter(o => o.name !== "queue-mode")
+      .map(o => ({ ...o, ...(o.options ? { options: removeMode(o.options) } : {}) }));
+    before.options = removeMode(before.options);
+    const sizes = { before: commandStringSize(before), after: commandStringSize(after), limit: 8_000 };
+    console.info("queue-mode slash budget", sizes);
+    expect(sizes.after - sizes.before).toBe(58);
+    expect(sizes.after).toBeLessThanOrEqual(sizes.limit);
+  });
+
   it("lists exactly the everyday top-level names — no admin verbs", () => {
     const names = (seam().options ?? []).map((o) => o.name);
     expect(names).toEqual(["cancel", "steer", "new", "workflows", "queue", "interrupt", "config", "info", "preset"]);
@@ -150,9 +161,10 @@ describe("/seam — everyday surface", () => {
       "permissions",
       "card",
       "gif",
+      "queue-mode",
       "rebuild",
     ]);
-    for (const name of ["agent", "model", "effort", "repo", "role", "permissions", "card", "gif"]) {
+    for (const name of ["agent", "model", "effort", "repo", "role", "permissions", "card", "gif", "queue-mode"]) {
       expect(created?.options?.find((o) => o.name === name)?.autocomplete, name).toBe(true);
     }
     expect(created?.options?.find((o) => o.name === "rebuild")?.type).toBe(BOOLEAN);
@@ -220,11 +232,12 @@ describe("/seam — everyday surface", () => {
       "permissions",
       "card",
       "gif",
+      "queue-mode",
       "rebuild",
       "scope",
     ]);
     expect(set?.options?.find((o) => o.name === "json")?.required ?? false).toBe(false);
-    for (const name of ["agent", "model", "effort", "repo", "role", "permissions", "card", "gif"]) {
+    for (const name of ["agent", "model", "effort", "repo", "role", "permissions", "card", "gif", "queue-mode"]) {
       expect(set?.options?.find((o) => o.name === name)?.autocomplete, name).toBe(true);
     }
     const rebuild = set?.options?.find((o) => o.name === "rebuild");

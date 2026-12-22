@@ -1548,6 +1548,7 @@ export class Orchestrator {
         labeledAutocompleteChoices(choices, ctx.focusedValue)
       );
     }
+    registerConfigSurface("queue-mode", "canonical", this.autocomplete.get("config", "set", "gif")!);
 
     this.autocomplete.register("config", "mode", "id", "canonical", (ctx) => {
       try {

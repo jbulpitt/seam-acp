@@ -73,7 +73,7 @@ defers. Autocomplete keeps its separate three-second response budget.
 `agent`, `model`, `effort`, `repo`, `role`, `card`, `gif`, `set` and `edit`
 offer `scope:thread` (this thread) and `scope:channel` (channel default).
 In a parent channel they always target that channel's defaults, not its category,
-and do not create a session. Session JSON, permissions and rebuild are not
+and do not create a session. Session JSON, permissions, queue-mode and rebuild are not
 channel-default settings. Resolution is the router's existing thread override →
 channel default → global default, with provenance shown in the editor and replies.
 
@@ -147,8 +147,13 @@ In the thread config editor, **Messages while busy** defaults to **Interrupt**.
 Choose **Queue** to add ordinary busy-session messages to that same batch;
 ordinary messages also append while a batch is already waiting. Idle messages
 run normally. Changing this setting keeps ACP context, active work and pending
-text. With no thread override, an explicitly configured global cooperative
-inbox mode still applies.
+text. The named field `queue-mode:on|off|default` on `/seam config set` uses
+that same setting: `on` queues, `off` interrupts, and `default` clears the
+thread override. It combines with other named fields; channel scope refuses it.
+`/seam new queue-mode:on` creates the thread with Queue already enabled before
+its first message. Replies and `/seam config show` report the resulting mode.
+With no thread override, an explicitly configured global cooperative inbox mode
+still applies.
 
 The waiting batch card also has **Interrupt** and **Cancel**. Interrupt uses
 that batch's existing text and attachments as the replacement; there is no new

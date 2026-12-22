@@ -374,7 +374,7 @@ import type {
   PreparedSelfMigration,
 } from "../../core/thread-session-control.js";
 import { reloadChannelPresets } from "../../core/config-reload.js";
-import type { ConfigProposeOutcome } from "../../core/mcp/seam-mcp-server.js";
+import type { ConfigProposeOutcome, RebuildThreadOutcome } from "../../core/mcp/seam-mcp-server.js";
 import {
   formatCanaryResult,
   type CanaryRunResult,
@@ -18071,12 +18071,24 @@ export class Orchestrator {
   }
 
   /** External thread tools queue here; repair paths already inside the FIFO use the inline primitive. */
-  async rebuildThreadFromDiscord(record: SessionRecord) {
+  async rebuildThreadFromDiscord(record: SessionRecord): Promise<RebuildThreadOutcome> {
     const channel = { platform: record.platform, id: record.channelRef };
-    return this.queueRebuild(channel, (live, beforeAttach) => this.rebuildThreadInQueue(live, beforeAttach));
+    const busy = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
+    let card: RebuildCardSession<MessageRef> | undefined;
+    const queued = this.queueRebuild(channel, (live, beforeAttach) =>
+      this.rebuildThreadInQueue(live, beforeAttach, undefined, posted => { card = posted; }));
+    if (!busy) return queued;
+    this.trackContinuation(queued.then(() => undefined, async error => {
+      this.logger.warn({ err: error, channel: channel.id }, "queued cross-thread rebuild failed");
+      if (card?.isLive) await card.fail(firstErrorLine(error));
+      else await this.adapter.sendMessage(channel, `Queued rebuild failed: ${firstErrorLine(error)}. /seamadmin rebuild tries again.`)
+        .catch(err => this.logger.warn({ err, channel: channel.id }, "queued rebuild failure notice failed"));
+    }));
+    return { queued: true };
   }
 
-  private async rebuildThreadInQueue(record: SessionRecord, beforeAttach?: () => void, deliveryChannel?: ChannelRef): Promise<{
+  private async rebuildThreadInQueue(record: SessionRecord, beforeAttach?: () => void, deliveryChannel?: ChannelRef,
+    onCard?: (card: RebuildCardSession<MessageRef>) => void): Promise<{
     newSessionId: string;
     agent: string;
     model: string;
@@ -18097,6 +18109,7 @@ export class Orchestrator {
       observedAtStart: live.acpSessionId,
       attachIntent: "attach",
       beforeAttach,
+      onCard,
     });
     return {
       newSessionId: result.newSessionId,
@@ -18115,6 +18128,7 @@ export class Orchestrator {
     attachIntent: AttachIntent;
     onProgress?: (msg: string) => void;
     beforeAttach?: () => void;
+    onCard?: (card: RebuildCardSession<MessageRef>) => void;
   }): Promise<{
     newSessionId: string;
     attachment: AttachOutcome;
@@ -18142,6 +18156,7 @@ export class Orchestrator {
       heartbeatMs: STATUS_HEARTBEAT_MS,
     });
     await card.start({ agentId, model: destinationModel, sourceName });
+    args.onCard?.(card);
     try {
       const profile = this.router.getProfile(agentId, described.location.value);
       if (!profile) {
@@ -18338,7 +18353,8 @@ export class Orchestrator {
       await this.queueRebuild(channel, (live, beforeAttach) => this.rebuildThreadInQueue(live, beforeAttach, channel), null);
     } catch (err) {
       this.logger.error({ err, channelId: channel.id }, "slash rebuild failed");
-      await i.followUp({ content: `Rebuild failed: ${err instanceof Error ? err.message : String(err)}. /seamadmin rebuild tries again.`, flags: MessageFlags.Ephemeral });
+      await i.followUp({ content: `Rebuild failed: ${err instanceof Error ? err.message : String(err)}. /seamadmin rebuild tries again.`, flags: MessageFlags.Ephemeral })
+        .catch(error => this.logger.warn({ err: error, channelId: channel.id }, "rebuild command failure reply unavailable"));
     }
   }
 

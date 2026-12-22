@@ -120,6 +120,7 @@ export interface ConfigEntities {
 
 /** Deterministic Discord reconstruction result exposed to configure_thread. */
 export interface RebuildThreadResult {
+  queued?: false;
   newSessionId: string;
   agent: string;
   model: string;
@@ -127,6 +128,7 @@ export interface RebuildThreadResult {
   attached: boolean;
   attachmentReason: string;
 }
+export type RebuildThreadOutcome = RebuildThreadResult | { queued: true };
 
 /** MCP protocol version we speak. We echo the client's if it sends a newer one
  *  it thinks we support; otherwise advertise this. */
@@ -250,7 +252,7 @@ export interface SeamMcpServerDeps {
     input: ConfigureThreadInput
   ) => Promise<ConfigureThreadOutcome>;
   /** Run the same durable-card deterministic reconstruction as /seamadmin rebuild. */
-  rebuildThread?: (target: SessionRecord) => Promise<RebuildThreadResult>;
+  rebuildThread?: (target: SessionRecord) => Promise<RebuildThreadOutcome>;
   /** Forge a fresh session for an already-addressed target thread (#129). */
   resetThreadSession?: (
     target: SessionRecord
@@ -750,6 +752,7 @@ const TOOLS = [
       "opt-out, and/or Fast mode within YOUR channel. Optional rebuild:true then performs " +
       "the same deterministic Discord-history reconstruction as /seamadmin rebuild; rebuild:true " +
       "is also valid by itself. The durable Rebuild card is posted in the target thread. " +
+      "A busy target is queued and acknowledged immediately; its outcome appears in that target thread. " +
       "An agent or host switch ALWAYS creates a fresh session and drops that thread's conversation context. " +
       "An explicit cwd uses the repo picker's host validation and replaces the session's repo pin; a running turn finishes " +
       "unchanged before the next turn starts a fresh session. Read resetPending in the outcome. " +
@@ -2444,7 +2447,7 @@ export class SeamMcpServer {
       outcome = configured;
     }
 
-    let rebuilt: RebuildThreadResult | undefined;
+    let rebuilt: RebuildThreadOutcome | undefined;
     if (rebuild) {
       this.logger.info(
         { actor: caller.channelRef, target: target.record.channelRef, afterConfiguration: Boolean(outcome) },
@@ -2456,11 +2459,9 @@ export class SeamMcpServer {
           {
             actor: caller.channelRef,
             target: target.record.channelRef,
-            newSessionId: rebuilt.newSessionId,
-            attached: rebuilt.attached,
-            attachmentReason: rebuilt.attachmentReason,
+            ...rebuilt,
           },
-          "seam-mcp cross-thread Rebuild completed"
+          rebuilt.queued ? "seam-mcp cross-thread Rebuild queued" : "seam-mcp cross-thread Rebuild completed"
         );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -2484,7 +2485,9 @@ export class SeamMcpServer {
 
     const historyPlatform = target.record.platform === "discord" ? "Discord"
       : target.record.platform === "google-chat" ? "Google Chat" : target.record.platform;
+    const queuedNotice = `Rebuild queued for thread ${target.record.channelRef}; it starts when the current reply finishes. The outcome will be shown in that target thread.`;
     if (!outcome && rebuilt) {
+      if (rebuilt.queued) return textResult(queuedNotice);
       return textResult([
         `✅ Thread ${target.record.channelRef} rebuilt from ${historyPlatform}:`,
         `• Session: ${rebuilt.newSessionId}`,
@@ -2529,7 +2532,7 @@ export class SeamMcpServer {
       `• Runtime: ${runtime}`,
       ...(presentation.length ? [`• Presentation: ${presentation.join("; ")}`] : []),
       ...outcome.warnings.map((warning) => `⚠️ ${warning}`),
-      ...(rebuilt
+      ...(rebuilt?.queued ? [`• ${queuedNotice}`] : rebuilt
         ? [
             `• Rebuild: deterministic ${historyPlatform} reconstruction complete`,
             `• Rebuilt session: ${rebuilt.newSessionId}`,

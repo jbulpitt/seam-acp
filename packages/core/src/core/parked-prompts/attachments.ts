@@ -25,7 +25,7 @@ function safeName(name: string): string {
 export async function saveParkedAttachment(
   dataDir: string,
   parkedId: string,
-  file: { filename: string; mime: string; bytes: Buffer; unique?: boolean }
+  file: { filename: string; mime: string; bytes: Buffer; unique?: boolean; voiceSourceUrl?: string }
 ): Promise<ParkedAttachment> {
   const dir = dirFor(dataDir, parkedId);
   await fsp.mkdir(dir, { recursive: true });
@@ -33,6 +33,7 @@ export async function saveParkedAttachment(
   const storageName = file.unique ? `${randomUUID()}-${filename}` : filename;
   await fsp.writeFile(path.join(dir, storageName), file.bytes);
   return { filename, mime: file.mime, size: file.bytes.length,
+    ...(file.voiceSourceUrl ? { voiceSourceUrl: file.voiceSourceUrl } : {}),
     ...(file.unique ? { storageName, storageId: parkedId } : {}) };
 }
 
@@ -56,6 +57,7 @@ export async function loadParkedAttachments(
       contentType: a.mime,
       url: `data:${a.mime};base64,${loaded.toString("base64")}`,
       size: loaded.length,
+      ...(a.voiceSourceUrl ? { voiceSourceUrl: a.voiceSourceUrl } : {}),
     });
   }
   return out;

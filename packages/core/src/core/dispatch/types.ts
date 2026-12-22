@@ -42,7 +42,7 @@ export interface DispatchSpec {
   /** Cached parked audio stays with its durable admission until ordinary STT runs. */
   voiceNotes?: {
     speakerLabel: string;
-    attachments: Array<{ filename: string; contentType: string; size: number; url: string }>;
+    attachments: Array<{ filename: string; contentType: string; size: number; url: string; voiceSourceUrl?: string }>;
   };
   prompt: string;
   session: DispatchSessionMode;
@@ -264,7 +264,7 @@ export const DispatchSpecSchema = z.object({
   targetPlatform: z.string().min(1).optional(),
   deliveryChannel: z.object({ platform: z.string().min(1), id: z.string().min(1), parentId: z.string().optional() }).optional(),
   voiceNotes: z.object({ speakerLabel: z.string(), attachments: z.array(z.object({
-    filename: z.string(), contentType: z.string(), size: z.number(), url: z.string(),
+    filename: z.string(), contentType: z.string(), size: z.number(), url: z.string(), voiceSourceUrl: z.string().optional(),
   })) }).optional(),
   prompt: z.string().min(1, "prompt is required"),
   session: z.enum(["live", "isolated"]).default("live"),

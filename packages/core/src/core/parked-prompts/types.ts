@@ -25,6 +25,7 @@ export interface ParkedAttachment {
   storageName?: string;
   /** Contribution storage survives a concurrent claim of its previous batch. */
   storageId?: string;
+  voiceSourceUrl?: string;
 }
 
 export interface ParkedPrompt {

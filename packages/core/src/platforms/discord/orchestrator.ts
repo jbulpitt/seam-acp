@@ -466,7 +466,7 @@ import { isWithinRoot } from "../../core/path-utils.js";
 import {
   applyVoiceNoteTranscriptions,
   formatHeardMessage,
-  formatVoiceNoteBlock,
+  voiceNoteSourceUrl,
   isVoiceNoteAttachment,
   withoutVoiceNotes,
 } from "../../core/audio/voice-notes.js";
@@ -3367,12 +3367,6 @@ export class Orchestrator {
         },
         speakerLabel,
       });
-      if (!voiced.notes.length) {
-        voiced.notes = (msg.attachments ?? []).filter(isVoiceNoteAttachment).map(a => ({
-          filename: a.filename, error: "Speech-to-text is not configured.",
-        }));
-        voiced.prompt = formatVoiceNoteBlock(speakerLabel, voiced.notes);
-      }
       const heard = formatHeardMessage(voiced.notes);
       if (heard) {
         await this.adapter.sendMessage(channel, heard).catch((err) => {
@@ -7907,6 +7901,7 @@ export class Orchestrator {
         if (bytes.length > PARKED_ATTACH_MAX_BYTES) throw new Error(`${a.filename} exceeds the parked attachment limit (${PARKED_ATTACH_MAX_BYTES} bytes)`);
         attachments.push(await saveParkedAttachment(this.config.DATA_DIR, contributionId, {
           filename: a.filename, mime: a.contentType ?? "application/octet-stream", bytes, unique: true,
+          voiceSourceUrl: voiceNoteSourceUrl(a),
         }));
       }
       const now = new Date().toISOString();
@@ -8001,6 +7996,7 @@ export class Orchestrator {
     const attachments = await Promise.all(batch.attachments.map(async file => {
       const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, batch.id, file, true))!;
       return { filename: file.storageName ?? file.filename, contentType: file.mime, size: bytes.length,
+        ...(file.voiceSourceUrl ? { voiceSourceUrl: file.voiceSourceUrl } : {}),
         url: `data:${file.mime};base64,${bytes.toString("base64")}` };
     }));
     await this.submitUserMessage({ ...input, attachments, userMessageAction: "interrupt" }, batch);
@@ -8107,6 +8103,7 @@ export class Orchestrator {
           mime: a.contentType || "application/octet-stream",
           bytes: buf,
           unique: true,
+          voiceSourceUrl: voiceNoteSourceUrl(a),
         });
         kept.push(saved);
       } catch (err) {
@@ -8258,6 +8255,7 @@ export class Orchestrator {
       }
       if (isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })) {
         voiceNotes.push({ filename: a.filename, contentType: a.mime, size: bytes.length,
+          ...(a.voiceSourceUrl ? { voiceSourceUrl: a.voiceSourceUrl } : {}),
           url: `data:${a.mime};base64,${bytes.toString("base64")}` });
         continue;
       }

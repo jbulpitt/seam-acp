@@ -53,6 +53,8 @@ export interface MessageAttachment {
   googleChat?: { space: string; appAuth: boolean; source?: string; driveFileId?: string };
   /** Discord: a CDN URL. Other platforms: whatever `downloadAttachment` reads. */
   url: string;
+  /** Original audio link when url points at retained bytes. */
+  voiceSourceUrl?: string;
   filename: string;
   /** MIME type if the platform reported one. */
   contentType: string | null;

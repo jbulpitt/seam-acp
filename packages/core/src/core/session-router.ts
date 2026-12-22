@@ -1662,6 +1662,12 @@ export class SessionRouter {
     };
   }
 
+  /** Where the session's running agent is, whatever is saved for its next turn. */
+  runtimeLocation(sessionId: string): string | undefined {
+    const runtime = this.runtimes.get(sessionId);
+    return runtime && this.runtimeLocations.get(runtime);
+  }
+
   /**
    * Bind every session to its execution bridge before planning. `local` is a
    * separate bridge process, not an in-process direct-spawn exception (#575).

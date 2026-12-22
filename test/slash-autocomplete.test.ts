@@ -262,7 +262,7 @@ describe("slash autocomplete responders", () => {
     await orch.loadPlugins();
     const registry = (orch as unknown as { autocomplete: AutocompleteRegistry }).autocomplete;
     const presetResponders = createPresetPlugin(new PresetUi({} as never)).contributions.slash!.flatMap(leaf =>
-      (leaf.autocomplete ?? []).map(option => ({ key: autocompleteKey(leaf.group?.name, leaf.leaf.name, option.option), policy: option.policy }))
+      (leaf.autocomplete ?? []).map(option => ({ key: autocompleteKey(leaf.group?.name ?? null, leaf.leaf.name, option.option), policy: option.policy }))
     );
     const inventory = [...registry.inventory(), ...scheduleUiFixture(orch).ui.autocomplete.inventory(), ...presetResponders].sort((a, b) => a.key.localeCompare(b.key));
     expect(inventory.map((entry) => entry.key)).toEqual(registeredAutocompleteKeys((orch as any).plugins.slash));
@@ -720,6 +720,8 @@ describe("slash autocomplete responders", () => {
       model: "grok-4",
       effort: null,
       repoPath: null,
+      role: null,
+      disableThreadPrefix: null,
       permission: null,
       toolsAllow: null,
       toolsExclude: null,

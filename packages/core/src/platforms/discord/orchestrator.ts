@@ -8011,6 +8011,12 @@ export class Orchestrator {
   private async handleQueuedBatchComponent(evt: ComponentEvent): Promise<void> {
     const action = parseQueuedBatchAction(evt.customId);
     if (!action) return;
+    const record = this.store.getByChannel(evt.channel.platform, evt.channel.id);
+    if (action.action === "interrupt" && record
+      && isGrokDisabled(this.router.describeConfig(record).agent.value, this.config.GROK_ENABLED)) {
+      await evt.replyEphemeral(GROK_DISABLED_MESSAGE);
+      return;
+    }
     const messageId = `batch_${createHash("sha256").update(`${evt.channel.platform}:${evt.interactionId}`).digest("base64url")}`;
     const prior = this.store.getInbound(messageId);
     if (prior) {
@@ -9272,6 +9278,9 @@ export class Orchestrator {
     if (!prompt) { await replyToInteraction(i, { content: "Pass a `prompt:`.", flags: MessageFlags.Ephemeral }); return; }
     const record = this.recordFromInteraction(i);
     if (!record) { await replyToInteraction(i, { content: "Use inside a thread.", flags: MessageFlags.Ephemeral }); return; }
+    if (isGrokDisabled(this.router.describeConfig(record).agent.value, this.config.GROK_ENABLED)) {
+      await replyToInteraction(i, { content: GROK_DISABLED_MESSAGE, flags: MessageFlags.Ephemeral }); return;
+    }
     if (action === "queue" && this.store.hasThreadVoiceBufferedSegments(record.platform, record.channelRef)) {
       await replyToInteraction(i, { content: "Thread Voice already has buffered or batched text for this thread. Wait for it to dispatch, or stop with `discard-pending:true`, before using `/seam queue`.", flags: MessageFlags.Ephemeral });
       return;

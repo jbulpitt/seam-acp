@@ -29,7 +29,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-export async function bridgeDetachFixture() {
+export async function bridgeDetachFixture(onControllerSocket?: (socket: WebSocket) => void) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "seam-detach-transfers-"));
   const requestedCwd = path.join(directory, "missing-controller-project");
   const hostServer = { name: "host-mcp", type: "http", url: "https://host.example/mcp", headers: [] };
@@ -48,6 +48,7 @@ export async function bridgeDetachFixture() {
   server.on("connection", ws => {
     socket = ws;
     sockets.push(ws);
+    onControllerSocket?.(ws);
     ws.on("message", raw => frames.push(JSON.parse(raw.toString())));
   });
   cleanups.push(async () => {

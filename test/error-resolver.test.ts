@@ -30,8 +30,11 @@ describe("#441 frozen resolver and variable data", () => {
   });
 
   it("has a policy row for every classified kind, but no data-owned unknown default", () => {
-    expect(DEFAULT_ERROR_RULES.map((r) => r.when.errorKind).sort())
+    const defaults = DEFAULT_ERROR_RULES.filter(rule => Object.keys(rule.when).length === 1);
+    expect(defaults.map((r) => r.when.errorKind).sort())
       .toEqual(ADAPTER_ERROR_KINDS.filter((k) => k !== "unclassified").sort());
+    expect([...new Set(DEFAULT_ERROR_RULES.map(rule => rule.when.errorKind))].sort())
+      .toEqual(ADAPTER_ERROR_KINDS.filter(kind => kind !== "unclassified").sort());
   });
 
   it("uses exact fields and first-row precedence, including null versus absent exit cause", () => {

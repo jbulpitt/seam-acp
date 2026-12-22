@@ -289,6 +289,7 @@ export interface ConfigDescription {
    */
   fastMode: ResolvedSetting<boolean>;
   fastModeDescriptor?: import("@seam/adapters").FastModeDescriptor;
+  messagesWhileBusy?: ResolvedSetting<"interrupt" | "queue" | "inbox">;
 }
 
 /** Preview inherited or explicitly selected values through the same resolver. */
@@ -375,6 +376,7 @@ export class SessionRouter {
   private readonly turnStalenessBoundMs: number;
   private readonly runtimeIdleSweepMs: number;
   private readonly sessionLoadTimeoutMs: number | undefined;
+  private readonly midturnReplyMode: "abort" | "inbox";
   private idleReaperTimer?: ReturnType<typeof setInterval>;
   private idleSweepInFlight = false;
 
@@ -413,6 +415,7 @@ export class SessionRouter {
     runtimeIdleSweepMs?: number;
     /** Test/embedding override forwarded to AgentRuntime. */
     sessionLoadTimeoutMs?: number;
+    midturnReplyMode?: "abort" | "inbox";
     /** #442: silence past this means a `busy` belief is stale. Derived from
      *  TURN_TIMEOUT_SECONDS by the caller; 0 disables the staleness verdict. */
     turnStalenessBoundMs?: number;
@@ -440,6 +443,7 @@ export class SessionRouter {
     this.channelPresets = opts.channelPresets ?? new Map();
     this.threadPresets = opts.threadPresets ?? new Map();
     this.defaultCwd = opts.defaultCwd ?? process.cwd();
+    this.midturnReplyMode = opts.midturnReplyMode ?? "abort";
     this.runtimeIdleTtlMs = Math.max(0, opts.runtimeIdleTtlMs ?? 0);
     this.turnStalenessBoundMs = Math.max(0, opts.turnStalenessBoundMs ?? 0);
     this.runtimeIdleSweepMs = Math.max(
@@ -776,6 +780,9 @@ export class SessionRouter {
       disableThreadPrefix,
       fastMode,
       fastModeDescriptor: this.getProfile(agent.value, location.value)?.fastMode,
+      messagesWhileBusy: cfg.messagesWhileBusy
+        ? { value: cfg.messagesWhileBusy, source: "session config" }
+        : { value: this.midturnReplyMode === "inbox" ? "inbox" : "interrupt", source: "default" },
       ...(effortIgnoredNote ? { effortIgnoredNote } : {}),
     };
   }

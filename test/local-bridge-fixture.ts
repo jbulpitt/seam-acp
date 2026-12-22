@@ -46,9 +46,9 @@ export function localBridgeWiring(
   let nextSlot = 0;
   const profiles = Array.isArray(spawn) ? spawn : typeof spawn === "function" ? null : [spawn];
   const spawnChild = typeof spawn === "function" ? spawn : undefined;
-  const slots = new Map<number, { child: MuxSpawnedProcess; process?: SpawnedChild }>();
+  const slots = new Map<number, { child: MuxSpawnedProcess; process?: SpawnedChild; pending: boolean }>();
   const mux = {
-    spawn: (): MuxSpawnedProcess => {
+    spawn: (options?: { holdStdinUntilReady?: boolean }): MuxSpawnedProcess => {
       const slot = nextSlot++;
       const child = Object.assign(new EventEmitter(), {
         slot,
@@ -59,8 +59,12 @@ export function localBridgeWiring(
       }) as unknown as MuxSpawnedProcess;
       Object.defineProperty(child, "pid", { get: () => slots.get(slot)?.process?.pid });
       Object.defineProperty(child, "killed", { get: () => slots.get(slot)?.process?.killed ?? false });
-      slots.set(slot, { child });
+      slots.set(slot, { child, pending: options?.holdStdinUntilReady === true });
       return child;
+    },
+    isPendingSpawn: (slot: number, child: MuxSpawnedProcess) => {
+      const state = slots.get(slot);
+      return state?.child === child && state.pending && !child.killed;
     },
     rpc: async (method: string, params: unknown) => {
       const input = params as RemoteSlotSpawnParams & { slot: number };
@@ -84,6 +88,7 @@ export function localBridgeWiring(
     },
     releaseStdin: (slot: number) => {
       const state = slots.get(slot)!;
+      state.pending = false;
       if (state.process) state.child.stdin.pipe(state.process.stdin);
     },
   };

@@ -32,6 +32,12 @@ export function withoutVoiceNotes<T extends { contentType?: string | null; filen
   return attachments.filter((a) => !isVoiceNoteAttachment(a));
 }
 
+export function voiceNoteSourceUrl(a: MessageAttachment): string | undefined {
+  if (!isVoiceNoteAttachment(a)) return undefined;
+  const url = a.voiceSourceUrl ?? (!a.platform || a.platform === "discord" ? a.url : undefined);
+  return url && !url.startsWith("data:") ? url : undefined;
+}
+
 export function formatVoiceNoteBlock(
   speakerLabel: string,
   notes: ReadonlyArray<VoiceNoteResult>
@@ -75,15 +81,17 @@ export async function applyVoiceNoteTranscriptions(opts: {
   downloadFn?: (url: string, attachment: MessageAttachment) => Promise<Uint8Array>;
 } & GeminiSpeechAuth): Promise<{ prompt: string; notes: VoiceNoteResult[] }> {
   const apiKey = opts.apiKey?.trim() ?? "";
-  if ((opts.provider ?? "developer") === "developer" && !apiKey) return { prompt: opts.prompt, notes: [] };
-
   const voice = opts.attachments.filter(isVoiceNoteAttachment);
   if (voice.length === 0) return { prompt: opts.prompt, notes: [] };
 
   const download = opts.downloadFn ?? defaultDownload(opts.fetchFn ?? fetch);
   const notes: VoiceNoteResult[] = [];
   for (const a of voice) {
-    const sourceUrl = !a.platform || a.platform === "discord" ? a.url : undefined;
+    const sourceUrl = voiceNoteSourceUrl(a);
+    if ((opts.provider ?? "developer") === "developer" && !apiKey) {
+      notes.push({ filename: a.filename, error: "Speech-to-text is not configured.", sourceUrl });
+      continue;
+    }
     try {
       const bytes = await download(a.url, a);
       const result = await transcribeAudioWithGemini({

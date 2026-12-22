@@ -22,6 +22,7 @@ export function parseSimpleCardGif(v: unknown): boolean | undefined {
  * Mostly mirrors the C# `SessionConfigState`, generalized for multi-agent use.
  */
 export interface SessionConfigState {
+  messagesWhileBusy?: "interrupt" | "queue";
   /** Seam-owned pre-prompt fallback cursor; not a user model override. */
   modelAcquisition?: import("./model-acquisition.js").ModelAcquisitionState;
   /** Free-form thread role used by the data-driven thread namer. */

@@ -3,9 +3,10 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import type { DispatchResult, DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity } from "./execution-identity.js";
+import { compareExecutionIdentity, parseExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
+import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX } from "./recovery-story.js";
 
 export interface ReplyAudio {
   requestKey: string;
@@ -371,6 +372,9 @@ export class TurnAttemptStore {
   claim(spec: DispatchSpec, identity: string, ownerBoot: string, source: TurnAttempt["source"] = "dispatch", operatorResume = false): TurnAttempt {
     return this.db.transaction(() => {
       const old = this.get(spec.id);
+      if (old?.state === "suspended" && isAwaitingReauth(old.stalledReason)) {
+        throw DispatchSuspendedError.defect(spec.id, old.stalledReason);
+      }
       if (old && old.generation === 0 && (old.state === "pending" || old.state === "suspended") && old.source === source) {
         this.db.prepare(`UPDATE turn_attempts SET generation=1, owner_boot=?, state='active',
           identity=?, stalled_reason=NULL,
@@ -598,12 +602,55 @@ export class TurnAttemptStore {
 
   /** Release a suspended owner after disarm or loss, preserving continuation facts. */
   releaseLostRemoteRecovery(a: TurnAttempt, binding: RemoteRecoveryBinding): boolean {
-    return this.db.prepare(`UPDATE turn_attempts
+    return this.db.transaction(() => {
+      const current = this.get(a.id);
+      if (current?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) && !this.canConfirmReauth(a.id)) return false;
+      return this.db.prepare(`UPDATE turn_attempts
       SET runtime_json=NULLIF(json_remove(runtime_json, '$.remoteRecovery'), '{}'), updated_utc=?
       WHERE id=? AND generation=? AND state='suspended'
+        AND COALESCE(stalled_reason, '') NOT LIKE ?
+        AND COALESCE(stalled_reason, '') NOT LIKE ?
         AND json_extract(runtime_json, '$.remoteRecovery.submissionId')=?
         AND json_extract(runtime_json, '$.remoteRecovery.slot')=?`)
-      .run(new Date().toISOString(), a.id, a.generation, binding.submissionId, binding.slot).changes === 1;
+      .run(new Date().toISOString(), a.id, a.generation, `${REAUTH_WAITING_PREFIX}%`,
+        `${REAUTH_CHECKING_TEXT}%`, binding.submissionId, binding.slot).changes === 1;
+    }).immediate();
+  }
+
+  /** Sign-in cannot select an older submitted task from a shared session. */
+  canConfirmReauth(id: string): boolean {
+    const current = this.get(id);
+    const binding = current?.remoteRecovery;
+    if (!current?.promptStarted) return true;
+    const identity = parseExecutionIdentity(current.identity);
+    if (!current.acpSessionId) return true;
+    // Intent time is recorded at submission, unlike later settlement/reconciliation.
+    const firstSubmission = (attempt: TurnAttempt): number | undefined => {
+      const times = (attempt.submissions ?? []).filter(entry => entry.acpSessionId === attempt.acpSessionId
+        && entry.outcome !== "not_sent").map(entry => Date.parse(entry.intendedUtc)).filter(Number.isFinite);
+      return times.length ? Math.min(...times) : undefined;
+    };
+    const started = firstSubmission(current);
+    const peers = this.db.prepare(`SELECT * FROM turn_attempts
+      WHERE acp_session_id=? AND id<>? AND prompt_started=1`)
+      .all(current.acpSessionId, id) as TurnAttemptRow[];
+    return !peers.some(row => {
+      const peer = this.decode(row);
+      const other = parseExecutionIdentity(peer.identity);
+      const peerBinding = peer.remoteRecovery;
+      const sameSession = identity && other
+        ? other.agent === identity.agent && other.location === identity.location
+        : binding && peerBinding && peerBinding.location === binding.location
+          && peerBinding.slot === binding.slot && peerBinding.acpSessionId === binding.acpSessionId;
+      if (!sameSession) return false;
+      if (peer.state === "active" || peer.state === "suspended") return true;
+      const receipts = peer.submissions?.filter(entry => entry.acpSessionId === peer.acpSessionId);
+      if (receipts?.length && receipts.every(entry => entry.outcome === "not_sent")) return false;
+      const peerStarted = firstSubmission(peer);
+      // A terminal row's last update bounds its settlement, not its submission order.
+      if (peerStarted === undefined && started !== undefined && Date.parse(peer.updatedUtc) < started) return false;
+      return started === undefined || peerStarted === undefined || peerStarted >= started;
+    });
   }
 
   /** Adopt a bridge-completed result without claiming or prompting again. */
@@ -984,10 +1031,11 @@ export class TurnAttemptStore {
       WHERE owner_boot=? AND state='active'`).run(new Date().toISOString(), ownerBoot).changes;
   }
 
-  /** Operator queue recovery fences one local attempt before retiring its runtime. */
-  suspend(id: string, ownerBoot: string): boolean {
-    return this.db.prepare("UPDATE turn_attempts SET state='suspended', updated_utc=? WHERE id=? AND owner_boot=? AND state='active'")
-      .run(new Date().toISOString(), id, ownerBoot).changes === 1;
+  /** Match executing claims by generation; keep boot-based operator recovery. */
+  suspend(id: string, ownerBoot: string, generation?: number): boolean {
+    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?
+      WHERE id=? AND owner_boot=? AND state='active' AND (? IS NULL OR generation=?)`)
+      .run(new Date().toISOString(), id, ownerBoot, generation ?? null, generation ?? null).changes === 1;
   }
 
   /** Settle only live-queue claims proven superseded by a later completion.

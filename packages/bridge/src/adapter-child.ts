@@ -102,16 +102,16 @@ function start(config: AdapterChildBootstrap): void {
       const adapter = config.config.agentId ? adapters.get(config.config.agentId) : undefined;
       const data = errorData(error);
       const raw = error as { code?: unknown };
-      let kind;
+      let classification;
       try {
-        kind = (adapter?.classifyError?.(error) ?? unclassified(config.config.agentId ?? "unknown")).errorKind;
+        classification = adapter?.classifyError?.(error) ?? unclassified(config.config.agentId ?? "unknown");
       } catch {
-        kind = "unclassified" as const;
+        classification = unclassified(config.config.agentId ?? "unknown");
       }
-      process.stderr.write(`${JSON.stringify({ level: 40, agentId: config.config.agentId, errorKind: kind,
+      process.stderr.write(`${JSON.stringify({ level: 40, agentId: config.config.agentId, errorKind: classification.errorKind,
         operation: "session/prompt", errorMessage: errorMessage(error), errorCode: raw.code ?? data?.code ?? null,
         errorStatus: data?.status ?? data?.httpStatus ?? null, errorData: data, msg: "adapter error classified" })}\n`);
-      return kind;
+      return classification;
     },
     publishOutput: (_slot, data) => publish({ v: ADAPTER_CHILD_PROTOCOL_VERSION, type: "data", data }),
     write: (_slot, line) => writeAgent(line),

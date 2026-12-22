@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { pino } from "pino";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
 import { classifyCodexError } from "../../packages/adapters/src/profiles/codex.js";
+import { classifyClaudeError } from "../../packages/adapters/src/profiles/claude.js";
 import { SessiondServer } from "../../packages/bridge/src/sessiond-server.js";
 import { SessiondClient } from "../../packages/bridge/src/sessiond-client.js";
 import { SupervisedSlots, forwardInput } from "../../packages/bridge/src/supervised-slots.js";
@@ -32,11 +33,13 @@ export async function savedSessionHost(options: {
   legacy?: boolean;
   oldAuthDisarm?: boolean;
   authFailure?: boolean;
+  authExpired?: boolean;
   /** Emit one session/update before the auth rejection. */
   authOutputFirst?: boolean;
   connectionFailure?: boolean;
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
+  runtimeIdleTtlMs?: number;
 } & Partial<SessionExecutables> = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-797-"));
   const failure = path.join(root, "load.failure");
@@ -119,6 +122,9 @@ export async function savedSessionHost(options: {
       ...(options.loadGate ? { FAKE_AGENT_LOAD_GATE: path.join(root, "load.release") } : {}),
       ...(options.newGate ? { FAKE_AGENT_NEW_GATE: path.join(root, "new.release") } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
+      ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
+        message: "Failed to authenticate: OAuth session expired and could not be refreshed",
+        data: classifyClaudeError(new Error("Failed to authenticate: OAuth session expired and could not be refreshed"), "codex") }) } : {}),
       ...(options.authOutputFirst ? { FAKE_AGENT_AUTH_OUTPUT_FIRST: "1" } : {}),
       ...(options.connectionFailure ? { FAKE_AGENT_CONNECTION_FAILURE: connectionFailure } : {}),
       ...(options.writerLock ? { FAKE_AGENT_WRITER_LOCK: path.join(root, "session.writer") } : {}),
@@ -142,6 +148,7 @@ export async function savedSessionHost(options: {
   const notices: Array<{ channel: unknown; text: string }> = [];
   function makeRouter(additionalThreads: readonly string[] = []) {
     const router = new SessionRouter({ logger, store, profiles: [profile], modelCatalog: catalog,
+      runtimeIdleTtlMs: options.runtimeIdleTtlMs,
       defaultAgentId: "codex", defaultModel: "default",
       threadPresets: new Map([record.channelRef, ...additionalThreads].map(thread => [thread, { location: "fixture" }])),
       seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,

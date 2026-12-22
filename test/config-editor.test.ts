@@ -21,6 +21,7 @@ import {
   dirtyChannelSimpleCardGif,
   dirtyThreadPresetChanges,
   isDirty,
+  willResetSession,
   makeCustomId,
   parseCustomId,
   renderCancelledHub,
@@ -222,7 +223,7 @@ describe("hub render (#90)", () => {
       "GIF",
       "Channel",
     ]);
-    expect(panel.actions![3].map((b) => b.label)).toEqual(["Role", "Auto-name", "Fast"]);
+    expect(panel.actions![3].map((b) => b.label)).toEqual(["Messages while busy", "Role", "Auto-name", "Fast"]);
     expect(panel.fields.find((f) => f.name === "Role")!.value).toMatch(/not set/);
     expect(panel.fields.find((f) => f.name === "Auto-name")!.value).toMatch(/enabled/);
     expect(panel.actions![2][0]!.disabled).toBe(true);
@@ -853,5 +854,24 @@ describe("snapshotFromDescribe keeps rider from describeConfig", () => {
     const snap = snapshotFromDescribe(d, WITHOUT);
     expect(snap.rider).toEqual({ channel: "ch", thread: "th" });
     expect(snap.channelPins).toEqual({});
+  });
+});
+
+
+describe("Messages while busy in the existing thread editor", () => {
+  it("stages Queue as a session-only preference without resetting ACP", () => {
+    const updated = applyPickerValue(draft(), "busy", "queue", caps);
+    expect(isDirty(updated)).toBe(true);
+    expect(buildSavePlan(updated)).toMatchObject({ messagesWhileBusy: "queue", threadPreset: {} });
+    expect(willResetSession(updated)).toBe(false);
+    const panel = renderHub(updated);
+    expect(panel.fields.find(f => f.name === "Messages while busy")?.value).toContain("queue");
+    expect(panel.actions?.flat().some(a => a.customId?.endsWith(":busy"))).toBe(true);
+  });
+  it("can remove an explicit override to restore the inherited behavior", () => {
+    const existing = draft({ snapshot: snapshot({ messagesWhileBusy: setting("queue", "session config") }) });
+    const updated = applyPickerValue(existing, "busy", INHERIT_VALUE, caps);
+    expect(buildSavePlan(updated).messagesWhileBusy).toBeNull();
+    expect(willResetSession(updated)).toBe(false);
   });
 });

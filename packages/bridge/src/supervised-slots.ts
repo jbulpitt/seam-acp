@@ -274,7 +274,7 @@ export class SupervisedSlots {
       if (!result.disarmed) {
         const snapshot = this.recoveries.get(slot);
         if (!snapshot || snapshot === previousSnapshot || snapshot.submissionId !== submissionId || snapshot.phase !== "exhausted"
-          || snapshot.errorKind !== "auth_required" || snapshot.disposition !== "none"
+          || (snapshot.errorKind !== "auth_required" && snapshot.errorKind !== "auth_expired") || snapshot.disposition !== "none"
           || snapshot.terminalReason !== "budget_exhausted") return result;
         // Old children cannot disarm terminal auth failures. Retire only that ended prompt.
         await this.options.client.kill({ slot });

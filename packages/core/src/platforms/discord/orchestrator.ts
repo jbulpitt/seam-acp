@@ -15579,6 +15579,7 @@ export class Orchestrator {
           alive?: boolean;
           attached?: boolean;
           outputAckedThrough?: number;
+          session?: { agentId: string };
         } | undefined;
     } catch (err) {
       this.deferRemoteRecoveryAdoption(attempt);
@@ -15625,6 +15626,7 @@ export class Orchestrator {
           undefined,
           binding.submissionId,
           binding.location,
+          snapshot.session?.agentId,
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;
@@ -16210,7 +16212,7 @@ export class Orchestrator {
           if (this.slotHasTurnOwner(location, row.slot)) continue;
           const record = this.router.retainedSlotSession(location, row);
           if (record) {
-            this.router.rebindRetainedSlot(record, row);
+            this.router.rebindRetainedSlot(record, row, location);
             continue;
           }
           if (record === undefined) {
@@ -16267,7 +16269,7 @@ export class Orchestrator {
         || !["succeeded", "exhausted"].includes(row.recovery.phase)
         || this.slotHasTurnOwner(location, row.slot)) continue;
       const record = this.router.retainedSlotSession(location, row);
-      if (record) { this.router.rebindRetainedSlot(record, row); continue; }
+      if (record) { this.router.rebindRetainedSlot(record, row, location); continue; }
       if (record === undefined) continue;
       this.logger.info({ location, slot: row.slot, sessionId }, "retiring an unowned session writer before load");
       const stopped = await this.stopLingeringSlot(location, row.slot, () => {

@@ -251,7 +251,7 @@ export interface ClaudeVerifiedOverlayEntry {
  * Versioned. Bump when entries change so an auditor can tell which generation
  * of evidence a published snapshot carries.
  */
-export const CLAUDE_VERIFIED_OVERLAY_VERSION = 5;
+export const CLAUDE_VERIFIED_OVERLAY_VERSION = 6;
 
 /**
  * Each row records its own verification date and versions (runbook §4).
@@ -267,6 +267,30 @@ export const CLAUDE_VERIFIED_OVERLAY_VERSION = 5;
  * match a hope.
  */
 export const CLAUDE_VERIFIED_OVERLAY: ReadonlyArray<ClaudeVerifiedOverlayEntry> = [
+  {
+    modelId: "claude-opus-5-6",
+    displayName: "Opus 5.6",
+    verifiedOn: "2026-12-22",
+    wrapperVersion: "claude-agent-acp 0.119.0",
+    claudeCodeVersion: "@anthropic-ai/claude-code 2.1.354 via CLAUDE_CODE_EXECUTABLE",
+    credentialScope: "default",
+    resolvedModel: "claude-opus-5-6",
+    contextWindow: 1_000_000,
+    effortChoices: ["default", "low", "medium", "high", "xhigh", "max"],
+    evidence: "runbook §4 JSONL verified the canonical model and low through max effort. Fresh and resumed ACP and isolated CLI /context reported 1M. The deployed profile's CLI /context reported a 400K auto-compact window.",
+  },
+  {
+    modelId: "claude-sonnet-5-6",
+    displayName: "Sonnet 5.6",
+    verifiedOn: "2026-12-22",
+    wrapperVersion: "claude-agent-acp 0.119.0",
+    claudeCodeVersion: "@anthropic-ai/claude-code 2.1.354 via CLAUDE_CODE_EXECUTABLE",
+    credentialScope: "default",
+    resolvedModel: "claude-sonnet-5-6",
+    contextWindow: 1_000_000,
+    effortChoices: ["default", "low", "medium", "high", "xhigh", "max"],
+    evidence: "runbook §4 JSONL verified the canonical model and low through max effort. Fresh and resumed ACP and isolated CLI /context reported 1M. The deployed profile's CLI /context reported a 400K auto-compact window.",
+  },
   {
     modelId: "claude-fable-5-2",
     displayName: "Fable 5.2",

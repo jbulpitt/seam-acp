@@ -296,7 +296,7 @@ function makeHarness(opts: HarnessOpts = {}) {
           defaultModel: "default",
           sessionManager: manager,
           listPickerModels: async () => [
-            { modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
+            { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
           ],
         };
 

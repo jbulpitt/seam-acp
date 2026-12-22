@@ -7,7 +7,7 @@
  */
 
 export const DISCORD_COMPACTION_EXECUTOR_ID = "agy";
-export const DISCORD_COMPACTION_MODEL = "gemini-3.8-flash-high";
+export const DISCORD_COMPACTION_MODEL = "gemini-helium-high";
 export const DISCORD_COMPACTION_EXECUTOR_LABEL =
   `AGY · ${DISCORD_COMPACTION_MODEL}`;
 

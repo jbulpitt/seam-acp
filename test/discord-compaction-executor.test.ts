@@ -17,13 +17,13 @@ const dest = { id: "codex" as const, displayName: "Codex", sessionManager: { nam
 describe("Discord premium compaction executor policy", () => {
   it("pins the exact AGY model and label", () => {
     expect(DISCORD_COMPACTION_EXECUTOR_ID).toBe("agy");
-    expect(DISCORD_COMPACTION_MODEL).toBe("gemini-3.8-flash-high");
+    expect(DISCORD_COMPACTION_MODEL).toBe("gemini-helium-high");
     expect(DISCORD_COMPACTION_MODEL).not.toBe("default");
-    expect(DISCORD_COMPACTION_EXECUTOR_LABEL).toBe("AGY · gemini-3.8-flash-high");
+    expect(DISCORD_COMPACTION_EXECUTOR_LABEL).toBe("AGY · gemini-helium-high");
     expect(discordCompactionExecutor()).toEqual({
       id: "agy",
       displayName: "AGY",
-      model: "gemini-3.8-flash-high",
+      model: "gemini-helium-high",
     });
   });
 
@@ -61,7 +61,7 @@ describe("Discord premium compaction executor policy", () => {
       requireExactCatalogModel([{ modelId: "default" }, { modelId: dest.id }])
     ).toThrow(DiscordCompactionUnavailableError);
     expect(() =>
-      requireExactCatalogModel([{ modelId: "gemini-3.8-flash-high" }])
+      requireExactCatalogModel([{ modelId: "gemini-helium-high" }])
     ).not.toThrow();
     expect(() => requireExactCatalogModel([])).toThrow(/live catalog/);
   });

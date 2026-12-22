@@ -194,7 +194,7 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       expect(t.injectCalls.length).toBeGreaterThan(0);
       for (const call of t.injectCalls) {
         expect(call.profileId).toBe("agy");
-        expect(call.model).toBe("gemini-3.8-flash-high");
+        expect(call.model).toBe("gemini-helium-high");
         expect(call.model).not.toBe("default");
         expect(call.strictModel).toBe(true);
         expect(call.cwd).toBe("/tmp");
@@ -219,9 +219,9 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       expect(res.analysisExecutor).toEqual({
         id: "agy",
         displayName: "AGY",
-        model: "gemini-3.8-flash-high",
+        model: "gemini-helium-high",
       });
-      expect(res.reportMarkdown).toContain("AGY · gemini-3.8-flash-high");
+      expect(res.reportMarkdown).toContain("AGY · gemini-helium-high");
       expect(res.reportMarkdown).not.toMatch(/using Gemini\./);
     }
   );
@@ -294,7 +294,7 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       destId: "codex",
       destModel: "gpt-5.4",
       destEffort: "medium",
-      agyError: "agy rejected gemini-3.8-flash-high",
+      agyError: "agy rejected gemini-helium-high",
     });
     await expect(t.orch.compactThread(t.record, { source: "discord" })).rejects.toThrow(
       /agy\/gemini-3\.8-flash-high/

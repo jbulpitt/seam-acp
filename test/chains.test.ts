@@ -427,7 +427,6 @@ describe("chain MCP tool", () => {
       "forward",
       "get_choice",
       "handoff",
-      "inspect_image",
       "list_choices",
       "migrate_self",
       "model_metadata_get",

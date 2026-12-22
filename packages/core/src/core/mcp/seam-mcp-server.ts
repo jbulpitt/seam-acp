@@ -1837,7 +1837,6 @@ const INSTRUCTIONS = [
   "- model_metadata_query(filters?, sort?, limit?): query cached metadata across configured agents.",
   "- model_value_rankings(tier?, benchmark?): read cached Copilot value rankings by capability tier;",
   "  valid effort tiers are metadata only, and the default benchmark is the AA Intelligence Index.",
-  "- inspect_image(path, question?): inspect a Seam-staged image through the configured vision sidecar.",
   "- tester_post(channel, text, threadName?) / tester_read(channel, after?, limit?): drive a TEST deployment as",
   "  a person through its test bot, in allowlisted test channels only; read its replies back.",
   "- tester_interact(kind, channel, ...): click, pick, submit a form, or run a slash command in a TEST deployment.",
@@ -2082,7 +2081,7 @@ export class SeamMcpServer {
   private toolsForToken(token: string | undefined) {
     const base = this.hostToolsAvailableForToken(token) ? [...TOOLS, ...HOST_TOOLS] : TOOLS;
     const record = this.deps.resolveSession(token);
-    return [...base, ...(record?.platform === "google-chat" && this.deps.listSpaces ? [SPACE_TOOL] : []), ...(record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform }).map(tool => tool.descriptor) ?? [] : [])];
+    return [...base.filter(tool => tool.name !== "inspect_image" || this.deps.inspectImage), ...(record?.platform === "google-chat" && this.deps.listSpaces ? [SPACE_TOOL] : []), ...(record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform }).map(tool => tool.descriptor) ?? [] : [])];
   }
 
   private instructionsForToken(token: string | undefined): string {
@@ -2091,7 +2090,7 @@ export class SeamMcpServer {
       : INSTRUCTIONS;
     const record = this.deps.resolveSession(token);
     const instructions = record ? this.deps.pluginTools?.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform }).map(tool => tool.instruction) ?? [] : [];
-    return [base, ...(record?.platform === "google-chat" ? ["Use spaces() to discover bound Chat session Spaces. handoff/forward accept canonical spaces/<id> or Google Chat Space links, and queue behind work in that Space. Explicit returnTo accepts the same addresses."] : []), ...instructions].join("\n");
+    return [base, ...(this.deps.inspectImage ? ["- inspect_image(path, question?): inspect a Seam-staged image through the configured vision sidecar."] : []), ...(record?.platform === "google-chat" ? ["Use spaces() to discover bound Chat session Spaces. handoff/forward accept canonical spaces/<id> or Google Chat Space links, and queue behind work in that Space. Explicit returnTo accepts the same addresses."] : []), ...instructions].join("\n");
   }
 
   private async dispatch(

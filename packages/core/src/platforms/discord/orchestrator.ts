@@ -13345,9 +13345,7 @@ export class Orchestrator {
     if (stagedLines.length === 0) return { inline, hint: null };
     if (!hostWriter) void sweepStagedAttachments();
     const one = stagedLines.length === 1;
-    const action = toolVision && !hostWriter
-      ? "call `inspect_image` for staged PNG/JPEG/WebP images and use file tools for other files"
-      : `read ${one ? "it" : "them"} with your file tools`;
+    const action = `read ${one ? "it" : "them"} with your file tools`;
     const location = hostWriter
       ? "on the agent host"
       : "to a temporary directory (auto-cleaned after ~48h)";

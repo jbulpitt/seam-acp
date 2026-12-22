@@ -134,7 +134,7 @@ describe("#220 ollama-cloud is parked, not deleted", () => {
     ).toBe("🦙");
   });
 
-  it("keeps OLLAMA_CLOUD_* keys in the parsed config schema", () => {
+  it("keeps supported Ollama Cloud quota settings", () => {
     const env = {
       DISCORD_BOT_TOKEN: "test-token",
       DISCORD_ALLOWED_USER_IDS: "123",
@@ -148,7 +148,6 @@ describe("#220 ollama-cloud is parked, not deleted", () => {
     const cfg = loadConfig({ env }) as unknown as Record<string, unknown>;
     expect(cfg.OLLAMA_CLOUD_ENABLED).toBe(false);
     expect(cfg.OLLAMA_CLOUD_API_KEY).toBe("fixture-key");
-    expect("OLLAMA_CLOUD_DEFAULT_MODEL" in cfg).toBe(true);
     expect(cfg.OLLAMA_USAGE_CLI_PATH).toBe("/fixture/ollama-usage");
   });
 });

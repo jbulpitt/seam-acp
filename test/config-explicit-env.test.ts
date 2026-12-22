@@ -23,6 +23,26 @@ describe("#495 explicit config inputs", () => {
     expect(Object.keys(fixture)).toHaveLength(3);
   });
 
+  it("ignores retired settings left in deployment environments, even malformed values", () => {
+    const retired = {
+      CLAUDE_MODELS: "unused:model",
+      COPILOT_CLI_PATH: "/unused/copilot",
+      CLAUDE_MAX_THINKING_TOKENS: "not-a-number",
+      AGY_CONVERSATIONS_DIR: "/unused/conversations",
+      AGY_VISION_MODEL: "unused-model",
+      ZAI_DEFAULT_MODEL: "unused-model",
+      ZAI_MODELS: "unused:model",
+      OLLAMA_CLOUD_CODEX_BASE_URL: "not-a-url",
+      OLLAMA_CLOUD_DEFAULT_MODEL: "unused-model",
+      OLLAMA_CLOUD_MODELS: "unused:model",
+    };
+    const warn = () => { throw new Error("retired settings must not disable a feature"); };
+    const baseline = loadConfig({ env: fixture, warn });
+    const config = loadConfig({ env: { ...fixture, ...retired }, warn });
+    expect(config).toEqual(baseline);
+    for (const key of Object.keys(retired)) expect(Object.hasOwn(config, key)).toBe(false);
+  });
+
   it("preserves explicit Copilot and Codex model overrides", () => {
     const config = loadConfig({ env: {
       ...fixture,

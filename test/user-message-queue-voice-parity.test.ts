@@ -24,7 +24,7 @@ function speech(outcome: Outcome) {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url.startsWith("data:")) return originalFetch(input, init);
-    if (url.startsWith("https://cdn.synthetic.invalid/")) return new Response(bytes);
+    if (url.startsWith("https://cdn.synthetic.invalid/")) return new Response(new Uint8Array(bytes));
     if (!url.startsWith("https://generativelanguage.googleapis.com/")) throw new Error(`Unexpected fixture network: ${url}`);
     ++calls;
     const fails = outcome === "failed" || outcome === "one-of-several-failed" && calls === 2;
@@ -112,6 +112,7 @@ it("retains a maximum accepted waiting voice note through SQL, ingress and resta
   expect(cached.length).toBe(PARKED_ATTACH_MAX_BYTES);
   expect(digest(cached)).toBe(expected);
   expect(existsSync(path.join(h.dir, "parked-attachments", batch.id))).toBe(false);
+  const beforeRestart = { logs: h.logs, posted: h.posted, panels: [...h.panels.values()] };
   const directory = h.dir; await h.close(true);
   h = await fixture("google-chat", directory); configureSpeech(h, "transcribed");
   const reopened = h.store.turnAttempts.get(a.id)!;
@@ -120,14 +121,16 @@ it("retains a maximum accepted waiting voice note through SQL, ingress and resta
   expect(digest(restored)).toBe(expected);
   const progress = h.host.inspectThreadWorkProgress(h.channel.id);
   const views = await h.host.inspectChannelQueues([h.channel.id]);
+  const workflows = await (h.host as any).collectInterruptedRows(h.channel.id);
   const context = parkedTurnContext(reopened, {}, h.channel.id);
   const projection = projectAttemptCard({ ...reopened, state: "suspended", stalledReason: "synthetic wait" }, reopened);
-  expect(JSON.stringify([progress, [...views], context, projection]).includes(needle)).toBe(false);
+  expect(JSON.stringify([progress, [...views], workflows, context, projection]).includes(needle)).toBe(false);
   await h.watcher.tick(); await h.watcher.tick();
   expect(h.prompts).toHaveLength(1);
   expect(h.prompts[0]).toContain("BOUNDARY_CAPTION");
   expect(h.prompts[0]).toContain("PARITY_TRANSCRIPT_1");
   expect(mock.count()).toBe(1);
+  expect(JSON.stringify(beforeRestart).includes(needle)).toBe(false);
   expect(JSON.stringify(h.logs).includes(needle)).toBe(false);
   expect(JSON.stringify([h.posted, [...h.panels.values()]]).includes(needle)).toBe(false);
   expect(h.prompts.some(text => text.includes(needle))).toBe(false);

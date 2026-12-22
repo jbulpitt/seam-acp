@@ -518,6 +518,7 @@ async function main(): Promise<void> {
           GOOGLE_CHAT_DRIVE_FOLDER_ID: config.GOOGLE_CHAT_DRIVE_FOLDER_ID,
           GOOGLE_CHAT_DRIVE_SHARING_POLICY: config.GOOGLE_CHAT_DRIVE_SHARING_POLICY,
           GOOGLE_CHAT_DRIVE_DOMAIN: config.GOOGLE_CHAT_DRIVE_DOMAIN,
+          GOOGLE_CHAT_DRIVE_SPACE_FOLDERS: config.GOOGLE_CHAT_DRIVE_SPACE_FOLDERS,
         });
         return drive ? new GoogleDriveUploader(drive) : undefined;
       })(),
@@ -594,6 +595,10 @@ async function main(): Promise<void> {
       identityCommitted: session => orchestrator.flushIdentityEffects(session),
     });
     return createSessionMovePlugin(input => move.move(input));
+  } }]);
+  await plugins.loadBuiltins([{ id: "tts-attach", load: async () => {
+    const { createTtsAttachPlugin } = await import("./plugins/tts-attach/index.js");
+    return createTtsAttachPlugin((caller, input) => orchestrator.prepareReplyAudio(caller, input));
   } }]);
   await orchestrator.loadPlugins();
   orchestrator.install();
@@ -1206,6 +1211,7 @@ async function main(): Promise<void> {
   const scheduledManager = new ScheduledPromptManager({
     store,
     resolveExecution: row => orchestrator.scheduleExecution(row),
+    reconcileOverlap: (pending, next, row) => orchestrator.reconcileScheduledOverlap(pending, next, row),
     logger: logger.child({ mod: "scheduled" }),
     onFire: (id, occurrence) => orchestrator.runScheduledPrompt(id, occurrence),
   });

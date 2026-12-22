@@ -43,7 +43,25 @@ export class GoogleDriveUploader {
     } catch (error) { throw googleDownloadError(error); }
   }
 
-  async upload(file: DriveUploadFile): Promise<string> {
+  async upload(file: DriveUploadFile, readers: readonly string[] = []): Promise<string> {
+    return this.uploadInto(file, this.config.folderId, readers);
+  }
+
+  async uploadForSpace(file: DriveUploadFile, space: string, resolveReaders: () => Promise<string[]>): Promise<string> {
+    const room = this.config.spaceFolders?.[space];
+    if (!room) return this.upload(file, await resolveReaders());
+
+    const { data: folder } = await this.client.request<{ parents?: string[]; trashed?: boolean; mimeType: string }>({
+      method: "GET", url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(room.folderId)}`,
+      params: { supportsAllDrives: "true", fields: "parents,trashed,mimeType" }, retry: false,
+    });
+    if (folder.trashed || folder.mimeType !== "application/vnd.google-apps.folder" || !folder.parents?.includes(this.config.folderId)) {
+      throw new Error(`The folder for ${space} must be a child of the configured Shared Drive upload folder`);
+    }
+    return this.uploadInto(file, room.folderId, [], room.permissionId);
+  }
+
+  private async uploadInto(file: DriveUploadFile, folderId: string, readers: readonly string[], spacePermissionId?: string): Promise<string> {
     const query = new URLSearchParams({
       uploadType: "resumable",
       supportsAllDrives: "true",
@@ -58,7 +76,7 @@ export class GoogleDriveUploader {
         "X-Upload-Content-Type": file.mimeType,
         "X-Upload-Content-Length": String(file.data.byteLength),
       },
-      data: { name: file.filename, mimeType: file.mimeType, parents: [this.config.folderId] },
+      data: { name: file.filename, mimeType: file.mimeType, parents: [folderId] },
       retry: false,
     });
     const uploadUrl = start.headers.get("location");
@@ -83,6 +101,24 @@ export class GoogleDriveUploader {
         data: { type: "domain", role: "reader", domain: this.config.sharing.domain },
         retry: false,
       });
+    }
+    // Drive requires permission updates on a single file to run sequentially.
+    for (const emailAddress of new Set(readers)) {
+      await this.client.request({
+        method: "POST", url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(uploaded.id)}/permissions`,
+        params: { supportsAllDrives: "true", sendNotificationEmail: "false" },
+        data: { type: "user", role: "reader", emailAddress }, retry: false,
+      });
+    }
+    if (spacePermissionId) {
+      const { data: grant } = await this.client.request<{ type: string; deleted?: boolean; permissionDetails?: { inheritedFrom?: string }[] }>({
+        method: "GET",
+        url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(uploaded.id)}/permissions/${encodeURIComponent(spacePermissionId)}`,
+        params: { supportsAllDrives: "true", fields: "type,deleted,permissionDetails(inheritedFrom)" }, retry: false,
+      });
+      if (grant.type !== "group" || grant.deleted || !grant.permissionDetails?.some(d => d.inheritedFrom === folderId)) {
+        throw new Error(`Drive file ${uploaded.id} is missing the Chat space permission inherited from folder ${folderId}`);
+      }
     }
     return uploaded.webViewLink;
   }

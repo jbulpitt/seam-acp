@@ -28,6 +28,10 @@ import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { resolveThreadLocation } from "../packages/core/src/config.js";
 import { BridgeHub } from "../packages/core/src/core/bridge-hub.js";
 import { attachLocalBridge } from "./local-bridge-fixture.js";
+import { DiscordAdapter } from "../packages/core/src/platforms/discord/adapter.js";
+import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
+import { createTtsAttachPlugin } from "../packages/core/src/plugins/tts-attach/index.js";
+import * as voiceReplies from "../packages/core/src/core/audio/voice-replies.js";
 
 const silent = pino({ level: "silent" }) as unknown as Logger;
 
@@ -278,7 +282,113 @@ beforeEach(() => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-stateless-card-"));
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+async function speechCardFixture(opts: { freshFinal?: boolean; automatic?: boolean; explicit?: boolean; lostAck?: boolean } = {}) {
+  const { adapter, calls } = spyAdapter();
+  const messages = new Map<string, { attachments: Map<string, { id: string; name: string }>; edit: ReturnType<typeof vi.fn> }>();
+  const edits: unknown[] = [];
+  const post = adapter.sendPanel.bind(adapter);
+  let first = true;
+  vi.spyOn(adapter, "sendPanel").mockImplementation(async (channel, panel) => {
+    if (first) { first = false; if (opts.freshFinal) throw new Error("injected start-card post failure"); }
+    const ref = await post(channel, panel);
+    const message = { attachments: new Map([["worksheet", { id: "worksheet", name: "worksheet.pdf" }]]), edit: vi.fn() };
+    message.edit.mockImplementation(async payload => {
+      edits.push(payload);
+      for (const file of payload.files ?? []) message.attachments.set(file.name, { id: file.name, name: file.name });
+      if (opts.lostAck && edits.length === 1) throw new Error("injected lost attachment acknowledgement");
+    });
+    messages.set(ref.id, message);
+    return ref;
+  });
+  const discord = Object.create(DiscordAdapter.prototype) as DiscordAdapter;
+  Object.assign(discord, { fetchSendableChannel: async () => ({ messages: { fetch: async (id: string) => messages.get(id) } }) });
+  const appendFile = vi.fn(discord.appendFile.bind(discord));
+  Object.assign(adapter, { appendFile });
+  const orch = makeOrch({ dataDir, adapter });
+  const internals = orch as any;
+  internals.config.SEAM_GEMINI_SPEECH_PROVIDER = "vertex";
+  internals.config.threadPresets.set("thread-caller", { tts: opts.automatic ?? false, ttsVoice: "Aoede" });
+  const synthesize = vi.spyOn(voiceReplies, "speakReplyToOgg").mockResolvedValue({ ok: true,
+    ogg: Buffer.from("OggS-fixture"), filename: "reply.ogg", mimeType: "audio/ogg",
+    voiceMessage: { durationSeconds: 1, waveform: "AA==" } });
+  await orch.plugins.loadBuiltins([{ id: "tts-attach", load: async () => createTtsAttachPlugin((caller, input) => orch.prepareReplyAudio(caller, input)) }]);
+  let caller: SessionRecord | undefined;
+  const server = new SeamMcpServer({ logger: silent, resolveSession: token => token === "speech-fixture" ? caller : undefined,
+    pluginTools: orch.plugins.mcp } as any);
+  await server.start();
+  const receipts: any[] = [];
+  const inject = vi.fn(async (record: SessionRecord, _prompt: string, options: any) => {
+    expect(options.session).toBe("isolated");
+    await options.onSession("speech-acp");
+    options.lifecycle.beforePrompt();
+    caller = { ...record, acpSessionId: "speech-acp" };
+    if (opts.explicit !== false) {
+      for (let i = 0; i < 2; i++) {
+        const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, { method: "POST",
+          headers: { "content-type": "application/json", "x-seam-session": "speech-fixture" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "tts_attach", arguments: { text: "Only the spoken excerpt" } } }) });
+        const rpc = await response.json() as any;
+        expect(rpc.error).toBeUndefined(); expect(rpc.result.isError).not.toBe(true);
+        receipts.push(rpc.result.structuredContent);
+      }
+    }
+    return { text: "Written result, distinct from the spoken excerpt", stopReason: "end_turn" };
+  });
+  internals.injectTurn = inject;
+  return { orch, internals, calls, messages, appendFile, edits, synthesize, inject, receipts,
+    close: async () => { await server.stop(); await orch.plugins.dispose(); orch.stopSentinelWatcher(); } };
+}
+
+describe("quiet stateless handoff speech through the normal dispatch caller", () => {
+  it.each([
+    { freshFinal: false, automatic: false }, { freshFinal: true, automatic: false },
+    { freshFinal: false, automatic: true }, { freshFinal: true, automatic: true },
+  ])("delivers one clip on the actual final card with %j", async options => {
+    const h = await speechCardFixture(options); const spec = presetSpec({ stream: false });
+    try {
+      await h.orch.dispatchInjectTurn(spec);
+      expect(h.receipts).toEqual([expect.objectContaining({ prepared: true, delivered: false, turnId: spec.id }),
+        expect.objectContaining({ prepared: true, delivered: false, turnId: spec.id })]);
+      const audio = h.internals.store.turnAttempts.get(spec.id).replyAudio;
+      expect(audio).toMatchObject({ state: "delivered", messageId: "msg-1" });
+      expect(h.messages.get(audio.messageId)!.attachments.size).toBe(2);
+      expect([...h.messages.get(audio.messageId)!.attachments.values()].map(file => file.name)).toEqual(["worksheet.pdf", audio.file.filename]);
+      expect(h.edits).toEqual([{ attachments: [{ id: "worksheet" }], files: [{ attachment: Buffer.from("OggS-fixture"), name: audio.file.filename }] }]);
+      const final = options.freshFinal ? h.calls.sendPanel.at(-1)!.panel : h.calls.editPanel.at(-1)!.panel;
+      expect(final.fields.find(field => field.name === "Result")?.value).toBe("Written result, distinct from the spoken excerpt");
+      await h.orch.dispatchInjectTurn(spec);
+      expect(h.inject).toHaveBeenCalledOnce(); expect(h.synthesize).toHaveBeenCalledOnce(); expect(h.appendFile).toHaveBeenCalledOnce();
+      expect(h.messages.size).toBe(1);
+    } finally { await h.close(); }
+  });
+
+  it("replays an attachment with a lost acknowledgement on the same card without another prompt, clip or post", async () => {
+    const h = await speechCardFixture({ freshFinal: true, automatic: true, lostAck: true });
+    const spec = presetSpec({ stream: false });
+    try {
+      await h.orch.dispatchInjectTurn(spec);
+      const pending = h.internals.store.turnAttempts.get(spec.id).replyAudio;
+      expect(pending).toMatchObject({ state: "prepared", messageId: "msg-1" });
+      await h.orch.dispatchInjectTurn(spec);
+      expect(h.internals.store.turnAttempts.get(spec.id).replyAudio).toMatchObject({ state: "delivered", messageId: "msg-1" });
+      expect(h.inject).toHaveBeenCalledOnce(); expect(h.synthesize).toHaveBeenCalledOnce(); expect(h.edits).toHaveLength(1);
+      expect(h.messages.size).toBe(1); expect(h.messages.get("msg-1")!.attachments.size).toBe(2);
+    } finally { await h.close(); }
+  });
+
+  it("keeps an ordinary quiet handoff's automatic speech unchanged", async () => {
+    const h = await speechCardFixture({ explicit: false, automatic: true });
+    try {
+      await h.orch.dispatchInjectTurn(presetSpec({ stream: false }));
+      expect(h.synthesize).toHaveBeenCalledOnce(); expect(h.appendFile).not.toHaveBeenCalled();
+      expect(h.calls.sendFile).toHaveLength(1);
+      expect(h.internals.store.turnAttempts.get("disp-stateless").replyAudio).toBeUndefined();
+    } finally { await h.close(); }
+  });
 });
 
 describe("rollingLineWindow", () => {

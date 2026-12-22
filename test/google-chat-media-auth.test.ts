@@ -14,7 +14,8 @@ describe("Google Chat media OAuth", () => {
     await api.request("media", { method: "POST", url: "https://chat.googleapis.com/upload/v1/spaces/test/attachments:upload",
       headers: { "Content-Type": "multipart/related; boundary=test" }, data: Buffer.from("image") });
     expect(authOptions).toContainEqual(expect.objectContaining({ keyFile: "/fixture/user-token.json",
-      scopes: ["https://www.googleapis.com/auth/chat.messages.create", "https://www.googleapis.com/auth/chat.messages.readonly"] }));
+      scopes: ["https://www.googleapis.com/auth/chat.messages.create", "https://www.googleapis.com/auth/chat.messages.readonly",
+        "https://www.googleapis.com/auth/chat.memberships.readonly"] }));
     expect(authOptions.filter(o => o.keyFile === "/fixture/user-token.json")).toHaveLength(1);
     expect(authOptions.filter(o => o.keyFile === "/fixture/app-key.json").every(o => !o.scopes.includes("https://www.googleapis.com/auth/chat.messages.create"))).toBe(true);
     expect(requests).toHaveBeenCalledWith(expect.objectContaining({ retry: false, headers: { "Content-Type": expect.any(String) } }));

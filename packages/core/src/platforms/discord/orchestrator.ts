@@ -9921,8 +9921,10 @@ export class Orchestrator {
         await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
           (next, resume) => this.dispatchInjectTurn(next, resume, queueFence));
       }
-      await this.waitForTurnHost(spec.id, workerLocation, phase, undefined, undefined,
-        spec.agentId ?? spec.preset ?? this.router.describeConfig(record).agent.value);
+      const readinessAgent = spec.agentId
+        ?? (spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef)?.agentId ?? spec.preset
+          : this.router.describeConfig(record).agent.value);
+      await this.waitForTurnHost(spec.id, workerLocation, phase, undefined, undefined, readinessAgent);
       if (effectiveSession === "live") {
         if (spec.interrupt?.fresh && !isResume) {
           await this.router.invalidate(record.id, {

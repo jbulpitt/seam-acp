@@ -175,7 +175,7 @@ export class SessionActions {
   }
 
   async compact(sessionId: string, observedAtStart: string) {
-    const { record, profile, manager, binding, cwd, services, store } = this.deps;
+    const { record, profile, manager, binding, cwd, services } = this.deps;
     if (!services.compactionModel(binding)) {
       throw new Error(`Compaction is not supported for agent profile \`${record.agentId}\` (no summarizer model).`);
     }
@@ -185,14 +185,7 @@ export class SessionActions {
       restrictionChannelId: record.parentRef ?? record.channelRef,
     });
     if (!built) throw new Error("Nothing to compact (empty transcript or no summarizer model).");
-    const cfg = store.readConfig(record);
-    const newId = await services.seed({
-      profile, restrictionChannelId: record.parentRef ?? record.channelRef, cwd,
-      location: binding.location, sessionId: record.id,
-      ...(cfg.model ? { model: cfg.model } : {}),
-      ...(cfg.reasoningEffort ? { effort: cfg.reasoningEffort } : {}),
-      summary: built.seed,
-    });
+    const newId = await this.seedThread(cwd, built.seed);
     const attachment = await this.attachCompacted({ sourceId: sessionId, newId, observedAtStart, intent: "attach" });
     return { newId, attachment, keptTurns: built.keptTurns, summarizedTurns: built.summarizedTurns, pinnedCount: built.pinnedCount };
   }
@@ -272,15 +265,9 @@ export class SessionActions {
 
   import(sessionId: string, targetCwd: string, compactionModel: string,
     complete: (newSessionId: string) => Promise<void>, failed?: (error: unknown) => Promise<void>): Promise<void> {
-    const { record, profile, binding, services, store, router } = this.deps;
+    const { record, store, router } = this.deps;
     return this.summarize(sessionId, "import", targetCwd, async (summary) => {
-      const cfg = store.readConfig(record);
-      const newSessionId = await services.seed({
-        profile, restrictionChannelId: record.parentRef ?? record.channelRef, cwd: targetCwd,
-        location: binding.location, sessionId: record.id,
-        ...(cfg.model ? { model: cfg.model } : {}),
-        ...(cfg.reasoningEffort ? { effort: cfg.reasoningEffort } : {}), summary,
-      });
+      const newSessionId = await this.seedThread(targetCwd, summary);
       await router.invalidate(record.id);
       const importedCfg = store.readConfig(record);
       importedCfg.sessionCwdExplicit = true;
@@ -376,6 +363,15 @@ export class SessionActions {
           sessionId: tempSessionId, label: `failed to clean up temporary ${kind === "migrate" ? "migration" : kind} session` });
       }
     }
+  }
+
+  /** Seed on the preset-inclusive model and effort, as Rebuild does, for the browser's agent and host. */
+  private seedThread(cwd: string, summary: string): Promise<string> {
+    const { record, profile, binding, services, router } = this.deps;
+    const { model, effort } = router.describeConfig(record, { agent: binding.agentId, location: binding.location });
+    return services.seed({ profile, restrictionChannelId: record.parentRef ?? record.channelRef, cwd,
+      location: binding.location, sessionId: record.id, model: model.value,
+      ...(effort.value ? { effort: effort.value } : {}), summary });
   }
 
   compactionModel(): string {

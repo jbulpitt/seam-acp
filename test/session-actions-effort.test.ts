@@ -53,7 +53,8 @@ function fixture(profile: AgentAdapter) {
     logger: pino({ level: "silent" }),
     store: { readConfig: () => ({}), writeConfig: () => "{}", upsert: () => {} },
     router: { invalidate: async () => {}, getProfile: (id: string) => id === "target" ? target : profile,
-      assertAgentAllowedForRecord: () => {}, permissionOptions: () => ({}) },
+      assertAgentAllowedForRecord: () => {}, permissionOptions: () => ({}),
+      describeConfig: () => ({ model: { value: "analysis-model" }, effort: { value: null } }) },
     services: {
       modelCatalog: fixtureModelCatalog([profile, target]), reposRoot: dir,
       compactionModel: () => "analysis-model", compactionWindow: () => 100000,

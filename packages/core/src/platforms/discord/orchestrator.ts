@@ -202,6 +202,7 @@ import {
 } from "../../core/dispatch/turn-resume.js";
 import {
   REAUTH_COMPLETED_PREFIX,
+  REAUTH_SCHEDULE_RETRY_TEXT,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -15643,7 +15644,8 @@ export class Orchestrator {
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot },
       "parked auth recovery handed back to its recorded session");
     if (accepted && resumeAccepted) {
-      this.trackContinuation(this.continueSuspendedTurn(attempt.id)
+      this.trackContinuation(this.continueSuspendedTurn(attempt.id,
+        !attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT))
         .then(() => {}).catch(err => this.logger.warn({ err, attempt: attempt.id }, "reauth continuation deferred")));
     }
     return true;
@@ -20154,7 +20156,7 @@ export class Orchestrator {
       return;
     }
     const promptStarted = this.store.turnAttempts.get(attemptId)?.promptStarted === true;
-    const refusal = await this.continueSuspendedTurn(attemptId);
+    const refusal = await this.continueSuspendedTurn(attemptId, true);
     await evt.followUpEphemeral(
       refusal
         ? `Authentication was recorded. The parked turn did not continue: ${refusal}`
@@ -20166,7 +20168,7 @@ export class Orchestrator {
   }
 
   /** Shared executors retain session, identity and submission checks. */
-  private async continueSuspendedTurn(attemptId: string, manualResume = true): Promise<string | null> {
+  private async continueSuspendedTurn(attemptId: string, manualResume: boolean): Promise<string | null> {
     let attempt = this.store.turnAttempts.get(attemptId);
     if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
     if ((attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) || isAwaitingReauth(attempt.stalledReason))

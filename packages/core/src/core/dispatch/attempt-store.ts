@@ -998,13 +998,11 @@ export class TurnAttemptStore {
 
   /** Lifecycle disposition only. Never use this as done-artifact deletion proof. */
   isDeliveryDispositionTerminal(id: string): boolean {
-    const row = this.get(id);
-    return Boolean(
-      row &&
-      (row.state === "cancelled" ||
-        (row.state === "completed" &&
-          (row.deliveryDone || row.deliveryAbandonedReason || row.deliveryUncertainReason)))
-    );
+    const row = this.db.prepare(`SELECT state,delivery_done,delivery_abandoned_reason,delivery_uncertain_reason
+      FROM turn_attempts WHERE id=?`).get(id) as Pick<TurnAttemptRow,
+        "state" | "delivery_done" | "delivery_abandoned_reason" | "delivery_uncertain_reason"> | undefined;
+    return Boolean(row && (row.state === "cancelled" || (row.state === "completed"
+      && (row.delivery_done === 1 || row.delivery_abandoned_reason || row.delivery_uncertain_reason))));
   }
 
   /** Preserve quarantine until successful reclaim. A newly determined cause
@@ -1261,15 +1259,71 @@ export class TurnAttemptStore {
       LIMIT 1`).get(acpSessionId, target, submissionId) !== undefined;
   }
 
-  list(state: TurnAttempt["state"], onUnreadable: (id: string, err: unknown) => void =
+  /** Workflow rows that can actually be displayed; delivered history stays in SQL. */
+  listWorkflowAttempts(state: "completed" | "suspended", target?: string, id?: string): TurnAttempt[] {
+    return this.readSelected(this.db.prepare(`SELECT id FROM turn_attempts WHERE state=?
+      ${state === "completed" ? `AND CASE
+        WHEN delivery_abandoned_reason IS NOT NULL THEN delivery_abandoned_reason != ''
+        WHEN delivery_uncertain_reason IS NOT NULL THEN delivery_uncertain_reason != ''
+        ELSE delivery_done IS NOT 1 END` : ""}
+      ${target ? "AND (NOT json_valid(spec_json) OR json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.target')=?)" : ""}
+      ${id ? "AND id=?" : ""}
+      ORDER BY id`).all(state, ...(target ? [target] : []), ...(id ? [id] : [])) as { id: string }[]);
+  }
+
+  /** Completed SQL attempts also suppress obsolete legacy ledger rows. */
+  hasWorkflowAttempt(id: string, target?: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM turn_attempts WHERE id=? AND state IN ('completed','suspended')
+      ${target ? "AND json_valid(spec_json) AND json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.target')=?" : ""}`)
+      .get(id, ...(target ? [target] : []));
+  }
+
+  listScheduledOutputCandidates(): TurnAttempt[] {
+    return this.readSelected(this.db.prepare(`SELECT a.id FROM turn_attempts a
+      JOIN scheduled_occurrences o ON o.id=a.id
+      WHERE a.source='schedule' AND (
+        (a.state='cancelled' AND o.settled IS NOT 1) OR
+        (a.state='completed' AND (o.settled IS NOT 1 OR
+          (a.delivery_done IS NOT 1 AND COALESCE(a.delivery_abandoned_reason,'')=''
+            AND COALESCE(a.delivery_uncertain_reason,'')=''))))
+      ORDER BY CASE a.state WHEN 'cancelled' THEN 0 ELSE 1 END,a.id`).all() as { id: string }[]);
+  }
+
+  listInboundOutputCandidates(state: "cancelled" | "completed", unfinished: readonly string[] = []): TurnAttempt[] {
+    return this.readSelected(this.db.prepare(`SELECT a.id FROM turn_attempts a
+      JOIN inbound_admissions i ON i.message_id=substr(a.id,9)
+      WHERE a.source='inbound' AND a.state=? AND ${state === "cancelled"
+        ? "(i.state IN ('pending','running') OR a.id IN (SELECT value FROM json_each(?)))"
+        : `a.delivery_done IS NOT 1 AND a.outcome_json IS NOT NULL
+          AND (NOT json_valid(a.spec_json) OR i.channel_ref=json_extract(CASE WHEN json_valid(a.spec_json) THEN a.spec_json END,'$.target'))`}
+      ORDER BY a.id`).all(state, ...(state === "cancelled" ? [JSON.stringify(unfinished)] : [])) as { id: string }[]);
+  }
+
+  /** Check the caller's SQL ledger predicate before reading private outcome JSON. */
+  listCompletionProjections(needsProjection: (id: string) => boolean,
+    onUnreadable: (id: string, err: unknown) => void): TurnAttempt[] {
+    const ids = this.db.prepare(`SELECT id FROM turn_attempts
+      WHERE source='dispatch' AND state IN ('completed','cancelled')
+      ORDER BY CASE state WHEN 'completed' THEN 0 ELSE 1 END,id`).all() as { id: string }[];
+    const selected = ids.filter(({ id }) => {
+      try { return needsProjection(id); }
+      catch (err) { onUnreadable(id, err); return false; }
+    });
+    return this.readSelected(selected, onUnreadable);
+  }
+
+  private readSelected(ids: { id: string }[], onUnreadable: (id: string, err: unknown) => void =
     (id, err) => console.error("dispatch: unreadable SQL attempt; other attempts remain available", id, err)): TurnAttempt[] {
     const attempts: TurnAttempt[] = [];
-    for (const { id } of this.db.prepare("SELECT id FROM turn_attempts WHERE state=? ORDER BY id").all(state) as { id: string }[]) {
-      // Refuse only the unreadable row, never the entire recovery inventory.
-      // Its SQL record remains available for inspection; other rows proceed.
+    for (const { id } of ids) {
       try { const a = this.get(id); if (a) attempts.push(a); }
       catch (err) { onUnreadable(id, err); }
     }
     return attempts;
+  }
+
+  list(state: TurnAttempt["state"], onUnreadable?: (id: string, err: unknown) => void): TurnAttempt[] {
+    return this.readSelected(this.db.prepare("SELECT id FROM turn_attempts WHERE state=? ORDER BY id")
+      .all(state) as { id: string }[], onUnreadable);
   }
 }

@@ -78,6 +78,31 @@ async function reconcileLookup(orch: any): Promise<void> {
 }
 
 describe.each(["discord", "google-chat"])("%s temporary platform lookup", platform => {
+  it("an already-expired scheduled reclaim stays suspended with its cause and usable Resume/Cancel card", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+    const { id, orch } = setup(platform, "schedule");
+    orch.adapter.getThreadLiveState.mockRejectedValue(new Error("original scheduled target outage"));
+    await automaticLookupFailure(orch, id);
+    const parked = store.turnAttempts.get(id)!;
+    const card = store.listOpenChoiceCards(platform, "worker")[0]!;
+    expect(card.body).toContain("original scheduled target outage");
+    orch.adapter.getThreadLiveState.mockClear().mockResolvedValue({ locked: false, archived: false });
+    vi.setSystemTime(start + 16 * 60_000);
+    await orch.runDurableScheduledPrompt(store.getScheduled("schedule"), store.scheduledOccurrences.get(id));
+    expect(orch.adapter.getThreadLiveState).not.toHaveBeenCalled();
+    expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: parked.generation + 1,
+      promptStarted: true, acpSessionId: "original-acp", stalledReason: parked.stalledReason,
+      resumeLookupFailure: { firstFailedUtc: new Date(start).toISOString(), waiting: true } });
+    expect(store.turnAttempts.get(id)?.outcome).toBeNull();
+    expect(store.scheduledOccurrences.get(id)?.settled).toBe(false);
+    const retainedCard = store.getChoiceCard(card.id)!;
+    expect(retainedCard.status).toBe("open");
+    expect(retainedCard.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel"]);
+    expect(await orch.workflowActionRefusal("resume", id, "worker")).toBeNull();
+    expect(await orch.workflowActionRefusal("cancel", id, "worker")).toBeNull();
+  });
+
   it.each(["dispatch", "schedule", "inbound"] as const)("listing, notice and failed Resume never enrol unrelated %s work, including after restart", async source => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-11-01T12:00:00.000Z"); vi.setSystemTime(start);

@@ -7735,7 +7735,6 @@ export class Orchestrator {
 
     // Preconditions: is the thread postable? (deleted → drop; Discord-locked → drop.)
     if (typeof this.adapter.getThreadLiveState === "function") {
-      if (lookupExpired()) return;
       let state: { locked: boolean; archived: boolean } | undefined;
       let lookupFailed = false;
       try {
@@ -12976,6 +12975,7 @@ export class Orchestrator {
     };
     // 1. Can we post to the output target? run / skip-locked / drop-deleted.
     if (typeof this.adapter.getThreadLiveState === "function") {
+      if (lookupExpired()) return;
       let state: { locked: boolean; archived: boolean } | undefined;
       try {
         state = await this.adapter.getThreadLiveState(target);

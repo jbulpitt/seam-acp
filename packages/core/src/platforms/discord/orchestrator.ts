@@ -374,7 +374,7 @@ import type {
   PreparedSelfMigration,
 } from "../../core/thread-session-control.js";
 import { reloadChannelPresets } from "../../core/config-reload.js";
-import type { ConfigProposeOutcome } from "../../core/mcp/seam-mcp-server.js";
+import type { ConfigProposeOutcome, RebuildThreadOutcome } from "../../core/mcp/seam-mcp-server.js";
 import {
   formatCanaryResult,
   type CanaryRunResult,
@@ -4168,7 +4168,7 @@ export class Orchestrator {
         const binding = this.router.describeConfig(record);
         await rebuildMigratedAgySession(this.store, record,
           { agent: binding.agent.value, location: binding.location.value },
-          () => this.rebuildThreadFromDiscord(record));
+          () => this.rebuildThreadInQueue(record));
         this.assertQueueFence(queueFence);
         Object.assign(record, this.store.get(record.id));
       }
@@ -18041,7 +18041,7 @@ export class Orchestrator {
       const forked = await this.router.forkSharedSession(record);
       if (!forked) {
         await this.router.invalidate(record.id, { clearAcpSession: false });
-        const rebuilt = await this.rebuildThreadFromDiscord(record);
+        const rebuilt = await this.rebuildThreadInQueue(record);
         if (!rebuilt.attached) throw new Error(`rebuild did not attach: ${rebuilt.attachmentReason}`);
       }
       Object.assign(record, this.store.get(record.id));
@@ -18057,11 +18057,45 @@ export class Orchestrator {
     }
   }
 
-  /**
-   * seam-MCP owns addressing and same-channel scope; this platform owns history and the durable card.
-   * It warms the exact destination, seeds it and attaches with compare-and-swap.
-   */
-  async rebuildThreadFromDiscord(record: SessionRecord): Promise<{
+  private queueRebuild<T>(channel: ChannelRef,
+    work: (record: SessionRecord, beforeAttach: () => void) => Promise<T>,
+    notifyWaiting: ((text: string) => Promise<unknown>) | null = text => this.adapter.sendMessage(channel, text)): Promise<T> {
+    const queueRef = this.queueChannelRef(channel.id, channel.platform);
+    const busy = this.channelQueues.has(queueRef);
+    let queueHeld = true;
+    const queued = this.queueOnChannel(queueRef, async fence => {
+      const record = this.recordForChannel(channel.id, channel.platform);
+      if (!record) throw new Error("No session record is bound to this thread.");
+      return work(record, () => {
+        this.assertQueueFence(fence);
+        if (!queueHeld) throw new Error("The rebuild was dropped after its queue position was released.");
+      });
+    }).catch(error => { queueHeld = false; throw error; });
+    if (busy && notifyWaiting) this.trackContinuation(Promise.resolve()
+      .then(async () => { await notifyWaiting("The rebuild will start when the current reply finishes."); })
+      .catch(err => this.logger.warn({ err, channel: channel.id }, "rebuild waiting notice failed")));
+    return queued;
+  }
+
+  /** External tools acknowledge busy targets; repair paths already inside the FIFO stay inline. */
+  async rebuildThreadFromDiscord(record: SessionRecord): Promise<RebuildThreadOutcome> {
+    const channel = { platform: record.platform, id: record.channelRef };
+    const busy = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
+    let card: RebuildCardSession<MessageRef> | undefined;
+    const queued = this.queueRebuild(channel, (live, beforeAttach) =>
+      this.rebuildThreadInQueue(live, beforeAttach, undefined, posted => { card = posted; }));
+    if (!busy) return queued;
+    this.trackContinuation(queued.then(() => undefined, async error => {
+      this.logger.warn({ err: error, channel: channel.id }, "queued cross-thread rebuild failed");
+      if (card?.isLive) await card.fail(firstErrorLine(error));
+      else await this.adapter.sendMessage(channel, `Queued rebuild failed: ${firstErrorLine(error)}. /seamadmin rebuild tries again.`)
+        .catch(err => this.logger.warn({ err, channel: channel.id }, "queued rebuild failure notice failed"));
+    }));
+    return { queued: true };
+  }
+
+  private async rebuildThreadInQueue(record: SessionRecord, beforeAttach?: () => void, deliveryChannel?: ChannelRef,
+    onCard?: (card: RebuildCardSession<MessageRef>) => void): Promise<{
     newSessionId: string;
     agent: string;
     model: string;
@@ -18071,7 +18105,7 @@ export class Orchestrator {
   }> {
     const live = this.store.get(record.id);
     if (!live) throw new Error("Target session disappeared before Rebuild started.");
-    const channel: ChannelRef = {
+    const channel: ChannelRef = deliveryChannel ?? {
       platform: live.platform,
       id: live.channelRef,
       ...(live.parentRef ? { parentId: live.parentRef } : {}),
@@ -18081,6 +18115,8 @@ export class Orchestrator {
       channel,
       observedAtStart: live.acpSessionId,
       attachIntent: "attach",
+      beforeAttach,
+      onCard,
     });
     return {
       newSessionId: result.newSessionId,
@@ -18099,6 +18135,7 @@ export class Orchestrator {
     attachIntent: AttachIntent;
     onProgress?: (msg: string) => void;
     beforeAttach?: () => void;
+    onCard?: (card: RebuildCardSession<MessageRef>) => void;
   }): Promise<{
     newSessionId: string;
     attachment: AttachOutcome;
@@ -18126,6 +18163,7 @@ export class Orchestrator {
       heartbeatMs: STATUS_HEARTBEAT_MS,
     });
     await card.start({ agentId, model: destinationModel, sourceName });
+    args.onCard?.(card);
     try {
       const profile = this.router.getProfile(agentId, described.location.value);
       if (!profile) {
@@ -18313,20 +18351,17 @@ export class Orchestrator {
       await replyToInteraction(i, { content: "No session record is bound to this thread.", flags: MessageFlags.Ephemeral });
       return;
     }
-    const observedAtStart = record.acpSessionId;
     await replyToInteraction(i, {
-      content: "Rebuild is running in this thread.",
+      content: this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform))
+        ? "The rebuild will start when the current reply finishes." : "Rebuild is running in this thread.",
       flags: MessageFlags.Ephemeral,
     });
     try {
-      await this.reconstructSessionFromDiscord({
-        record,
-        channel,
-        observedAtStart,
-        attachIntent: "attach",
-      });
+      await this.queueRebuild(channel, (live, beforeAttach) => this.rebuildThreadInQueue(live, beforeAttach, channel), null);
     } catch (err) {
       this.logger.error({ err, channelId: channel.id }, "slash rebuild failed");
+      await i.followUp({ content: `Rebuild failed: ${err instanceof Error ? err.message : String(err)}. /seamadmin rebuild tries again.`, flags: MessageFlags.Ephemeral })
+        .catch(error => this.logger.warn({ err: error, channelId: channel.id }, "rebuild command failure reply unavailable"));
     }
   }
 
@@ -18470,7 +18505,8 @@ export class Orchestrator {
         compactionWindow: (b, model) => this.compactionWindowFor(b.agentId, b.location, model),
         launch: (args) => this.launchForLocation(args), cleanup: (args) => this.deleteThrowawaySession(args),
         seed: (args) => this.seedNewSession(args), buildSeed: (args) => this.buildDefaultCompactionSeed(args),
-        rebuild: (args) => this.reconstructSessionFromDiscord(args),
+        rebuild: args => this.queueRebuild(args.channel, (record, beforeAttach) =>
+          this.reconstructSessionFromDiscord({ ...args, record, beforeAttach })),
         compactFromThread: (channel, record) => this.compactSessionFromThread(channel, record),
         premium: (record, opts) => this.compactThread(record, opts),
         adoptMigration: (record, selection, actor) => this.getRuntimeTransition().adoptMigratedSession(record, selection, actor),
@@ -18536,16 +18572,11 @@ export class Orchestrator {
   /** Rebuild this thread from Discord after a successful `/seam config set`. */
   private async configSetRebuildNote(record: SessionRecord, channel: ChannelRef): Promise<string> {
     try {
-      const result = await this.reconstructSessionFromDiscord({
-        record,
-        channel,
-        observedAtStart: record.acpSessionId,
-        attachIntent: "attach",
-      });
+      const result = await this.queueRebuild(channel, (live, beforeAttach) => this.rebuildThreadInQueue(live, beforeAttach, channel));
       return (
         `\n\n🏗️ Rebuilt from Discord. New session: \`${result.newSessionId}\`. ` +
-        `Destination: \`${result.destination.agentId}\` · \`${result.destination.model}\` · ` +
-        `window ${result.destination.contextWindow}.`
+        `Destination: \`${result.agent}\` · \`${result.model}\` · ` +
+        `window ${result.contextWindow}.`
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -20535,8 +20566,6 @@ export class Orchestrator {
         }
       };
       try { assertCurrent(); } catch (err) { await evt.followUpEphemeral((err as Error).message); return; }
-      const queueRef = this.queueChannelRef(attempt!.spec.target, this.platformForAttempt(attempt!));
-      const busy = this.channelQueues.has(queueRef);
       const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: evt.userId, userName: evt.userName, optionIndex });
       if (!claimed.ok) { await evt.followUpEphemeral("This parked-turn card has already been used or closed."); return; }
       let stopped: string;
@@ -20547,33 +20576,23 @@ export class Orchestrator {
       if (!stopped.startsWith("🚫 Cancelled") || cancelled?.state !== "cancelled" || cancelled.generation !== request.generation) {
         await evt.followUpEphemeral(`${stopped} This card is used up; use \`/seam workflows\` to Resume or Cancel the parked work if still available.`); return;
       }
-      let queueHeld = true;
-      const rebuild = this.queueOnChannel(queueRef, async (fence) => {
-        const record = this.recordForChannel(attempt!.spec.target, this.platformForAttempt(attempt!));
-        if (!record) return "The attempt was stopped; no session record is bound to this thread. /seamadmin rebuild tries again.";
+      const rebuild = this.queueRebuild({ platform: this.platformForAttempt(attempt!), id: attempt!.spec.target }, async (record, beforeAttach) => {
         const observedAtStart = record.acpSessionId;
         try {
-          const result = await this.reconstructSessionFromDiscord({ record,
-            channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
-            observedAtStart, attachIntent: "attach", beforeAttach: () => {
-              this.assertQueueFence(fence);
-              if (!queueHeld) throw new Error("The rebuild was dropped after its queue position was released.");
-            } });
-          if (!result.attachment.attached) throw new Error(result.attachment.reason);
+          const result = await this.rebuildThreadInQueue(record, beforeAttach);
+          if (!result.attached) throw new Error(result.attachmentReason);
           return "The attempt was stopped and the thread was rebuilt from its history. The original prompt was not sent again.";
         } catch (err) {
           const binding = this.store.get(record.id)?.acpSessionId === observedAtStart
             ? "The thread still has its old conversation." : "The thread's conversation has changed.";
           return `The attempt was stopped; the rebuild didn't finish because ${err instanceof Error ? err.message : String(err)}. ${binding} /seamadmin rebuild tries again.`;
         }
-      });
+      }, text => evt.followUpEphemeral(text));
       const result = rebuild.catch(error => {
-        queueHeld = false;
         const reason = error instanceof TurnWatchdogTimeoutError ? "took too long"
           : `lost its queue position (${error instanceof Error ? error.message : String(error)})`;
         return `The attempt was stopped; the rebuild ${reason} and was dropped. The thread keeps its old conversation. /seamadmin rebuild tries again.`;
       });
-      if (busy) await evt.followUpEphemeral("The rebuild will start when the current reply finishes.");
       await evt.followUpEphemeral(await result);
       return;
     }

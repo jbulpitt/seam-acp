@@ -25,6 +25,14 @@ function tempStore(): ModelValueStore {
   });
 }
 
+function coordinatedSnapshot(store: ModelValueStore, json: string): void {
+  const db = (store as any).db;
+  db.exec(`CREATE TABLE model_intelligence_generations (generation INTEGER PRIMARY KEY, values_json TEXT, catalog_signature TEXT);
+    CREATE TABLE model_intelligence_active (singleton INTEGER PRIMARY KEY, generation INTEGER);
+    INSERT INTO model_intelligence_active VALUES (1, 1);`);
+  db.prepare("INSERT INTO model_intelligence_generations VALUES (1, ?, 'synthetic-catalog')").run(json);
+}
+
 const aaPayload = {
   data: [
     {
@@ -120,6 +128,26 @@ function fixtureSnapshot(fetchedAt = "2026-09-01T12:00:00.000Z") {
 }
 
 describe("model value sources and ranking", () => {
+  it("surfaces the JSON parse cause instead of treating a corrupt active snapshot as empty", () => {
+    const store = tempStore();
+    try {
+      store.saveSnapshot(fixtureSnapshot().rows);
+      coordinatedSnapshot(store, "{not-valid-json");
+      expect(() => store.getLatestRows()).toThrow(SyntaxError);
+      expect(() => store.getRankings({})).toThrow(SyntaxError);
+    } finally { store.close(); }
+  });
+
+  it("reads a healthy coordinated snapshot and leaves an empty store empty", () => {
+    const store = tempStore();
+    try {
+      expect(store.getLatestRows()).toEqual([]);
+      const rows = fixtureSnapshot().rows;
+      coordinatedSnapshot(store, JSON.stringify(rows));
+      expect(store.getLatestRows()).toEqual(rows);
+    } finally { store.close(); }
+  });
+
   it("parses AA evaluations and rejects a missing data envelope", () => {
     const rows = parseAaModels(aaPayload);
     expect(rows[0]).toMatchObject({

@@ -252,7 +252,8 @@ export class ScheduledPromptManager {
             this.patchRow(id, { lastStatus: reauthWaitingStatus(attempt, current.timezone) });
           }
           onReserved?.();
-          await this.onFire(id, pending!);
+          await this.onFire(id, isAwaitingReauth(attempt.stalledReason) && occurrence.scheduledFor
+            && occurrence.id !== pending!.id ? { ...pending!, reauthTick: occurrence.scheduledFor } : pending!);
         } else this.patchRow(id, { lastStatus: "skipped: still running" });
         return;
       }

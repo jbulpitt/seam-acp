@@ -86,8 +86,16 @@ function fixture(profileId: string, code: number, message: string, status: numbe
     renderer: discordRenderer, modelCatalog: fixtureModelCatalog([profile]),
     config: { DATA_DIR: cwd, REPOS_ROOT: cwd, TURN_TIMEOUT_SECONDS: 15, REPO_EMOJIS: new Map(),
       channelPresets: new Map(), threadPresets: new Map() } as any });
-  const mux = { spawn: () => profile.spawn!(), rpc: vi.fn(async () => ({ projectMcpInjection: true })),
-    releaseStdin() {}, sendCmd: vi.fn(async () => ({ health: [] })) };
+  const pending = new Map<number, unknown>();
+  let nextSlot = 0;
+  const mux = { spawn: () => {
+    const child = Object.assign(profile.spawn!(), { slot: ++nextSlot });
+    pending.set(child.slot, child);
+    return child;
+  },
+    isPendingSpawn: (slot: number, child: { killed: boolean }) => pending.get(slot) === child && !child.killed,
+    rpc: vi.fn(async () => ({ projectMcpInjection: true })),
+    releaseStdin(slot: number) { pending.delete(slot); }, sendCmd: vi.fn(async () => ({ health: [] })) };
   orch.setBridgeHub({ markSessionBridge() {}, get: () => ({ mux }), isBridgeReady: () => true,
     mcpServersForBridgeSpawn: () => [], rpc: async () => ({}) } as any);
   cleanups.push(async () => { await liveRuntime?.dispose(); for (const connection of connections) connection.close(); for (const stream of streams) stream.destroy(); store.close(); rmSync(cwd, { recursive: true, force: true }); });

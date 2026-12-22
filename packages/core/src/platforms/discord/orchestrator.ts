@@ -12471,15 +12471,20 @@ export class Orchestrator {
   private async runDurableScheduledPrompt(row: ScheduledPrompt, key: ScheduledOccurrenceKey, manualResume = false,
     queueFence?: ChannelQueueFence): Promise<void> {
     const saved = this.store.scheduledOccurrences.get(key.id);
-    const prior = this.store.turnAttempts.get(key.id);
-    const reauthAccepted = prior?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
+    let prior = this.store.turnAttempts.get(key.id);
     if (saved && prior?.state === "completed") { await this.deliverScheduledCompletion(saved, prior); return; }
     if (saved?.settled) return;
     if (saved && prior?.state === "cancelled") { await this.settleScheduleCancellation(saved); return; }
     if (prior?.state === "suspended" && isAwaitingReauth(prior.stalledReason)) {
-      this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
-      return;
+      if (!key.reauthTick || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
+        this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
+        return;
+      }
+      this.logger.info({ scheduleId: row.id, occurrenceId: prior.id, scheduledFor: key.reauthTick },
+        "scheduled tick authorized one parked sign-in retry");
+      prior = this.store.turnAttempts.get(key.id);
     }
+    const reauthAccepted = prior?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
     if (saved && prior?.state === "suspended" && prior.remoteRecovery) {
       await this.adoptRemoteRecovery(prior);
       return;
@@ -20072,6 +20077,8 @@ export class Orchestrator {
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,
+        scheduled: attempt?.source === "schedule",
+        sharedSession: attempt ? !this.store.turnAttempts.canConfirmReauth(attempt.id) : false,
       };
       if (existing) {
         this.store.setChoiceBody(existing.id, reauthWaitNotice(park, context));

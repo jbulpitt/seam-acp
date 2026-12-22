@@ -43,10 +43,10 @@ function successfulTurn(store: SessionStore, id: string, who: string, finished: 
   a.complete(proof, { id, target: id, status: "completed", output, finishedUtc: finished });
   return proof;
 }
-function waiting() {
+function waiting(source: "dispatch" | "schedule" | "inbound" = "dispatch") {
   const store = new SessionStore(":memory:"); stores.push(store);
   const a = store.turnAttempts; a.registerOwner("park-owner");
-  const held = a.claim(spec("parked"), identity(), "park-owner");
+  const held = a.claim(spec("parked"), identity(), "park-owner", source);
   a.markStalled(held.id, REAUTH_WAITING_TEXT, "2026-12-22T00:00:00.000Z");
   return { store, a, held: a.get(held.id)! };
 }
@@ -123,18 +123,21 @@ describe("completed-turn sign-in proof", () => {
     } finally { store.close(); await fs.rm(dir, { recursive: true, force: true }); }
   });
 
-  it.each([[false, false], [false, true], [true, false], [true, true]])(
-    "leaves shared submitted histories parked without consuming proof; remote binding=%s, terminal peer=%s", (remoteBinding, terminalPeer) => {
+  it.each([
+    [false, false, false], [false, false, true], [false, true, false], [false, true, true],
+    [true, false, false], [true, false, true], [true, true, false], [true, true, true],
+  ])(
+    "leaves shared submitted histories parked without consuming proof; held bound=%s, peer bound=%s, terminal peer=%s", (heldBound, peerBound, terminalPeer) => {
       const { store, a, held } = waiting();
       expect(acceptReauthWait(a, held.id)).not.toBeNull();
       const active = a.claim(held.spec, held.identity, held.ownerBoot);
-      const bind = (request: typeof active) => {
+      const bind = (request: typeof active, remoteBinding: boolean) => {
         a.bind(request, "shared-acp"); a.startPrompt(request);
         if (remoteBinding) a.recordRemoteRecovery(request, { version: 1, location: "fixture", slot: 7,
           submissionId: request.id, acpSessionId: "shared-acp", delegatedUtc: new Date().toISOString() });
       };
-      bind(active);
-      const peer = a.claim(spec("peer"), held.identity, held.ownerBoot); bind(peer);
+      bind(active, heldBound);
+      const peer = a.claim(spec("peer"), held.identity, held.ownerBoot); bind(peer, peerBound);
       if (terminalPeer) a.complete(peer, { id: peer.id, target: peer.spec.target, status: "completed",
         output: "peer finished", finishedUtc: "2026-12-21T23:59:59.000Z" });
       a.markStalled(active.id, REAUTH_WAITING_TEXT, "2026-12-22T00:00:00.000Z");
@@ -142,6 +145,35 @@ describe("completed-turn sign-in proof", () => {
       expect(a.claimReauthProof(a.get(active.id)!, proof.id)).toBe(false);
       expect(a.get(active.id)).toMatchObject({ state: "suspended", automaticReauthProof: null });
       expect(acceptReauthWait(a, active.id)).toBeNull();
+  });
+
+  it.each([
+    ["dispatch", false], ["dispatch", true], ["schedule", false], ["schedule", true],
+    ["inbound", false], ["inbound", true],
+  ] as const)("allows a proven %s request after an earlier settled task; held bound=%s", (source, bound) => {
+    const { store, a, held } = waiting(source);
+    expect(acceptReauthWait(a, held.id)).not.toBeNull();
+    const active = a.claim(held.spec, held.identity, held.ownerBoot, source);
+    a.bind(active, "shared-acp"); a.startPrompt(active);
+    expect(a.recordSubmission(active, { ...newSubmissionEvidence("shared-acp"),
+      intendedUtc: "2026-12-21T23:59:59.000Z", rpcInvokedUtc: "2026-12-21T23:59:59.000Z",
+      phase: "rpc_invoked", outcome: "failed",
+    })).toBe(true);
+    if (bound) a.recordRemoteRecovery(active, { version: 1, location: "fixture", slot: 7,
+      submissionId: active.id, acpSessionId: "shared-acp", delegatedUtc: "2026-12-21T23:59:59.000Z" });
+    const peer = a.claim(spec("earlier-settled"), held.identity, held.ownerBoot);
+    a.bind(peer, "shared-acp"); a.startPrompt(peer);
+    expect(a.recordSubmission(peer, { ...newSubmissionEvidence("shared-acp"),
+      intendedUtc: "2026-12-21T23:59:57.000Z", rpcInvokedUtc: "2026-12-21T23:59:57.000Z",
+      phase: "rpc_invoked", outcome: "completed",
+    })).toBe(true);
+    a.complete(peer, { id: peer.id, target: peer.spec.target, status: "completed",
+      output: "earlier task finished", finishedUtc: "2026-12-21T23:59:58.000Z" });
+    a.markStalled(active.id, REAUTH_WAITING_TEXT, "2026-12-22T00:00:00.000Z");
+    const proof = successfulTurn(store, "working", held.identity, "2026-12-22T00:00:01.000Z");
+    expect(a.claimReauthProof(a.get(active.id)!, proof.id)).toBe(true);
+    expect(acceptReauthWait(a, active.id)).not.toBeNull();
+    expect(a.get(active.id)?.automaticReauthProof).toBe(proof.id);
   });
 
   it("does not consume proof after cancellation wins", () => {

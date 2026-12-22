@@ -273,6 +273,7 @@ describe("/seam config set named parameters", () => {
 
   it.each([
     [{ "queue-mode": "invalid", role: "qa" }, /queue-mode.*on.*off.*default/],
+    [{ "queue-mode": "invalid", model: "gpt-5.4" }, /queue-mode.*on.*off.*default/],
     [{ "queue-mode": "on", permissions: "invalid" }, /permissions.*always.*ask.*deny/],
     [{ "queue-mode": "on", scope: "channel", role: "qa" }, /queue-mode.*thread.*channel/],
   ] as const)("refuses %j without partially applying another field", async (values, cause) => {
@@ -301,7 +302,10 @@ describe("/seam config set named parameters", () => {
   });
 
   it("changes only queue mode while an admitted turn and a durable batch are waiting", async () => {
-    const h = makeHarness(), active = await holdIncoming(h);
+    const h = makeHarness(), initial = read(h.store);
+    const { model: _model, reasoningEffort: _effort, ...unpinned } = initial.cfg;
+    h.store.upsert({ ...initial.record, configJson: h.store.writeConfig(unpinned) });
+    const active = await holdIncoming(h);
     const abort = vi.spyOn(h.router, "abortTurn"), invalidate = vi.spyOn(h.router, "invalidate");
     try {
       const queue = interaction({ prompt: "SYNTHETIC WAITING BATCH" });
@@ -313,6 +317,8 @@ describe("/seam config set named parameters", () => {
       await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
       expect(read(h.store).record.acpSessionId).toBe(before.record.acpSessionId);
       expect(read(h.store).cfg).toEqual({ ...before.cfg, messagesWhileBusy: "queue" });
+      expect(read(h.store).cfg.model).toBeUndefined();
+      expect(read(h.store).cfg.reasoningEffort).toBeUndefined();
       expect(h.store.getParkedByChannel("discord", THREAD)).toEqual(batch);
       expect(h.orch.isChannelBusy(active.target)).toBe(true);
       expect(active.inner).toHaveBeenCalledOnce();

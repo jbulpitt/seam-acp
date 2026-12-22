@@ -98,7 +98,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
       const confirmed = h.store.turnAttempts.get(ids[0]!)!;
       await restarted.reconcileRemoteRecoveries();
       await (restarted as any).settleTrackedContinuations();
-      const refusal = await (restarted as any).continueSuspendedTurn(ids[0]!);
+      const refusal = await (restarted as any).continueSuspendedTurn(ids[0]!, true);
       expect(refusal).toMatch(/multiple unfinished tasks|shared.*task/i);
       await watcher.tick();
       expect(requeue).not.toHaveBeenCalled();
@@ -124,7 +124,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect(h.store.turnAttempts.canConfirmReauth(ids[0]!)).toBe(false);
       expect(h.store.turnAttempts.canConfirmReauth(ids[7]!)).toBe(true);
       expect(acceptReauthWait(h.store.turnAttempts, ids[7]!)).not.toBeNull();
-      expect(await (orch as any).continueSuspendedTurn(ids[7]!)).toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(ids[7]!, true)).toBeNull();
       await watcher.tick();
       await until(() => h.store.turnAttempts.get(ids[7]!)?.state === "completed", "newest shared task did not complete");
       expect(h.store.turnAttempts.get(ids[7]!)).toMatchObject({ state: "completed", generation: 2,
@@ -182,7 +182,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
 
       await fs.rm(authFile);
       expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
-      expect(await (orch as any).continueSuspendedTurn(id)).toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(id, true)).toBeNull();
       await (orch as any).settleTrackedContinuations();
       await watcher.tick();
       await until(() => h.store.turnAttempts.get(id)?.state === "completed", "explicit post-boot resume did not complete");
@@ -212,7 +212,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1 });
       expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
       expect(acceptReauthWait(h.store.turnAttempts, id)).toBeNull();
-      expect(await (orch as any).continueSuspendedTurn(id)).toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(id, true)).toBeNull();
       await Promise.all([orch.reconcileRemoteRecoveries(), orch.recoverWaitingTurns("fixture")]);
       await (orch as any).settleTrackedContinuations();
       await watcher.tick();
@@ -252,7 +252,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
         dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
       orch.setDispatchWatcher(watcher); await watcher.start();
       expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
-      expect(await (orch as any).continueSuspendedTurn(id)).toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(id, true)).toBeNull();
       await watcher.tick();
       expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: held.generation,
         ownerBoot: held.ownerBoot, submissions: held.submissions });

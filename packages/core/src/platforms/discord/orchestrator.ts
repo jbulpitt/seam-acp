@@ -203,6 +203,7 @@ import {
 import {
   REAUTH_COMPLETED_PREFIX,
   REAUTH_SCHEDULE_RETRY_TEXT,
+  REAUTH_PROVEN_REPLY_TEXT,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -15612,9 +15613,9 @@ export class Orchestrator {
         || completedIdentity.location !== heldIdentity?.location)) continue;
       const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
       if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
-      if (!acceptReauthWait(this.store.turnAttempts, held.id)) continue;
+      if (!acceptReauthWait(this.store.turnAttempts, held.id, new Date(), "provider-reply")) continue;
       this.logger.info({ attempt: held.id, proof }, "confirming sign-in after a completed turn on the same agent and host");
-      this.trackContinuation(this.continueSuspendedTurn(held.id).then(refusal => {
+      this.trackContinuation(this.continueSuspendedTurn(held.id, false).then(refusal => {
         if (refusal) this.logger.warn({ attempt: held.id, cause: refusal }, "proven sign-in continuation deferred");
       }).catch(err => this.logger.warn({ err, attempt: held.id }, "proven sign-in continuation failed")));
     }
@@ -15645,7 +15646,8 @@ export class Orchestrator {
       "parked auth recovery handed back to its recorded session");
     if (accepted && resumeAccepted) {
       this.trackContinuation(this.continueSuspendedTurn(attempt.id,
-        !attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT))
+        !(attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT)
+          || attempt.stalledReason?.startsWith(REAUTH_PROVEN_REPLY_TEXT)))
         .then(() => {}).catch(err => this.logger.warn({ err, attempt: attempt.id }, "reauth continuation deferred")));
     }
     return true;

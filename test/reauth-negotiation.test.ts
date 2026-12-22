@@ -223,6 +223,17 @@ describe("acceptReauthWait", () => {
     expect(acceptReauthWait(attempts, "schedule-auth")).toBeNull();
   });
 
+  it("keeps proof-accepted work manually confirmable without authorizing another automatic attempt", () => {
+    started("proof-auth");
+    attempts.markStalled("proof-auth", REAUTH_WAITING_TEXT);
+    expect(acceptReauthWait(attempts, "proof-auth", new Date(), "provider-reply")).not.toBeNull();
+    expect(isAwaitingReauth(attempts.get("proof-auth")?.stalledReason)).toBe(false);
+    expect(acceptReauthWait(attempts, "proof-auth", new Date(), "provider-reply")).toBeNull();
+    expect(acceptReauthWait(attempts, "proof-auth", new Date(), "schedule-tick")).toBeNull();
+    expect(acceptReauthWait(attempts, "proof-auth")).not.toBeNull();
+    expect(acceptReauthWait(attempts, "proof-auth")).toBeNull();
+  });
+
   it.each([false, true])("refuses a shared submitted task after peer binding handback (current bound=%s)", bound => {
     started("parked");
     const original = attempts.get("parked")!;

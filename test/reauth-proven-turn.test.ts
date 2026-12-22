@@ -10,6 +10,7 @@ import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { pino } from "pino";
+import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
 const stores: SessionStore[] = [];
 afterEach(() => { for (const store of stores.splice(0)) store.close(); });
@@ -289,6 +290,70 @@ it("catches an offline completion at boot once and rechecks its proof by primary
     prepare.mockRestore();
     await h.close();
   }
+}, 30_000);
+
+it.each([
+  ["locked", 0], ["unreachable", 0], ["requeue error", 0], ["locked", 1],
+] as const)("keeps the original sign-in card usable after automatic refusal %s; action=%s", async (refusal, action) => {
+  const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+  let target: "ready" | "locked" | "unreachable" = "ready";
+  const replies: string[] = [];
+  const orch = h.makeOrchestrator(h.makeRouter(), {
+    sendChoiceCard: async (channel: unknown) => ({ channel, id: "original-auth-card" }),
+    editChoiceCard: async () => {},
+    getThreadLiveState: async () => {
+      if (target === "unreachable") throw new Error("synthetic target unavailable");
+      return { locked: target === "locked", archived: false };
+    },
+  });
+  const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+    dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
+  orch.setDispatchWatcher(watcher);
+  const requeue = vi.spyOn(watcher, "requeueStale");
+  const id = "proof-before-admission-refusal";
+  try {
+    await watcher.start();
+    await enqueueDispatchSpec(h.root, { ...spec(id), target: h.record.channelRef,
+      location: "fixture", prompt: "ONE-ORIGINAL-TASK", reportBack: false }, h.store.turnAttempts);
+    await watcher.tick();
+    const held = h.store.turnAttempts.get(id)!;
+    const card = h.store.listOpenChoiceCards("discord", h.record.channelRef)
+      .find(card => card.options.some(option => option.payload === `reauth-accept:${id}`))!;
+    expect(card).toBeDefined();
+    await fs.rm(path.join(h.root, "auth.failure"), { force: true });
+    if (refusal === "requeue error") requeue.mockRejectedValueOnce(new Error("synthetic admission failure"));
+    else target = refusal;
+    const proof = successfulTurn(h.store, "independent-provider-reply", held.identity,
+      new Date(Date.now() + 1).toISOString());
+    await (orch as any).settleTrackedContinuations();
+    expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: held.generation,
+      automaticReauthProof: proof.id });
+    expect(h.store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+    successfulTurn(h.store, "another-independent-reply", held.identity, new Date(Date.now() + 2).toISOString());
+    await (orch as any).settleTrackedContinuations();
+    for (let tick = 0; tick < 3; tick++) { await orch.reconcileRemoteRecoveries(); await watcher.tick(); }
+    expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1);
+
+    target = "ready";
+    await (orch as any).handleChoiceCardInteraction({ kind: "button",
+      channel: { platform: "discord", id: h.record.channelRef }, customId: makeChoiceCustomId(card.id, action),
+      messageId: card.messageId, userId: "fixture-user", userName: "Fixture",
+      deferUpdate: async () => {}, replyEphemeral: async () => {},
+      followUpEphemeral: async (text: string) => { replies.push(text); } });
+    await watcher.tick();
+    await (orch as any).settleTrackedContinuations();
+    await until(() => h.store.turnAttempts.get(id)?.state === (action === 0 ? "completed" : "cancelled"));
+    expect(replies.join(" ")).not.toContain("not waiting for authentication");
+    expect(h.store.getChoiceCard(card.id)?.clickCount).toBe(1);
+    expect(h.store.turnAttempts.get(id)?.automaticReauthProof).toBe(proof.id);
+    const prompts = (await h.requests()).filter(row => row.method === "session/prompt");
+    expect(prompts).toHaveLength(action === 0 ? 2 : 1);
+    if (action === 0) {
+      expect(prompts[1].params.sessionId).toBe(prompts[0].params.sessionId);
+      expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
+      expect(prompts[1].params.prompt[0].text).not.toContain("ONE-ORIGINAL-TASK");
+    }
+  } finally { watcher.stop(); await watcher.drain(); orch.suspendForRestart(); requeue.mockRestore(); await h.close(); }
 }, 30_000);
 
 it.each([false, true])("uses the existing native continuation once; auth fails again=%s", async failsAgain => {

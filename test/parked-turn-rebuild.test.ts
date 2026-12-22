@@ -160,7 +160,7 @@ describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => 
     const later = (h.orch as any).handleIncomingMessage({ messageId: "later-prompt", channel: {
       platform, id: "worker", parentId: "parent" }, authorId: "owner", authorIsBot: false, text: "SYNTHETIC NEXT PROMPT" });
     cleanup.push(async () => { release.resolve(); await Promise.allSettled([action, later]); });
-    await vi.waitFor(() => expect(h.store.getInbound("later-prompt")).not.toBeNull());
+    await vi.waitFor(() => expect(h.store.getInbound("later-prompt")).toMatchObject({ messageId: "later-prompt" }));
     await new Promise(resolve => setImmediate(resolve));
     expect(execute).not.toHaveBeenCalled(); expect(h.attach).not.toHaveBeenCalled();
     release.resolve(); await Promise.all([action, later]);

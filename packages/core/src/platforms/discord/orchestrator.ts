@@ -14931,14 +14931,27 @@ export class Orchestrator {
     this.logger.info({ id: marker.id, reason, channel: marker.channelRef }, "live-turn abandoned");
   }
 
-  private async abandonDispatchSpec(spec: { id: string; target: string }, reason: string): Promise<void> {
+  private async abandonDispatchSpec(spec: { id: string; target: string }, reason: string,
+    notifyOnward = false): Promise<void> {
     const maxAge =
       this.config.SEAM_TURN_RESUME_MAX_AGE_SECONDS ?? TURN_RESUME_MAX_AGE_SECONDS;
+    if (notifyOnward) {
+      const attempt = this.store.turnAttempts.get(spec.id);
+      if (attempt) this.store.turnAttempts.cancel(spec.id, reason, attempt.spec.reportBack === false);
+    }
     await this.dispatchWatcher?.abandonRunning(spec.id, reason);
-    try {
-      this.store.updateDelegationStatus(spec.id, "abandoned");
-    } catch {
-      /* best-effort */
+    if (notifyOnward) {
+      const result = this.store.turnAttempts.get(spec.id)?.outcome;
+      if (result) {
+        const route = completionRoute(result, this.store.getDelegation(spec.id));
+        if (route.action !== "skip") await this.replayCompletedDispatch(result, route);
+      }
+    } else {
+      try {
+        this.store.updateDelegationStatus(spec.id, "abandoned");
+      } catch {
+        /* best-effort */
+      }
     }
     if (reason !== "thread deleted") {
       await this.postResumeNotice(spec.target, abandonedNotice(reason, maxAge));
@@ -16577,8 +16590,9 @@ export class Orchestrator {
     return `No interrupted/cancelled turn \`${id}\`.`;
   }
 
-  async cancelTurnManually(id: string, assertCurrent?: () => void): Promise<string> {
+  async cancelTurnManually(id: string, assertCurrent?: () => void, notifyOnward = false): Promise<string> {
     assertCurrent?.();
+    const reason = notifyOnward ? "stopped by operator" : "cancelled by operator";
     const completed = this.store.turnAttempts.get(id);
     if (completed?.state === "completed") {
       const cancelled = this.store.turnAttempts.abandonDelivery(id, "cancelled by operator");
@@ -16591,7 +16605,7 @@ export class Orchestrator {
     assertCurrent?.();
     const marker = live.find((m) => m.id === id);
     if (marker) {
-      await this.abandonLiveMarker(marker, "cancelled by operator");
+      await this.abandonLiveMarker(marker, reason);
       await this.retireParkedTurnCards(id);
       return `🚫 Cancelled live turn \`${id}\`.`;
     }
@@ -16599,14 +16613,17 @@ export class Orchestrator {
     assertCurrent?.();
     const spec = stale.find((s) => s.id === id);
     if (spec) {
-      await this.abandonDispatchSpec(spec, "cancelled by operator");
+      await this.abandonDispatchSpec(spec, reason, notifyOnward);
       await this.retireParkedTurnCards(id);
       return `🚫 Cancelled dispatch \`${id}\`.`;
     }
     const ledger = this.store.getDelegation(id);
     if (ledger && (ledger.status === "interrupted" || ledger.status === "running")) {
-      this.store.updateDelegationStatus(id, "abandoned");
-      await this.dispatchWatcher?.abandonRunning(id, "cancelled by operator");
+      if (notifyOnward) await this.abandonDispatchSpec({ id, target: ledger.targetRef }, reason, true);
+      else {
+        this.store.updateDelegationStatus(id, "abandoned");
+        await this.dispatchWatcher?.abandonRunning(id, reason);
+      }
       await this.retireParkedTurnCards(id);
       return `🚫 Cancelled \`${id}\`.`;
     }
@@ -20110,7 +20127,7 @@ export class Orchestrator {
         result = refusal ? `The attempt could not continue: ${refusal}` : "Continuation requested for this attempt. "
           + (attempt.promptStarted ? "The original prompt is not replayed." : "Its unstarted prompt can be sent once.");
       } else if (request.action === "stop") {
-        result = await this.cancelTurnManually(attempt.id, assertCurrent);
+        result = await this.cancelTurnManually(attempt.id, assertCurrent, true);
       } else {
         const record = this.store.get(request.recordId)!;
         const rebuilt = await this.reconstructSessionFromDiscord({ record,
@@ -20118,7 +20135,7 @@ export class Orchestrator {
             ...(record.parentRef ? { parentId: record.parentRef } : {}) },
           observedAtStart: request.recordAcpSessionId, attachIntent: "attach", assertCurrent });
         if (rebuilt.attachment.attached) {
-          await this.cancelTurnManually(attempt.id, () => assertCurrent(false));
+          await this.cancelTurnManually(attempt.id, () => assertCurrent(false), true);
           result = "Thread rebuilt from its history; the interrupted attempt was stopped. The original prompt was not replayed.";
         } else result = `Rebuilt history was not attached: ${rebuilt.attachment.reason}. The thread's newer binding was preserved.`;
       }

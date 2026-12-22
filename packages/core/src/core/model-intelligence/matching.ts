@@ -82,29 +82,25 @@ function identityKeys(model: MatchableCatalogModel, source: "artificial-analysis
 }
 
 function splitEffort(value: string): { base: string; effort: string | null } {
-  const normalized = normalizeExternalModelName(value);
+  return splitNormalizedEffort(normalizeExternalModelName(value));
+}
+
+function splitNormalizedEffort(normalized: string): { base: string; effort: string | null } {
   const parts = normalized.split("-");
   const suffix = parts.at(-1) ?? "";
   if (!EFFORT_RANK.has(suffix)) return { base: normalized, effort: null };
   return { base: parts.slice(0, -1).join("-"), effort: suffix };
 }
 
-function splitSourceEffort(value: string): { base: string; effort: string | null; unknownEffort: string | null } {
-  const match = value.match(/\(([^)]+)\)\s*$/);
-  if (match) {
-    const base = normalizeExternalModelName(value.slice(0, match.index));
-    return { base, ...parseSourceQualifier(match[1]!) };
-  }
-  return { ...splitEffort(value), unknownEffort: null };
-}
-
-function parseSourceQualifier(value: string): { effort: string | null; unknownEffort: string | null } {
+function parseSourceQualifier(
+  value: string, normalize = normalizeExternalModelName
+): { effort: string | null; unknownEffort: string | null } {
   // AA's current Claude rows put reasoning mode, effort, and fallback metadata
   // in one parenthesis. Treating the whole phrase as an effort made all 60
   // live Claude rows unresolved (#465), so parse its comma-delimited facts.
   const unknown: string[] = [];
   let effort: string | null = null;
-  for (const segment of value.split(",").map(normalizeExternalModelName).filter(Boolean)) {
+  for (const segment of value.split(",").map(normalize).filter(Boolean)) {
     const candidate = segment.endsWith("-effort") ? segment.slice(0, -"-effort".length) : segment;
     if (EFFORT_RANK.has(candidate)) {
       if (effort && effort !== candidate) unknown.push(segment);
@@ -121,21 +117,71 @@ function parseSourceQualifier(value: string): { effort: string | null; unknownEf
   return { effort, unknownEffort: unknown.length > 0 ? unknown.join(",") : null };
 }
 
+interface PreparedSourceName {
+  normalized: string;
+  base: string;
+  effort: string | null;
+  unknownEffort: string | null;
+  benchmarkEffort: string | null;
+}
+
+export interface PreparedMatchingSources {
+  artificialAnalysis: ReadonlyArray<{
+    row: MetadataSourceModel;
+    slug: PreparedSourceName;
+    name: PreparedSourceName;
+  }>;
+  pricing: ReadonlyArray<{ row: CopilotPricing; normalized: string }>;
+}
+
+/** Per-generation preparation shared by metadata and rankings; never retained across builds. */
+export function prepareMatchingSources(
+  aa: readonly MetadataSourceModel[], pricing: readonly CopilotPricing[]
+): PreparedMatchingSources {
+  const normalized = new Map<string, string>();
+  const normalize = (value: string): string => {
+    if (!normalized.has(value)) normalized.set(value, normalizeExternalModelName(value));
+    return normalized.get(value)!;
+  };
+  const names = new Map<string, PreparedSourceName>();
+  const prepareName = (value: string): PreparedSourceName => {
+    const prior = names.get(value);
+    if (prior) return prior;
+    const full = normalize(value);
+    const suffix = splitNormalizedEffort(full);
+    const trailing = value.match(/\(([^)]+)\)\s*$/);
+    const lastQualifier = [...value.matchAll(/\(([^)]+)\)/g)].at(-1)?.[1];
+    const qualifier = lastQualifier ? parseSourceQualifier(lastQualifier, normalize) : null;
+    const prepared = {
+      normalized: full,
+      ...(trailing
+        ? { base: normalize(value.slice(0, trailing.index)), ...qualifier! }
+        : { ...suffix, unknownEffort: null }),
+      benchmarkEffort: qualifier?.effort ?? suffix.effort,
+    };
+    names.set(value, prepared);
+    return prepared;
+  };
+  return {
+    artificialAnalysis: aa.map((row) => ({ row, slug: prepareName(row.slug), name: prepareName(row.name) })),
+    pricing: pricing.map((row) => ({ row, normalized: normalize(row.modelName) })),
+  };
+}
+
 /** Deterministic AA join. Ambiguity is data, never a row-order tie-break. */
 export function matchArtificialAnalysis(
   model: MatchableCatalogModel,
-  rows: readonly MetadataSourceModel[]
+  rows: readonly MetadataSourceModel[] | PreparedMatchingSources
 ): AutomaticMatch<MetadataSourceModel> {
   const keys = identityKeys(model, "artificial-analysis");
   const supported = new Set((model.effortChoices ?? []).map((value) => value.toLowerCase()));
   const modelBaked = model.effortMechanism === "modelBaked";
   const bakedEffort = modelBaked || supported.size === 0
     ? splitEffort(model.modelId).effort : null;
-  const syntactic = rows.flatMap((row) => {
-    const slug = splitSourceEffort(row.slug);
-    const name = splitSourceEffort(row.name);
-    const normalizedSlug = normalizeExternalModelName(row.slug);
-    const normalizedName = normalizeExternalModelName(row.name);
+  const prepared = "artificialAnalysis" in rows ? rows : prepareMatchingSources(rows, []);
+  const syntactic = prepared.artificialAnalysis.flatMap(({ row, slug, name }) => {
+    const normalizedSlug = slug.normalized;
+    const normalizedName = name.normalized;
     const baseMatches = keys.all.has(slug.base) || keys.all.has(name.base) ||
       keys.all.has(normalizedSlug) || keys.all.has(normalizedName);
     return baseMatches ? [{
@@ -192,11 +238,12 @@ export function matchArtificialAnalysis(
 
 export function matchCopilotPricing(
   model: MatchableCatalogModel,
-  rows: readonly CopilotPricing[],
+  rows: readonly CopilotPricing[] | PreparedMatchingSources,
   tier: "default" | "long-context" = "default"
 ): AutomaticMatch<CopilotPricing> {
   const keys = identityKeys(model, "github-copilot-pricing");
-  const matches = rows.filter((row) => keys.all.has(normalizeExternalModelName(row.modelName)));
+  const prepared = "pricing" in rows ? rows : prepareMatchingSources([], rows);
+  const matches = prepared.pricing.filter(({ normalized }) => keys.all.has(normalized)).map(({ row }) => row);
   const defaults = matches.filter((row) => (row.tier ?? "default") === tier);
   if (defaults.length === 0) {
     return { status: "no-source-record", row: null, selectedEffort: null, candidates: [], ignored: [] };

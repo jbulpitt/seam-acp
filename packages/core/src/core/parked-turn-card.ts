@@ -90,10 +90,6 @@ export function parkedTurnChoiceSpec(attemptId: string, body: string, labels: Re
       label: labels[action], kind: "prompt", payload: parkedTurnPayload(action, attemptId),
     })),
   };
-  return rebuildGeneration === undefined ? spec : withParkedTurnRebuild(spec, attemptId, rebuildGeneration);
-}
-
-export function withParkedTurnRebuild(spec: ChoiceSpec, attemptId: string, generation: number): ChoiceSpec {
-  return { ...spec, body: [spec.body, PARKED_REBUILD_NOTICE].filter(Boolean).join("\n"),
-    options: [...spec.options, { label: "Rebuild", kind: "prompt", payload: `${PREFIX}rebuild:${attemptId}:${generation}` }] };
+  return rebuildGeneration === undefined ? spec : { ...spec, body: `${body}\n${PARKED_REBUILD_NOTICE}`,
+    options: [...spec.options, { label: "Rebuild", kind: "prompt", payload: `${PREFIX}rebuild:${attemptId}:${rebuildGeneration}` }] };
 }

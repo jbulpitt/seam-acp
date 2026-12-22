@@ -221,7 +221,7 @@ import {
   type ReauthPark,
 } from "../../core/reauth-negotiation.js";
 import { reauthAcceptAttemptId, reauthChoiceSpec } from "../../core/reauth-card.js";
-import { parkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext, withParkedTurnRebuild, type ParkedTurnAction } from "../../core/parked-turn-card.js";
+import { parkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext, type ParkedTurnAction } from "../../core/parked-turn-card.js";
 import { readDefaultBranchHead } from "../../core/dispatch/default-branch-head.js";
 
 import { summarizeAnomalies } from "../../core/watchdog.js";
@@ -16327,25 +16327,6 @@ export class Orchestrator {
    * Recovery assumes one controller per DATA_DIR to avoid duplicate continuations. */
   async recoverInterruptedTurns(): Promise<void> {
     this.loadResumeLookupRetries();
-    for (const platform of [PLATFORM, "google-chat"]) {
-      for (const card of this.store.listOpenChoiceCards(platform)) {
-        const actions = card.options.map(option => parkedTurnAction(option.payload));
-        const parked = actions.find(Boolean);
-        if (!parked || actions.some(action => action?.action === "rebuild")) continue;
-        const attempt = this.store.turnAttempts.get(parked.attemptId);
-        if (attempt?.state !== "suspended" || attempt.spec.session !== "live" || isAwaitingReauth(attempt.stalledReason)
-          || !this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt))) continue;
-        try {
-          const record = await this.bindThreadRecord({ platform, id: card.channelRef });
-          const spec = withParkedTurnRebuild({ title: card.title, body: card.body ?? undefined, options: card.options,
-            maxClicks: card.maxClicks, defaultTarget: card.defaultTarget, targetUserId: card.targetUserId ?? undefined }, attempt.id, attempt.generation);
-          this.store.cancelChoiceCard(card.id, card.channelRef);
-          await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
-          const posted = await this.publishChoiceCard(record, spec);
-          if (!posted.ok) throw new Error(posted.error);
-        } catch (err) { this.logger.warn({ err, choiceId: card.id }, "parked card upgrade failed"); }
-      }
-    }
     // A pre-prompt Cancel may commit while its controller is exiting.
     for (const attempt of this.store.turnAttempts.list("cancelled")) {
       const state = attempt.statusCardState?.status.input.state;

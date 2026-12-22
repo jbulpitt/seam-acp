@@ -112,7 +112,7 @@ describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => 
     await (h.orch as any).handleChoiceCardInteraction(evt);
     expect(h.store.turnAttempts.get(attemptId)?.state).toBe("suspended");
     expect(h.seed).not.toHaveBeenCalled(); expect(h.attach).not.toHaveBeenCalled();
-    expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringContaining("No interrupted/cancelled turn"));
+    expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringContaining("No resumable turn"));
     expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringContaining("/seam workflows"));
     expect(h.store.getChoiceCard(card.id)?.status).not.toBe("open");
     const row = (await (h.orch as any).collectInterruptedRows("worker")).find((entry: { id: string }) => entry.id === attemptId);
@@ -120,34 +120,6 @@ describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => 
     expect(await (h.orch as any).performWorkflowAction("resume", attemptId, "worker")).toContain("Continuation requested");
     expect(await (h.orch as any).performWorkflowAction("cancel", attemptId, "worker")).toContain("Cancelled");
     expect(h.seed).not.toHaveBeenCalled(); expect(h.attach).not.toHaveBeenCalled();
-  });
-
-  it("upgrades an open legacy card once across two boots, even with automatic resume disabled", async () => {
-    const h = fixture(platform);
-    const saved = parkedTurnChoiceSpec(attemptId, "saved cause", { resume: "Resume saved", cancel: "Cancel saved" });
-    const posted = await (h.orch as any).publishChoiceCard(h.record(), saved);
-    await h.close();
-    const first = fixture(platform, h.root);
-    (first.orch as any).config.SEAM_TURN_RESUME_ENABLED = false;
-    first.adapter.getThreadLiveState.mockRejectedValue(new Error("synthetic platform lookup outage"));
-    await first.orch.recoverInterruptedTurns();
-    const upgraded = first.store.listOpenChoiceCards(platform, "worker");
-    expect(upgraded).toHaveLength(1); expect(upgraded[0]!.id).not.toBe(posted.choiceId);
-    expect(upgraded[0]!.options.slice(0, 2)).toEqual(saved.options);
-    expect(upgraded[0]!.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel", "rebuild"]);
-    expect(upgraded[0]!.body).toBe(`saved cause\n${PARKED_REBUILD_NOTICE}`);
-    expect(first.adapter.sendChoiceCard).toHaveBeenCalledOnce();
-    expect(first.store.getChoiceCard(posted.choiceId)?.status).toBe("cancelled");
-    expect(first.store.turnAttempts.get(attemptId)?.state).toBe("suspended");
-    expect(first.adapter.getThreadLiveState).not.toHaveBeenCalled();
-    await first.close();
-    const second = fixture(platform, h.root);
-    (second.orch as any).config.SEAM_TURN_RESUME_ENABLED = false;
-    await second.orch.recoverInterruptedTurns();
-    expect(second.store.listOpenChoiceCards(platform, "worker")[0]!.id).toBe(upgraded[0]!.id);
-    expect(second.adapter.sendChoiceCard).not.toHaveBeenCalled();
-    expect(second.adapter.editChoiceCard).not.toHaveBeenCalled();
-    expect(second.seed).not.toHaveBeenCalled(); expect(second.dispatch).not.toHaveBeenCalled();
   });
 
   it("keeps the old conversation and shows the cause when reconstruction fails after cancellation", async () => {
@@ -238,19 +210,29 @@ describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => 
     const posted = await (h.orch as any).publishChoiceCard(h.record(),
       parkedTurnChoiceSpec(attemptId, "saved notice", { resume: "Resume", cancel: "Cancel" }));
     const card = h.store.getChoiceCard(posted.choiceId)!;
-    const resume = vi.spyOn(h.watcher, "requeueStale");
-    await (h.orch as any).handleChoiceCardInteraction(click(card, action));
-    expect(h.seed).not.toHaveBeenCalled(); expect(h.attach).not.toHaveBeenCalled();
+    await h.close();
+    const next = fixture(platform, h.root);
+    (next.orch as any).config.SEAM_TURN_RESUME_ENABLED = false;
+    await next.orch.recoverInterruptedTurns();
+    expect(next.store.listOpenChoiceCards(platform, "worker")[0]!.id).toBe(card.id);
+    expect(next.store.getChoiceCard(card.id)!.options).toHaveLength(2);
+    expect(next.adapter.sendChoiceCard).not.toHaveBeenCalled();
+    const resume = vi.spyOn(next.watcher, "requeueStale");
+    await (next.orch as any).handleChoiceCardInteraction(click(card, action));
+    expect(next.seed).not.toHaveBeenCalled(); expect(next.attach).not.toHaveBeenCalled();
     if (action === "resume") expect(resume).toHaveBeenCalledWith(attemptId, true);
-    else expect(h.store.turnAttempts.get(attemptId)?.state).toBe("cancelled");
+    else expect(next.store.turnAttempts.get(attemptId)?.state).toBe("cancelled");
   });
 
   it("does not offer Rebuild for isolated or sign-in work", async () => {
     const h = fixture(platform);
     const prior = h.store.turnAttempts.get(attemptId)!;
-    h.store.turnAttempts.claim({ ...prior.spec, session: "isolated" }, prior.identity, "fixture-owner");
-    h.store.turnAttempts.markStalled(attemptId, "isolated failure");
-    const isolated = await h.post();
+    const isolatedId = "isolated-rebuild";
+    h.store.turnAttempts.claim({ ...prior.spec, id: isolatedId, session: "isolated" },
+      executionIdentity({ agent: "codex", location: "local", session: "isolated", model: "fixture-model", cwd: h.root }), "fixture-owner");
+    h.store.turnAttempts.markStalled(isolatedId, "isolated failure");
+    await (h.orch as any).postParkedTurnNotice("worker", h.store.turnAttempts.get(isolatedId), "isolated failure");
+    const isolated = h.store.listOpenChoiceCards(platform, "worker")[0]!;
     expect(isolated.options.some(option => parkedTurnAction(option.payload)?.action === "rebuild")).toBe(false);
     h.store.turnAttempts.markStalled(attemptId, "reauth-waiting: provider sign-in required");
     await (h.orch as any).notifyParkedTurn(h.store.turnAttempts.get(attemptId));

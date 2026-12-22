@@ -182,7 +182,6 @@ describe("durable parked-turn notice actions", () => {
     expect(cards[0]!.body).toContain(cause);
     expect(cards[0]!.options.map(option => parkedTurnAction(option.payload))).toEqual([
       { action: "resume", attemptId: spec.id }, { action: "cancel", attemptId: spec.id },
-      ...(platform === "google-chat" ? [{ action: "rebuild", attemptId: spec.id, generation: 1 }] : []),
     ]);
     expect(store.turnAttempts.get(spec.id)).toMatchObject({ state: "suspended", generation: 1,
       acpSessionId: "original-acp", promptStarted: true, stalledReason: cause, outcome: null,

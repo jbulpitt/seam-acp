@@ -62,8 +62,10 @@ describe("auth confirmation survives runtime lifecycle", () => {
           slot: arm.slot, submissionId: arm.submissionId, acpSessionId: SAVED_SESSION });
       }
       expect(before.every(a => a.submissions?.[0]?.failure?.kind === "auth_expired")).toBe(true);
-      const runtime = router.getRuntime(h.record.id)!;
-      expect(await router.sweepIdleRuntimes(runtime.lastActivityAtMs + ttl + 1)).toBe(1);
+      const runtime = router.getRuntime(h.record.id);
+      // An old child cannot disarm a terminal auth failure, so its slot is retired with the ended prompt.
+      if (retained) expect(runtime).toBeUndefined();
+      else expect(await router.sweepIdleRuntimes(runtime!.lastActivityAtMs + ttl + 1)).toBe(1);
       await orch.reconcileRemoteRecoveries();
       await (orch as any).settleTrackedContinuations();
       await orch.recoverWaitingTurns("fixture");

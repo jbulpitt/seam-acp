@@ -379,7 +379,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
       customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",
       replyEphemeral: vi.fn(async () => {}), followUpEphemeral: vi.fn(async () => {}) });
     if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true, undefined, expect.any(Function));
-    if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined);
+    if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined, expect.any(Function));
   });
 
   it("hydrates the original failure deadline only at boot and respects disabled automatic resume", async () => {
@@ -481,7 +481,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     await orch.handleChoiceCardInteraction(click);
     expect(click.followUpEphemeral).toHaveBeenLastCalledWith(expect.stringMatching(/continuation requested/i));
     if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true, undefined, expect.any(Function));
-    if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined);
+    if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined, expect.any(Function));
     expect(store.turnAttempts.get(id)?.generation).toBe(attempt.generation);
     expect(orch.adapter.getThreadLiveState.mock.calls.every(([channel]: any) => channel.platform === platform)).toBe(true);
   });

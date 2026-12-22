@@ -284,9 +284,30 @@ describe("native AGY R2 runtime identity", () => {
         sha256: fixture.sha256,
         credentialScope: "antigravity-oauth:test",
         cwd: "/tmp",
-      })).toThrow(/version does not match AGY_VERSION/);
+      })).toThrow(/version does not match AGY_VERSION.*expected.*stale-version.*observed.*actual-version/);
     } finally {
       fixture.cleanup();
+    }
+  });
+
+  it("keeps the pinned version probe's stderr, exit status and expected version", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "seam-agy-version-cause-"));
+    const source = path.join(root, "probe.mjs");
+    const flag = path.join(root, "fail");
+    fs.writeFileSync(source, `#!/usr/bin/env node\nimport fs from 'node:fs';
+if (fs.existsSync(${JSON.stringify(flag)})) {
+  process.stderr.write('synthetic loader: required library missing\\n'); process.exitCode = 7;
+} else { process.stdout.write('probe-version\\n'); }\n`);
+    const fixture = createManagedAgyFixture({ source, version: "probe-version" });
+    try {
+      fs.writeFileSync(flag, "fail");
+      expect(() => makeAgyNativeRuntime({
+        executable: fixture.executable, runtimeRoot: fixture.runtimeRoot, sha256: fixture.sha256,
+        version: "expected-next-version", credentialScope: "synthetic-version-probe", cwd: root,
+      })).toThrow(/expected-next-version.*exit=7.*synthetic loader: required library missing/);
+    } finally {
+      fixture.cleanup();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 

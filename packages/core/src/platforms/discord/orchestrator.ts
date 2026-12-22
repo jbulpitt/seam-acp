@@ -18300,6 +18300,7 @@ export class Orchestrator {
         budgetTokens: seed.budgetTokens,
         ...(seed.transformSavedTokens ? { transformSavedTokens: seed.transformSavedTokens } : {}),
         newSessionId,
+        attachment,
         attachLine: describeAttachOutcome(attachment, { newId: newSessionId, sourceId: observedAtStart }),
       };
       await card.succeed(stats);
@@ -18575,8 +18576,10 @@ export class Orchestrator {
   private async configSetRebuildNote(record: SessionRecord, channel: ChannelRef): Promise<string> {
     try {
       const result = await this.queueRebuild(channel, (live, beforeAttach) => this.rebuildThreadInQueue(live, beforeAttach, channel));
+      const outcome = result.attached ? "🏗️ Rebuilt from Discord."
+        : `⚪ Rebuilt copy left unattached (${result.attachmentReason}).`;
       return (
-        `\n\n🏗️ Rebuilt from Discord. New session: \`${result.newSessionId}\`. ` +
+        `\n\n${outcome} New session: \`${result.newSessionId}\`. ` +
         `Destination: \`${result.agent}\` · \`${result.model}\` · ` +
         `window ${result.contextWindow}.`
       );

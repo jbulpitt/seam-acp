@@ -7,6 +7,7 @@
  */
 import type { StatusCardStyle, StructuredPanel } from "./types.js";
 import { SerialQueue } from "./serial-queue.js";
+import type { AttachOutcome } from "./session-attach.js";
 
 export type RebuildCardStyle = StatusCardStyle;
 export type RebuildWorkingStage =
@@ -42,6 +43,7 @@ export interface RebuildSuccessStats {
   budgetTokens: number;
   transformSavedTokens?: number;
   newSessionId: string;
+  attachment: AttachOutcome;
   attachLine: string;
 }
 
@@ -139,10 +141,12 @@ function simpleWorking(state: Extract<RebuildCardState, { kind: "working" }>): S
 }
 
 function simpleSuccess(state: Extract<RebuildCardState, { kind: "success" }>): StructuredPanel {
+  const { attachment, attachLine } = state.stats;
   return {
     color: COLOR_SUCCESS,
-    title: SIMPLE_SUCCESS_TITLE,
-    description: SIMPLE_SUCCESS_LINE,
+    title: attachment.attached ? SIMPLE_SUCCESS_TITLE : "Kept your current conversation",
+    description: attachment.attached ? SIMPLE_SUCCESS_LINE : attachment.reason === "record-gone" ? attachLine
+      : "It changed while the rebuild was waiting or running, so the rebuilt copy wasn't used. To rebuild it as it is now, run /seamadmin rebuild again.",
     fields: [],
     footer: elapsedFooter(state.startedAt, state.now),
     actions: [],

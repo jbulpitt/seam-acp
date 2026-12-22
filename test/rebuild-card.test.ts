@@ -42,6 +42,7 @@ const STATS: RebuildSuccessStats = {
   budgetTokens: 120_000,
   transformSavedTokens: 40,
   newSessionId: "acp-rebuilt-1",
+  attachment: { attached: true, reason: "swapped" },
   attachLine: "🟢 This thread is now bound to `acp-rebuilt-1`.",
 };
 

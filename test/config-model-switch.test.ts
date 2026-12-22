@@ -450,7 +450,7 @@ describe("/seam config model — #191 failure-atomic commit", () => {
     expect(rec.acpSessionId).toBe("");
   });
 
-  it("reports the durable next-turn model without claiming a live setter ran", async () => {
+  it("live setModel failure still succeeds when the durable next-turn model is verified", async () => {
     const { orch, router, store } = makeOrch();
     seedSession(store);
     router.hasRuntime = () => true;
@@ -461,7 +461,7 @@ describe("/seam config model — #191 failure-atomic commit", () => {
     })) as typeof router.getOrStartRuntime;
     const { i, replies } = slashI({ strings: { id: "claude-sonnet-4.6" } });
     await acknowledgedHandler(i, () => (orch as any).cmdModel(i));
-    expect(replies[0]?.content).toMatch(/Model will be `claude-sonnet-4\.6` with effort `default` on the next turn\./);
+    expect(replies[0]?.content).toMatch(/Model will be `claude-sonnet-4\.6` with effort `default` on the next turn \(session respawn\)/);
     expect(sessionConfig(store).model).toBe("claude-sonnet-4.6");
     expect(router.describeConfig(store.get(`discord:${THREAD}`)!).model.value).toBe("claude-sonnet-4.6");
   });

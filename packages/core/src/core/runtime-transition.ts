@@ -1090,7 +1090,7 @@ export class RuntimeTransition {
       if (this.router.hasPendingRuntimeTransition(verified.id)) {
         message = `🧠 Model saved as \`${canonicalId}\`${effortDescription}; applies when the current reply finishes.`;
       } else {
-        message = `🧠 Model will be \`${canonicalId}\`${effortDescription} on the next turn.`;
+        message = `🧠 Model will be \`${canonicalId}\`${effortDescription} on the next turn${selected?.applicationMode === "live" ? "" : " (session respawn)"}.`;
       }
       if (warnings.length) message += `\n${warnings.join("\n")}`;
 

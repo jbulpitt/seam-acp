@@ -372,13 +372,13 @@ async function main(): Promise<void> {
     claudeSessionOptions: {
       thinkingDisplay: config.CLAUDE_THINKING_DISPLAY,
     },
-    profileMetadata: (id, location) => bridgeHub?.get(location)?.agents.get(id)?.metadata,
+    profileMetadata: (id, location, retained) => bridgeHub?.agentMetadata(location, id, retained),
     profileIds: location => bridgeHub?.installedAgentsByHost().get(location)
       ?? modelCatalog.knownBindings().filter(binding => binding.location === location).map(binding => binding.agentId),
     profileCatalog: (id, location) => {
       return {
         scope: () => {
-          const scope = bridgeHub?.get(location)?.agents.get(id)?.metadata?.catalogScope
+          const scope = bridgeHub?.agentMetadata(location, id, true)?.catalogScope
             ?? modelCatalog.lookup({ agentId: id, location }).snapshot?.candidate.scope;
           if (!scope) throw new Error(`catalog scope for ${id}@${location} is not available yet`);
           return scope;
@@ -387,7 +387,7 @@ async function main(): Promise<void> {
       };
     },
     profileSessions: (id, location) => {
-      const capabilities = bridgeHub?.get(location)?.agents.get(id)?.metadata?.sessionManagement;
+      const capabilities = bridgeHub?.agentMetadata(location, id, true)?.sessionManagement;
       return capabilities ? remoteSessionManager(bridgeHub, location, id, capabilities) : undefined;
     },
     modelMetadata: modelMetadataStore,

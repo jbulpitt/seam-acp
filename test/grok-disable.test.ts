@@ -24,6 +24,7 @@ import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { scheduledOccurrenceKey } from "../packages/core/src/core/scheduled-prompts/occurrence-store.js";
 import type { Preset } from "../packages/core/src/core/types.js";
 import type { ScheduledPrompt } from "../packages/core/src/core/scheduled-prompts/types.js";
+import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 
 const logger = pino({ level: "silent" }) as any;
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -134,6 +135,117 @@ describe("controller Grok off switch", () => {
     expect(writes).not.toHaveBeenCalled();
     expect(h.spawn).not.toHaveBeenCalled();
     await expect(h.router.getOrStartRuntime(h.record)).rejects.toThrow(GROK_DISABLED_MESSAGE);
+  });
+
+  it("retains advertised client metadata for cold-controller adoption without a registry or catalog snapshot", async () => {
+    const h = fixture(false, "remote-a");
+    const store = new ModelCatalogStore(path.join(h.dir, "cold-catalog.db"));
+    cleanups.push(() => store.close());
+    const fetch = vi.fn(async () => { throw new Error("adoption must not fetch a catalog"); });
+    const catalog = new ModelCatalogService({ store, logger, bindings: () => [], fetch });
+    cleanups.push(() => catalog.stop());
+    const metadata = { displayName: "Retained synthetic Grok", defaultModel: "default",
+      catalogScope: { fingerprint: "f".repeat(64), provider: "synthetic" } };
+    const hub = Object.assign(Object.create(BridgeHub.prototype), { config: { GROK_ENABLED: false },
+      connections: new Map(), readyEvents: new EventEmitter(), logger });
+    const mux = { helloAck: vi.fn(), rpc: vi.fn() };
+    await hub.onHello("remote-a", mux, bridgeHello({ bridgeId: "remote-a", instanceId: "cold-controller",
+      protocolVersion: PROTOCOL_VERSION, host: { os: "linux", arch: "x64" },
+      agents: [{ agentId: "grok", version: 1, installed: true, metadata }] }));
+    const cold = new SessionRouter({ logger, store: h.store, profiles: [], modelCatalog: catalog,
+      grokEnabled: false, defaultAgentId: "copilot", defaultModel: "default",
+      threadPresets: new Map([["worker", { location: "remote-a" }]]),
+      profileIds: location => hub.installedAgentsByHost().get(location) ?? [],
+      profileMetadata: (id, location, retained) => hub.agentMetadata(location, id, retained),
+      profileCatalog: () => ({ scope: () => metadata.catalogScope, fetch }),
+      executionBridge: { isBridgeSession: () => true, muxForSession: () => h.mux } });
+    expect(catalog.knownBindings()).toEqual([]);
+    expect(cold.listProfiles("remote-a")).toEqual([]);
+    expect(cold.getProfile("grok", "remote-a")).toBeUndefined();
+    expect(hub.agentMetadata("remote-a", "grok")).toBeUndefined();
+    expect(cold.getProfile("grok", "remote-a", true)?.displayName).toBe(metadata.displayName);
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
+      stderr: new PassThrough(), killed: false, kill: vi.fn() });
+    const writes = vi.fn(); child.stdin.on("data", writes);
+    const runtime = cold.adoptRecoveryRuntime(h.record, child as any, h.record.acpSessionId, { busy: true });
+    cleanups.push(() => runtime.detach());
+    child.emit("remoteSession", { acpSessionId: h.record.acpSessionId, busy: false });
+    await runtime.idle();
+    expect(runtime.getSessionInfo()?.sessionId).toBe(h.record.acpSessionId);
+    expect(runtime.busy).toBe(false);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalled();
+    expect(mux.rpc).not.toHaveBeenCalled();
+    expect(h.spawn).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["abort", "inbox"].flatMap(mode => [true, false].map(online => ({ mode, online }))))
+  ("refuses raw Discord input before $mode preemption or parking (online=$online), preserving the executing receipt", async ({ mode, online }) => {
+    const h = fixture(false, "remote-a", online);
+    (h.orch as any).config.SEAM_MIDTURN_REPLY_MODE = mode;
+    const now = new Date().toISOString();
+    h.store.admitInbound({ messageId: "old-message", platform: "discord", channelRef: "worker", parentRef: "parent",
+      sessionRecordId: h.record.id, authorId: "fixture", authorName: null, text: "already executing", attachments: [],
+      preemptive: false, createdUtc: now });
+    h.store.claimInbound("old-message", 0, now);
+    h.store.turnAttempts.registerOwner("executing-owner");
+    const old = h.store.turnAttempts.claim({ id: "inbound-old-message", target: "worker", session: "live",
+      prompt: "already executing", createdUtc: now }, "existing-identity", "executing-owner", "inbound");
+    h.store.turnAttempts.bind(old, h.record.acpSessionId);
+    h.store.turnAttempts.startPrompt(old);
+    h.store.turnAttempts.recordSubmission(old, { ...newSubmissionEvidence(h.record.acpSessionId),
+      phase: "local_write_completed", localWriteCompletedUtc: now });
+    const oldAttempt = h.store.turnAttempts.get(old.id);
+    const oldInbound = h.store.getInbound("old-message");
+    const warm = { busy: true, lastActivityAtMs: Date.now(), cancel: vi.fn(), kill: vi.fn(), prompt: vi.fn() };
+    (h.router as any).runtimes.set(h.record.id, warm);
+    let release!: () => void;
+    const oldQueue = new Promise<void>(resolve => { release = resolve; });
+    (h.orch as any).channelQueues.set("worker", oldQueue);
+    const abort = vi.spyOn(h.router, "abortTurn").mockImplementation(async () => { release(); return "idle" as any; });
+    const cancelElicitation = vi.spyOn((h.orch as any).elicitations, "cancelForSession").mockResolvedValue(0);
+    const cancelAction = vi.spyOn((h.orch as any).actionCards, "cancelForSession").mockResolvedValue(0);
+    const inbox = vi.spyOn(h.orch as any, "routeMidTurnReplyToInbox").mockResolvedValue(undefined);
+    const park = vi.spyOn(h.orch as any, "tryParkForOfflineBridge");
+    const onAdmitted = vi.fn();
+    const msg = { messageId: "new-message", channel: { platform: "discord", id: "worker", parentId: "parent" },
+      authorId: "fixture", authorIsBot: false, text: "new synthetic input", raw: { id: "new-message" }, onAdmitted };
+    try {
+      await (h.orch as any).handleIncomingMessage(msg);
+      expect(abort).not.toHaveBeenCalled();
+      expect(cancelElicitation).not.toHaveBeenCalled();
+      expect(cancelAction).not.toHaveBeenCalled();
+      expect(inbox).not.toHaveBeenCalled();
+      expect(park).not.toHaveBeenCalled();
+      expect(h.store.getParkedByChannel("discord", "worker")).toBeNull();
+      expect(h.store.getInbound(msg.messageId)).toMatchObject({ state: "completed", preemptive: false });
+      expect(h.store.turnAttempts.get("inbound-new-message")).toMatchObject({ source: "inbound", state: "completed",
+        promptStarted: false, acpSessionId: null, submissions: [], deliveryDone: true,
+        outcome: { status: "failed", error: GROK_DISABLED_MESSAGE } });
+      expect(h.store.turnAttempts.get(old.id)).toEqual(oldAttempt);
+      expect(h.store.getInbound("old-message")).toEqual(oldInbound);
+      expect(h.router.getRuntime(h.record.id)).toBe(warm);
+      expect((h.orch as any).channelQueues.get("worker")).toBe(oldQueue);
+      expect(h.adapter.sendMessage).toHaveBeenCalledExactlyOnceWith(msg.channel, GROK_DISABLED_MESSAGE,
+        expect.objectContaining({ enforceNonce: true }));
+      expect(h.adapter.sendPanel).not.toHaveBeenCalled();
+      await (h.orch as any).handleIncomingMessage(msg);
+      expect(h.adapter.sendMessage).toHaveBeenCalledTimes(1);
+      expect(h.spawn).not.toHaveBeenCalled();
+      expect(h.mux.rpc).not.toHaveBeenCalled();
+    } finally { release(); }
+  });
+
+  it("keeps ordinary offline parking for another agent when Grok is disabled", async () => {
+    const h = fixture(false, "remote-a", false);
+    h.store.upsert({ ...h.record, agentId: "copilot" });
+    await (h.orch as any).handleIncomingMessage({ messageId: "copilot-message", raw: { id: "copilot-message" },
+      channel: { platform: "discord", id: "worker", parentId: "parent" }, authorId: "fixture", authorIsBot: false,
+      text: "ordinary synthetic input" });
+    expect(h.store.getParkedByChannel("discord", "worker")).toMatchObject({ location: "remote-a" });
+    expect(visible(h)).not.toContain(GROK_DISABLED_MESSAGE);
+    expect(h.spawn).not.toHaveBeenCalled();
   });
 
   it("re-enables the saved configuration without a migration or replacement choice", () => {

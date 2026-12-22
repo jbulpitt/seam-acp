@@ -339,7 +339,7 @@ export class SessionRouter {
   private readonly profileCatalog?: (id: string, location: string) => AgentAdapter["catalog"] | undefined;
   private readonly profileSessions?: (id: string, location: string) => AgentAdapter["sessionManager"];
   private readonly modelCatalog: ModelCatalogService;
-  private readonly profileMetadata?: (id: string, location: string) => AgentClientMetadata | undefined;
+  private readonly profileMetadata?: (id: string, location: string, retained?: boolean) => AgentClientMetadata | undefined;
   private readonly claudeSessionOptions?: AgentClientMetadata["claudeSessionOptions"];
   private readonly modelMetadata?: Pick<ModelMetadataStore, "getAll">;
   private readonly defaultAgentId: string;
@@ -385,7 +385,7 @@ export class SessionRouter {
     store: SessionStore;
     profiles: AgentAdapter[];
     modelCatalog: ModelCatalogService;
-    profileMetadata?: (id: string, location: string) => AgentClientMetadata | undefined;
+    profileMetadata?: (id: string, location: string, retained?: boolean) => AgentClientMetadata | undefined;
     claudeSessionOptions?: AgentClientMetadata["claudeSessionOptions"];
     profileIds?: (location: string) => Iterable<string>;
     profileCatalog?: (id: string, location: string) => AgentAdapter["catalog"] | undefined;
@@ -503,7 +503,7 @@ export class SessionRouter {
     // Retained-child adoption needs metadata even when new work is disabled.
     if (!retained && isGrokDisabled(id, this.grokEnabled)) return undefined;
     const known = this.profileById.get(id);
-    const metadata = this.profileMetadata?.(id, location);
+    const metadata = this.profileMetadata?.(id, location, retained);
     const snapshot = this.modelCatalog.lookup({ agentId: id, location }).snapshot;
     const cached = !known && !metadata && snapshot ? asRemoteCatalogAdapter(id, snapshot.candidate) : undefined;
     const catalog = this.profileCatalog?.(id, location) ?? cached?.catalog ?? known?.catalog;

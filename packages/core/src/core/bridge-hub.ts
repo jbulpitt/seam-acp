@@ -106,6 +106,8 @@ export interface ConnectedBridge {
     runtime?: AdapterRuntimeDescriptor;
     metadata?: AgentClientMetadata;
   }>;
+  /** Hidden launch choices still have metadata needed by retained children. */
+  retainedAgentMetadata?: ReadonlyMap<string, AgentClientMetadata>;
   mux: ReturnType<typeof makeMux>;
   connectedAt: number;
 }
@@ -215,6 +217,12 @@ export class BridgeHub {
 
   listConnected(): ConnectedBridge[] {
     return [...this.connections.values()];
+  }
+
+  agentMetadata(bridgeId: string, agentId: string, retained = false): AgentClientMetadata | undefined {
+    const connection = this.connections.get(bridgeId);
+    return connection?.agents.get(agentId)?.metadata
+      ?? (retained ? connection?.retainedAgentMetadata?.get(agentId) : undefined);
   }
 
   connectedIds(): Set<string> {
@@ -606,8 +614,12 @@ export class BridgeHub {
       runtime?: AdapterRuntimeDescriptor;
       metadata?: AgentClientMetadata;
     }>();
+    const retainedAgentMetadata = new Map<string, AgentClientMetadata>();
     for (const a of hello.agents ?? []) {
-      if (isGrokDisabled(a.agentId, this.config.GROK_ENABLED)) continue;
+      if (isGrokDisabled(a.agentId, this.config.GROK_ENABLED)) {
+        if (a.installed && a.metadata) retainedAgentMetadata.set(a.agentId, a.metadata);
+        continue;
+      }
       agents.set(a.agentId, {
         version: a.version,
         installed: a.installed,
@@ -633,6 +645,7 @@ export class BridgeHub {
       releaseSha,
       ...(hello.sessiond ? { sessiond: { ...hello.sessiond, releaseSha: releaseShaFromHello(hello.sessiond.releaseSha) } } : {}),
       agents,
+      retainedAgentMetadata,
       mux,
       connectedAt: Date.now(),
     };

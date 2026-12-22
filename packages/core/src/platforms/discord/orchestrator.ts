@@ -2471,6 +2471,45 @@ export class Orchestrator {
     throw error;
   }
 
+  /** A refused input cannot supersede the thread's executing turn. */
+  private async refuseDisabledGrokInput(msg: IncomingMessage): Promise<boolean> {
+    if (this.config.GROK_ENABLED !== false) return false;
+    const record = this.store.getByChannel(msg.channel.platform, msg.channel.id)
+      ?? this.router.previewSessionRecord({ platform: msg.channel.platform, channelRef: msg.channel.id,
+        ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
+    const described = this.router.describeConfig(record);
+    if (!isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)) return false;
+    if (!msg.messageId) {
+      await this.adapter.sendMessage(msg.channel, GROK_DISABLED_MESSAGE);
+      return true;
+    }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(msg.messageId)) throw new Error(`invalid ${msg.channel.platform} message id`);
+    const now = new Date().toISOString();
+    if (!this.store.get(record.id)) this.store.upsert(record);
+    // Admission must not cancel earlier inbound work for a refused prompt.
+    const admitted = this.store.admitInbound({ messageId: msg.messageId, platform: msg.channel.platform,
+      channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, sessionRecordId: record.id,
+      authorId: msg.authorId, authorName: msg.authorName ?? null, text: msg.text, attachments: msg.attachments ?? [],
+      preemptive: false, deliveryChannel: msg.deliveryChannel, createdUtc: now });
+    msg.onAdmitted?.();
+    if (!admitted) return true;
+    const epoch = this.queueEpoch(this.queueChannelRef(msg.channel.id, msg.channel.platform));
+    if (!this.store.claimInbound(msg.messageId, epoch, now)) return true;
+    const { lastContextUsage: _usage, ...config } = this.store.readConfig(record);
+    const identity = executionIdentity({ agent: described.agent.value, location: described.location.value,
+      model: described.model.value, effort: described.effort.value, cwd: described.cwd.value, config });
+    this.store.turnAttempts.registerOwner(this.attemptBoot);
+    const attempt = this.store.turnAttempts.claim({ id: inboundAttemptId(msg.messageId), target: msg.channel.id,
+      targetPlatform: msg.channel.platform, prompt: msg.text, session: "live", kind: "parked", createdUtc: now },
+      identity, this.attemptBoot, "inbound");
+    if (!this.store.turnAttempts.complete(attempt, { id: attempt.id, target: msg.channel.id,
+      status: "failed", error: GROK_DISABLED_MESSAGE, output: "", finishedUtc: now })) return true;
+    await this.sendTerminalAttemptDelivery(attempt.id, msg.channel, { kind: "message", text: GROK_DISABLED_MESSAGE });
+    this.store.turnAttempts.markDeliveryDone(attempt.id);
+    this.store.completeInbound(msg.messageId, epoch, new Date().toISOString());
+    return true;
+  }
+
   private async handleIncomingMessage(msg: IncomingMessage): Promise<void> {
     const channelId = msg.channel.id;
     const preemptive = msg.preemptive !== false;
@@ -2478,6 +2517,11 @@ export class Orchestrator {
     // Config editor: next file from the editor owner becomes the draft rider.
     // Must run before abort / park so the upload is not treated as a new turn.
     if (await this.tryConsumeConfigEditorRiderUpload(msg)) return;
+    try {
+      if (await this.refuseDisabledGrokInput(msg)) return;
+    } catch (error) {
+      return this.reportDefaultAgentRefusal(msg, error);
+    }
 
     // Supersede the live ACP's request before admission; isolated permissions
     // keep their own owner. A typed answer is a new turn, not a form reply.

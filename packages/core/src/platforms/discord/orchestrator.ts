@@ -18091,6 +18091,7 @@ export class Orchestrator {
     observedAtStart: string;
     attachIntent: AttachIntent;
     onProgress?: (msg: string) => void;
+    beforeAttach?: () => void;
   }): Promise<{
     newSessionId: string;
     attachment: AttachOutcome;
@@ -18233,6 +18234,7 @@ export class Orchestrator {
         leadIn: null,
       });
       await card.setStage("attaching");
+      args.beforeAttach?.();
       const attachment = await this.attachCompactedSession({
         record,
         sourceId: observedAtStart,
@@ -20538,24 +20540,34 @@ export class Orchestrator {
       if (!stopped.startsWith("🚫 Cancelled") || cancelled?.state !== "cancelled" || cancelled.generation !== request.generation) {
         await evt.followUpEphemeral(`${stopped} This card is used up; use \`/seam workflows\` to Resume or Cancel the parked work if still available.`); return;
       }
-      const rebuild = this.queueOnChannel(queueRef, async () => {
+      let queueHeld = true;
+      const rebuild = this.queueOnChannel(queueRef, async (fence) => {
         const record = this.recordForChannel(attempt!.spec.target, this.platformForAttempt(attempt!));
-        if (!record) { await evt.followUpEphemeral("The attempt was stopped; no session record is bound to this thread. /seamadmin rebuild tries again."); return; }
+        if (!record) return "The attempt was stopped; no session record is bound to this thread. /seamadmin rebuild tries again.";
         const observedAtStart = record.acpSessionId;
         try {
           const result = await this.reconstructSessionFromDiscord({ record,
             channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
-            observedAtStart, attachIntent: "attach" });
+            observedAtStart, attachIntent: "attach", beforeAttach: () => {
+              this.assertQueueFence(fence);
+              if (!queueHeld) throw new Error("The rebuild was dropped after its queue position was released.");
+            } });
           if (!result.attachment.attached) throw new Error(result.attachment.reason);
-          await evt.followUpEphemeral("The attempt was stopped and the thread was rebuilt from its history. The original prompt was not sent again.");
+          return "The attempt was stopped and the thread was rebuilt from its history. The original prompt was not sent again.";
         } catch (err) {
           const binding = this.store.get(record.id)?.acpSessionId === observedAtStart
             ? "The thread still has its old conversation." : "The thread's conversation has changed.";
-          await evt.followUpEphemeral(`The attempt was stopped; the rebuild didn't finish because ${err instanceof Error ? err.message : String(err)}. ${binding} /seamadmin rebuild tries again.`);
+          return `The attempt was stopped; the rebuild didn't finish because ${err instanceof Error ? err.message : String(err)}. ${binding} /seamadmin rebuild tries again.`;
         }
       });
+      const result = rebuild.catch(error => {
+        queueHeld = false;
+        const reason = error instanceof TurnWatchdogTimeoutError ? "took too long"
+          : `lost its queue position (${error instanceof Error ? error.message : String(error)})`;
+        return `The attempt was stopped; the rebuild ${reason} and was dropped. The thread keeps its old conversation. /seamadmin rebuild tries again.`;
+      });
       if (busy) await evt.followUpEphemeral("The rebuild will start when the current reply finishes.");
-      await rebuild;
+      await evt.followUpEphemeral(await result);
       return;
     }
     const unavailable = refusal ?? (!attempt ? "This parked turn is no longer available."

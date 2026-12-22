@@ -1067,10 +1067,12 @@ export class TurnAttemptStore {
   }
 
   /** Explicit cancellation may win against suspension, never against captured completion. */
-  cancel(id: string, reason = "cancelled by operator", suppressedOnward = true): boolean {
+  cancel(id: string, reason = "cancelled by operator", suppressedOnward = true, expectedSuspension?: TurnAttempt): boolean {
     return this.settled(id, this.db.transaction(() => {
       const a = this.get(id);
       if (!a || (a.state !== "pending" && a.state !== "active" && a.state !== "suspended")) return false;
+      if (expectedSuspension && (a.id !== expectedSuspension.id || a.state !== "suspended" || a.generation !== expectedSuspension.generation
+        || a.ownerBoot !== expectedSuspension.ownerBoot || a.remoteRecovery || a.runtimeOwner)) return false;
       const outcome: DispatchResult = {
         id, target: a.spec.target, targetPlatform: a.spec.targetPlatform, status: "failed", workerStatus: "failed",
         error: reason, suppressedOnward,

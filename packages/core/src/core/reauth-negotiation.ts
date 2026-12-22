@@ -7,13 +7,14 @@
  * prefix. Resume text is the existing recovery story, so the original prompt
  * is not sent again.
  *
- * The sign-in confirmation card calls `acceptReauthWait`; a timer or bridge
- * hello does not establish that provider authentication changed.
+ * A sign-in confirmation or the schedule's next tick permits one retry.
+ * Timers, boot recovery and bridge hellos do not confirm authentication.
  */
 import { DispatchSuspendedError } from "./dispatch/attempt-store.js";
 import {
   REAUTH_COMPLETED_PREFIX,
   REAUTH_WAITING_PREFIX,
+  REAUTH_SCHEDULE_RETRY_TEXT,
   isAwaitingReauth,
   recoveryFactsFromAttempt,
   recoveryStory,
@@ -30,7 +31,7 @@ export const REAUTH_WAITING_TEXT = `${REAUTH_WAITING_PREFIX} provider authentica
 export const REAUTH_COMPLETED_TEXT =
   `${REAUTH_COMPLETED_PREFIX} provider authentication was completed outside this turn`;
 export const SHARED_REAUTH_TASK_REFUSAL =
-  "This shared session has multiple recorded tasks. Sign-in confirmation cannot identify which submitted task to continue; the work and receipts remain parked.";
+  "This shared session has multiple recorded tasks. Sign-in confirmation cannot identify which submitted task to continue; the work and receipts remain parked. Use ‘Cancel parked turn’ for this run, then send the intended task as a new message.";
 export { isAwaitingReauth, REAUTH_CHECKING_TEXT } from "./dispatch/recovery-story.js";
 
 export type ReauthDecision =
@@ -169,12 +170,14 @@ export interface ReauthNoticeContext {
   host: string;
   cause?: string;
   promptStarted?: boolean;
+  scheduled?: boolean;
+  sharedSession?: boolean;
 }
 
 export function reauthWaitNotice(park: ReauthPark, context?: ReauthNoticeContext): string {
   const lines = [
     context
-      ? `${context.agentId === "codex" ? "Codex" : context.agentId} on ${context.host} needs to sign in again${context.agentId === "codex" ? " (`codex login`)" : ""}; this turn is parked and resumes after sign-in is confirmed.`
+      ? `${context.agentId === "codex" ? "Codex" : context.agentId} on ${context.host} needs to sign in again${context.agentId === "codex" ? " (`codex login`)" : ""}; this turn is parked.`
       : "Provider authentication expired while this turn was in flight. The turn is parked and its prompt will not be replayed.",
   ];
   if (context?.cause) lines.push(`Cause: ${context.cause}`);
@@ -183,6 +186,11 @@ export function reauthWaitNotice(park: ReauthPark, context?: ReauthNoticeContext
   if (park.loopbackRejected) {
     lines.push("The failure offered a loopback callback on the wrong host. That address is not the link to open.");
   }
+  if (context?.sharedSession) {
+    lines.push(SHARED_REAUTH_TASK_REFUSAL);
+    return lines.join("\n");
+  }
+  if (context?.scheduled) lines.push("Its next schedule tick will try this parked run once. If sign-in still fails, it waits for the following tick or a click.");
   lines.push(context
     ? `After signing in, use ‘Authentication is done — continue’. ${context.promptStarted === false
       ? "The pending prompt has not been sent; it will be sent once."
@@ -216,19 +224,20 @@ export interface ReauthAttemptStore {
 }
 
 /**
- * Record that authentication happened outside the turn and return the
- * continue story. Does not prompt. Null when the attempt is not waiting:
+ * Record confirmation or a genuine scheduled retry and return its continue
+ * story. Does not prompt. Null when the attempt is not waiting:
  * that is "could not tell", not a resume and not a failure.
  */
 export function acceptReauthWait(
   store: ReauthAttemptStore,
   attemptId: string,
   now: Date = new Date(),
+  trigger?: "schedule-tick",
 ): RecoveryRender | null {
   const before = store.get(attemptId);
   if (!before || before.state !== "suspended" || !isAwaitingReauth(before.stalledReason)) return null;
   if (store.canConfirmReauth?.(attemptId) === false) return null;
-  store.markStalled(attemptId, REAUTH_COMPLETED_TEXT);
+  store.markStalled(attemptId, trigger === "schedule-tick" ? REAUTH_SCHEDULE_RETRY_TEXT : REAUTH_COMPLETED_TEXT);
   const after = store.get(attemptId);
   if (!after?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX)) return null;
   const facts = recoveryFactsFromAttempt(after, now);

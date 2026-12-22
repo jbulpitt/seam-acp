@@ -28,7 +28,7 @@ export interface ParkedPromptManagerOpts {
    * is free. Absent ⇒ fire every ready-host row (boot rehydrate: queues are
    * empty after a restart).
    */
-  isChannelBusy?: (channelRef: string) => boolean;
+  isChannelBusy?: (channelRef: string, platform: string) => boolean;
 }
 
 export class ParkedPromptManager {
@@ -36,7 +36,7 @@ export class ParkedPromptManager {
   private readonly hub: ParkedBridgeHub;
   private readonly onFire: ParkedPromptManagerOpts["onFire"];
   private readonly logger: Logger;
-  private readonly isChannelBusy?: (channelRef: string) => boolean;
+  private readonly isChannelBusy?: ParkedPromptManagerOpts["isChannelBusy"];
   private offReady?: () => void;
   private readonly firing = new Set<string>();
   private readonly activeFires = new Set<Promise<void>>();
@@ -115,7 +115,7 @@ export class ParkedPromptManager {
       if (!this.hub.isBridgeReady(location)) return;
       const rows = this.store.listParkedByLocation(location);
       for (const parked of rows) {
-        if (this.isChannelBusy?.(parked.channelRef)) {
+        if (this.isChannelBusy?.(parked.channelRef, parked.platform)) {
           this.logger.info(
             { id: parked.id, channel: parked.channelRef, location },
             "parked-prompt: host ready but thread still busy; leaving row for turn-end"

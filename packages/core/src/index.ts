@@ -366,6 +366,7 @@ async function main(): Promise<void> {
 
   const router = new SessionRouter({
     logger,
+    midturnReplyMode: config.SEAM_MIDTURN_REPLY_MODE,
     store,
     profiles: [],
     modelCatalog,
@@ -583,7 +584,10 @@ async function main(): Promise<void> {
       ports: { ...createScheduleListPorts({ store, manager: () => scheduledManager, runNow: (id, onReserved) =>
         orchestrator.runScheduledPrompt(id, undefined, false, undefined, onReserved) }),
         reposRoot: config.REPOS_ROOT, builderDefaults: channel => scheduleBuilderDefaults({ config, router, modelCatalog }, channel) } },
-    cancelChannel: channel => orchestrator.cancelChannel(channel) });
+    cancelChannel: channel => orchestrator.cancelChannel(channel),
+    submitUserMessage: msg => orchestrator.submitUserMessage(msg),
+    messagesWhileBusy: channel => orchestrator.messagesWhileBusy(channel),
+    setMessagesWhileBusy: (channel, mode) => orchestrator.setMessagesWhileBusy(channel, mode) });
   googleChat?.installSessionSpaces({ config,
     prepare: snapshot => prepareGoogleChatSpaceSelection(snapshot, { router, modelCatalog,
       configPlan: orchestrator.getConfigApplyPlan(), defaultCwd: config.REPOS_ROOT }),
@@ -1478,7 +1482,7 @@ async function main(): Promise<void> {
     onFire: (parked, consume) => orchestrator.fireParked(parked, consume),
     // #89: a reconnect must not fire a `/seam queue` row while that thread's
     // current turn is still running (D5/D9 — park stays cancellable).
-    isChannelBusy: (channelRef) => orchestrator.isChannelBusy(channelRef),
+    isChannelBusy: (id, platform) => orchestrator.isChannelBusy({ platform, id }),
   });
   orchestrator.setParkedManager(parkedManager);
   parkedManager.start();

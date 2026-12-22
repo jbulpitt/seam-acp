@@ -9607,6 +9607,15 @@ export class Orchestrator {
         ? spec.preset
         : undefined);
     if (spec.preset && !preset && !agentOverride) {
+      const retained = this.store.turnAttempts.get(spec.id);
+      if (retained?.state === "suspended" && !retained.promptStarted
+        && !retained.acpSessionId && !retained.remoteRecovery) {
+        // Claim only the unsent owner so the ordinary failure path can settle it.
+        this.store.turnAttempts.registerOwner(this.attemptBoot);
+        this.store.turnAttempts.claim(spec, retained.identity, this.attemptBoot, "dispatch", operatorResume);
+      } else if (retained?.state === "suspended") {
+        throw DispatchSuspendedError.defect(spec.id, `dispatch: unknown preset "${spec.preset}"`);
+      }
       throw new Error(`dispatch: unknown preset "${spec.preset}"`);
     }
     const effectiveSession = preset || agentOverride ? "isolated" : spec.session;

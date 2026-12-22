@@ -10,6 +10,42 @@ import { localBridgeWiring } from "./local-bridge-fixture.js";
 import { asLocalAdapter, CLAUDE_FAST_MODE } from "@seam/adapters";
 
 describe("the bridge is authoritative on every host", () => {
+  it("does not register arbitrary ids through a lazy catalog callback", () => {
+    const adapters = loadHostAdapters("copilot", {
+      env: { PATH: process.env.PATH, AGY_ENABLED: "false" }, exists: bin => bin === "copilot",
+    });
+    const router = new SessionRouter({
+      logger: pino({ level: "silent" }) as any, store: {} as any, profiles: [],
+      modelCatalog: { lookup: () => ({ snapshot: null }) } as any,
+      defaultAgentId: "copilot", defaultModel: "default",
+      profileIds: () => ["copilot"], profileMetadata: () => undefined,
+      profileCatalog: () => ({
+        scope: () => { throw new Error("catalog is not published yet"); },
+        fetch: async () => { throw new Error("catalog fetch must not be called"); },
+      }),
+    });
+    expect(router.getProfile("grader-fast")).toBeUndefined();
+    expect(router.getProfile("foreign-project/grader")).toBeUndefined();
+    expect(router.getProfile("copilot")).toMatchObject({ id: "copilot" });
+  });
+
+  it("keeps a cached known identity while its host inventory is disconnected", () => {
+    const adapters = loadHostAdapters("copilot", {
+      env: { PATH: process.env.PATH, AGY_ENABLED: "false" }, exists: bin => bin === "copilot",
+    });
+    const router = new SessionRouter({
+      logger: pino({ level: "silent" }) as any, store: {} as any, profiles: [],
+      modelCatalog: fixtureModelCatalog([...adapters.values()]),
+      defaultAgentId: "copilot", defaultModel: "default", profileIds: () => [],
+      profileCatalog: () => ({
+        scope: () => { throw new Error("host is disconnected"); },
+        fetch: async () => { throw new Error("catalog fetch must not be called"); },
+      }),
+    });
+    expect(router.getProfile("copilot")).toMatchObject({ id: "copilot" });
+    expect(router.getProfile("grader-fast")).toBeUndefined();
+  });
+
   it("a controller Copilot opt-out does not remove another host's offering or catalog", async () => {
     const config = loadConfig({ env: {
       DISCORD_BOT_TOKEN: "test", DISCORD_ALLOWED_USER_IDS: "123", REPOS_ROOT: process.cwd(),

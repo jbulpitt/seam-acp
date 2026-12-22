@@ -249,8 +249,7 @@ export function isModelInlineableAttachment(mime: string, filename: string): boo
   return false;
 }
 
-/** Images follow the selected vision route; text needs embedded-context support.
- * Leave over-limit text to the mapper's existing size rejection. */
+/** Images follow the selected vision route; small text needs embedded-context support. */
 export function isInlineableForAgent(
   mime: string,
   filename: string,
@@ -260,10 +259,7 @@ export function isInlineableForAgent(
   if (!isModelInlineableAttachment(mime, filename)) return false;
   const isImage = (mime || "").toLowerCase().startsWith("image/");
   if (isImage) return agentHasVision !== false;
-  return text !== undefined && (
-    text.size > MAX_BYTES_PER_ATTACHMENT ||
-    (text.embeddedContext === true && text.size <= MAX_INLINE_TEXT_BYTES)
-  );
+  return text !== undefined && text.embeddedContext === true && text.size <= MAX_INLINE_TEXT_BYTES;
 }
 
 async function downloadBase64(

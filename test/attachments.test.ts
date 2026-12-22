@@ -229,22 +229,34 @@ describe("text attachment delivery", () => {
     expect(Buffer.from(resource.text, "utf8")).toEqual(bytes);
   });
 
-  it("preserves the mapper's existing rejection for text above 5 MiB", async () => {
-    const { attachment } = textAttachment(MAX_BYTES_PER_ATTACHMENT + 1);
-    const hostWriter = vi.fn(async () => "/unused-host-path");
-    const result = await (Orchestrator.prototype as any).partitionAndStageAttachments.call(
-      { logger: { warn: vi.fn() } },
-      [attachment], true, false, "discord:owned-attachment-test", hostWriter, false
-    );
-    const mapped = await mapAttachmentsToBlocks(result.inline, {
-      capabilities: { image: true, embeddedContext: false },
+  it("stages text above 5 MiB with its real bytes and host path", async () => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "seam-large-text-delivery-"));
+    const { attachment, bytes, tail } = textAttachment(MAX_BYTES_PER_ATTACHMENT + 1);
+    let stagedPath = "";
+    const hostWriter = vi.fn(async (filename: string, content: Buffer) => {
+      const written = await writeHostAttachment({ requestedCwd: cwd, fallbackCwd: cwd,
+        filename, base64: content.toString("base64") });
+      stagedPath = written.path;
+      return stagedPath;
     });
-    expect(hostWriter).not.toHaveBeenCalled();
-    expect(result.hint).toBeNull();
-    expect(mapped.blocks).toEqual([]);
-    expect(mapped.rejected).toEqual([
-      { filename: "notes.txt", reason: expect.stringMatching(/larger/) },
-    ]);
+    try {
+      const result = await (Orchestrator.prototype as any).partitionAndStageAttachments.call(
+        { logger: { warn: vi.fn() } },
+        [attachment], true, false, "discord:owned-attachment-test", hostWriter, true
+      );
+      expect(hostWriter).toHaveBeenCalledOnce();
+      expect(hostWriter.mock.calls[0]![1]).toEqual(bytes);
+      expect(await fs.readFile(stagedPath)).toEqual(bytes);
+      expect(path.dirname(stagedPath)).toBe(path.join(cwd, ".seam-attachments"));
+      expect(result.hint).toContain(`\`${stagedPath}\``);
+      expect(result.hint).not.toContain("attachment://");
+      expect(result.hint).not.toContain(tail);
+      expect(result.inline).toEqual([]);
+      expect(await mapAttachmentsToBlocks(result.inline, { capabilities: { embeddedContext: true } }))
+        .toEqual({ blocks: [], rejected: [] });
+    } finally {
+      await fs.rm(cwd, { recursive: true, force: true });
+    }
   });
 });
 

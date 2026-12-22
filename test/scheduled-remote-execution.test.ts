@@ -260,7 +260,7 @@ function offlineSchedule(mode: "live" | "isolated", cached = false, location = R
   const router = new SessionRouter({ logger: h.logger, store: h.store, profiles: [h.profile],
     modelCatalog: catalog, defaultAgentId: h.profile.id, defaultModel: MODEL, defaultCwd: h.cwd,
     threadPresets: new Map([["author", { location }]]),
-    executionBridge: { isBridgeSession: () => true, muxForSession: () => h.mux },
+    executionBridge: { isBridgeSession: () => true, muxForLocation: () => h.mux },
     bindSessionLocation: () => {},
   });
   cleanups.push(() => router.disposeAll());
@@ -862,16 +862,16 @@ describe("#487 production remote construction paths", () => {
 
   it("pins the real router runtime's health query to its spawning mux", async () => {
     const h = setup(); failingEpisode(h);
-    const muxForSession = vi.fn(() => h.mux);
+    const muxForLocation = vi.fn(() => h.mux);
     const router = new SessionRouter({ logger: h.logger, store: h.store, profiles: [h.profile],
       modelCatalog: fixtureModelCatalog([h.profile]), defaultAgentId: "agy", defaultModel: MODEL,
       threadPresets: new Map([["author", { location: REMOTE }]]), defaultCwd: h.cwd,
-      seamMcp: { registry: new SeamTokenRegistry(), getPort: () => undefined, isBridgeSession: () => true, muxForSession } });
+      seamMcp: { registry: new SeamTokenRegistry(), getPort: () => undefined, isBridgeSession: () => true, muxForLocation } });
     try {
       const runtime = await router.getOrStartRuntime(h.record);
       // A later binding change must not ask a different host about this slot.
       const other = { ...h.mux, sendCmd: vi.fn(async () => ({ health: [{ slot: 0, alive: false }] })) };
-      muxForSession.mockReturnValue(other);
+      muxForLocation.mockReturnValue(other);
       const error = await runtime.prompt("fixture", undefined, { recoveryScope: "ephemeral" }).catch(error => error);
       expect(readErrorClassification(error)?.errorKind).toBe("protocol_error");
       expect(h.mux.sendCmd.mock.calls).toEqual(Array.from({ length: 8 }, () => ["listSlots", {}]));

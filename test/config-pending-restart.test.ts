@@ -1,0 +1,214 @@
+import { promises as fs, readFileSync } from "node:fs";
+import path from "node:path";
+import { pino } from "pino";
+import { afterAll, expect, it, vi } from "vitest";
+import type { AgentAdapter, RemoteRecoveryResult } from "@seam/adapters";
+import { PresetsFileSchema, type Config, type ThreadPreset } from "../packages/core/src/config.js";
+import { ConfigMutationService } from "../packages/core/src/core/config-mutation.js";
+import { createConfigFacades } from "../packages/core/src/core/config-apply-plan.js";
+import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
+import { SessionRouter } from "../packages/core/src/core/session-router.js";
+import { snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
+import { fixtureModelCatalog } from "./model-catalog-fixture.js";
+import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
+import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
+
+const executables = await prepareSessionExecutables();
+afterAll(() => executables.close());
+const logger = pino({ level: "silent" });
+const actor = { id: "fixture-user", name: "Fixture" };
+const changes = ["fresh-model", "reload-model", "live-model", "meta-effort", "live-effort"] as const;
+
+it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, busyAtAttach }))))(
+  "cold controller applies $change after retained reply (busy at attach=$busyAtAttach)", async ({ change, busyAtAttach }) => {
+    const h = await savedSessionHost({ ...executables, promptGate: true, threadRef: "111111111111111111" });
+    const profile = { id: "codex", defaultModel: "old",
+      staticModels: ["old", "new"].map(modelId => ({ modelId, name: modelId })),
+      effort: { mechanism: change.startsWith("live") ? "configOption" : "meta", configId: "effort", levels: ["low", "high"] },
+      spawn() { throw new Error("only the owned bridge fixture may spawn"); },
+    } as unknown as AgentAdapter;
+    const catalog = fixtureModelCatalog([profile]);
+    const model = catalog.model.bind(catalog);
+    const applicationMode = change === "live-model" ? "live" : change === "reload-model" ? "reload" : "freshSession";
+    vi.spyOn(catalog, "model").mockImplementation((binding, id) => {
+      const row = model(binding, id);
+      return row ? { ...row, applicationMode } : null;
+    });
+    const threadPresets = new Map<string, ThreadPreset>([[h.record.channelRef, { location: "fixture" }]]);
+    const routers: SessionRouter[] = [];
+    const makeRouter = () => {
+      const router = new SessionRouter({ store: h.store, logger, profiles: [profile], modelCatalog: catalog,
+        defaultAgentId: "codex", defaultModel: "old", defaultCwd: h.root, threadPresets,
+        seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
+          bindSessionLocation: () => {}, muxForLocation: () => h.mux } });
+      routers.push(router);
+      return router;
+    };
+    let original: Promise<unknown> | undefined;
+    try {
+      h.store.upsert({ ...h.record, configJson: JSON.stringify({ model: "old", reasoningEffort: "low" }) });
+      const previous = makeRouter();
+      const old = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
+      const slot = old.getSlot()!;
+      const owner = (await h.client.listSlots()).health.find(row => row.slot === slot)!;
+      const before = previous.describeConfig(h.store.get(h.record.id)!);
+      h.store.turnAttempts.registerOwner("original-controller");
+      const attempt = h.store.turnAttempts.claim({ id: "owned-original", target: h.record.channelRef,
+        targetPlatform: "discord", prompt: "held synthetic reply", session: "live", kind: "parked" },
+      executionIdentity({ agent: before.agent.value, location: before.location.value, model: before.model.value,
+        effort: before.effort.value, cwd: before.cwd.value, config: h.store.get(h.record.id)!.configJson }),
+      "original-controller");
+      h.store.turnAttempts.bind(attempt, SAVED_SESSION);
+      h.store.turnAttempts.startPrompt(attempt);
+      original = old.prompt("held synthetic reply", [], { onRemoteRecovery: binding => {
+        expect(h.store.turnAttempts.recordRemoteRecovery(attempt, { ...binding, location: "fixture" })).toBe(true);
+      }, onRemoteRecoveryReleased: binding => {
+        h.store.turnAttempts.releaseRemoteRecovery(attempt, { ...binding, location: "fixture" });
+      } });
+      void original.catch(() => {});
+      await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+      expect(h.store.turnAttempts.get(attempt.id)?.remoteRecovery).toMatchObject({
+        slot, acpSessionId: SAVED_SESSION, location: "fixture", submissionId: expect.any(String),
+      });
+      expect(h.commands.filter(row => row.action === "armRung1Recovery")).toHaveLength(1);
+
+      const presetsFile = path.join(h.root, "presets.json");
+      await fs.writeFile(presetsFile, JSON.stringify({ channels: {}, threads: { [h.record.channelRef]: { location: "fixture" } } }));
+      const mutation = new ConfigMutationService({ store: h.store, logger, modelCatalog: catalog, presetsFile, tierCEnabled: true,
+        describeConfig: record => previous.describeConfig(record), isAgentAvailable: () => true,
+        reloadPresets: () => {
+          const parsed = PresetsFileSchema.parse(JSON.parse(readFileSync(presetsFile, "utf8")));
+          threadPresets.clear();
+          for (const [id, preset] of Object.entries(parsed.threads ?? {})) threadPresets.set(id, preset);
+          return { ok: true };
+        } });
+      const { plan } = createConfigFacades({ store: h.store, router: previous, mutation, modelCatalog: catalog, logger,
+        config: { REPOS_ROOT: h.root, channelPresets: new Map(), threadPresets } as Config,
+        persistConfig: (record, cfg) => h.store.upsert({ ...record, configJson: h.store.writeConfig(cfg) }),
+        identityCommitted: async () => {}, repoDisplay: cwd => cwd ?? "", unregisteredAgentMessage: (_id, fallback) => fallback,
+      });
+      const overlay = change.endsWith("effort") ? { effort: "high" } : { model: "new" };
+      const saved = await plan.saveEditor({ id: "owned-card", threadId: h.record.channelRef, userId: actor.id,
+        createdAt: Date.now(), updatedAt: Date.now(), warnings: [], overlay,
+        snapshot: snapshotFromDescribe(before, {
+          location: "fixture", agent: "codex", model: "old", effort: "low", cwd: h.root,
+          permission: before.permission.value, detached: false, fastMode: false, statusCardStyle: "full",
+          simpleCardGif: false, role: null, disableThreadPrefix: false,
+        }) }, actor, () => true);
+      expect(saved.ok, saved.ok ? undefined : saved.error).toBe(true);
+      expect(previous.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+      expect(old.busy).toBe(true);
+      expect(h.store.get(h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
+      await previous.disposeAll();
+      expect(h.store.turnAttempts.suspend(attempt.id, "original-controller")).toBe(true);
+      h.reconnectController(true);
+      const cold = makeRouter();
+      expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+
+      const finishOriginal = async () => {
+        await h.releasePrompt();
+        await vi.waitFor(async () => {
+          const listed = await h.slots.listSlots();
+          expect(listed.health.find(row => row.slot === slot)?.recovery?.phase).toBe("succeeded");
+        });
+        const replay = await h.slots.replay(slot, 0);
+        replay.activate();
+        if (busyAtAttach && change.startsWith("live")) {
+          expect((h.slots as any).bindings.get(slot)?.mode, "inspection replay must restore live output").toBe("live");
+        }
+        const result = replay.result.frames.find(frame => frame.type === "recovery_result")?.recoveryResult as RemoteRecoveryResult;
+        expect(result).toMatchObject({ status: "completed", stopReason: "end_turn" });
+        expect(result.text).toContain("ORIGINAL_FINISHED");
+        expect(h.store.turnAttempts.adoptRemoteResult(h.store.turnAttempts.get(attempt.id)!, result, {
+          id: attempt.id, target: h.record.channelRef, status: "completed", output: result.text,
+          stopReason: "end_turn", finishedUtc: result.finishedUtc,
+        })).toBe(true);
+      };
+      if (!busyAtAttach) await finishOriginal();
+      const retained = await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+      if (busyAtAttach) {
+        expect(retained.getSlot()).toBe(slot);
+        expect(retained.busy).toBe(true);
+        expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+        expect((await h.client.listSlots()).health.find(row => row.slot === slot)?.pid).toBe(owner.pid);
+        expect(h.commands.filter(row => row.type === "kill")).toHaveLength(0);
+        expect((await h.requests()).filter(row => row.method === "initialize")).toHaveLength(1);
+        await finishOriginal();
+        await vi.waitFor(() => expect(retained.busy).toBe(false));
+      }
+      const next = await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+      expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+      const spawn = h.commands.filter(row => row.type === "rpc" && row.method === "spawn").at(-1)!.params;
+      if (change.endsWith("model") && change !== "live-model") expect(spawn.model).toBe("new");
+      if (change === "meta-effort") expect(spawn.effort).toBe("high");
+      if (change === "fresh-model") expect(h.store.get(h.record.id)?.acpSessionId).toBe("replacement-conversation");
+      else expect(h.store.get(h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
+      expect(await next.prompt("continue with the next message")).toMatchObject({ stopReason: "end_turn", cancelled: false });
+      const requests = await h.requests();
+      expect(requests.filter(row => row.method === "session/prompt")).toHaveLength(2);
+      expect(requests.filter(row => row.method === "session/prompt" && row.params.prompt.some((part: any) => part.text === "held synthetic reply"))).toHaveLength(1);
+      if (change === "live-model" || change === "live-effort") {
+        expect(requests).toContainEqual(expect.objectContaining({ method: "session/set_config_option",
+          params: expect.objectContaining({ configId: change === "live-model" ? "model" : "effort", value: change === "live-model" ? "new" : "high" }) }));
+      }
+      expect(h.store.turnAttempts.get(attempt.id)).toMatchObject({ state: "completed", outcome: { output: expect.stringContaining("ORIGINAL_FINISHED") } });
+    } finally {
+      await h.releasePrompt();
+      for (const router of routers) await router.disposeAll();
+      await h.close();
+      await original?.catch(() => {});
+      vi.restoreAllMocks();
+    }
+  }, 35_000);
+
+
+it.each(["unchanged-default", "wrong-slot", "wrong-submission", "wrong-session"] as const)(
+  "cold controller queues nothing for %s identity", async mismatch => {
+    const h = await savedSessionHost({ ...executables, promptGate: true });
+    let original: Promise<unknown> | undefined;
+    try {
+      const previous = h.makeRouter();
+      const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
+      const slot = runtime.getSlot()!;
+      h.store.turnAttempts.registerOwner("old-controller");
+      const attempt = h.store.turnAttempts.claim({ id: "negative-original", target: h.record.channelRef,
+        targetPlatform: "discord", prompt: "held negative control", session: "live", kind: "parked" },
+      executionIdentity({ agent: "codex", location: "fixture", model: mismatch === "unchanged-default" ? "default" : "old",
+        effort: null, cwd: h.root, config: h.record.configJson }), "old-controller");
+      h.store.turnAttempts.bind(attempt, mismatch === "wrong-session" ? "another-conversation" : SAVED_SESSION);
+      h.store.turnAttempts.startPrompt(attempt);
+      original = runtime.prompt("held negative control", [], { onRemoteRecovery: binding => {
+        expect(h.store.turnAttempts.recordRemoteRecovery(attempt, { ...binding, location: "fixture",
+          ...(mismatch === "wrong-slot" ? { slot: slot + 1000 } : {}),
+          ...(mismatch === "wrong-submission" ? { submissionId: "another-submission" } : {}),
+        })).toBe(true);
+      }, onRemoteRecoveryReleased: binding => {
+        h.store.turnAttempts.releaseRemoteRecovery(attempt, { ...binding, location: "fixture" });
+      } });
+      void original.catch(() => {});
+      await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+      const delegated = (await h.slots.listSlots()).health.find(row => row.slot === slot)?.recovery;
+      expect(delegated).toBeDefined();
+      expect(h.store.turnAttempts.get(attempt.id)?.remoteRecovery).toMatchObject({
+        slot: mismatch === "wrong-slot" ? slot + 1000 : slot,
+        submissionId: mismatch === "wrong-submission" ? "another-submission" : delegated!.submissionId,
+        acpSessionId: SAVED_SESSION, location: "fixture",
+      });
+      expect(h.commands.filter(row => row.action === "armRung1Recovery")).toHaveLength(1);
+      await previous.disposeAll();
+      h.reconnectController(true);
+      const cold = h.makeRouter();
+      const retained = await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+      expect(retained.getSlot()).toBe(slot);
+      expect(retained.busy).toBe(true);
+      expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+      expect((await h.requests()).filter(row => row.method === "initialize")).toHaveLength(1);
+      expect(h.commands.filter(row => row.type === "kill")).toHaveLength(0);
+      await h.releasePrompt();
+      await vi.waitFor(() => expect(retained.busy).toBe(false));
+    } finally {
+      await h.releasePrompt();
+      await h.close();
+      await original?.catch(() => {});
+    }
+  }, 25_000);

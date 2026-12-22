@@ -2502,7 +2502,7 @@ export class SeamMcpServer {
     const status = (field: { before: string; after: string; changed: boolean }) =>
       field.changed ? `changed from ${field.before}` : "no change";
     const runtime = outcome.resetPending
-      ? "session reset pending; current turn finishes unchanged, next turn starts a fresh session"
+      ? "settings saved; applies when the current reply finishes; runtime unchanged for now"
       : outcome.sessionReset
       ? `fresh ACP session${outcome.resetReason ? ` (${outcome.resetReason})` : ""}`
       : outcome.runtimeReloaded

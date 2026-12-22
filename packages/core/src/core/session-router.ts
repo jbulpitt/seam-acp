@@ -1,4 +1,6 @@
 import path from "node:path";
+import { detectSessionReset } from "./config-mutation.js";
+import { fastModeNeedsFreshSession } from "./fast-mode.js";
 import { AgentRuntime, type BridgeHealthSource } from "../agents/agent-runtime.js";
 import {
   UNKNOWN_AGENT_IDENTITY,
@@ -73,6 +75,8 @@ export interface SeamMcpWiring {
   mcpServersForBridgeSpawn?: (sessionId: string) => McpServer | undefined;
   /** Mux of the connected bridge this session is bound to, if any. */
   muxForSession?: (sessionId: string) => (MuxHandle & Partial<BridgeHealthSource>) | undefined;
+  /** Connection selected by execution location, independent of a live session's map. */
+  muxForLocation?: (location: string) => (MuxHandle & Partial<BridgeHealthSource>) | undefined;
   /**
    * Bind `sessionId` to its execution bridge. Local is a real bridge (#575).
    */
@@ -80,7 +84,7 @@ export interface SeamMcpWiring {
 }
 
 /** Execution transport is required even when the optional MCP tools are off. */
-export type ExecutionBridgeWiring = Required<Pick<SeamMcpWiring, "isBridgeSession" | "muxForSession">>;
+export type ExecutionBridgeWiring = Required<Pick<SeamMcpWiring, "isBridgeSession" | "muxForLocation">> & Pick<SeamMcpWiring, "muxForSession">;
 
 /** Inputs `startRuntime` uses to construct and spawn an AgentRuntime. */
 export interface RuntimeSpawnPlan {
@@ -364,6 +368,7 @@ export class SessionRouter {
   private cancelElicitations?: CancelElicitationsFn;
 
   private readonly runtimes = new Map<string, AgentRuntime>();
+  private readonly runtimeLocations = new WeakMap<AgentRuntime, string>();
   private readonly creationLocks = new Map<string, Promise<AgentRuntime>>();
   private readonly lastStartFailure = new Map<string, { at: number; cause: string }>();
   private readonly startFailureCooldownMs = 30_000;
@@ -371,8 +376,10 @@ export class SessionRouter {
    * turns wait on this barrier before respawning the same durable session. */
   private readonly retirements = new Map<string, Promise<void>>();
   private readonly pendingRuntimeTransitions = new Map<string, {
-    apply: () => Promise<void>;
+    apply: (keepSessionOnCwdChange?: boolean) => Promise<void>;
     applying?: Promise<void>;
+    reload?: boolean;
+    keepSessionOnCwdChange?: boolean;
   }>();
   private readonly runtimeIdleTtlMs: number;
   private readonly turnStalenessBoundMs: number;
@@ -441,8 +448,8 @@ export class SessionRouter {
     this.defaultPermissionModes = opts.defaultPermissionModes ?? new Map();
     this.mcpServers = opts.mcpServers ?? [];
     this.seamMcp = opts.seamMcp;
-    this.executionBridge = opts.executionBridge ?? (opts.seamMcp?.isBridgeSession && opts.seamMcp.muxForSession
-      ? { isBridgeSession: opts.seamMcp.isBridgeSession, muxForSession: opts.seamMcp.muxForSession } : undefined);
+    this.executionBridge = opts.executionBridge ?? (opts.seamMcp?.isBridgeSession && opts.seamMcp.muxForLocation
+      ? { isBridgeSession: opts.seamMcp.isBridgeSession, muxForLocation: opts.seamMcp.muxForLocation } : undefined);
     this.bindSessionLocationFn = opts.bindSessionLocation ?? opts.seamMcp?.bindSessionLocation;
     this.channelPresets = opts.channelPresets ?? new Map();
     this.threadPresets = opts.threadPresets ?? new Map();
@@ -882,7 +889,8 @@ export class SessionRouter {
     recovery?: { resumeSessionId: string },
     beforeCache?: () => void,
   ): Promise<AgentRuntime> {
-    if (this.pendingRuntimeTransitions.has(record.id) && !this.runtimes.get(record.id)?.busy) {
+    // Strict recovery still belongs to the original turn, not the next selection.
+    if (!recovery && this.pendingRuntimeTransitions.has(record.id) && !this.runtimes.get(record.id)?.busy) {
       await this.applyPendingRuntimeTransition(record.id);
       Object.assign(record, this.store.get(record.id) ?? record);
     }
@@ -929,7 +937,10 @@ export class SessionRouter {
     }
 
     const inflight = this.creationLocks.get(record.id);
-    if (inflight) return verify(await inflight);
+    if (inflight) {
+      await inflight;
+      return this.getOrStartRuntime(record, recovery, beforeCache);
+    }
 
     const lastFail = this.lastStartFailure.get(record.id);
     if (lastFail && Date.now() - lastFail.at < this.startFailureCooldownMs) {
@@ -967,13 +978,19 @@ export class SessionRouter {
       }
     );
     this.creationLocks.set(record.id, promise);
-    return promise;
+    const runtime = await promise;
+    if (!recovery && this.pendingRuntimeTransitions.has(record.id) && !runtime.busy) {
+      await this.applyPendingRuntimeTransition(record.id);
+      Object.assign(record, this.store.get(record.id) ?? record);
+      return this.getOrStartRuntime(record, recovery, beforeCache);
+    }
+    return runtime;
   }
 
   hasPendingRuntimeTransition(sessionId: string): boolean { return this.pendingRuntimeTransitions.has(sessionId); }
 
   /** Keep a busy runtime's selection until its prompt ends; apply before reuse. */
-  async transitionWhenIdle(sessionId: string, apply: () => Promise<void>, opts?: { replacePending?: boolean }): Promise<void> {
+  async transitionWhenIdle(sessionId: string, apply: (keepSessionOnCwdChange?: boolean) => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean; cwdChanged?: boolean; keepSessionOnCwdChange?: boolean }): Promise<void> {
     const applying = this.pendingRuntimeTransitions.get(sessionId)?.applying;
     if (applying) await applying;
     this.queueRuntimeTransition(sessionId, apply, opts);
@@ -981,21 +998,109 @@ export class SessionRouter {
   }
 
   /** Register a committed selection without touching its current execution. */
-  queueRuntimeTransition(sessionId: string, apply: () => Promise<void>, opts?: { replacePending?: boolean }): void {
+  queueRuntimeTransition(sessionId: string, apply: (keepSessionOnCwdChange?: boolean) => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean; cwdChanged?: boolean; keepSessionOnCwdChange?: boolean }): void {
     // Coalesce saves; a seeded attachment supersedes an earlier reset.
     if (opts?.replacePending || !this.pendingRuntimeTransitions.has(sessionId)) {
-      this.pendingRuntimeTransitions.set(sessionId, { apply });
+      this.pendingRuntimeTransitions.set(sessionId, { apply, ...(opts?.reload ? { reload: true } : {}),
+        ...(opts?.cwdChanged ? { keepSessionOnCwdChange: opts.keepSessionOnCwdChange === true } : {}) });
+    } else {
+      const pending = this.pendingRuntimeTransitions.get(sessionId)!;
+      if (opts?.reload) pending.reload = true;
+      if (opts?.cwdChanged) pending.keepSessionOnCwdChange = pending.keepSessionOnCwdChange !== false && opts.keepSessionOnCwdChange === true;
     }
   }
 
-  private async applyPendingRuntimeTransition(sessionId: string): Promise<void> {
+  /** Apply committed settings after the target's FIFO becomes idle, before reuse or rebuild. */
+  async applyPendingRuntimeTransition(sessionId: string): Promise<void> {
     const pending = this.pendingRuntimeTransitions.get(sessionId);
     if (!pending) return;
-    pending.applying ??= Promise.resolve().then(pending.apply).finally(() => {
-      this.pendingRuntimeTransitions.delete(sessionId);
+    const runtime = this.runtimes.get(sessionId);
+    pending.applying ??= Promise.resolve().then(async () => {
+      await pending.apply(pending.keepSessionOnCwdChange);
+      if (pending.reload && runtime && this.runtimes.get(sessionId) === runtime) {
+        await this.invalidate(sessionId, { clearAcpSession: false });
+      }
+    }).catch(async err => {
+      this.logger.warn({ err, sessionId }, "failed to apply saved runtime selection");
+      const current = this.runtimes.get(sessionId);
+      if (runtime && current === runtime) await this.invalidate(sessionId, { clearAcpSession: false });
+      else if (current && this.pendingRuntimeTransitions.get(sessionId) === pending) {
+        this.queueRuntimeTransition(sessionId, pending.apply, { replacePending: true, reload: pending.reload,
+          cwdChanged: pending.keepSessionOnCwdChange !== undefined, keepSessionOnCwdChange: pending.keepSessionOnCwdChange });
+      }
+      throw err;
+    }).finally(() => {
+      if (this.pendingRuntimeTransitions.get(sessionId) === pending) this.pendingRuntimeTransitions.delete(sessionId);
     });
     await pending.applying;
   }
+
+  /** The shared idle transition for a saved selection, including retained adoption. */
+  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false): Promise<void> {
+    const after = this.describeConfig(record);
+    const cwdChanged = before.cwd?.value !== after.cwd?.value;
+    const agentChanged = before.agent.value !== after.agent.value;
+    const locationChanged = before.location.value !== after.location.value;
+    const modelChanged = before.model.value !== after.model.value;
+    const effortChanged = before.effort.value !== after.effort.value;
+    const fastModeChanged = before.fastMode.value !== after.fastMode.value;
+    if (!cwdChanged && !agentChanged && !locationChanged && !modelChanged && !effortChanged && !fastModeChanged) return;
+
+    const binding = { agentId: after.agent.value, location: after.location.value };
+    const model = this.modelCatalog.model(binding, after.model.value);
+    const reset = detectSessionReset({
+      previousAgentId: before.agent.value,
+      nextAgentId: after.agent.value,
+      locationChanged,
+      modelChanged,
+      modelApplicationMode: model?.applicationMode ?? "reload",
+      fastModeChanged: fastModeNeedsFreshSession({ descriptor: this.getProfile(after.agent.value, after.location.value)?.fastMode,
+        nextFastMode: after.fastMode.value, fastModeChanged, modelChanged, agentChanged }),
+    });
+    if (reset.sessionReset) {
+      await this.invalidate(record.id, {
+        clearAcpSession: true,
+        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}` },
+        clearStartFailure: true,
+        operatorIntent: "replace-session",
+      });
+      const current = this.store.get(record.id) ?? record;
+      this.store.upsert({ ...current, acpSessionId: "", updatedUtc: new Date().toISOString() }, {
+        source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}`,
+      });
+      return;
+    }
+
+    if (cwdChanged) {
+      if (keepSessionOnCwdChange) await this.invalidate(record.id, { clearAcpSession: false, clearStartFailure: true });
+      else await this.invalidate(record.id, { clearAcpSession: true, clearStartFailure: true,
+        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
+        operatorIntent: "replace-session" });
+      return;
+    }
+
+    const mechanism = model?.effort.mechanism;
+    if (
+      (modelChanged && (model?.applicationMode ?? "reload") === "reload") ||
+      (effortChanged && (!model || mechanism === "meta" || mechanism === "spawnArgs" || after.effort.value === null))
+    ) {
+      await this.invalidate(record.id, { clearAcpSession: false });
+      return;
+    }
+
+    const runtime = this.getRuntime(record.id);
+    if (runtime) {
+      const selection = this.modelCatalog.resolve(binding, {
+        model: after.model.value,
+        effort: after.effort.value ?? undefined,
+      });
+      if (modelChanged) await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
+      if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
+        await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
+      }
+    }
+  }
+
 
   /** Drop a runtime from the cache (e.g. on session/not-found).
    *  #76: MUST NOT clear turn-resume markers. User cancel and host shutdown
@@ -1341,12 +1446,15 @@ export class SessionRouter {
     child: Parameters<AgentRuntime["attachRecovery"]>[0],
     acpSessionId: string,
     retained?: { busy: boolean },
+    submissionId?: string,
+    executionLocation?: string,
   ): AgentRuntime {
     if (this.runtimes.has(record.id) || this.creationLocks.has(record.id) || this.retirements.has(record.id)) {
       throw new Error("thread runtime is already owned by this controller");
     }
-    const runtime = this.makeAttachedRuntime(record, this.planRuntimeSpawn(record, true), child, acpSessionId, retained);
+    const runtime = this.makeAttachedRuntime(record, this.planRuntimeSpawn(record, true), child, acpSessionId, retained, submissionId, executionLocation);
     this.runtimes.set(record.id, runtime);
+    this.bindRecordLocation(record);
     return runtime;
   }
 
@@ -1376,26 +1484,44 @@ export class SessionRouter {
     const cached = this.runtimes.get(record.id);
     if (cached || this.creationLocks.has(record.id) || this.retirements.has(record.id)) return cached;
     const plan = this.planRuntimeSpawn(record, true);
-    const mux = this.executionBridge?.muxForSession(record.id);
+    const mux = this.executionBridge?.muxForLocation(plan.location);
     if (!mux?.adopt || mux.isBound?.(slot.slot)) return undefined;
     const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
     const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
     try {
-      const runtime = this.adoptRecoveryRuntime(record, child, record.acpSessionId, { busy });
+      const runtime = this.adoptRecoveryRuntime(record, child, record.acpSessionId, { busy }, slot.recovery?.submissionId);
       this.logger.info({ sessionId: record.id, location: plan.location, slot: slot.slot }, "reattached retained session");
       return runtime;
     } catch (error) { child.detach?.(); throw error; }
   }
 
   private makeAttachedRuntime(record: SessionRecord, plan: RuntimeSpawnPlan,
-    child: Parameters<AgentRuntime["attachRecovery"]>[0], acpSessionId: string, retained?: { busy: boolean }): AgentRuntime {
-    const runtime = this.makeRuntime(record, plan, plan.model, plan.effort);
+    child: Parameters<AgentRuntime["attachRecovery"]>[0], acpSessionId: string, retained?: { busy: boolean }, submissionId?: string,
+    executionLocation = plan.location): AgentRuntime {
+    const runtime = this.makeRuntime(record, plan, plan.model, plan.effort, executionLocation);
     const cfg = this.store.readConfig(this.store.get(record.id) ?? record);
     const modes = cfg.codexModes;
     const capabilities = cfg.acpPromptCapabilities;
     runtime.attachRecovery(child, acpSessionId, modes?.sessionId === acpSessionId ? modes : undefined,
       Date.parse(record.updatedUtc), retained,
       capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined);
+    const slot = runtime.getSlot();
+    // The exact retained submission predates any selection saved during its turn.
+    const attempt = slot === undefined || !submissionId ? null
+      : this.store.turnAttempts.findByRemoteSlot(plan.location, slot, submissionId);
+    const identity = attempt && attempt.acpSessionId === acpSessionId && attempt.spec.target === record.channelRef
+      ? parseExecutionIdentity(attempt.identity) : null;
+    const current = this.describeConfig(record);
+    if (identity && identity.agent === current.agent.value && identity.location === current.location.value && (
+      identity.model !== current.model.value || identity.effort !== (current.effort.value ?? "")
+    )) {
+      const before = { ...current,
+        model: { ...current.model, value: identity.model },
+        effort: { ...current.effort, value: identity.effort || null },
+      };
+      this.queueRuntimeTransition(record.id, keepSessionOnCwdChange =>
+        this.applySavedRuntimeSelection(this.store.get(record.id) ?? record, before, keepSessionOnCwdChange));
+    }
     if (capabilities?.sessionId !== acpSessionId) {
       this.logger.warn({ sessionId: record.id, acpSessionId },
         "retained session has no recorded prompt capabilities; attachments use the existing file fallback");
@@ -1499,7 +1625,7 @@ export class SessionRouter {
     if (!this.executionBridge?.isBridgeSession(record.id)) {
       throw new Error(`Session ${record.id} has no execution bridge binding`);
     }
-    const mux = this.executionBridge.muxForSession(record.id);
+    const mux = this.executionBridge.muxForLocation(location);
     if (!mux) {
       // Refuse this host-bound session only. Other bridge locations and all
       // non-agent control-plane surfaces remain available (#575 blast radius).
@@ -1544,7 +1670,9 @@ export class SessionRouter {
     const location =
       locationOverride ??
       resolveThreadLocation({ threadPresets: this.threadPresets }, record.channelRef);
-    this.bindSessionLocationFn?.(record.id, location);
+    const runtime = this.runtimes.get(record.id);
+    const executionLocation = runtime ? this.runtimeLocations.get(runtime) : location;
+    if (executionLocation !== undefined) this.bindSessionLocationFn?.(record.id, executionLocation);
     return location;
   }
 
@@ -1629,14 +1757,14 @@ export class SessionRouter {
 
   private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }): Promise<AgentRuntime> {
     const plan = this.planRuntimeSpawn(record);
-    const mux = this.executionBridge?.muxForSession(record.id);
+    const mux = this.executionBridge?.muxForLocation(plan.location);
     if (record.acpSessionId && mux?.adopt && plan.bridgeHealth?.sendCmd) {
       const reply = await plan.bridgeHealth.sendCmd("listSlots", {}) as { health?: BridgeSlotHealth[] };
       const slot = reply.health?.find(row => row.alive && this.retainedSlotSession(plan.location, row)?.id === record.id);
       if (slot) {
         const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
         const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
-        try { return this.makeAttachedRuntime(record, plan, child, record.acpSessionId, { busy }); }
+        try { return this.makeAttachedRuntime(record, plan, child, record.acpSessionId, { busy }, slot.recovery?.submissionId); }
         catch (error) { child.detach(); throw error; }
       }
     }
@@ -1715,6 +1843,7 @@ export class SessionRouter {
     plan: RuntimeSpawnPlan,
     model: string,
     effort: string | undefined,
+    executionLocation = plan.location,
   ): AgentRuntime {
     const { agentId, location, profile, effortDescriptor, mcpServers } = plan;
     const runtime = new AgentRuntime({
@@ -1761,6 +1890,7 @@ export class SessionRouter {
         ? { loadSessionTimeoutMs: this.sessionLoadTimeoutMs }
         : {}),
     });
+    this.runtimeLocations.set(runtime, executionLocation);
     runtime.modelOverride = model;
     runtime.effortOverride = effort;
     return runtime;

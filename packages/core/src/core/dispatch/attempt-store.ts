@@ -1235,11 +1235,13 @@ export class TurnAttemptStore {
     return settled;
   }
 
-  findByRemoteSlot(location: string, slot: number): TurnAttempt | null {
+  findByRemoteSlot(location: string, slot: number, submissionId?: string): TurnAttempt | null {
     const row = this.db.prepare(`SELECT id FROM turn_attempts
       WHERE json_extract(runtime_json, '$.remoteRecovery.location')=?
-        AND json_extract(runtime_json, '$.remoteRecovery.slot')=? ORDER BY updated_utc DESC LIMIT 1`)
-      .get(location, slot) as { id: string } | undefined;
+        AND json_extract(runtime_json, '$.remoteRecovery.slot')=?
+        AND (? IS NULL OR json_extract(runtime_json, '$.remoteRecovery.submissionId')=?)
+      ORDER BY updated_utc DESC LIMIT 1`)
+      .get(location, slot, submissionId ?? null, submissionId ?? null) as { id: string } | undefined;
     return row ? this.get(row.id) : null;
   }
 

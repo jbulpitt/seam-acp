@@ -133,6 +133,14 @@ process.stdin.on("data", (chunk) => {
         } else finish();
       } else {
         update("working on it");
+        if (process.env.FAKE_AGENT_PROMPT_GATE) {
+          const timer = setInterval(() => {
+            if (!fs.existsSync(process.env.FAKE_AGENT_PROMPT_GATE)) return;
+            clearInterval(timer);
+            update("ORIGINAL_FINISHED");
+            send({ id: message.id, result: { stopReason: "end_turn" } });
+          }, 20);
+        }
       }
     }
   }

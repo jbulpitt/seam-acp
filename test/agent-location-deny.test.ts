@@ -216,7 +216,7 @@ describe("#474 SessionRouter: copilot@remote-a still plans; copilot@local does n
         registry: { mint: () => "token", peek: () => "token" } as never,
         getPort: () => undefined,
         isBridgeSession: () => true,
-        muxForSession: () => ({ spawn() {}, rpc: async () => ({}), releaseStdin() {} }) as never,
+        muxForLocation: () => ({ spawn() {}, rpc: async () => ({}), releaseStdin() {} }) as never,
       },
     });
     installAgentLocationDeny(router, deny);

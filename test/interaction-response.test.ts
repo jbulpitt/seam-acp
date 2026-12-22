@@ -89,7 +89,7 @@ describe("central slash acknowledgement", () => {
       config: {}, logger, plugins: { slash: new SlashRegistry(logger) },
       channelQueues: new Map(), activeTurnSettles: new Set(), pendingContinuations: new Set(),
       dispatchAcquisitions: new Set(), restartCutoff: true,
-      router: { getRuntime: () => undefined }, tryFireParked: async () => {},
+      router: { getRuntime: () => undefined, applyPendingRuntimeTransition: async () => {} }, tryFireParked: async () => {},
       store: testSessionStore({
         get: () => ({ id: "discord:thread", platform: "discord", channelRef: "thread", acpSessionId: binding }),
         getByChannel: () => ({ id: "discord:thread", platform: "discord", channelRef: "thread", acpSessionId: binding }),

@@ -141,7 +141,7 @@ describe("markSessionBridge is called on start when location is a bridge id (#84
         registry: new SeamTokenRegistry(),
         getPort: () => undefined,
         isBridgeSession: () => true,
-        muxForSession: () => ({}) as any,
+        muxForLocation: () => ({}) as any,
       },
     });
     const plan = router.planRuntimeSpawn(makeRecord({
@@ -179,7 +179,7 @@ describe("markSessionBridge is called on start when location is a bridge id (#84
         registry,
         getPort: () => 18765,
         isBridgeSession: (sessionId) => sessionBridge.has(sessionId),
-        muxForSession: () => undefined,
+        muxForLocation: () => undefined,
       },
     });
 
@@ -209,7 +209,7 @@ describe("markSessionBridge is called on start when location is a bridge id (#84
         bindSessionLocation: (sessionId, location) => {
           marked.push({ sessionId, location });
         },
-        muxForSession: () => ({
+        muxForLocation: () => ({
           spawn: () => Object.assign(new EventEmitter(), {
             slot: 1,
             stdin: new PassThrough(),

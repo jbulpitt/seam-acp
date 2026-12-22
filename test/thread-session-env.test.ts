@@ -30,7 +30,7 @@ function harness(row = record()) {
     lookupAgentChannelRestriction: () => ({ state: "absent" }), needsAgyIdentityRebuild: () => false };
   const modelCatalog = fixtureModelCatalog([profile]);
   const router = new SessionRouter({ logger, store, profiles: [profile], modelCatalog,
-    defaultAgentId: "claude", defaultModel: "default", executionBridge: { isBridgeSession: () => true, muxForSession: () => mux },
+    defaultAgentId: "claude", defaultModel: "default", executionBridge: { isBridgeSession: () => true, muxForLocation: () => mux },
     threadPresets: new Map([[row.channelRef, { location: "gh-server" }]]) } as any);
   const hub = { get: () => ({ mux }), markSessionBridge: vi.fn(), mcpServersForBridgeSpawn: () => undefined };
   const orchestrator = Object.assign(Object.create(Orchestrator.prototype), { store, router, modelCatalog, bridgeHub: hub, logger,

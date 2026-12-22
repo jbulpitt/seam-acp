@@ -2559,6 +2559,9 @@ export class Orchestrator {
     await previous;
     try {
       if (!recovered && this.store.getInbound(msg.messageId)) { msg.onAdmitted?.(); return; }
+      if (/^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, msg.channel.id, msg.messageId)) {
+        msg = { ...msg, preemptive: false };
+      }
       const interrupt = msg.userMessageAction === "interrupt";
       await this.handleAdmittedUserMessage({ ...msg, onAdmitted: () => {
         msg.onAdmitted?.();
@@ -2604,11 +2607,13 @@ export class Orchestrator {
       }
     }
 
-    const waiting = this.isChannelBusy(msg.channel) || !!this.store.getParkedByChannel(msg.channel.platform, channelId);
+    const parkedPrompt = this.store.getParkedByChannel(msg.channel.platform, channelId);
+    const waiting = this.isChannelBusy(msg.channel) || !!parkedPrompt;
     const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
       : this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt";
-    if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" && busyMode === "queue" &&
-        waiting)) {
+    if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" &&
+        ((busyMode === "queue" && waiting) || (!recovered && !preemptive && parkedPrompt && msg.messageId &&
+          /^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
       await this.appendQueuedUserMessage(msg);
       return;
     }
@@ -3404,13 +3409,10 @@ export class Orchestrator {
    * Catch up after the adapter is ready, starting after the newest durable
    * inbound message to cover shutdown refusals and gateway downtime.
    */
-  async catchUpAfterRestart(): Promise<void> {
+  async catchUpAfterRestart(after: string | null = this.store.newestInboundMessageId(this.adapter.platform) ?? null): Promise<void> {
     if (!this.adapter.catchUpMessagesAfter) return;
-    const platform = this.adapter.platform;
-    const after = this.store.newestInboundMessageId(platform);
     if (!after) return;
-    const found = await this.adapter.catchUpMessagesAfter(after);
-    this.logger.info({ platform, after, found }, "caught up on platform messages sent during the restart");
+    await this.adapter.catchUpMessagesAfter(after);
   }
 
   /**
@@ -6721,10 +6723,14 @@ export class Orchestrator {
         ...(effort ? { effort } : {}),
         sessionId: args.sessionId ?? restrictionChannelId,
       });
+      const effortDescriptor = this.modelCatalog.model(
+        { agentId: profile.id, location }, model ?? "default"
+      )?.effort;
       rt = new AgentRuntime({
         profile,
         logger: this.logger.child({ compaction: "seed" }),
         ...this.router.permissionOptions(args.sessionId ? this.store.get(args.sessionId) ?? undefined : undefined),
+        ...(effortDescriptor ? { effortDescriptor } : {}),
         mcpServers: launch.mcpServers,
         spawnFn: launch.spawnFn,
       });
@@ -7310,7 +7316,7 @@ export class Orchestrator {
         ? `\`${field.after}\`\nChanged from \`${field.before}\``
         : `\`${field.after}\` *(no change)*`;
     const runtime = outcome.resetPending
-      ? "Session reset pending; current turn finishes unchanged, next turn starts a fresh session"
+      ? "Settings saved; applies when the current reply finishes; runtime unchanged for now"
       : outcome.sessionReset
       ? `Fresh ACP session${outcome.resetReason ? ` — ${outcome.resetReason}` : ""}`
       : outcome.runtimeReloaded
@@ -14828,9 +14834,12 @@ export class Orchestrator {
         return { ok: false, error };
       }
       const applied = nextLevel === INHERIT_VALUE ? this.router.describeConfig(this.store.get(record.id) ?? record).effort : null;
+      const timing = this.router.hasPendingRuntimeTransition(record.id)
+        ? "saved; applies when the current reply finishes."
+        : "applies on your next message.";
       await replyToInteraction(i, applied
-        ? `Reasoning effort: \`${applied.value ?? "default"}\` (from ${applied.source}) — applies on your next message.`
-        : `Reasoning effort set to \`${nextLevel}\` — applies on your next message.`);
+        ? `Reasoning effort: \`${applied.value ?? "default"}\` (from ${applied.source}) — ${timing}`
+        : `Reasoning effort set to \`${nextLevel}\` — ${timing}`);
       return { ok: true };
     };
 
@@ -15613,6 +15622,9 @@ export class Orchestrator {
           recoveryRecord,
           child,
           binding.acpSessionId,
+          undefined,
+          binding.submissionId,
+          binding.location,
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;
@@ -18071,12 +18083,18 @@ export class Orchestrator {
     const busy = this.channelQueues.has(queueRef);
     let queueHeld = true;
     const queued = this.queueOnChannel(queueRef, async fence => {
-      const record = this.recordForChannel(channel.id, channel.platform);
-      if (!record) throw new Error("No session record is bound to this thread.");
-      return work(record, () => {
+      const beforeAttach = (): void => {
         this.assertQueueFence(fence);
         if (!queueHeld) throw new Error("The rebuild was dropped after its queue position was released.");
-      });
+      };
+      beforeAttach();
+      const bound = this.recordForChannel(channel.id, channel.platform);
+      if (!bound) throw new Error("No session record is bound to this thread.");
+      await this.router.applyPendingRuntimeTransition(bound.id);
+      beforeAttach();
+      const record = this.store.get(bound.id);
+      if (!record) throw new Error("No session record is bound to this thread.");
+      return work(record, beforeAttach);
     }).catch(error => { queueHeld = false; throw error; });
     if (busy && notifyWaiting) this.trackContinuation(Promise.resolve()
       .then(async () => { await notifyWaiting("The rebuild will start when the current reply finishes."); })
@@ -18618,7 +18636,7 @@ export class Orchestrator {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean }
     | { ok: false; message: string; rollbackError: string }
   > {
     return this.getConfigApplyPlan().applyPreparedConfigSet(record, channel, request, prepared, actor, opts);

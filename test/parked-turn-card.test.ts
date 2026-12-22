@@ -7,23 +7,13 @@ import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
-import { parkedTurnAction as legacyParkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext } from "../packages/core/src/core/parked-turn-card.js";
+import { parkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext } from "../packages/core/src/core/parked-turn-card.js";
 import { DispatchSuspendedError, type TurnAttempt } from "../packages/core/src/core/dispatch/attempt-store.js";
 import type { ScheduledPrompt } from "../packages/core/src/core/scheduled-prompts/types.js";
 import { TurnStatus } from "../packages/core/src/core/status-panel.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import { DiscordAdapter } from "../packages/core/src/platforms/discord/adapter.js";
 import { SyntheticInteraction } from "../packages/core/src/platforms/discord/synthetic-interaction.js";
-
-import { continuationRecoveryAction } from "../packages/core/src/core/continuation-recovery-card.js";
-
-// Both saved legacy Cancel and the new Stop exercise the existing cancellation policy.
-function parkedTurnAction(payload?: string) {
-  const legacy = legacyParkedTurnAction(payload);
-  if (legacy) return legacy;
-  const recovery = continuationRecoveryAction(payload);
-  return recovery ? { action: recovery.action === "stop" ? "cancel" : recovery.action, attemptId: recovery.attemptId } : null;
-}
 
 let dir: string;
 let store: SessionStore;
@@ -38,12 +28,7 @@ function controller() {
   orch.logger = logger;
   orch.config = { DATA_DIR: dir, REPOS_ROOT: dir, DISCORD_ALLOWED_USER_IDS: new Set(["user"]),
     channelPresets: new Map(), threadPresets: new Map() };
-  orch.router = { ensureSessionRecord: ({ channelRef, platform = "discord" }: any) => {
-    const id = `${platform}:${channelRef}`;
-    if (!store.get(id)) store.upsert({ id, platform, channelRef, parentRef: "parent", agentId: "codex",
-      acpSessionId: "original-acp", repoPath: dir, configJson: "{}", createdUtc: new Date().toISOString(), updatedUtc: new Date().toISOString() });
-    return store.get(id)!;
-  } };
+  orch.router = { ensureSessionRecord: ({ channelRef, platform = "discord" }: any) => ({ id: `${platform}:${channelRef}`, platform, channelRef, parentRef: "parent" }) };
   const watcher = new DispatchWatcher({ dataDir: dir, logger: logger as any, attempts: store.turnAttempts, onDispatch: async () => {} });
   watchers.push(watcher);
   orch.dispatchWatcher = watcher;
@@ -111,7 +96,7 @@ describe("recorded parked-turn context", () => {
     expect(card.body).toContain("Parked <t:1791300622:R>");
     expect(card.body).toContain("actual scheduled cause");
     expect(card.body).not.toMatch(/changed name|changed prompt|<#worker>/);
-    expect(card.options.map(option => parkedTurnAction(option.payload)?.action).filter(action => action !== "rebuild")).toEqual(["resume", "cancel"]);
+    expect(card.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel"]);
   });
 
   it("shows handoff requester, target and original prompt without generated provenance", () => {
@@ -142,18 +127,19 @@ describe("recorded parked-turn context", () => {
     expect(context.at(-1)).toContain("Parked <t:1791300620:R>");
   });
 
-  it("keeps the existing card when notice bookkeeping is repeated", async () => {
+  it("keeps the existing card when only notice bookkeeping advances the attempt update", async () => {
     const orch = controller();
     await orch.postParkedTurnNotice("worker", store.turnAttempts.get(id), "connection unavailable");
     const original = store.listOpenChoiceCards("discord", "worker")[0]!;
-    expect(store.turnAttempts.markStallNoticeDelivered(id, "2030-01-01T00:00:00Z")).toBe(false);
+    expect(store.turnAttempts.markStallNoticeDelivered(id, "2030-01-01T00:00:00Z")).toBe(true);
+    expect(store.turnAttempts.get(id)!.updatedUtc).toBe("2030-01-01T00:00:00Z");
     await orch.postParkedTurnNotice("worker", store.turnAttempts.get(id), "connection unavailable");
     const notices = store.listOpenChoiceCards("discord", "worker");
     expect(notices).toHaveLength(1);
     expect(notices[0]!.id).toBe(original.id);
     expect(notices[0]!.body).toBe(original.body);
     expect(orch.adapter.sendChoiceCard).toHaveBeenCalledTimes(1);
-    expect(orch.adapter.editChoiceCard).toHaveBeenCalledOnce();
+    expect(orch.adapter.editChoiceCard).not.toHaveBeenCalled();
   });
 
   it("omits unavailable names, identities and timestamps instead of substituting creation time", () => {
@@ -194,8 +180,9 @@ describe("durable parked-turn notice actions", () => {
     const cards = store.listOpenChoiceCards(platform, expected);
     expect(cards).toHaveLength(1);
     expect(cards[0]!.body).toContain(cause);
-    expect(cards[0]!.options.map(option => parkedTurnAction(option.payload)).filter(action => action?.action !== "rebuild")).toEqual([
+    expect(cards[0]!.options.map(option => parkedTurnAction(option.payload))).toEqual([
       { action: "resume", attemptId: spec.id }, { action: "cancel", attemptId: spec.id },
+      ...(platform === "google-chat" ? [{ action: "rebuild", attemptId: spec.id, generation: 1 }] : []),
     ]);
     expect(store.turnAttempts.get(spec.id)).toMatchObject({ state: "suspended", generation: 1,
       acpSessionId: "original-acp", promptStarted: true, stalledReason: cause, outcome: null,
@@ -214,7 +201,7 @@ describe("durable parked-turn notice actions", () => {
     expect(posted).toMatchObject({ messageId: "notice", jumpUrl: "https://discord.com/channels/g/worker/notice" });
     const card = store.listOpenChoiceCards("discord", "worker")[0]!;
     const native = new SyntheticInteraction({ kind: "button", channelId: "worker", messageId: "notice",
-      customId: makeChoiceCustomId(card.id, card.options.findIndex(option => parkedTurnAction(option.payload)?.action === "cancel")) }, {
+      customId: makeChoiceCustomId(card.id, 1) }, {
       client: {} as never, channel: { id: "worker", parentId: "parent",
         send: vi.fn(async () => ({ id: "private-reply" })) } as never,
       user: { id: "user", username: "Ada" } as never, member: null, message: { id: "notice" } as never,
@@ -243,20 +230,20 @@ describe("durable parked-turn notice actions", () => {
     const first = controller();
     await first.postParkedTurnNotice("worker", store.turnAttempts.get(id), "real cause: connection unavailable");
     const card = store.listOpenChoiceCards("discord", "worker")[0]!;
-    expect(parkedTurnAction(card.options.find(option => parkedTurnAction(option.payload)?.action === "cancel")!.payload)).toEqual({ action: "cancel", attemptId: id });
+    expect(parkedTurnAction(card.options[1]!.payload)).toEqual({ action: "cancel", attemptId: id });
     store.close();
     store = new SessionStore(path.join(dir, "seam.db"));
     const recovered = controller();
-    const interaction = click(card.id, card.options.findIndex(option => parkedTurnAction(option.payload)?.action === "cancel"));
+    const interaction = click(card.id, 1);
     await recovered.handleChoiceCardInteraction(interaction);
     expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
     expect(store.turnAttempts.get(id)?.spec.prompt).toBe("ORIGINAL-BRIEF-DO-NOT-REPLAY");
     expect(store.getChoiceCard(card.id)?.status).not.toBe("open");
     expect(recovered.adapter.editChoiceCard.mock.calls.at(-1)?.[1]).toMatchObject({
-      disabled: true, hideButtons: true, panel: { footer: "Stopped",
-        fields: expect.arrayContaining([{ name: "Status", value: "Stopped" }]) },
+      disabled: true, hideButtons: true, panel: { footer: "Cancelled",
+        fields: expect.arrayContaining([{ name: "Status", value: "Cancelled" }]) },
     });
-    const secondClick = click(card.id, card.options.findIndex(option => parkedTurnAction(option.payload)?.action === "cancel"));
+    const secondClick = click(card.id, 1);
     await recovered.handleChoiceCardInteraction(secondClick);
     expect(secondClick.replyEphemeral).toHaveBeenCalledWith("This card is closed.");
   });
@@ -285,7 +272,7 @@ describe("durable parked-turn notice actions", () => {
     orch.adapter.getThreadLiveState = async () => ({ locked: true, archived: false });
     const interaction = click(card.id, 0);
     await orch.handleChoiceCardInteraction(interaction);
-    expect(interaction.followUpEphemeral).toHaveBeenCalledWith(expect.stringMatching(/Cannot resume|continuation.*unavailable/i));
+    expect(interaction.followUpEphemeral).toHaveBeenCalledWith(expect.stringMatching(/Cannot resume/));
     expect(store.getChoiceCard(card.id)?.clickCount).toBe(0);
   });
 
@@ -305,7 +292,7 @@ describe("durable parked-turn notice actions", () => {
     expect((await orch.collectInterruptedRows("worker")).find((row: any) => row.id === probeId).actions).toEqual(expected);
     await orch.postParkedTurnNotice("worker", store.turnAttempts.get(probeId), "fixture load failure");
     const card = store.listOpenChoiceCards("discord", "worker")[0]!;
-    expect(card.options.map((option: any) => parkedTurnAction(option.payload)?.action).filter((action: string | undefined) => action !== "rebuild")).toEqual(expected);
+    expect(card.options.map((option: any) => parkedTurnAction(option.payload)?.action)).toEqual(expected);
     const refusal = await orch.workflowActionRefusal("resume", probeId, "worker");
     expect(refusal).toBeNull();
     expect(card.body).not.toContain("Resume isn't available:");
@@ -328,7 +315,7 @@ describe("durable parked-turn notice actions", () => {
     orch.dispatchWatcher = { listStaleRunning: async () => [] };
     await orch.postParkedTurnNotice("worker", store.turnAttempts.get(probeId), "fixture load failure");
     const card = store.listOpenChoiceCards("discord", "worker")[0]!;
-    expect(card.options.map((option: any) => parkedTurnAction(option.payload)?.action).filter((action: string | undefined) => action !== "rebuild")).toEqual(["resume", "cancel"]);
+    expect(card.options.map((option: any) => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel"]);
     expect(await orch.dispatchContinuationRefusal(spec)).toBeNull();
     expect(card.body).not.toContain("continuation cannot be distinguished from replaying");
   });
@@ -438,16 +425,16 @@ describe("durable parked-turn notice actions", () => {
     const recovered = store.listOpenChoiceCards("discord", "worker");
     expect(recovered).toHaveLength(1);
     expect(recovered[0]!.id).not.toBe(posted.choiceId);
-    expect(recovered[0]!.options.map(option => parkedTurnAction(option.payload)?.action).filter(action => action !== "rebuild")).toEqual(["resume", "cancel"]);
-    expect(recovered[0]!.options.map(option => option.label)).toEqual(["Resume", "Rebuild", "Stop"]);
-    expect(recovered[0]!.body).toContain("Resume continues this interrupted attempt");
+    expect(recovered[0]!.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel"]);
+    expect(recovered[0]!.options.map(option => option.label)).toEqual([expect.stringMatching(/^Resume /), expect.stringMatching(/^Cancel /)]);
+    expect(recovered[0]!.body).toContain("continue under the thread's current configuration, or Cancel");
     expect(store.getChoiceCard(posted.choiceId)?.status).toBe("cancelled");
     expect(orch.adapter.sendChoiceCard).toHaveBeenCalledTimes(1);
     expect(orch.adapter.editChoiceCard).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ disabled: true, hideButtons: true }));
 
     await orch.observeRetainedDispatch(spec);
     expect(orch.adapter.sendChoiceCard).toHaveBeenCalledTimes(1);
-    expect(orch.adapter.editChoiceCard).toHaveBeenCalledTimes(2);
+    expect(orch.adapter.editChoiceCard).toHaveBeenCalledTimes(1);
     expect(store.turnAttempts.get(id)?.state).toBe("suspended");
   });
 

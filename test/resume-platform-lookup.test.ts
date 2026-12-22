@@ -7,19 +7,9 @@ import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
-import { parkedTurnAction as legacyParkedTurnAction } from "../packages/core/src/core/parked-turn-card.js";
+import { parkedTurnAction } from "../packages/core/src/core/parked-turn-card.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import type { ScheduledPrompt } from "../packages/core/src/core/scheduled-prompts/types.js";
-
-import { continuationRecoveryAction } from "../packages/core/src/core/continuation-recovery-card.js";
-
-// Both saved legacy Cancel and the new Stop exercise the existing cancellation policy.
-function parkedTurnAction(payload?: string) {
-  const legacy = legacyParkedTurnAction(payload);
-  if (legacy) return legacy;
-  const recovery = continuationRecoveryAction(payload);
-  return recovery ? { action: recovery.action === "stop" ? "cancel" : recovery.action, attemptId: recovery.attemptId } : null;
-}
 
 let dir: string, store: SessionStore;
 const watchers: DispatchWatcher[] = [];
@@ -194,7 +184,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(store.scheduledOccurrences.get(id)?.settled).toBe(false);
     const retainedCard = store.getChoiceCard(card.id)!;
     expect(retainedCard.status).toBe("open");
-    expect(retainedCard.options.map(option => parkedTurnAction(option.payload)?.action).filter(action => action !== "rebuild")).toEqual(["resume", "cancel"]);
+    expect(retainedCard.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel", "rebuild"]);
     expect(await orch.workflowActionRefusal("resume", id, "worker")).toBeNull();
     expect(await orch.workflowActionRefusal("cancel", id, "worker")).toBeNull();
   });
@@ -369,7 +359,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(resume).not.toHaveBeenCalled();
     expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1, acpSessionId: "original-acp" });
     const card = store.listOpenChoiceCards(platform, "worker")[0]!;
-    expect(card.options.map(option => parkedTurnAction(option.payload)?.action).filter(action => action !== "rebuild")).toContain("resume");
+    expect(card.options.map(option => parkedTurnAction(option.payload)?.action)).toContain("resume");
     orch.config.SEAM_TURN_RESUME_ENABLED = false;
     orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
     const requeue = vi.spyOn(watcher, "requeueStale").mockResolvedValue(true);
@@ -378,8 +368,8 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     await orch.handleChoiceCardInteraction({ kind: "button", channel: { platform, id: "worker", parentId: "parent" },
       customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",
       replyEphemeral: vi.fn(async () => {}), followUpEphemeral: vi.fn(async () => {}) });
-    if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true, undefined, expect.any(Function));
-    if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined, expect.any(Function));
+    if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true);
+    if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined);
   });
 
   it("hydrates the original failure deadline only at boot and respects disabled automatic resume", async () => {
@@ -466,7 +456,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const card = store.listOpenChoiceCards(platform, "worker")[0]!;
     expect(card).toBeDefined();
     expect(card.body).toContain(error.message);
-    expect(card.options.map(option => parkedTurnAction(option.payload)?.action).filter(action => action !== "rebuild")).toEqual(["resume", "cancel"]);
+    expect(card.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel", "rebuild"]);
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ err: error }), expect.any(String));
     const click = { kind: "button", channel: { platform, id: "worker", parentId: "parent" },
       customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",
@@ -480,8 +470,8 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const inbound = vi.spyOn(orch, "startRecoveredInbound").mockResolvedValue(undefined);
     await orch.handleChoiceCardInteraction(click);
     expect(click.followUpEphemeral).toHaveBeenLastCalledWith(expect.stringMatching(/continuation requested/i));
-    if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true, undefined, expect.any(Function));
-    if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined, expect.any(Function));
+    if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true);
+    if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined);
     expect(store.turnAttempts.get(id)?.generation).toBe(attempt.generation);
     expect(orch.adapter.getThreadLiveState.mock.calls.every(([channel]: any) => channel.platform === platform)).toBe(true);
   });

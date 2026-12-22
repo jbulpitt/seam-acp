@@ -221,10 +221,7 @@ import {
   type ReauthPark,
 } from "../../core/reauth-negotiation.js";
 import { reauthAcceptAttemptId, reauthChoiceSpec } from "../../core/reauth-card.js";
-import { parkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext, type ParkedTurnAction } from "../../core/parked-turn-card.js";
-import { CONTINUATION_RECOVERY_RESULT_SEPARATOR, continuationRecoveryAction, continuationRecoveryBinding, continuationRecoveryCardId, continuationRecoveryCardPrefix,
-  continuationRecoveryChoice, continuationRecoveryMatches, continuationRecoveryObsolete,
-  type ContinuationRecoveryAction } from "../../core/continuation-recovery-card.js";
+import { parkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext, PARKED_REBUILD_NOTICE, type ParkedTurnAction } from "../../core/parked-turn-card.js";
 import { readDefaultBranchHead } from "../../core/dispatch/default-branch-head.js";
 
 import { summarizeAnomalies } from "../../core/watchdog.js";
@@ -2320,7 +2317,8 @@ export class Orchestrator {
     const requester = [spec.returnTo, spec.originThreadRef].find(ref =>
       ref && (this.recordForChannel(ref) || isDiscordSnowflake(ref))) ?? spec.target;
     await this.notifyParkedTurn(stalled, requester,
-      `⚠️ Dispatch \`${spec.id}\` to <#${spec.target}> is parked: ${reason}.`);
+      `⚠️ Dispatch \`${spec.id}\` to <#${spec.target}> is parked: ${reason}.`
+    );
     this.logger.warn(
       { id: spec.id, target: spec.target, requester, reason },
       "dispatch: retained attempt quarantined as stalled"
@@ -3050,14 +3048,13 @@ export class Orchestrator {
   /** Enqueue an already-durable row without passing back through duplicate
    * admission. Used at boot and by localized recovery. */
   private startRecoveredInbound(row: InboundAdmission, operatorResume = false,
-    queueFence?: ChannelQueueFence, assertCurrent?: () => void): Promise<void> {
+    queueFence?: ChannelQueueFence): Promise<void> {
     const msg = this.inboundMessage(row);
     if (row.userMessageAction === "interrupt" && !row.interruptApplied && !queueFence) {
       return this.handleIncomingMessage(msg, row);
     }
     const run = async (fence: ChannelQueueFence) => {
       if (this.restartCutoff) return;
-      assertCurrent?.();
       if (!this.store.claimInbound(row.messageId, fence.epoch, new Date().toISOString())) return;
       try {
         const current = this.store.get(row.sessionRecordId);
@@ -15349,27 +15346,14 @@ export class Orchestrator {
     this.logger.info({ id: marker.id, reason, channel: marker.channelRef }, "live-turn abandoned");
   }
 
-  private async abandonDispatchSpec(spec: { id: string; target: string }, reason: string,
-    notifyOnward = false): Promise<void> {
+  private async abandonDispatchSpec(spec: { id: string; target: string }, reason: string): Promise<void> {
     const maxAge =
       this.config.SEAM_TURN_RESUME_MAX_AGE_SECONDS ?? TURN_RESUME_MAX_AGE_SECONDS;
-    if (notifyOnward) {
-      const attempt = this.store.turnAttempts.get(spec.id);
-      if (attempt) this.store.turnAttempts.cancel(spec.id, reason, attempt.spec.reportBack === false);
-    }
     await this.dispatchWatcher?.abandonRunning(spec.id, reason);
-    if (notifyOnward) {
-      const result = this.store.turnAttempts.get(spec.id)?.outcome;
-      if (result) {
-        const route = completionRoute(result, this.store.getDelegation(spec.id));
-        if (route.action !== "skip") await this.replayCompletedDispatch(result, route);
-      }
-    } else {
-      try {
-        this.store.updateDelegationStatus(spec.id, "abandoned");
-      } catch {
-        /* best-effort */
-      }
+    try {
+      this.store.updateDelegationStatus(spec.id, "abandoned");
+    } catch {
+      /* best-effort */
     }
     if (reason !== "thread deleted") {
       await this.postResumeNotice(spec.target, abandonedNotice(reason, maxAge));
@@ -16184,8 +16168,8 @@ export class Orchestrator {
     const message = await this.resumeTurnManually(attempt.id, queueFence);
     this.logger.info({ attempt: attempt.id, message }, "lost remote turn continuation requested");
     if (/^(Cannot resume|No interrupted)/.test(message) && attempt.spec?.target) {
-      await this.postContinuationRecoveryCard(attempt,
-        `An interrupted turn could not continue on its own: ${message}`);
+      await this.postResumeNotice(attempt.spec.target,
+        `⚠️ An interrupted turn could not continue on its own: ${message}`);
     }
   }
 
@@ -16310,10 +16294,9 @@ export class Orchestrator {
     const notice = setTimeout(() => {
       if (!target) return;
       told = true;
-      void this.publishContinuationRecoveryCard(attempt,
-        `Still reconnecting to session on \`${binding.location}\` (slot ${binding.slot}) after 15 minutes. `
-          + "The bridge is unavailable. I'll keep trying, and this turn continues as soon as it's back.", target)
-        .catch(err => this.logger.warn({ err, attemptId: attempt.id }, "recovery card was not posted"));
+      void this.postResumeNotice(target,
+        `🔌 Still reconnecting to session on \`${binding.location}\` (slot ${binding.slot}) after 15 minutes. `
+          + "I'll keep trying, and this turn continues as soon as it's back.");
     }, 15 * 60_000);
     notice.unref?.();
     let unsubscribeSettled = () => {};
@@ -16344,7 +16327,6 @@ export class Orchestrator {
    * Recovery assumes one controller per DATA_DIR to avoid duplicate continuations. */
   async recoverInterruptedTurns(): Promise<void> {
     this.loadResumeLookupRetries();
-    await this.refreshContinuationRecoveryCards();
     // A pre-prompt Cancel may commit while its controller is exiting.
     for (const attempt of this.store.turnAttempts.list("cancelled")) {
       const state = attempt.statusCardState?.status.input.state;
@@ -16998,16 +16980,12 @@ export class Orchestrator {
   }
 
   private async requestDispatchContinuation(spec: DispatchSpec, operatorResume = false,
-    onLookupFailure?: (err: unknown) => void, assertCurrent?: () => void): Promise<string | null> {
+    onLookupFailure?: (err: unknown) => void): Promise<string | null> {
     // Recheck after any boot host-readiness wait, just as operator admission
     // does. A change during that wait cannot authorize an unsafe continuation.
     const refusal = await this.dispatchContinuationRefusal(spec, onLookupFailure);
-    assertCurrent?.();
     if (refusal) return refusal;
-    const admitted = assertCurrent
-      ? await this.dispatchWatcher?.requeueStale(spec.id, operatorResume, undefined, assertCurrent)
-      : await this.dispatchWatcher?.requeueStale(spec.id, operatorResume);
-    return admitted
+    return await this.dispatchWatcher?.requeueStale(spec.id, operatorResume)
       ? null : "the suspended execution could not be authorized for continuation";
   }
 
@@ -17071,9 +17049,8 @@ export class Orchestrator {
     return `No interrupted/cancelled turn \`${id}\`.`;
   }
 
-  async cancelTurnManually(id: string, assertCurrent?: () => void, notifyOnward = false): Promise<string> {
+  async cancelTurnManually(id: string, assertCurrent?: () => void): Promise<string> {
     assertCurrent?.();
-    const reason = notifyOnward ? "stopped by operator" : "cancelled by operator";
     const completed = this.store.turnAttempts.get(id);
     if (completed?.state === "completed") {
       const cancelled = this.store.turnAttempts.abandonDelivery(id, "cancelled by operator");
@@ -17086,7 +17063,7 @@ export class Orchestrator {
     assertCurrent?.();
     const marker = live.find((m) => m.id === id);
     if (marker) {
-      await this.abandonLiveMarker(marker, reason);
+      await this.abandonLiveMarker(marker, "cancelled by operator");
       await this.retireParkedTurnCards(id);
       return `🚫 Cancelled live turn \`${id}\`.`;
     }
@@ -17094,17 +17071,14 @@ export class Orchestrator {
     assertCurrent?.();
     const spec = stale.find((s) => s.id === id);
     if (spec) {
-      await this.abandonDispatchSpec(spec, reason, notifyOnward);
+      await this.abandonDispatchSpec(spec, "cancelled by operator");
       await this.retireParkedTurnCards(id);
       return `🚫 Cancelled dispatch \`${id}\`.`;
     }
     const ledger = this.store.getDelegation(id);
     if (ledger && (ledger.status === "interrupted" || ledger.status === "running")) {
-      if (notifyOnward && completed) await this.abandonDispatchSpec(completed.spec, reason, true);
-      else {
-        this.store.updateDelegationStatus(id, "abandoned");
-        await this.dispatchWatcher?.abandonRunning(id, reason);
-      }
+      this.store.updateDelegationStatus(id, "abandoned");
+      await this.dispatchWatcher?.abandonRunning(id, "cancelled by operator");
       await this.retireParkedTurnCards(id);
       return `🚫 Cancelled \`${id}\`.`;
     }
@@ -17119,10 +17093,11 @@ export class Orchestrator {
       : `Cannot ${action} \`${id}\` — ${(action === "resume" ? row.resumeRefusal : null) ?? row.reason ?? "no action is currently available"}.`;
   }
 
-  private async performWorkflowAction(action: ParkedTurnAction, id: string, channelRef?: string): Promise<string> {
+  private async performWorkflowAction(action: ParkedTurnAction, id: string, channelRef?: string, assertCurrent?: () => void): Promise<string> {
     const refusal = await this.workflowActionRefusal(action, id, channelRef);
     if (refusal) return refusal;
-    return action === "resume" ? this.resumeTurnManually(id) : this.cancelTurnManually(id);
+    return action === "resume" ? this.resumeTurnManually(id)
+      : assertCurrent ? this.cancelTurnManually(id, assertCurrent) : this.cancelTurnManually(id);
   }
 
   private async cancelOldWorkflows(days: number, channelRef?: string): Promise<string> {
@@ -18116,7 +18091,6 @@ export class Orchestrator {
     observedAtStart: string;
     attachIntent: AttachIntent;
     onProgress?: (msg: string) => void;
-    assertCurrent?: () => void;
   }): Promise<{
     newSessionId: string;
     attachment: AttachOutcome;
@@ -18124,7 +18098,6 @@ export class Orchestrator {
     destination: { agentId: string; model: string; contextWindow: number };
   }> {
     const { channel, observedAtStart, attachIntent, onProgress } = args;
-    args.assertCurrent?.();
     const sourceName = channel.platform === "google-chat" ? "Google Chat" : "Discord";
     const record = args.record.parentRef ? args.record : await this.bindThreadRecord(channel);
     const log = (m: string) => {
@@ -18248,7 +18221,6 @@ export class Orchestrator {
 
       await card.setStage("seeding");
       const cwd = described.cwd.value;
-      args.assertCurrent?.();
       const newSessionId = await this.seedNewSession({
         profile,
         restrictionChannelId: record.parentRef ?? record.channelRef,
@@ -18261,7 +18233,6 @@ export class Orchestrator {
         leadIn: null,
       });
       await card.setStage("attaching");
-      args.assertCurrent?.();
       const attachment = await this.attachCompactedSession({
         record,
         sourceId: observedAtStart,
@@ -19926,7 +19897,7 @@ export class Orchestrator {
 
   private choiceNeedsHuman(card: ChoiceCard): boolean {
     return card.options.some(option => option.kind === "prompt" &&
-      (reauthAcceptAttemptId(option.payload) || parkedTurnAction(option.payload) || continuationRecoveryAction(option.payload)));
+      (reauthAcceptAttemptId(option.payload) || parkedTurnAction(option.payload)));
   }
 
   private choiceVisible(record: SessionRecord, card: ChoiceCard): boolean {
@@ -20254,8 +20225,7 @@ export class Orchestrator {
 
   private async publishChoiceCard(
     record: SessionRecord,
-    spec: ChoiceSpec,
-    choiceId = newChoiceId(),
+    spec: ChoiceSpec
   ): Promise<
     | ({
         ok: true;
@@ -20279,7 +20249,7 @@ export class Orchestrator {
       ingestOptionIndex = resolveIngestOptionIndex(spec.options, ingress.optionIndex);
     }
     const card: ChoiceCard = {
-      id: choiceId,
+      id: newChoiceId(),
       platform: record.platform,
       channelRef: record.channelRef,
       parentRef: record.parentRef,
@@ -20406,15 +20376,11 @@ export class Orchestrator {
   ): Promise<void> {
     if (!card.messageId || !this.adapter.editChoiceCard) return;
     const parked = card.options.map(option => parkedTurnAction(option.payload)).find(Boolean);
-    const recovery = card.options.map(option => continuationRecoveryAction(option.payload)).find(Boolean);
-    const dispatchId = !parked && !recovery && card.lastClickerId
+    const dispatchId = !parked && card.lastClickerId
       ? this.store.getChoiceClickDelivery(card.id, card.lastClickerId) : null;
     const attempt = parked ? this.store.turnAttempts.get(parked.attemptId)
-      : recovery ? this.store.turnAttempts.get(recovery.attemptId)
       : dispatchId ? this.store.turnAttempts.get(dispatchId) : null;
-    const statusLabel = recovery && card.status !== "open" ? attempt?.state === "cancelled" ? "Stopped"
-      : attempt?.state === "completed" ? "Completed" : "Recovery updated"
-      : attempt?.state === "cancelled" ? "Cancelled"
+    const statusLabel = attempt?.state === "cancelled" ? "Cancelled"
       : attempt?.state === "completed" ? attempt.outcome?.status === "failed" ? "Failed" : "Completed"
       : !parked && attempt?.state === "active" ? "Started"
       : !parked && attempt ? "⏳ Waiting…" : undefined;
@@ -20438,13 +20404,10 @@ export class Orchestrator {
 
   private async retireParkedTurnCards(attemptId: string): Promise<void> {
     const attempt = this.store.turnAttempts.get(attemptId);
-    for (const card of this.store.listChoiceCardsByIdPrefix(continuationRecoveryCardPrefix(attemptId))) {
-      await this.settleContinuationRecoveryCard(card, attempt);
-    }
     const target = attempt?.spec.target;
     // A human accept closes its card first; an open sign-in card survived automatic recovery.
     const automatic = attempt?.state === "completed" && attempt.outcome?.status === "completed";
-    for (const card of this.store.listOpenChoiceCards(attempt ? this.platformForAttempt(attempt) : target ? this.platformForChannel(target) : PLATFORM)) {
+    for (const card of this.store.listOpenChoiceCards(target ? this.platformForChannel(target) : PLATFORM)) {
       if (card.options.some(option => parkedTurnAction(option.payload)?.attemptId === attemptId)
         && (automatic && card.options.some(option => reauthAcceptAttemptId(option.payload) === attemptId)
           ? this.store.completeChoiceCard(card.id, card.channelRef, "Resumed automatically after provider sign-in was restored.")
@@ -20466,201 +20429,6 @@ export class Orchestrator {
     }
   }
 
-  private async postContinuationRecoveryCard(attempt: TurnAttempt, cause: string,
-    channelRef = attempt.spec.target): Promise<void> {
-    const current = this.store.turnAttempts.get(attempt.id);
-    if (!current || current.state !== "suspended" || current.generation !== attempt.generation
-      || isAwaitingReauth(current.stalledReason)) return;
-    await this.postParkedTurnNotice(channelRef, current, cause);
-  }
-
-  private async publishContinuationRecoveryCard(attempt: TurnAttempt, cause: string,
-    channelRef: string): Promise<(MessageLink & { messageId: string }) | undefined> {
-    const current = this.store.turnAttempts.get(attempt.id);
-    if (!current || current.state !== "suspended" || current.generation !== attempt.generation
-      || isAwaitingReauth(current.stalledReason)) return;
-    const platform = this.platformForAttempt(current);
-    const record = await this.bindThreadRecord({ platform, id: current.spec.target });
-    const inbound = current.source === "inbound" ? this.store.getInbound(current.id.slice("inbound-".length)) : null;
-    const delivery = channelRef === current.spec.target && inbound?.deliveryChannel
-      ? inbound.deliveryChannel : { platform: channelRef === current.spec.target ? platform : this.platformForChannel(channelRef), id: channelRef };
-    const body = [`Cause: ${cause}`, ...this.parkedAttemptContext(current, channelRef),
-      "Resume continues this interrupted attempt in its existing conversation. A prompt already sent is not replayed.",
-      "Rebuild starts a new conversation from this thread's history and stops this interrupted attempt. Anything only the old session knew is lost. The original prompt is not replayed.",
-      "Stop cancels only this interrupted attempt and settles its waiting caller or schedule. Other queued work is kept."].join("\n");
-    if (!this.adapter.sendChoiceCard) {
-      if (!current.stallNoticeUtc) await this.postResumeNotice(channelRef, body, delivery);
-      this.store.turnAttempts.markStallNoticeDelivered(current.id);
-      return;
-    }
-    const choiceId = continuationRecoveryCardId(current);
-    const expected = continuationRecoveryBinding(current, record);
-    if (!continuationRecoveryMatches(expected, this.store.turnAttempts.get(current.id))) return;
-    const existing = this.store.listChoiceCardsByIdPrefix(continuationRecoveryCardPrefix(current.id))
-      .filter(card => card.options.some(option => {
-        const action = continuationRecoveryAction(option.payload);
-        return action?.attemptId === current.id && action.generation === current.generation;
-      })).at(-1);
-    if (existing) {
-      if (existing.status === "open") {
-        if (!existing.body?.startsWith(body)) {
-          const resultAt = existing.body?.indexOf(CONTINUATION_RECOVERY_RESULT_SEPARATOR) ?? -1;
-          this.store.setChoiceBody(existing.id, body + (resultAt >= 0 ? existing.body!.slice(resultAt) : ""));
-        }
-        await this.refreshChoiceCard(this.store.getChoiceCard(existing.id)!);
-      }
-      return existing.messageId ? { messageId: existing.messageId,
-        jumpLinkUnavailableReason: "Reusing this attempt's existing recovery card." } : undefined;
-    }
-    const posted = await this.publishChoiceCard({ ...record, platform: delivery.platform,
-      channelRef: delivery.id, parentRef: delivery.parentId ?? record.parentRef },
-    continuationRecoveryChoice(expected, body), choiceId);
-    if (!posted.ok) throw new Error(posted.error);
-    this.store.turnAttempts.markStallNoticeDelivered(current.id);
-    return posted;
-  }
-
-  private continuationRecoveryRefusal(request: ContinuationRecoveryAction, checkConversation = true): string | null {
-    const attempt = this.store.turnAttempts.get(request.attemptId);
-    if (continuationRecoveryObsolete(request, attempt)) return "This attempt has already completed, stopped or changed ownership. Nothing was changed.";
-    if (attempt!.state !== "suspended") return "This attempt is running or awaiting admission. Wait for it to settle; nothing was changed.";
-    if (isAwaitingReauth(attempt!.stalledReason)) return "This attempt is now waiting for sign-in. Use its sign-in card.";
-    if (!checkConversation) return null;
-    const record = this.store.get(request.recordId);
-    if (!record || record.acpSessionId !== request.recordAcpSessionId) {
-      return "The bound conversation has changed. Resume and Rebuild are unavailable here; Stop can still stop only this interrupted attempt.";
-    }
-    const identity = parseExecutionIdentity(attempt!.identity);
-    if (this.store.turnAttempts.list("active").some(other => other.id !== attempt!.id
-      && (other.spec.target === attempt!.spec.target && this.platformForAttempt(other) === this.platformForAttempt(attempt!)
-        || !!attempt!.acpSessionId && other.acpSessionId === attempt!.acpSessionId
-          && identity?.agent === parseExecutionIdentity(other.identity)?.agent
-          && identity?.location === parseExecutionIdentity(other.identity)?.location))) {
-      return "Another turn is running in this thread or conversation. Wait for it to finish, then try Resume or Rebuild again. Stop can still stop only this interrupted attempt.";
-    }
-    return null;
-  }
-
-  private async settleContinuationRecoveryCard(card: ChoiceCard, attempt: TurnAttempt | null): Promise<void> {
-    if (attempt?.state !== "completed" && attempt?.state !== "cancelled") return;
-    const status = attempt.state === "cancelled" ? "Stopped"
-      : attempt.outcome?.status === "failed" ? `Failed: ${attempt.outcome.error}` : "Completed";
-    const note = `Recovery settled: ${status}.`;
-    if (card.body?.endsWith(note)) return;
-    this.store.completeChoiceCard(card.id, card.channelRef, note);
-    this.store.setChoiceBody(card.id, `${card.body ?? ""}\n\n${note}`);
-    await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
-  }
-
-  private async refreshContinuationRecoveryCards(): Promise<void> {
-    for (const card of this.store.listChoiceCardsByIdPrefix("recovery-")) {
-      const request = card.options.map(option => continuationRecoveryAction(option.payload)).find(Boolean);
-      if (!request) continue;
-      const attempt = this.store.turnAttempts.get(request.attemptId);
-      if (attempt?.state === "completed" || attempt?.state === "cancelled") {
-        await this.settleContinuationRecoveryCard(card, attempt);
-      } else if (card.status === "open") {
-        const refusal = this.continuationRecoveryRefusal(request);
-        if (refusal && continuationRecoveryObsolete(request, attempt)
-          && this.store.completeChoiceCard(card.id, card.channelRef, refusal)) {
-          await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
-        } else await this.refreshChoiceCard(card);
-      }
-    }
-  }
-
-  private async handleContinuationRecoveryChoice(evt: ChoiceInteraction, card: ChoiceCard, optionIndex: number,
-    request: ContinuationRecoveryAction): Promise<void> {
-    const access = { kind: "mutating" as const };
-    const scope = evt.channel.parentId ?? evt.channel.id;
-    const accessRefusal = Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access })
-      ? PARTICIPANT_CONFIG_REFUSAL
-      : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access })
-        ? "🔒 This channel is locked — its configuration can't be changed." : null;
-    if (accessRefusal) { await evt.followUpEphemeral(accessRefusal); return; }
-    const checkConversation = request.action !== "stop";
-    const stale = this.continuationRecoveryRefusal(request, checkConversation);
-    if (stale) {
-      if (continuationRecoveryObsolete(request, this.store.turnAttempts.get(request.attemptId))) {
-        this.store.completeChoiceCard(card.id, card.channelRef, stale);
-        await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
-      }
-      await evt.followUpEphemeral(stale);
-      return;
-    }
-    const attempt = this.store.turnAttempts.get(request.attemptId)!;
-    if (request.action === "rebuild") {
-      const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
-      if (admins?.size && !admins.has(evt.userId)) {
-        await evt.followUpEphemeral(evt.channel.platform === PLATFORM
-          ? "🔒 Rebuild is admin-only, like `/seamadmin rebuild`."
-          : "Rebuild requires an existing Seam config-admin identity. This Google Chat identity is not one; Resume and Stop remain available here."); return;
-      }
-      if (attempt.spec.session !== "live") {
-        await evt.followUpEphemeral("This isolated attempt does not own the thread's conversation. Resume or Stop it instead."); return;
-      }
-    } else {
-      const refusal = await this.workflowActionRefusal(request.action === "stop" ? "cancel" : "resume",
-        attempt.id, attempt.spec.target);
-      if (refusal) {
-        this.store.setChoiceBody(card.id, `${this.store.getChoiceCard(card.id)?.body ?? card.body ?? ""}\n\n${refusal}`);
-        await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
-        await evt.followUpEphemeral(refusal); return;
-      }
-    }
-    const assertCurrent = (checkRecord = checkConversation) => {
-      const refusal = this.continuationRecoveryRefusal(request, checkRecord);
-      if (refusal) throw DispatchSuspendedError.superseded(request.attemptId, refusal);
-    };
-    const changed = this.continuationRecoveryRefusal(request, checkConversation);
-    if (changed) {
-      if (continuationRecoveryObsolete(request, this.store.turnAttempts.get(request.attemptId))) {
-        this.store.completeChoiceCard(card.id, card.channelRef, changed);
-        await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
-      }
-      await evt.followUpEphemeral(changed); return;
-    }
-    const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: evt.userId,
-      userName: evt.userName, optionIndex });
-    if (!claimed.ok) { await evt.followUpEphemeral("This recovery card has already been used or closed."); return; }
-    let result: string, retry = false;
-    try {
-      if (request.action === "resume") {
-        const refusal = await this.continueSuspendedTurn(attempt.id, true, true, assertCurrent);
-        retry = !!refusal;
-        result = refusal ? `The attempt could not continue: ${refusal}` : "Continuation requested for this attempt. "
-          + (attempt.promptStarted ? "The original prompt is not replayed." : "Its unstarted prompt can be sent once.");
-      } else if (request.action === "stop") {
-        result = await this.cancelTurnManually(attempt.id, assertCurrent, true);
-        retry = !result.startsWith("🚫 Cancelled");
-      } else {
-        const record = this.store.get(request.recordId)!;
-        const rebuilt = await this.reconstructSessionFromDiscord({ record,
-          channel: { platform: record.platform, id: record.channelRef,
-            ...(record.parentRef ? { parentId: record.parentRef } : {}) },
-          observedAtStart: request.recordAcpSessionId, attachIntent: "attach", assertCurrent });
-        if (rebuilt.attachment.attached) {
-          await this.cancelTurnManually(attempt.id, () => assertCurrent(false), true);
-          result = "Thread rebuilt from its history; the interrupted attempt was stopped. The original prompt was not replayed.";
-        } else {
-          retry = true;
-          result = `Rebuilt history was not attached: ${rebuilt.attachment.reason}. The thread's newer binding was preserved.`;
-        }
-      }
-    } catch (err) {
-      retry = true;
-      result = `Recovery action did not finish: ${err instanceof DispatchSuspendedError ? err.reason : err instanceof Error ? err.message : String(err)}`;
-      this.logger.warn({ err, attemptId: attempt.id, action: request.action }, "recovery card action failed");
-    }
-    const body = `${this.store.getChoiceCard(card.id)?.body ?? card.body ?? ""}${CONTINUATION_RECOVERY_RESULT_SEPARATOR}${result}`;
-    const remaining = this.store.turnAttempts.get(request.attemptId);
-    const renewed = retry && continuationRecoveryMatches(request, remaining) && !isAwaitingReauth(remaining!.stalledReason)
-      ? this.store.renewChoiceCardControls(card.id, `${continuationRecoveryCardId(attempt)}-${newChoiceId()}`, body) : null;
-    if (!renewed) this.store.setChoiceBody(card.id, body);
-    await this.refreshChoiceCard(renewed ?? this.store.getChoiceCard(card.id)!);
-    await evt.followUpEphemeral(result);
-  }
-
   private parkedAttemptContext(attempt: TurnAttempt, channelRef?: string): string[] {
     return parkedTurnContext(attempt, {
       schedule: attempt.source === "schedule" ? this.store.scheduledOccurrences.get(attempt.id) : null,
@@ -20669,7 +20437,6 @@ export class Orchestrator {
   }
 
   private async postParkedTurnNotice(channelRef: string, attempt: TurnAttempt, body: string): Promise<(MessageLink & { messageId: string }) | undefined> {
-    let recoveryCause = body;
     const isolatedIngest = attempt.spec.kind === "ingest" && attempt.spec.session === "isolated";
     const notifyThread = isolatedIngest && isDiscordSnowflake(attempt.spec.target) ? attempt.spec.target : null;
     if (isolatedIngest && notifyThread) channelRef = notifyThread;
@@ -20680,9 +20447,7 @@ export class Orchestrator {
     const notices = this.store.listOpenChoiceCards(platform, channelRef).filter(card =>
       card.options.some(option => parkedTurnAction(option.payload)?.attemptId === attempt.id));
     if (current?.resumeRefusal && actions.includes("resume")) {
-      const lookupNotice = `\nResume is temporarily unavailable: ${current.resumeRefusal}. Try Resume again after the platform recovers.`;
-      body += lookupNotice;
-      recoveryCause += lookupNotice;
+      body += `\nResume is temporarily unavailable: ${current.resumeRefusal}. Try Resume again after the platform recovers.`;
     }
     if (actions.length === 1 && actions[0] === "cancel" && !isAwaitingReauth(attempt.stalledReason)) {
       const cause = [attempt.stalledReason, current?.resumeRefusal].filter((value, index, values) => value && values.indexOf(value) === index).join("; ");
@@ -20713,11 +20478,6 @@ export class Orchestrator {
     // The pending HTTP result and recorded stalled reason survive a park.
     // Only a configured notify thread also receives a Discord notice.
     if (isolatedIngest && !notifyThread) return;
-    if (attempt.spec.session === "live" && actions.includes("resume")
-      && this.adapter.sendChoiceCard && !isAwaitingReauth(attempt.stalledReason)) {
-      if (notices.length) await this.retireParkedTurnCards(attempt.id);
-      return this.publishContinuationRecoveryCard(attempt, recoveryCause, channelRef);
-    }
     if (this.adapter.sendChoiceCard && actions.includes("resume") && !isAwaitingReauth(attempt.stalledReason)) {
       body += "\nUse Resume or `/seam workflows resume:<id>` to continue under the thread's current configuration, or Cancel.";
     }
@@ -20726,14 +20486,18 @@ export class Orchestrator {
       const { id: messageId, ...ref } = await this.adapter.sendMessage({ platform, id: channelRef }, body);
       return { ...ref, messageId };
     }
+    const rebuild = attempt.spec.session === "live" && !isAwaitingReauth(attempt.stalledReason)
+      && !!this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
+    if (rebuild) body += `\n${PARKED_REBUILD_NOTICE}`;
     const spec = parkedTurnChoiceSpec(attempt.id, body, {
       resume: workflowActionLabel("resume", current!, new Date()), cancel: workflowActionLabel("cancel", current!, new Date()),
-    }, actions);
+    }, actions, rebuild ? attempt.generation : undefined);
     // A notice timestamp cannot deduplicate a card whose availability changed.
-    if (notices.some(card => card.body === body && card.options.length === actions.length
+    if (notices.some(card => card.body === body && card.options.length === spec.options.length
       && card.options.every((option, index) => option.kind === "prompt"
         && option.payload === spec.options[index]!.payload
-        && option.label.startsWith(actions[index] === "resume" ? "Resume " : "Cancel ")))) return;
+        && (index === actions.length ? option.label === "Rebuild"
+          : option.label.startsWith(actions[index] === "resume" ? "Resume " : "Cancel "))))) return;
     await this.retireParkedTurnCards(attempt.id);
     const record = await this.bindThreadRecord({ platform, id: channelRef });
     const posted = await this.publishChoiceCard(record, spec);
@@ -20742,7 +20506,7 @@ export class Orchestrator {
   }
 
   private async handleParkedTurnChoice(evt: ChoiceInteraction, card: ChoiceCard, optionIndex: number,
-    request: { action: ParkedTurnAction; attemptId: string }): Promise<void> {
+    request: { action: ParkedTurnAction | "rebuild"; attemptId: string; generation?: number }): Promise<void> {
     const access = { kind: "mutating" as const };
     const scope = evt.channel.parentId ?? evt.channel.id;
     const refusal = Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access })
@@ -20750,6 +20514,45 @@ export class Orchestrator {
       : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access })
         ? "🔒 This channel is locked — its configuration can't be changed." : null;
     const attempt = this.store.turnAttempts.get(request.attemptId);
+    if (request.action === "rebuild") {
+      const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
+      if (refusal || admins?.size && !admins.has(evt.userId)) {
+        await evt.followUpEphemeral(refusal ?? "🔒 `/seamadmin rebuild` is admin-only."); return;
+      }
+      const record = attempt && this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
+      const assertCurrent = () => {
+        const current = this.store.turnAttempts.get(request.attemptId);
+        if (!current || current.state !== "suspended" || current.generation !== request.generation
+          || current.spec.session !== "live" || isAwaitingReauth(current.stalledReason)) {
+          throw new Error("This attempt has finished or changed; nothing was rebuilt.");
+        }
+      };
+      try { assertCurrent(); } catch (err) { await evt.followUpEphemeral((err as Error).message); return; }
+      if (!record) { await evt.followUpEphemeral("No session record is bound to this thread."); return; }
+      const observedAtStart = record.acpSessionId;
+      const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: evt.userId, userName: evt.userName, optionIndex });
+      if (!claimed.ok) { await evt.followUpEphemeral("This parked-turn card has already been used or closed."); return; }
+      let stopped: string;
+      try { stopped = await this.performWorkflowAction("cancel", attempt!.id, attempt!.spec.target, assertCurrent); }
+      catch (err) { stopped = err instanceof Error ? err.message : String(err); }
+      await this.refreshChoiceCard(this.store.getChoiceCard(card.id) ?? claimed.card);
+      const cancelled = this.store.turnAttempts.get(attempt!.id);
+      if (!stopped.startsWith("🚫 Cancelled") || cancelled?.state !== "cancelled" || cancelled.generation !== request.generation) {
+        await evt.followUpEphemeral(stopped); return;
+      }
+      try {
+        const result = await this.reconstructSessionFromDiscord({ record,
+          channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
+          observedAtStart, attachIntent: "attach" });
+        if (!result.attachment.attached) throw new Error(result.attachment.reason);
+        await evt.followUpEphemeral("The attempt was stopped and the thread was rebuilt from its history. The original prompt was not sent again.");
+      } catch (err) {
+        const binding = this.store.get(record.id)?.acpSessionId === observedAtStart
+          ? "The thread still has its old conversation." : "The thread's conversation has changed.";
+        await evt.followUpEphemeral(`The attempt was stopped; the rebuild didn't finish because ${err instanceof Error ? err.message : String(err)}. ${binding} /seamadmin rebuild tries again.`);
+      }
+      return;
+    }
     const unavailable = refusal ?? (!attempt ? "This parked turn is no longer available."
       : await this.workflowActionRefusal(request.action, request.attemptId, attempt.spec.target));
     if (unavailable) {
@@ -20863,22 +20666,16 @@ export class Orchestrator {
   }
 
   /** Shared executors retain session, identity and submission checks. */
-  private async continueSuspendedTurn(attemptId: string, manualResume: boolean, waitForSchedule = true,
-    assertCurrent?: () => void): Promise<string | null> {
-    assertCurrent?.();
+  private async continueSuspendedTurn(attemptId: string, manualResume: boolean, waitForSchedule = true): Promise<string | null> {
     let attempt = this.store.turnAttempts.get(attemptId);
     if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
     if ((attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) || isAwaitingReauth(attempt.stalledReason))
       && !this.store.turnAttempts.canConfirmReauth(attemptId)) return SHARED_REAUTH_TASK_REFUSAL;
     if (attempt.remoteRecovery) {
       await this.handBackReauthRecovery(attempt, false);
-      assertCurrent?.();
       attempt = this.store.turnAttempts.get(attemptId);
       if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
-      if (attempt.remoteRecovery) {
-        if (assertCurrent) await this.adoptRemoteRecovery(attempt);
-        return null;
-      }
+      if (attempt.remoteRecovery) return null;
     }
     if (attempt.source === "schedule") {
       const occurrence = this.store.scheduledOccurrences.get(attemptId);
@@ -20896,16 +20693,14 @@ export class Orchestrator {
       if (!row) return "admission is terminal";
       const pending = this.store.recoverInboundChannel(row.channelRef, new Date().toISOString(), row.messageId);
       if (!pending) return "admission is terminal";
-      if (assertCurrent) await this.startRecoveredInbound(pending, manualResume, undefined, assertCurrent);
-      else await this.startRecoveredInbound(pending);
+      await this.startRecoveredInbound(pending);
       return null;
     }
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
-    assertCurrent?.();
     const spec = stale.find((item) => item.id === attemptId);
     if (!spec) return "no suspended dispatch execution is recorded";
-    return this.requestDispatchContinuation(spec, assertCurrent ? manualResume : false, manualResume ? undefined
-      : err => this.recordAutomaticResumeLookupFailure(attempt!, err), assertCurrent);
+    return this.requestDispatchContinuation(spec, false, manualResume ? undefined
+      : err => this.recordAutomaticResumeLookupFailure(attempt!, err));
   }
 
   /** Bridge readiness resumes transport waits, not provider sign-in waits. */
@@ -20959,12 +20754,6 @@ export class Orchestrator {
     const option = card.options[optionIndex];
     if (!option) {
       await evt.replyEphemeral("Unknown option.");
-      return;
-    }
-
-    const recovery = option.kind === "prompt" ? continuationRecoveryAction(option.payload) : null;
-    if (recovery) {
-      await this.handleContinuationRecoveryChoice(evt, card, optionIndex, recovery);
       return;
     }
 

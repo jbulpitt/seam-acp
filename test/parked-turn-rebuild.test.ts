@@ -170,13 +170,15 @@ describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => 
     expect(h.store.turnAttempts.get(attemptId)?.state).toBe("cancelled");
   });
 
-  it.each(["watchdog", "epoch"] as const)("drops a late seed after %s release without attaching or reporting twice", async mode => {
+  it.each(["watchdog", "epoch", "epoch-watchdog"] as const)("drops a late seed after %s release without attaching or reporting twice", async mode => {
     const h = fixture(platform), card = await h.post();
     const seedEntered = deferred(), releaseSeed = deferred(), nextEntered = deferred(), releaseNext = deferred();
     const nextRuntime = { busy: true, lastActivityAtMs: Date.now(),
       getSessionInfo: () => ({ sessionId: "old-conversation" }),
+      cancel: vi.fn(async () => { releaseNext.resolve(); }),
       dispose: vi.fn(async () => {}), detach: vi.fn(async () => {}) };
-    if (mode === "watchdog") {
+    const abort = vi.spyOn(h.router, "abortTurn");
+    if (mode.includes("watchdog")) {
       const original = watchdog.turnWatchdogTimeoutMs;
       const timeout = vi.spyOn(watchdog, "turnWatchdogTimeoutMs").mockImplementation(original).mockReturnValueOnce(250);
       cleanup.push(async () => { timeout.mockRestore(); });
@@ -202,27 +204,29 @@ describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => 
     void lateSeed?.catch(() => {});
     const queueRef = (h.orch as any).queueChannelRef("worker", platform);
     const epoch = (h.orch as any).queueEpoch(queueRef);
-    if (mode === "epoch") (h.orch as any).advanceChannelQueueEpoch(queueRef);
+    if (mode !== "watchdog") (h.orch as any).advanceChannelQueueEpoch(queueRef);
     later = (h.orch as any).handleIncomingMessage({ messageId: `after-${mode}`, channel: {
       platform, id: "worker", parentId: "parent" }, authorId: "owner", authorIsBot: false, text: "SYNTHETIC NEXT REPLY" });
     await nextEntered.promise;
-    if (mode === "watchdog") {
+    if (mode.includes("watchdog")) {
       await action.catch(() => {});
-      expect((h.orch as any).queueEpoch(queueRef)).toBe(epoch);
+      expect((h.orch as any).queueEpoch(queueRef)).toBe(epoch + (mode === "watchdog" ? 0 : 1));
       expect(evt.followUpEphemeral).toHaveBeenCalledOnce();
     }
     expect(execute).toHaveBeenCalledOnce();
+    if (mode === "epoch-watchdog") expect(abort).not.toHaveBeenCalled();
     releaseSeed.resolve(); await lateSeed?.catch(() => {}); await action.catch(() => {});
     await new Promise(resolve => setImmediate(resolve));
     expect(h.attach).not.toHaveBeenCalled();
     expect(h.record().acpSessionId).toBe("old-conversation");
     expect(h.router.getRuntime(h.record().id)).toBe(nextRuntime);
     expect(nextRuntime.dispose).not.toHaveBeenCalled(); expect(nextRuntime.busy).toBe(true);
+    expect(nextRuntime.cancel).not.toHaveBeenCalled();
     expect(evt.followUpEphemeral).toHaveBeenCalledOnce();
     const result = evt.followUpEphemeral.mock.calls[0]![0];
     expect(result).toContain("The attempt was stopped"); expect(result).toContain("dropped");
     expect(result).toContain("old conversation"); expect(result).toContain("/seamadmin rebuild");
-    if (mode === "watchdog") expect(result).toContain("took too long");
+    if (mode.includes("watchdog")) expect(result).toContain("took too long");
     expect(h.store.turnAttempts.get(attemptId)?.state).toBe("cancelled");
     expect(h.prompt).not.toHaveBeenCalled();
     releaseNext.resolve(); await later;

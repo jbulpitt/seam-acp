@@ -9,7 +9,8 @@ import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrato
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
-import { acceptReauthWait, REAUTH_WAITING_TEXT, REAUTH_COMPLETED_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
+import { acceptReauthWait, ReauthParked, REAUTH_WAITING_TEXT, REAUTH_COMPLETED_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
+import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import { listLiveMarkers } from "../packages/core/src/core/dispatch/turn-resume.js";
 import type { DeliveryNonceLookup } from "../packages/core/src/platforms/chat-adapter.js";
 import { EventEmitter } from "node:events";
@@ -95,6 +96,73 @@ function setup(logger = pino({ level: "silent" }), recoverySleep?: (ms: number) 
 }
 
 describe("#250 human turn production pipeline, synthetic transport only", () => {
+  it.each([false, true])("sign-in after completed inbound history (a later completed task=%s)", async laterCompleted => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-22T01:00:00.000Z"));
+    try {
+      const h = setup();
+      Object.assign(h.adapter, { sendChoiceCard: vi.fn(async (channel: unknown) => ({ channel, id: "auth-card" })),
+        editChoiceCard: vi.fn(async () => {}) });
+      (h.orch as any).config.DISCORD_ALLOWED_USER_IDS = new Set(["user"]);
+      let ordinal = 0;
+      h.runtime.prompt.mockImplementation(async () => {
+        ordinal++;
+        await h.emit(`synthetic response ${ordinal}`);
+        if (ordinal === 4) throw new ReauthParked({ action: "park", reason: "Authentication required",
+          park: { errorKind: "auth_required" } }, new Error("Authentication required"));
+        return { stopReason: "end_turn" };
+      });
+      await h.run();
+      expect(h.store.turnAttempts.get("inbound-1")?.state).toBe("completed");
+      for (const messageId of ["2", "3", "4"]) {
+        vi.setSystemTime(new Date(`2026-12-22T01:0${messageId}:00.000Z`));
+        await (h.orch as any).handleIncomingMessage({ messageId, channel: { platform: "discord", id: "worker" },
+          authorId: "user", authorIsBot: false, text: `SYNTHETIC TASK ${messageId}` });
+        await (h.orch as any).channelQueues.get("worker");
+      }
+      expect(h.runtime.prompt).toHaveBeenCalledTimes(4);
+      for (const id of ["1", "2", "3"]) expect(h.store.turnAttempts.get(`inbound-${id}`)?.state).toBe("completed");
+      const parked = h.store.turnAttempts.get("inbound-4")!;
+      expect(parked).toMatchObject({ state: "suspended", promptStarted: true, acpSessionId: "recorded-acp" });
+      expect(h.store.turnAttempts.canConfirmReauth(parked.id)).toBe(true);
+      const card = h.store.listOpenChoiceCards("discord", "worker")
+        .find(card => card.options.some(option => option.payload === `reauth-accept:${parked.id}`))!;
+      expect(card).toBeDefined();
+      const replies: string[] = [];
+      const click = () => (h.orch as any).handleChoiceCardInteraction({ kind: "button",
+        channel: { platform: "discord", id: "worker" }, customId: makeChoiceCustomId(card.id, 0),
+        messageId: card.messageId, userId: "user", userName: "Fixture", deferUpdate: async () => {},
+        replyEphemeral: async () => {}, followUpEphemeral: async (text: string) => { replies.push(text); } });
+      vi.setSystemTime(new Date("2026-12-22T02:00:00.000Z"));
+      if (laterCompleted) {
+        // An ordinary message would replace the parked turn; queued input runs after it.
+        await (h.orch as any).handleIncomingMessage({ messageId: "5", channel: { platform: "discord", id: "worker" },
+          authorId: "user", authorIsBot: false, preemptive: false, text: "A LATER COMPLETED TASK" });
+        await (h.orch as any).channelQueues.get("worker");
+        expect(h.store.turnAttempts.get("inbound-5")?.state).toBe("completed");
+        await click();
+        expect(h.runtime.prompt).toHaveBeenCalledTimes(5);
+        expect(replies.join(" ")).toContain("shared session");
+        expect(replies.join(" ")).toContain("Cancel parked turn");
+        expect(replies.join(" ")).toContain("new message");
+        expect(h.store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+        expect(h.store.turnAttempts.get(parked.id)).toMatchObject({ state: "suspended", generation: 1,
+          acpSessionId: "recorded-acp", submissions: parked.submissions });
+        return;
+      }
+      await click();
+      await (h.orch as any).channelQueues.get("worker");
+      await click();
+      expect(h.runtime.prompt).toHaveBeenCalledTimes(5);
+      expect(h.runtime.prompt.mock.calls[4]![0]).toMatch(/^continue\n/);
+      expect(h.runtime.prompt.mock.calls[4]![0]).not.toContain("SYNTHETIC TASK 4");
+      expect(replies.join(" ")).toContain("Continuing the parked turn");
+      expect(h.store.turnAttempts.get(parked.id)).toMatchObject({ state: "completed", generation: 2,
+        acpSessionId: "recorded-acp" });
+      expect(h.store.getInbound("4")?.state).toBe("completed");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("logs the shutdown cause below error, then reattaches and completes the recovered turn", async () => {
     const lines: string[] = [];
     const logger = pino({ level: "debug" }, { write(line: string) { lines.push(line); } });

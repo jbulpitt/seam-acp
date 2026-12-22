@@ -6,8 +6,8 @@
  * interrupted. The option payload names the attempt. It is not a prompt, and
  * it does not carry the device code or the original brief.
  *
- * Automatic checks use the same recorded-session continuation as the button.
- * A failed check keeps this human card open; it does not enqueue another turn.
+ * Timer and bridge events leave this approval pending. Confirmation is not
+ * inferred from transport availability.
  */
 import type { ChoiceSpec } from "./choice/types.js";
 import { parkedTurnPayload } from "./parked-turn-card.js";

@@ -1,4 +1,4 @@
-import type { AdapterErrorKind, ErrorRule } from "@seam/adapters";
+import { GROK_SPENDING_LIMIT_RULE, type AdapterErrorKind, type ErrorRule } from "@seam/adapters";
 
 /** Upstream policy DATA for the frozen resolver (#441). Ship these rows with
  * work; do not teach a rarely updated daemon provider semantics. Unknown
@@ -32,16 +32,19 @@ const POLICY: Record<Exclude<AdapterErrorKind, "unclassified">,
 };
 
 export const DEFAULT_ERROR_RULES: readonly ErrorRule[] = Object.freeze(
-  Object.entries(POLICY).map(([errorKind, policy]) => Object.freeze({
-    id: errorKind,
-    when: Object.freeze({ errorKind: errorKind as Exclude<AdapterErrorKind, "unclassified"> }),
-    then: Object.freeze({
-      ...policy,
-      charged: "unknown" as const,
-      sideEffects: "unknown" as const,
-      sessionUsable: errorKind === "session_gone" ? "no" as const : "unknown" as const,
-      // Cancellation and a local output limit cannot clear through retries.
-      action: errorKind === "cancelled" || errorKind === "output_overflow" ? "stop" as const : "recover" as const,
+  Object.entries(POLICY).flatMap(([errorKind, policy]) => [
+    ...(errorKind === "quota_exhausted" ? [GROK_SPENDING_LIMIT_RULE] : []),
+    Object.freeze({
+      id: errorKind,
+      when: Object.freeze({ errorKind: errorKind as Exclude<AdapterErrorKind, "unclassified"> }),
+      then: Object.freeze({
+        ...policy,
+        charged: "unknown" as const,
+        sideEffects: "unknown" as const,
+        sessionUsable: errorKind === "session_gone" ? "no" as const : "unknown" as const,
+        // Cancellation and a local output limit cannot clear through retries.
+        action: errorKind === "cancelled" || errorKind === "output_overflow" ? "stop" as const : "recover" as const,
+      }),
     }),
-  })),
+  ]),
 );

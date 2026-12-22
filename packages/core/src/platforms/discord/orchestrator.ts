@@ -203,6 +203,7 @@ import {
 } from "../../core/dispatch/turn-resume.js";
 import {
   REAUTH_COMPLETED_PREFIX,
+  REAUTH_SCHEDULE_RETRY_TEXT,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -218,6 +219,7 @@ import {
   reauthWaitingSince,
   reauthWaitingStatus,
   REAUTH_CHECKING_TEXT,
+  SHARED_REAUTH_TASK_REFUSAL,
   type ReauthPark,
 } from "../../core/reauth-negotiation.js";
 import { reauthAcceptAttemptId, reauthChoiceSpec } from "../../core/reauth-card.js";
@@ -959,7 +961,6 @@ export class Orchestrator {
   private readonly remoteAdoptionFinishers = new Map<string, (retainChild?: boolean) => void>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
-  private readonly reauthChecks = new Map<string, { checks: number; nextCheck: number; since: string }>();
   private readonly remoteRecoveryLogFailures = new Map<string, {
     cause: string; err: unknown; sinceMs: number; lastLoggedMs: number;
   }>();
@@ -5874,6 +5875,7 @@ export class Orchestrator {
             profile,
             location,
             cwd,
+            startupRecovery: opts.lifecycle?.startupRecovery,
             model: selection.raw.model,
             ...(selection.raw.effort ? { effort: selection.raw.effort } : {}),
             mcpServers,
@@ -6604,6 +6606,7 @@ export class Orchestrator {
    */
   private launchForLocation(args: {
     profile: AgentAdapter;
+    startupRecovery?: NonNullable<InjectTurnOptions["lifecycle"]>["startupRecovery"];
     location: string;
     cwd: string;
     model?: string;
@@ -6622,6 +6625,7 @@ export class Orchestrator {
     const planned = planIsolatedBridgeSpawn({
       ...(record ? { threadIdentity: () => this.router.threadIdentity(record, { agentId: args.profile.id, location: args.location }) } : {}),
       hub: this.bridgeHub,
+      startupRecovery: args.startupRecovery,
       sessionId: args.sessionId,
       location: args.location,
       agentId: args.profile.id,
@@ -6995,9 +6999,14 @@ export class Orchestrator {
   }
 
   private async waitForTurnHost(attemptId: string, location: string, acquisition?: DispatchAcquisitionPhase,
-    onWaiting?: () => Promise<void>): Promise<void> {
+    onWaiting?: () => Promise<void>, transportReady?: () => boolean): Promise<void> {
     const hub = this.bridgeHub;
-    if (!hub || hub.isBridgeReady(location)) return;
+    if (!hub) return;
+    const readiness = transportReady ? {
+      isBridgeReady: (id: string) => hub.isBridgeReady(id) && transportReady(),
+      onBridgeReady: (listener: (id: string) => void) => hub.onBridgeReady(listener),
+    } : hub;
+    if (readiness.isBridgeReady(location)) return;
     if (location !== LOCAL_LOCATION && !this.config.bridgePresets?.has(location)) {
       throw new Error(`Unknown bridge location "${location}"`);
     }
@@ -7016,13 +7025,13 @@ export class Orchestrator {
         if (this.restartCutoff) throw DispatchSuspendedError.shutdown(attemptId, "shutdown interrupted the bridge wait");
         await onWaiting?.();
         assertCurrent?.();
-        const result = await waitUntilBridgeReady(hub, location, { deadlineMs: 15 * 60_000, signal });
+        const result = await waitUntilBridgeReady(readiness, location, { deadlineMs: 15 * 60_000, signal });
         if (result === "timeout") {
           // Optional analysis has no durable attempt and retains its fallback.
           if (!owner) throw DispatchSuspendedError.defect(attemptId,
             `bridge "${location}" did not reconnect within 15 minutes`);
           this.logger.warn({ id: attemptId, location }, "bridge still offline after 15 minutes; continuing to wait");
-          await waitUntilBridgeReady(hub, location, { deadlineMs: Number.POSITIVE_INFINITY, signal });
+          await waitUntilBridgeReady(readiness, location, { deadlineMs: Number.POSITIVE_INFINITY, signal });
         }
       });
     } finally {
@@ -7031,8 +7040,8 @@ export class Orchestrator {
     }
   }
 
-  private runtimeAcquisitionFence(attemptId: string): () => void {
-    const owner = this.store.turnAttempts.get(attemptId);
+  private runtimeAcquisitionFence(attemptId: string,
+    owner: TurnAttempt | null = this.store.turnAttempts.get(attemptId)): () => void {
     return (): void => {
       if (this.restartCutoff) {
         throw DispatchSuspendedError.shutdown(attemptId, "shutdown interrupted provider acquisition; the next boot owns the turn");
@@ -12626,15 +12635,7 @@ export class Orchestrator {
       });
       await this.runDurableScheduledPrompt(row, key, manualResume, queueFence);
     } finally {
-      try {
-        const terminal = this.store.turnAttempts.get(key.id);
-        if (terminal?.state === "cancelled") {
-          const occurrence = this.store.scheduledOccurrences.get(key.id);
-          if (occurrence && !occurrence.settled) await this.settleScheduleCancellation(occurrence);
-        } else if (terminal?.state === "completed") this.store.scheduledOccurrences.settle(key.id);
-      } finally {
-        try { endActivity(); } finally { endTurn(); }
-      }
+      try { endActivity(); } finally { endTurn(); }
     }
   }
 
@@ -12691,11 +12692,20 @@ export class Orchestrator {
   private async runDurableScheduledPrompt(row: ScheduledPrompt, key: ScheduledOccurrenceKey, manualResume = false,
     queueFence?: ChannelQueueFence): Promise<void> {
     const saved = this.store.scheduledOccurrences.get(key.id);
-    const prior = this.store.turnAttempts.get(key.id);
-    const reauthAccepted = prior?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
+    let prior = this.store.turnAttempts.get(key.id);
     if (saved && prior?.state === "completed") { await this.deliverScheduledCompletion(saved, prior); return; }
     if (saved?.settled) return;
     if (saved && prior?.state === "cancelled") { await this.settleScheduleCancellation(saved); return; }
+    if (prior?.state === "suspended" && isAwaitingReauth(prior.stalledReason)) {
+      if (!key.reauthTick || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
+        this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
+        return;
+      }
+      this.logger.info({ scheduleId: row.id, occurrenceId: prior.id, scheduledFor: key.reauthTick },
+        "scheduled tick authorized one parked sign-in retry");
+      prior = this.store.turnAttempts.get(key.id);
+    }
+    const reauthAccepted = prior?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
     if (saved && prior?.state === "suspended" && prior.remoteRecovery) {
       await this.adoptRemoteRecovery(prior);
       return;
@@ -12719,11 +12729,6 @@ export class Orchestrator {
       return;
     }
     if (this.restartCutoff) return;
-    if (isAwaitingReauth(prior?.stalledReason)) {
-      this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
-      this.recheckReauth(prior, true);
-      return;
-    }
     // `startPrompt` requires a recorded ACP id, so the feature flag is the only
     // pre-runtime gate. session/load capability is verified by the same strict
     // reattachment path used for human turns (#302).
@@ -12774,7 +12779,7 @@ export class Orchestrator {
             const parked = this.store.turnAttempts.get(attempt.id);
             if (parked) await this.notifyParkedTurn(parked);
           } else {
-            this.store.turnAttempts.suspend(attempt.id, this.attemptBoot);
+            this.store.turnAttempts.suspend(attempt.id, attempt.ownerBoot, attempt.generation);
             this.logger.debug({ id: attempt.id, suspension: err.suspension, reason: err.reason },
               "scheduled: occurrence handed off without operator action");
           }
@@ -12786,6 +12791,14 @@ export class Orchestrator {
             status: "failed", error: "scheduled execution failed", finishedUtc: new Date().toISOString() });
         }
         throw err;
+      } finally {
+        const terminal = this.store.turnAttempts.get(attempt.id);
+        if (terminal?.generation === attempt.generation && terminal.ownerBoot === attempt.ownerBoot) {
+          if (terminal.state === "cancelled") {
+            const occurrence = this.store.scheduledOccurrences.get(attempt.id);
+            if (occurrence && !occurrence.settled) await this.settleScheduleCancellation(occurrence);
+          } else if (terminal.state === "completed") this.store.scheduledOccurrences.settle(attempt.id);
+        }
       }
     } catch (err) {
       if (!(err instanceof DispatchSuspendedError)) throw err;
@@ -13180,11 +13193,14 @@ export class Orchestrator {
     };
   }): Promise<InjectTurnResult> {
     const { profile, cwd, model, effort, channel, promptText } = args;
+    const owned = args.owned;
+    const attempt = owned?.attempt;
+    const assertCurrent = attempt ? this.runtimeAcquisitionFence(attempt.id, attempt) : undefined;
+    assertCurrent?.();
     const record = args.record.parentRef ? args.record : await this.bindThreadRecord({
       platform: args.record.platform, id: args.record.channelRef,
     });
-    const owned = args.owned;
-    const attempt = owned?.attempt;
+    assertCurrent?.();
     const resume = attempt?.promptStarted === true;
     const location = owned?.occurrence.execution.location
       ?? this.router.describeConfig(record).location.value;
@@ -13205,6 +13221,17 @@ export class Orchestrator {
         onSession: (sessionId: string) => this.store.turnAttempts.bind(attempt!, sessionId),
         lifecycle: {
           isCurrent: () => !this.restartCutoff && this.store.turnAttempts.isCurrent(attempt!),
+          startupRecovery: {
+            assertCurrent: assertCurrent!,
+            waitForReconnect: async (cause, transportReady) => {
+              assertCurrent!();
+              this.logger.warn({ id: attempt!.id, err: cause, outcomeUnknown: cause.outcomeUnknown },
+                "scheduled: slot configuration interrupted; retaining the same held slot");
+              await this.waitForTurnHost(attempt!.id, location, undefined,
+                async () => { await this.adapter.sendMessage(channel, "Reconnecting to session…"); }, transportReady);
+              assertCurrent!();
+            },
+          },
           onStdoutFallback: (code: string) => this.recordStdoutFallback(attempt!, code),
           onSubmissionEvidence: (evidence: SubmissionEvidence) => this.recordSubmissionEvidence(attempt!, evidence),
           onRemoteRecovery: (binding) => {
@@ -15666,12 +15693,7 @@ export class Orchestrator {
   /** The dispatch tick reconciles owners and retries their recorded deliveries. */
   reconcileRemoteRecoveries(): Promise<void> {
     if (this.remoteRecoveryReconciliation) return this.remoteRecoveryReconciliation;
-    const run = this.reconcileRemoteRecoveriesInner().then(() => this.retryAdoptedDeliveries()).then(() => {
-      if (this.restartCutoff) return;
-      for (const attempt of this.store.turnAttempts.list("suspended")) {
-        if (isAwaitingReauth(attempt.stalledReason)) this.recheckReauth(attempt);
-      }
-    })
+    const run = this.reconcileRemoteRecoveriesInner().then(() => this.retryAdoptedDeliveries())
       .finally(() => { this.remoteRecoveryReconciliation = undefined; });
     this.remoteRecoveryReconciliation = run;
     return run;
@@ -15797,7 +15819,11 @@ export class Orchestrator {
   private async handBackReauthRecovery(attempt: TurnAttempt, resumeAccepted = true): Promise<boolean> {
     const binding = attempt.remoteRecovery;
     const accepted = attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
-    if (!binding || attempt.state !== "suspended" || (!accepted && !isAwaitingReauth(attempt.stalledReason))) return false;
+    const scheduleRetry = attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT) === true;
+    if (!binding || attempt.state !== "suspended") return false;
+    if (isAwaitingReauth(attempt.stalledReason)) return true;
+    if (!accepted) return false;
+    if (!this.store.turnAttempts.canConfirmReauth(attempt.id)) return true;
     const mux = this.bridgeHub?.muxFor(binding.location);
     if (!mux) return true;
     const listed = await mux.sendCmd("listSlots", {}) as { health?: Array<{ slot: number; alive?: boolean }> };
@@ -15815,7 +15841,7 @@ export class Orchestrator {
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot },
       "parked auth recovery handed back to its recorded session");
     if (accepted && resumeAccepted) {
-      this.trackContinuation(this.continueSuspendedTurn(attempt.id, !attempt.stalledReason?.startsWith(REAUTH_CHECKING_TEXT))
+      this.trackContinuation(this.continueSuspendedTurn(attempt.id, !scheduleRetry)
         .then(() => {}).catch(err => this.logger.warn({ err, attempt: attempt.id }, "reauth continuation deferred")));
     }
     return true;
@@ -20126,7 +20152,6 @@ export class Orchestrator {
     const target = attempt?.spec.target;
     // A human accept closes its card first; an open sign-in card survived automatic recovery.
     const automatic = attempt?.state === "completed" && attempt.outcome?.status === "completed";
-    this.reauthChecks.delete(attemptId);
     for (const card of this.store.listOpenChoiceCards(target ? this.platformForChannel(target) : PLATFORM)) {
       if (card.options.some(option => parkedTurnAction(option.payload)?.attemptId === attemptId)
         && (automatic && card.options.some(option => reauthAcceptAttemptId(option.payload) === attemptId)
@@ -20252,11 +20277,8 @@ export class Orchestrator {
       const existing = this.store.listOpenChoiceCards(platform, channelRef).find(card =>
         card.options.some(option => reauthAcceptAttemptId(option.payload) === attemptId));
       if (attempt) {
-        const check = this.reauthChecks.get(attemptId) ?? { checks: 0,
-          nextCheck: Date.now() + providerRetryBackoff("unclassified")![0]!,
-          since: existing?.createdUtc ?? reauthWaitingSince(attempt) };
-        this.reauthChecks.set(attemptId, check);
-        this.store.turnAttempts.markStalled(attemptId, `${reauthStalledReason(park)} since=${check.since}`);
+        const since = existing?.createdUtc ?? reauthWaitingSince(attempt);
+        this.store.turnAttempts.markStalled(attemptId, `${reauthStalledReason(park)} since=${since}`);
       }
       const record = await this.bindThreadRecord({ platform, id: channelRef });
       const resolved = this.router.describeConfig(record);
@@ -20266,6 +20288,8 @@ export class Orchestrator {
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,
+        scheduled: attempt?.source === "schedule",
+        sharedSession: attempt ? !this.store.turnAttempts.canConfirmReauth(attempt.id) : false,
       };
       if (existing) {
         this.store.setChoiceBody(existing.id, reauthWaitNotice(park, context));
@@ -20299,6 +20323,11 @@ export class Orchestrator {
     optionIndex: number,
     attemptId: string,
   ): Promise<void> {
+    if (this.store.turnAttempts.get(attemptId)?.state === "suspended"
+      && !this.store.turnAttempts.canConfirmReauth(attemptId)) {
+      await evt.followUpEphemeral(SHARED_REAUTH_TASK_REFUSAL);
+      return;
+    }
     const claimed = this.store.claimChoiceClick({
       choiceId: card.id,
       userId: evt.userId,
@@ -20323,7 +20352,7 @@ export class Orchestrator {
       return;
     }
     const promptStarted = this.store.turnAttempts.get(attemptId)?.promptStarted === true;
-    const refusal = await this.continueSuspendedTurn(attemptId);
+    const refusal = await this.continueSuspendedTurn(attemptId, true);
     await evt.followUpEphemeral(
       refusal
         ? `Authentication was recorded. The parked turn did not continue: ${refusal}`
@@ -20335,9 +20364,11 @@ export class Orchestrator {
   }
 
   /** Shared executors retain session, identity and submission checks. */
-  private async continueSuspendedTurn(attemptId: string, manualResume = true): Promise<string | null> {
+  private async continueSuspendedTurn(attemptId: string, manualResume: boolean): Promise<string | null> {
     let attempt = this.store.turnAttempts.get(attemptId);
     if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
+    if ((attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) || isAwaitingReauth(attempt.stalledReason))
+      && !this.store.turnAttempts.canConfirmReauth(attemptId)) return SHARED_REAUTH_TASK_REFUSAL;
     if (attempt.remoteRecovery) {
       await this.handBackReauthRecovery(attempt, false);
       attempt = this.store.turnAttempts.get(attemptId);
@@ -20367,42 +20398,16 @@ export class Orchestrator {
     return this.requestDispatchContinuation(spec);
   }
 
-  /** Bridge hello (including refreshed inventory) bypasses the tick's backoff. */
+  /** Bridge readiness resumes transport waits, not provider sign-in waits. */
   async recoverWaitingTurns(location: string): Promise<void> {
     for (const attempt of this.store.turnAttempts.list("suspended")) {
       if (normalizeLocation(parseExecutionIdentity(attempt.identity)?.location ?? attempt.spec.location ?? "local") !== normalizeLocation(location)) continue;
-      if (isAwaitingReauth(attempt.stalledReason)) this.recheckReauth(attempt, true);
-      else if (isBridgeWaitTimeout(attempt.stalledReason)) {
+      if (isBridgeWaitTimeout(attempt.stalledReason)) {
         this.trackContinuation(this.continueSuspendedTurn(attempt.id, false).then(refusal => {
           if (refusal) this.logger.warn({ id: attempt.id, cause: refusal }, "bridge continuation deferred");
         }).catch(err => this.logger.warn({ id: attempt.id, err }, "bridge continuation deferred")));
       }
     }
-  }
-
-  private recheckReauth(attempt: TurnAttempt, force = false): void {
-    if (this.restartCutoff) return;
-    const backoff = providerRetryBackoff("unclassified")!;
-    const check = this.reauthChecks.get(attempt.id) ?? { checks: 0,
-      nextCheck: Date.parse(reauthWaitingSince(attempt)) + backoff[0]!, since: reauthWaitingSince(attempt) };
-    this.reauthChecks.set(attempt.id, check);
-    if (!force && Date.now() < check.nextCheck) return;
-    // The synchronous prefix swap is shared with the button and wins only once.
-    if (!acceptReauthWait(this.store.turnAttempts, attempt.id, new Date(), true)) return;
-    check.nextCheck = Date.now() + backoff[Math.min(++check.checks, backoff.length - 1)]!;
-    this.logger.info({ attempt: attempt.id, location: attempt.spec.location, check: check.checks },
-      "rechecking provider sign-in through recorded-session continuation");
-    const defer = (cause: string) => {
-      this.logger.warn({ attempt: attempt.id, cause }, "reauth continuation deferred");
-      const current = this.store.turnAttempts.get(attempt.id);
-      if (current?.state === "suspended" && current.generation === attempt.generation
-        && current.stalledReason?.startsWith(REAUTH_CHECKING_TEXT)) {
-        this.store.turnAttempts.markStalled(attempt.id, `${attempt.stalledReason} (recheck deferred: ${cause})`);
-      }
-    };
-    this.trackContinuation(this.continueSuspendedTurn(attempt.id, false).then(refusal => {
-      if (refusal) defer(refusal);
-    }).catch(err => defer(errorMessage(err))));
   }
 
   private async handleChoiceCardInteraction(evt: ChoiceInteraction): Promise<void> {

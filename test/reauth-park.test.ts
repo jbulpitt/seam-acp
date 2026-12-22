@@ -125,8 +125,7 @@ function harness(facts: () => { refreshTokenExpiresAt: number | null } | undefin
     removeCard: (id: string) => { unavailableCard = id; cards.delete(id); } };
 }
 
-async function clickReauth(h: ReturnType<typeof harness>) {
-  const card = h.store.listOpenChoiceCards("discord", h.record.channelRef)[0]!;
+async function clickReauth(h: ReturnType<typeof harness>, card = h.store.listOpenChoiceCards("discord", h.record.channelRef)[0]!) {
   expect(card).toBeDefined();
   const event: ChoiceInteraction = {
     customId: makeChoiceCustomId(card.id, 0), kind: "button", userId: "fixture-user", userName: "Fixture",
@@ -163,111 +162,93 @@ async function settleContinuations(h: ReturnType<typeof harness>) {
   await (h.orch as unknown as { settleTrackedContinuations(): Promise<void> }).settleTrackedContinuations();
 }
 
-describe("automatic reauth recovery", () => {
-  it("a rejected auth continuation never unstarts or replays the previously submitted original", async () => {
-    const h = harness(() => undefined);
-    const id = await parkMessage(h);
-    h.prompt.mockRejectedValueOnce(new RequestError(-32603, "Authentication required", { errorKind: "auth_required" }));
-    await (h.orch as unknown as { recoverWaitingTurns(location: string): Promise<void> }).recoverWaitingTurns("local");
-    await settleContinuations(h);
-    expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", promptStarted: true,
-      acpSessionId: "fixture-acp" });
-    resumeOutcome(h, false);
-    await (h.orch as unknown as { recoverWaitingTurns(location: string): Promise<void> }).recoverWaitingTurns("local");
-    await settleContinuations(h);
-    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
-    expect(h.prompt).toHaveBeenCalledTimes(3);
-    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(1);
-    expect(h.messages.filter(text => text === "RESUMED-ONCE")).toHaveLength(1);
-    h.store.close();
-  });
-
-  it("a rejected auth original remains pending and is submitted once after sign-in works", async () => {
-    const h = harness(() => undefined);
-    h.prompt.mockRejectedValueOnce(new RequestError(-32603, "Authentication required", { errorKind: "auth_required" }));
-    const id = await parkMessage(h);
-    expect(h.store.turnAttempts.get(id)?.promptStarted).toBe(false);
-    resumeOutcome(h, false);
-    await (h.orch as unknown as { recoverWaitingTurns(location: string): Promise<void> }).recoverWaitingTurns("local");
-    await settleContinuations(h);
-    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
-    expect(h.prompt).toHaveBeenCalledTimes(2);
-    expect(JSON.stringify(h.prompt.mock.calls[1])).toContain("ORIGINAL-ONCE");
-    h.store.close();
-  });
-
-  it("rechecks on the existing tick after backoff, continuing the same session once without a click", async () => {
+describe("sign-in confirmation authorizes recovery", () => {
+  it.each(["auth_expired", "auth_required"])("timer and inventory events cannot authorize another %s submission", async kind => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
-    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    const h = harness(() => undefined);
+    h.prompt.mockRejectedValueOnce(new RequestError(-32603, "Authentication required", { errorKind: kind }));
     const id = await parkMessage(h);
-    const card = h.store.listOpenChoiceCards("discord")[0]!;
-    resumeOutcome(h, false);
-    await h.orch.reconcileRemoteRecoveries();
-    expect(h.prompt).toHaveBeenCalledOnce();
-    await vi.advanceTimersByTimeAsync(10_000);
-    await h.orch.reconcileRemoteRecoveries();
-    await settleContinuations(h);
-    expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 2,
-      acpSessionId: "fixture-acp", outcome: { status: "completed" } });
-    expect(h.prompt).toHaveBeenCalledTimes(2);
-    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(1);
-    expect(JSON.stringify(h.prompt.mock.calls)).toContain("continue");
-    expect(h.messages.filter(text => text === "RESUMED-ONCE")).toHaveLength(1);
-    expect(h.store.getChoiceCard(card.id)).toMatchObject({ status: "exhausted", clickCount: 0,
-      body: expect.stringContaining("Resumed automatically") });
-    expect(JSON.stringify(h.choiceEdits)).toContain("Resumed automatically");
-    await vi.advanceTimersByTimeAsync(60 * 60_000);
-    await h.orch.reconcileRemoteRecoveries();
-    expect(h.prompt).toHaveBeenCalledTimes(2);
-    h.store.close();
-  });
-
-  it("keeps failed checks parked with growing bounded backoff and the original human card", async () => {
-    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
-    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
-    const id = await parkMessage(h);
-    const card = h.store.listOpenChoiceCards("discord")[0]!;
-    const notices = h.messages.length;
-    for (const wait of [10_000, 30_000, 120_000, 300_000, 420_000, 420_000, 420_000, 420_000]) {
-      const before = h.prompt.mock.calls.length;
-      await vi.advanceTimersByTimeAsync(wait - 1);
-      await h.orch.reconcileRemoteRecoveries(); await settleContinuations(h);
-      expect(h.prompt).toHaveBeenCalledTimes(before);
-      await vi.advanceTimersByTimeAsync(1);
-      await h.orch.reconcileRemoteRecoveries(); await settleContinuations(h);
-      expect(h.prompt).toHaveBeenCalledTimes(before + 1);
-      expect(h.store.turnAttempts.get(id), `after ${wait}ms: ${JSON.stringify(h.store.turnAttempts.get(id)?.outcome)}`).toMatchObject({ state: "suspended",
-        stalledReason: expect.stringContaining("reauth-waiting:") });
-      expect(h.store.listOpenChoiceCards("discord").map(row => row.id)).toEqual([card.id]);
-      expect(h.messages).toHaveLength(notices);
+    const held = h.store.turnAttempts.get(id)!;
+    expect(held.promptStarted).toBe(kind === "auth_expired");
+    for (const wait of [10_000, 30_000, 120_000, 300_000, 420_000, 8 * 60 * 60_000]) {
+      await vi.advanceTimersByTimeAsync(wait);
+      await Promise.all([h.orch.reconcileRemoteRecoveries(), h.orch.recoverWaitingTurns("local")]);
+      await settleContinuations(h);
+      expect(h.prompt).toHaveBeenCalledOnce();
+      expect(h.store.turnAttempts.get(id)).toMatchObject({ generation: held.generation,
+        state: "suspended", stalledReason: held.stalledReason, submissions: held.submissions });
     }
     resumeOutcome(h, false);
-    await clickReauth(h);
-    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
-    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(1);
-    h.store.close();
-  });
-
-  it("bridge-ready/inventory refresh forces a check only for that host, and racing the tick does not duplicate it", async () => {
-    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
-    const id = await parkMessage(h);
-    resumeOutcome(h, false);
-    const recovery = h.orch as unknown as { recoverWaitingTurns(location: string): Promise<void> };
-    await recovery.recoverWaitingTurns("different-host"); await settleContinuations(h);
-    expect(h.prompt).toHaveBeenCalledOnce();
-    await Promise.all([recovery.recoverWaitingTurns("local"), recovery.recoverWaitingTurns("local"),
-      h.orch.reconcileRemoteRecoveries()]);
+    const confirmation = h.store.listOpenChoiceCards("discord", h.record.channelRef)[0]!;
+    await Promise.all([clickReauth(h, confirmation), clickReauth(h, confirmation)]);
     await settleContinuations(h);
-    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
     expect(h.prompt).toHaveBeenCalledTimes(2);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    expect(JSON.stringify(h.prompt.mock.calls).match(/ORIGINAL-ONCE/g)).toHaveLength(kind === "auth_required" ? 2 : 1);
     h.store.close();
   });
 
-  it("does not revive a cancelled parked turn when its bridge reconnects", async () => {
-    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+  it("reads old automatic checking rows as waiting after controller reconstruction", async () => {
+    const h = harness(() => undefined);
     const id = await parkMessage(h);
-    h.store.turnAttempts.cancel(id, "cancelled by user");
-    await (h.orch as unknown as { recoverWaitingTurns(location: string): Promise<void> }).recoverWaitingTurns("local");
+    const reason = "reauth-completed: rechecking provider sign-in since=2026-12-18T00:00:00Z";
+    h.store.turnAttempts.markStalled(id, reason);
+    await Promise.all([h.orch.recoverWaitingTurns("local"), h.orch.reconcileRemoteRecoveries()]);
+    await settleContinuations(h);
+    expect(h.prompt).toHaveBeenCalledOnce();
+    expect(h.store.turnAttempts.get(id)?.stalledReason).toBe(reason);
+    resumeOutcome(h, false);
+    await clickReauth(h);
+    expect(h.prompt).toHaveBeenCalledTimes(2);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    h.store.close();
+  });
+
+  it.each(["reauth-waiting: provider authentication expired", "reauth-completed: rechecking provider sign-in since=2026-12-18T00:00:00Z"])("schedule drift cannot replace a durable auth hold: %s", async reason => {
+    const h = harness(() => undefined);
+    const row = { id: "sch-auth", platform: "discord", channelRef: h.record.channelRef,
+      parentRef: null, name: "fixture", promptText: "SCHEDULE-ORIGINAL", cron: "0 * * * *",
+      timezone: "UTC", model: null, cwd: null, targetChannel: null, outputType: "messages",
+      sessionMode: "live", enabled: true, catchupSeconds: 0, legacyAttachmentCount: 0,
+      createdBy: "fixture-user", createdUtc: h.record.createdUtc, updatedUtc: h.record.updatedUtc,
+      lastRunUtc: null, lastStatus: null, nextRunUtc: null } as const;
+    const key = { id: "scheduled-auth-held", scheduledFor: h.record.createdUtc };
+    const execution = h.orch.scheduleExecution(row);
+    h.store.scheduledOccurrences.prepare(key, row, () => execution);
+    h.store.turnAttempts.registerOwner("schedule-boot");
+    const a = h.store.turnAttempts.claim({ id: key.id, target: row.channelRef, prompt: row.promptText,
+      session: "live", kind: "wake", createdUtc: row.createdUtc }, execution.fingerprint, "schedule-boot", "schedule");
+    h.store.turnAttempts.bind(a, "fixture-acp");
+    h.store.turnAttempts.startPrompt(a);
+    h.store.turnAttempts.markStalled(a.id, reason);
+    h.described.model.value = "changed-model";
+    await (h.orch as any).runDurableScheduledPrompt(row, key);
+    expect(h.store.turnAttempts.get(a.id)).toMatchObject({ state: "suspended", generation: 1,
+      stalledReason: reason, identity: execution.fingerprint, acpSessionId: "fixture-acp" });
+    expect(h.prompt).not.toHaveBeenCalled();
+    expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(false);
+    h.store.close();
+  });
+
+  it("retains an exhausted pre-prompt acquisition without treating it as auth confirmation", async () => {
+    const h = harness(() => undefined);
+    const id = await parkMessage(h);
+    const reason = "provider acquisition failed during boot-recovery: boot recovery exhausted 6 pre-prompt acquisition attempts: failed to re-apply model on session load: OAuth refresh token is no longer valid";
+    h.store.turnAttempts.markStalled(id, reason);
+    await Promise.all([h.orch.recoverWaitingTurns("local"), h.orch.reconcileRemoteRecoveries()]);
+    await settleContinuations(h);
+    expect(h.prompt).toHaveBeenCalledOnce();
+    expect(h.store.turnAttempts.get(id)?.stalledReason).toBe(reason);
+    h.store.close();
+  });
+
+  it("keeps cancelled auth work cancelled across reconnect and confirmation", async () => {
+    const h = harness(() => undefined);
+    const id = await parkMessage(h);
+    const card = h.store.listOpenChoiceCards("discord", h.record.channelRef)[0]!;
+    h.store.turnAttempts.cancel(id, "user cancelled");
+    await h.orch.recoverWaitingTurns("local");
+    await clickReauth(h, card);
     await settleContinuations(h);
     expect(h.prompt).toHaveBeenCalledOnce();
     expect(h.store.turnAttempts.get(id)?.state).toBe("cancelled");

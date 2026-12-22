@@ -12744,6 +12744,7 @@ export class Orchestrator {
         agentId: execution.agentId, location: execution.location, model: execution.model,
         cwd: execution.cwd, ...(execution.effort ? { effort: execution.effort } : {}),
       }, execution.fingerprint, this.attemptBoot, "schedule", manualResume);
+      if (attempt.resumeLookupFailure?.waiting) this.indexResumeLookupFailure(attempt);
       try {
         const execute = () => this.runScheduledPromptInner(executionRow, {
           occurrence: { ...occurrence, row: executionRow, execution },
@@ -15190,7 +15191,18 @@ export class Orchestrator {
   private retryResumeLookups(): void {
     if (this.restartCutoff || this.config.SEAM_TURN_RESUME_ENABLED !== true || !this.resumeLookupRetries?.size) return;
     for (const [id, retry] of this.resumeLookupRetries) {
-      if (Date.now() >= retry.expiresAt) { this.resumeLookupRetries.delete(id); continue; }
+      if (Date.now() >= retry.expiresAt) {
+        if (retry.running) {
+          const attempt = this.store.turnAttempts.get(id);
+          if (attempt?.source === "schedule" && attempt.state === "active"
+            && attempt.generation === retry.generation && attempt.ownerBoot === this.attemptBoot
+            && attempt.resumeLookupFailure?.waiting) {
+            this.store.turnAttempts.markStalled(id, attempt.resumeLookupFailure.cause);
+          }
+        }
+        this.resumeLookupRetries.delete(id);
+        continue;
+      }
       if (retry.running || Date.now() < retry.nextCheck) continue;
       retry.nextCheck = Date.now() + 60_000;
       retry.running = true;

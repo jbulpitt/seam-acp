@@ -374,6 +374,31 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       } finally { vi.useRealTimers(); }
     });
 
+    it("expires a hung scheduled lookup without letting its late answer continue or alter the retained cause", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      let release!: (state: { locked: boolean; archived: boolean }) => void;
+      try {
+        const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+        const h = retained();
+        const lookup = vi.fn(async (): Promise<{ locked: boolean; archived: boolean }> => { throw new Error("original lookup outage"); });
+        Object.assign(h.adapter, { getThreadLiveState: lookup });
+        await h.orch.runScheduledPrompt(h.row.id, h.key);
+        let entered!: () => void;
+        const started = new Promise<void>(resolve => { entered = resolve; });
+        const blocked = new Promise<{ locked: boolean; archived: boolean }>(resolve => { release = resolve; });
+        lookup.mockImplementation(() => { entered(); return blocked; });
+        vi.setSystemTime(start + 60_000); await h.orch.reconcileRemoteRecoveries(); await started;
+        vi.setSystemTime(start + 15 * 60_000); await h.orch.reconcileRemoteRecoveries();
+        const expired = h.store.turnAttempts.get(h.key.id)!;
+        expect(expired).toMatchObject({ state: "suspended", generation: 3,
+          stalledReason: expect.stringContaining("original lookup outage") });
+        release({ locked: false, archived: false }); await h.orch["settleTrackedContinuations"]();
+        expect(h.store.turnAttempts.get(h.key.id)).toEqual(expired);
+        expect(transport.prompt).not.toHaveBeenCalled(); expect(transport.load).not.toHaveBeenCalled();
+        expect(h.orch["resumeLookupRetries"]?.size).toBe(0);
+      } finally { release?.({ locked: false, archived: false }); vi.useRealTimers(); }
+    });
+
     it("a never-started occurrence keeps skipped: target unreachable without enrolment", async () => {
       const h = setup("isolated", "codex", platform), orch = h.make();
       Object.assign(h.adapter, { getThreadLiveState: vi.fn(async () => { throw new Error("new target outage"); }) });

@@ -213,6 +213,15 @@ function harness(opts: {
     modelCatalog: catalog as ModelCatalogService, defaultAgentId: "claude",
     defaultModel: "claude-old", defaultCwd: "/repo", threadPresets,
   });
+  const controlRouter = Object.assign(deps.router, {
+    getRuntime: resolution.getRuntime.bind(resolution),
+    transitionWhenIdle: resolution.transitionWhenIdle.bind(resolution),
+    queueRuntimeTransition: resolution.queueRuntimeTransition.bind(resolution),
+    applySavedRuntimeSelection: resolution.applySavedRuntimeSelection.bind(resolution),
+    hasPendingRuntimeTransition: resolution.hasPendingRuntimeTransition.bind(resolution),
+    planRuntimeSpawn: resolution.planRuntimeSpawn.bind(resolution),
+    bindRecordLocation: resolution.bindRecordLocation.bind(resolution),
+  });
 
   return {
     caller,
@@ -225,7 +234,7 @@ function harness(opts: {
     overlays,
     threadPresets,
     identityCommitted,
-    service: new ThreadSessionControlService(deps),
+    service: new ThreadSessionControlService({ ...deps, router: controlRouter }),
   };
 }
 

@@ -189,7 +189,7 @@ describe("remote spawn drives token + reachable MCP URL (#84)", () => {
         getPort: () => 18765,
         isBridgeSession: (sessionId) => !!h.sessionBridgeId(sessionId),
         mcpServersForBridgeSpawn: (sessionId) => h.mcpServersForBridgeSpawn(sessionId),
-        muxForSession: (sessionId) => (h.sessionBridgeId(sessionId) ? mux : undefined),
+        muxForLocation: () => mux,
       },
     });
 

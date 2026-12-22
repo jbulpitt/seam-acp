@@ -25,10 +25,12 @@ export const SAVED_SESSION = "saved-conversation";
 
 export async function savedSessionHost(options: {
   agentFixture?: string;
+  threadRef?: string;
   onInputUnavailable?: (slot: number, error: Error) => void;
   failLoad?: boolean;
   loadGate?: boolean;
   newGate?: boolean;
+  promptGate?: boolean;
   sessionGone?: boolean;
   legacy?: boolean;
   oldAuthDisarm?: boolean;
@@ -121,6 +123,7 @@ export async function savedSessionHost(options: {
       FAKE_AGENT_LOAD_FAILURE: failure, FAKE_AGENT_NEW_SESSION_ID: "replacement-conversation",
       ...(options.loadGate ? { FAKE_AGENT_LOAD_GATE: path.join(root, "load.release") } : {}),
       ...(options.newGate ? { FAKE_AGENT_NEW_GATE: path.join(root, "new.release") } : {}),
+      ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",
@@ -137,7 +140,8 @@ export async function savedSessionHost(options: {
   const db = path.join(root, "sessions.db");
   const store = new SessionStore(db);
   const now = new Date().toISOString();
-  const record = { id: "discord:fixture-thread", platform: "discord", channelRef: "fixture-thread",
+  const threadRef = options.threadRef ?? "fixture-thread";
+  const record = { id: `discord:${threadRef}`, platform: "discord", channelRef: threadRef,
     parentRef: null, agentId: "codex", acpSessionId: SAVED_SESSION, repoPath: root,
     configJson: "{}", createdUtc: now, updatedUtc: now };
   store.upsert(record);
@@ -152,7 +156,7 @@ export async function savedSessionHost(options: {
       defaultAgentId: "codex", defaultModel: "default",
       threadPresets: new Map([record.channelRef, ...additionalThreads].map(thread => [thread, { location: "fixture" }])),
       seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
-        bindSessionLocation: () => {}, muxForSession: () => mux } });
+        bindSessionLocation: () => {}, muxForLocation: () => mux } });
     routers.push(router);
     return router;
   }
@@ -194,6 +198,7 @@ export async function savedSessionHost(options: {
     repairLoad: () => fs.rm(failure, { force: true }),
     releaseLoad: () => fs.writeFile(path.join(root, "load.release"), "released"),
     releaseNew: () => fs.writeFile(path.join(root, "new.release"), "released"),
+    releasePrompt: () => fs.writeFile(path.join(root, "prompt.release"), "released"),
     async close() {
       for (const router of routers) await router.disposeAll();
       socket.close();

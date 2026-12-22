@@ -135,7 +135,7 @@ describe("#614 optional startup settings", () => {
     const mux = wire.muxForSession!("fixture")!;
     const spawn = vi.spyOn(mux, "spawn");
     const router = new SessionRouter({ logger: silent, store, profiles: [profile], modelCatalog: fixtureModelCatalog([profile]),
-      defaultAgentId: "claude", defaultModel: "default", executionBridge: { isBridgeSession: wire.isBridgeSession!, muxForSession: () => mux },
+      defaultAgentId: "claude", defaultModel: "default", executionBridge: { isBridgeSession: wire.isBridgeSession!, muxForLocation: () => mux },
       bindSessionLocation: wire.bindSessionLocation });
     const record = router.ensureSessionRecord({ platform: "discord", channelRef: "222", cwd: os.tmpdir() });
     const plan = router.planRuntimeSpawn(record);

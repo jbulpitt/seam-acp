@@ -8,7 +8,6 @@ import type { Logger } from "../lib/logger.js";
 import { logger as journal } from "../lib/logger.js";
 import type { MutationActor } from "./config-mutation.js";
 import { ConfigApplyPlan, type TargetIdentityChanges } from "./config-apply-plan.js";
-import { bindSessionLocation } from "./location-bind.js";
 import { parseAgentAtLocation, formatAgentAtLocation } from "./location.js";
 
 import type { AgentAdapter } from "@seam/adapters";
@@ -87,7 +86,7 @@ export interface ConfigureThreadSuccess {
   changes: ThreadConfigurationChanges;
   sessionReset: boolean;
   resetReason?: "agent-switch" | "location-switch" | "cwd-switch" | "model-switch" | "fast-mode-switch";
-  /** Repo changes wait for a running turn to finish, like the repo picker. */
+  /** Saved settings are waiting for the current reply to finish. */
   resetPending?: boolean;
   newSessionId?: string;
   /** The ACP session survived, but its process was reloaded to apply spawn/meta effort. */
@@ -168,7 +167,8 @@ export interface ThreadSessionControlDeps {
     upsert(record: SessionRecord, binding?: SessionBindingChange): void;
     compareAndSwapAcpSession: SessionStore["compareAndSwapAcpSession"];
   };
-  router: {
+  router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
+    "applySavedRuntimeSelection" | "hasPendingRuntimeTransition" | "planRuntimeSpawn" | "bindRecordLocation"> & {
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
@@ -261,17 +261,20 @@ export class RuntimeTransition {
   async publishIdentity(record: SessionRecord): Promise<void> { await this.deps.identityCommitted?.(record.id); }
 
   /** Apply an editor's already-audited selection to the retained runtime. */
-  async applySavedSelection(record: SessionRecord, before: ConfigDescription): Promise<void> {
+  async applySavedSelection(record: SessionRecord, before: ConfigDescription, opts?: { reload?: boolean; keepSessionOnCwdChange?: boolean }): Promise<void> {
     // D10: Save never aborts a live turn. Transition before its next acquisition.
-    await this.router.transitionWhenIdle(record.id, () =>
-      this.applySavedSelectionNow(this.deps.store.get(record.id) ?? record, before)
+    const cwdChanged = before.cwd.value !== this.router.describeConfig(record).cwd.value;
+    await this.router.transitionWhenIdle(record.id, keepSessionOnCwdChange =>
+      this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before, keepSessionOnCwdChange),
+      { ...opts, cwdChanged }
     );
   }
 
   /** Reload commits join the existing transition queue before the next turn. */
   queueSavedSelection(record: SessionRecord, before: ConfigDescription): void {
-    this.router.queueRuntimeTransition(record.id, () =>
-      this.applySavedSelectionNow(this.deps.store.get(record.id) ?? record, before)
+    this.router.queueRuntimeTransition(record.id, keepSessionOnCwdChange =>
+      this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before, keepSessionOnCwdChange),
+      { cwdChanged: before.cwd.value !== this.router.describeConfig(record).cwd.value }
     );
   }
 
@@ -290,74 +293,13 @@ export class RuntimeTransition {
     Object.assign(target, this.deps.store.get(target.id) ?? current);
     const migrated = this.deps.router.describeConfig(target);
     // D10: retire the source only after its prompt; load the seeded target next.
-    await this.router.transitionWhenIdle(target.id, async () => {
+    await this.router.transitionWhenIdle(target.id, async keepSessionOnCwdChange => {
       await this.retire(target.id, { clearAcpSession: false, clearStartFailure: true });
-      await this.applySavedSelectionNow(this.deps.store.get(target.id) ?? target, migrated);
+      await this.router.applySavedRuntimeSelection(this.deps.store.get(target.id) ?? target, migrated, keepSessionOnCwdChange);
     }, { replacePending: true });
     await this.deps.identityCommitted?.(target.id);
   }
 
-  private async applySavedSelectionNow(record: SessionRecord, before: ConfigDescription): Promise<void> {
-    const after = this.deps.router.describeConfig(record);
-    if (before.cwd?.value !== after.cwd?.value) {
-      await this.retire(record.id, { clearAcpSession: true, clearStartFailure: true,
-        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
-        operatorIntent: "replace-session" });
-      return;
-    }
-    const agentChanged = before.agent.value !== after.agent.value;
-    const locationChanged = before.location.value !== after.location.value;
-    const modelChanged = before.model.value !== after.model.value;
-    const effortChanged = before.effort.value !== after.effort.value;
-    const fastModeChanged = before.fastMode.value !== after.fastMode.value;
-    if (!agentChanged && !locationChanged && !modelChanged && !effortChanged && !fastModeChanged) return;
-
-    const binding = { agentId: after.agent.value, location: after.location.value };
-    const model = this.deps.modelCatalog.model(binding, after.model.value);
-    const reset = detectSessionReset({
-      previousAgentId: before.agent.value,
-      nextAgentId: after.agent.value,
-      locationChanged,
-      modelChanged,
-      modelApplicationMode: model?.applicationMode ?? "reload",
-      fastModeChanged: fastModeNeedsFreshSession({ descriptor: this.deps.router.getProfile(after.agent.value, after.location.value)?.fastMode,
-        nextFastMode: after.fastMode.value, fastModeChanged, modelChanged, agentChanged }),
-    });
-    if (reset.sessionReset) {
-      await this.retire(record.id, {
-        clearAcpSession: true,
-        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}` },
-        clearStartFailure: true,
-        operatorIntent: "replace-session",
-      });
-      const current = this.deps.store.get(record.id) ?? record;
-      this.deps.store.upsert({ ...current, acpSessionId: "", updatedUtc: new Date().toISOString() }, {
-        source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}`,
-      });
-      return;
-    }
-
-    const mechanism = model?.effort.mechanism;
-    if (
-      (modelChanged && (model?.applicationMode ?? "reload") === "reload") ||
-      (effortChanged && (!model || mechanism === "meta" || mechanism === "spawnArgs" || after.effort.value === null))
-    ) {
-      await this.retire(record.id, { clearAcpSession: false });
-      return;
-    }
-
-    const runtime = this.router.getRuntime(record.id);
-    if (runtime) {
-      const selection = this.deps.modelCatalog.resolve(binding, {
-        model: after.model.value,
-        effort: after.effort.value ?? undefined,
-      });
-      if (modelChanged) await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
-      if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
-        await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
-      }
-    }
-  }
 
   async setPermission(record: SessionRecord, policy: "always" | "ask" | "deny"): Promise<void> {
     const cfg = this.store.readConfig(record);
@@ -382,12 +324,11 @@ export class RuntimeTransition {
   }
 
   private get store() { return this.settings!.store; }
-  private get router() { return this.settings!.router; }
+  private get router() { return this.deps.router; }
   private get config() { return this.settings!.config; }
   private get configMutation() { return this.settings!.mutation; }
   private get modelCatalog() { return this.settings!.modelCatalog; }
   private get logger() { return this.settings!.logger; }
-  private get bridgeHub() { return this.settings!.bridgeHub; }
   private get identityEffects() { return { flush: this.settings!.identityCommitted }; }
   private refuseUnregisteredAgent(id: string, fallback: string) { return this.settings!.unregisteredAgentMessage(id, fallback); }
   private persistConfig(record: SessionRecord, cfg: SessionConfigState): void {
@@ -810,16 +751,30 @@ export class RuntimeTransition {
     if (locationChanged) {
       try {
         this.router.planRuntimeSpawn(this.deps.store.get(target.id) ?? target);
-        bindSessionLocation(this.bridgeHub, target.id, location);
+        this.router.bindRecordLocation(this.deps.store.get(target.id) ?? target, location);
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
         const rolled = selectionBefore!.rollback(error);
-        bindSessionLocation(this.bridgeHub, target.id, previousLocation);
+        this.router.bindRecordLocation(this.deps.store.get(target.id) ?? target, previousLocation);
         return { ok: false, error: error + (rolled.acpRestored ? ""
           : " Previous ACP session was not restored because the effective agent/model/location no longer match.") };
       }
     }
     const currentSelection = this.deps.store.get(target.id) ?? target;
+    if (this.router.getRuntime(target.id)?.busy && (
+      reset.sessionReset ||
+      (modelChanged && (catalogModel?.applicationMode ?? "reload") === "reload") ||
+      (plannedChanges.effort.changed && (!catalogModel || effortMechanism === "meta" ||
+        effortMechanism === "spawnArgs" || desiredEffort === undefined))
+    )) {
+      await this.applySavedSelection(currentSelection, before);
+      const threadIdentityUpdated = await this.applyNaming(currentSelection);
+      warnings.push("Settings saved; applies when the current reply finishes.");
+      return withBinding({ ok: true, verification: selection.verification,
+        applied: identityFromDescription(this.deps.router.describeConfig(currentSelection)),
+        changes: plannedChanges, sessionReset: false, resetPending: true,
+        runtimeReloaded: false, threadIdentityUpdated, warnings });
+    }
     const cwdChanged = before.cwd.value !== this.deps.router.describeConfig(currentSelection).cwd.value;
     if (input.cwd !== undefined && !agentChanged && !locationChanged && !fastModeChanged
       && (cwdChanged || (!modelChanged && !plannedChanges.effort.changed))) {
@@ -1085,7 +1040,7 @@ export class RuntimeTransition {
       return { ok: true, message };
     }
 
-    const { sessionBefore, rollback } = this.captureSelection(record, channel, describedBefore, "model");
+    const { rollback } = this.captureSelection(record, channel, describedBefore, "model");
 
     const mismatchSuffix = (rolled: { acpRestored: boolean }): string =>
       rolled.acpRestored
@@ -1132,13 +1087,11 @@ export class RuntimeTransition {
 
       let message: string;
       const effortDescription = defaultEffort === undefined ? "" : ` with effort \`${defaultEffort}\``;
-      if (this.router.hasRuntime(verified.id)) {
-        // Model and its discovered default effort are one transaction. Retire
-        // the warm runtime so no live model switch can leave the old effort.
-        await this.retire(verified.id);
-        message = `🧠 Model will be \`${canonicalId}\`${effortDescription} on the next turn (session respawn).`;
+      await this.applySavedSelection(verified, describedBefore);
+      if (this.router.hasPendingRuntimeTransition(verified.id)) {
+        message = `🧠 Model saved as \`${canonicalId}\`${effortDescription}; applies when the current reply finishes.`;
       } else {
-        message = `🧠 Model will be \`${canonicalId}\`${effortDescription} on the next turn.`;
+        message = `🧠 Model will be \`${canonicalId}\`${effortDescription} on the next turn${selected?.applicationMode === "live" ? "" : " (session respawn)"}.`;
       }
       if (warnings.length) message += `\n${warnings.join("\n")}`;
 
@@ -1180,7 +1133,7 @@ export class RuntimeTransition {
       return { ok: true, message: msg };
     }
 
-    const { sessionBefore, rollback } = this.captureSelection(record, channel, describedBefore, "agent");
+    const { rollback } = this.captureSelection(record, channel, describedBefore, "agent");
 
     try {
       const live = this.store.get(record.id) ?? record;
@@ -1269,22 +1222,13 @@ export class RuntimeTransition {
         );
       }
 
-      // A refused overlay must leave the old runtime and binding untouched.
-      await this.retire(verified.id);
-      const committed = this.store.get(verified.id) ?? verified;
-      this.store.upsert({ ...committed, acpSessionId: "", updatedUtc: new Date().toISOString() }, {
-        source: "RuntimeTransition.applyAgentChange", cause: `operator selected ${parsed.agentId}@${nextLocation}`,
-      });
-      bindSessionLocation(this.bridgeHub, verified.id, nextLocation);
-      // The switch is now committed. Settling earlier would cancel old-session
-      // work even when validation failed and rollback restored that session.
-      this.store.turnAttempts.settleOperatorSessionReplacement(
-        channel.id,
-        sessionBefore.acpSessionId
-      );
+      await this.applySavedSelection(verified, describedBefore);
+      this.router.bindRecordLocation(verified, nextLocation);
       await this.identityEffects.flush(record.id);
       const at = formatAgentAtLocation(parsed.agentId, nextLocation);
-      const message = `🤖 Agent switched to \`${at}\` (${profile.displayName}), model \`${intendedModel}\`. Next message will start a fresh session.`;
+      const message = this.router.hasPendingRuntimeTransition(verified.id)
+        ? `🤖 Agent saved as \`${at}\` (${profile.displayName}), model \`${intendedModel}\`; applies when the current reply finishes.`
+        : `🤖 Agent switched to \`${at}\` (${profile.displayName}), model \`${intendedModel}\`. Next message will start a fresh session.`;
       await respond(message);
       return { ok: true, message };
     } catch (err) {
@@ -1302,6 +1246,7 @@ export class RuntimeTransition {
     record: SessionRecord,
     level: string
   ): Promise<void> {
+    const before = this.router.describeConfig(this.store.get(record.id) ?? record);
     const cfg = this.store.readConfig(record);
     cfg.reasoningEffort = level;
     this.persistConfig(record, cfg);
@@ -1318,14 +1263,7 @@ export class RuntimeTransition {
         "thread effort overlay write failed"
       );
     }
-    // Effort is applied when the session is (re)built, per the agent's
-    // mechanism: Claude via `_meta.claudeCode.options.effort` (set_config_option
-    // for "effort" errors there); Copilot via the `reasoning_effort` config
-    // option (AgentRuntime.applyConfigOptionEffort). Invalidate so the next turn
-    // rebuilds with the new effort; preserve the ACP session id for context.
-    if (this.router.hasRuntime(record.id)) {
-      await this.retire(record.id, { clearAcpSession: false });
-    }
+    await this.applySavedSelection(this.store.get(record.id) ?? record, before);
     await this.identityEffects.flush(record.id);
   }
 

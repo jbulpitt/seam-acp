@@ -48,7 +48,7 @@ function fixture(enabled = false, location = "local", online = true) {
   const makeRouter = (grokEnabled = enabled) => new SessionRouter({ logger, store, profiles, modelCatalog: catalog, grokEnabled,
     defaultAgentId: "copilot", defaultModel: "default", threadPresets,
     seamMcp: { registry: new SeamTokenRegistry(), getPort: () => undefined,
-      isBridgeSession: () => true, muxForSession: () => mux, bindSessionLocation: () => {} } });
+      isBridgeSession: () => true, muxForLocation: () => mux, bindSessionLocation: () => {} } });
   const router = makeRouter();
   const now = new Date().toISOString();
   const record = { id: "discord:worker", platform: "discord", channelRef: "worker", parentRef: "parent",
@@ -270,7 +270,7 @@ describe("controller Grok off switch", () => {
       profileIds: location => hub.installedAgentsByHost(true).get(location) ?? [],
       profileMetadata: (id, location, retained) => hub.agentMetadata(location, id, retained),
       profileCatalog: () => ({ scope: () => metadata.catalogScope, fetch }),
-      executionBridge: { isBridgeSession: () => true, muxForSession: () => h.mux } });
+      executionBridge: { isBridgeSession: () => true, muxForLocation: () => h.mux } });
     expect(catalog.knownBindings()).toEqual([]);
     expect(cold.listProfiles("remote-a")).toEqual([]);
     expect(cold.getProfile("grok", "remote-a")).toBeUndefined();

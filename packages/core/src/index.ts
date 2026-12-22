@@ -404,6 +404,7 @@ async function main(): Promise<void> {
     defaultPermissionModes: new Map([["google-chat", "always"]]),
     mcpServers,
     executionBridge: {
+      muxForLocation: location => bridgeHub?.muxFor(location) ?? bridgeHub?.get(location)?.mux,
       isBridgeSession: (sessionId) => !!bridgeHub?.sessionBridgeId(sessionId),
       muxForSession: (sessionId) => {
         const id = bridgeHub?.sessionBridgeId(sessionId);

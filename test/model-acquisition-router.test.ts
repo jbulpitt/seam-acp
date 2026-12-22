@@ -51,7 +51,7 @@ function setup(location: string, existing = true, failAt: "spawn" | "selection" 
     modelCatalog: fixtureModelCatalog([profile]), modelMetadata: { getAll: () => metadata },
     defaultAgentId: "claude", defaultModel: "original", threadPresets: new Map([["worker", { location }]]),
     seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
-      bindSessionLocation: vi.fn(), muxForSession: () => mux } as unknown as SeamMcpWiring });
+      bindSessionLocation: vi.fn(), muxForLocation: () => mux } as unknown as SeamMcpWiring });
   return { make, profile, metadata, get store() { return store; }, localSpawns, remoteSpawns, select, load, create, prompt,
     reopen: () => { store.close(); store = new SessionStore(db); } };
 }

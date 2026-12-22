@@ -59,7 +59,13 @@ async function fixture(agent: "claude" | "codex") {
     ports.transport.sendChoicePicker = pick;
     return { get click() { return click; }, pickerMessage };
   };
-  return { ...h, clock, ctx, slash, ports, panels, installPicker };
+  const transition = vi.fn(async () => {});
+  if (agent === "codex") {
+    (h.router as any).runtimes.set(row.id, { busy: false, lastActivityAtMs: Date.now(),
+      getSessionInfo: () => ({ sessionId: "existing-context" }),
+      setConfigOption: transition, dispose: async () => {}, detach: async () => {} });
+  } else h.router.invalidate = transition;
+  return { ...h, clock, ctx, slash, ports, panels, installPicker, transition };
 }
 
 describe.each(["claude", "codex"] as const)("%s effort interaction acknowledgement", agent => {
@@ -69,12 +75,11 @@ describe.each(["claude", "codex"] as const)("%s effort interaction acknowledgeme
     const cause = new Error("synthetic Discord confirmation edit failed: missing permissions");
     picker.pickerMessage.edit.mockRejectedValueOnce(cause);
     h.router.hasRuntime = () => true;
-    h.router.invalidate = vi.fn(async () => {});
     const interaction = h.slash("effort");
     await h.orchestrator.handleSlashInteraction(interaction as never);
     expect(h.router.describeConfig(h.store.getByChannel("discord", THREAD)!).effort.value).toBe("high");
     expect(h.store.getByChannel("discord", THREAD)!.acpSessionId).toBe("existing-context");
-    expect(h.router.invalidate).toHaveBeenCalledOnce();
+    expect(h.transition).toHaveBeenCalledOnce();
     expect(picker.pickerMessage.edit).toHaveBeenCalledOnce();
     expect(picker.click.transcript.some(entry => entry.content?.includes("was applied") && entry.content.includes(cause.message))).toBe(true);
     expect(interaction.transcript.at(-1)?.content).toContain("Reasoning effort set to `high`");
@@ -104,7 +109,7 @@ describe.each(["claude", "codex"] as const)("%s effort interaction acknowledgeme
     } else {
       if (entry === "picker") picker = h.installPicker();
       h.router.hasRuntime = () => true;
-      h.router.invalidate = vi.fn(async () => { entered.resolve(); await release.promise; });
+      h.transition.mockImplementation(async () => { entered.resolve(); await release.promise; });
       acknowledgement = h.slash(entry === "set" ? "set" : "effort", entry === "picker" ? {} : { [entry === "set" ? "effort" : "level"]: "high" });
       operation = h.orchestrator.handleSlashInteraction(acknowledgement as never);
     }
@@ -131,7 +136,7 @@ describe.each(["claude", "codex"] as const)("%s effort interaction acknowledgeme
     const h = await fixture(agent);
     const picker = entry === "picker" ? h.installPicker() : undefined;
     h.router.hasRuntime = () => true;
-    h.router.invalidate = vi.fn(async () => { h.clock.t = 4_000; throw new Error(CAUSE); });
+    h.transition.mockImplementation(async () => { h.clock.t = 4_000; throw new Error(CAUSE); });
     const interaction = h.slash(entry === "set" ? "set" : "effort", entry === "picker" ? {} : { [entry === "set" ? "effort" : "level"]: "high" });
     await h.orchestrator.handleSlashInteraction(interaction as never);
     expect(interaction.transcript[0]).toMatchObject({ op: "deferReply", atMs: 0 });

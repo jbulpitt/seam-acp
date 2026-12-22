@@ -101,7 +101,7 @@ async function fixture(separateHostRoots = false) {
     bindSessionLocation: (id, host) => hub?.markSessionBridge(id, host),
     executionBridge: {
       isBridgeSession: id => Boolean(hub?.sessionBridgeId(id)),
-      muxForSession: id => { const host = hub?.sessionBridgeId(id); return host ? hub?.muxFor(host) : undefined; },
+      muxForLocation: location => hub?.muxFor(location),
     },
   });
   stops.push(() => router.disposeAll());

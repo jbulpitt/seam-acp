@@ -14,7 +14,6 @@ import { parseStatusCardStyle, parseSimpleCardGif, type SessionRecord, type Sess
 import { parseAgentAtLocation } from "./location.js";
 import { isWithinRoot, resolveRepoPath } from "./path-utils.js";
 import path from "node:path";
-import { bindSessionLocation } from "./location-bind.js";
 import { buildSavePlan, snapshotFromDescribe, fastModeWillResetSession, willVerifyFastMode, type ThreadConfigDraft } from "../platforms/discord/config-editor.js";
 import { FAST_MODE_CONFIG_ID, settleFastMode, fastModeRetirementFailure } from "./fast-mode.js";
 import type { ReloadResult } from "./config-reload.js";
@@ -129,6 +128,13 @@ export class ConfigApplyPlan {
   private persistConfig(record: SessionRecord, cfg: SessionConfigState) { this.settings!.persistConfig(record, cfg); }
   private repoDisplay(repo: string | null) { return this.settings!.repoDisplay(repo); }
   private refuseUnregisteredAgent(id: string, fallback: string) { return this.settings!.unregisteredAgentMessage(id, fallback); }
+  private selectionPending(record: SessionRecord, before: ReturnType<SessionRouter["describeConfig"]>): boolean {
+    const after = this.router.describeConfig(record);
+    return this.router.hasPendingRuntimeTransition(record.id) && (
+      (["agent", "model", "effort", "cwd", "location"] as const).some(field => before[field].value !== after[field].value) ||
+      (before.fastMode.value !== after.fastMode.value && after.fastModeDescriptor?.applicationMode !== "live")
+    );
+  }
 
   prepare(record: SessionRecord, input: ConfigMutationInput, actor: MutationActor, intent: { rebuild?: boolean } = {}): { ok: true; plan: ValidatedConfigPlan } | { ok: false; error: string } {
     const built = this.configMutation.buildProposal(record, input);
@@ -709,7 +715,7 @@ export class ConfigApplyPlan {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean }
     | { ok: false; message: string; rollbackError: string }
   > {
     if (prepared.kind === "overlay") {
@@ -743,7 +749,8 @@ export class ConfigApplyPlan {
         await this.runtime.applySavedSelection(current, before);
         if (opts.applyName) await this.identityEffects.flush(record.id);
         const committed = this.store.get(record.id) ?? current;
-        return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false };
+        return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false,
+          pending: this.selectionPending(committed, before) };
       } catch (err) {
         const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
         this.store.upsert(source, { source: "ConfigApplyPlan.applyPreparedConfigSet",
@@ -761,7 +768,6 @@ export class ConfigApplyPlan {
       return restored.ok ? "" : ` Overlay rollback also failed: ${restored.error}`;
     };
     try {
-      if (opts.retireRuntime && prepared.kind === "json") await this.runtime.retire(record.id);
       const live = this.store.get(record.id) ?? record;
       const before = this.router.describeConfig(live);
       sessionBefore = { ...live };
@@ -808,7 +814,6 @@ export class ConfigApplyPlan {
           ...live,
           agentId: storedAgentId,
           ...(prepared.resolvedRepo !== undefined ? { repoPath: prepared.resolvedRepo } : {}),
-          ...(agentChanged || locationChanged ? { acpSessionId: "" } : {}),
           configJson: this.store.writeConfig(cfg),
           updatedUtc: new Date().toISOString(),
         };
@@ -856,17 +861,17 @@ export class ConfigApplyPlan {
           throw new Error("the effective agent/model/effort/location did not match the requested values");
         }
         if (prepared.parsedAgent?.explicit) {
-          bindSessionLocation(this.bridgeHub, committed.id, prepared.nextLocation);
+          this.router.bindRecordLocation(committed, prepared.nextLocation);
         }
         restartRequested = (["agent", "model", "effort", "cwd", "location"] as const)
           .some(field => before[field].value !== effective[field].value);
-        if (opts.retireRuntime && restartRequested) {
-          await this.runtime.retire(committed.id, { clearAcpSession: false });
-        }
       }
+      if (opts.retireRuntime && restartRequested) await this.runtime.applySavedSelection(committed, before,
+        { reload: prepared.kind === "json", keepSessionOnCwdChange: true });
       mutationStarted = false;
       if (opts.applyName) await this.identityEffects.flush(committed.id);
-      return { ok: true, record: committed, effective, restartRequested };
+      return { ok: true, record: committed, effective, restartRequested,
+        pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id) };
     } catch (err) {
       let rollbackError = "";
       try {
@@ -913,7 +918,6 @@ export class ConfigApplyPlan {
         } else {
           identityChanges.agent = preset.agentId;
           if (preset.agentId !== before.agent.value) {
-            await this.runtime.retire(record.id);
             const cfg = this.store.readConfig(record);
             delete cfg.model;
             delete cfg.reasoningEffort;
@@ -923,7 +927,6 @@ export class ConfigApplyPlan {
             this.store.upsert({
               ...record,
               agentId: preset.agentId,
-              acpSessionId: "",
               configJson: this.store.writeConfig(cfg),
               updatedUtc: new Date().toISOString(),
             }, { source: "ConfigApplyPlan.applyPresetToSession", cause: `preset switched agent to ${preset.agentId}` });
@@ -1042,8 +1045,8 @@ export class ConfigApplyPlan {
       );
     }
 
-    // Drop the runtime so the next message picks up every change above.
-    await this.runtime.retire(record.id);
+    await this.runtime.applySavedSelection(this.store.get(record.id) ?? record, before, { reload: true, keepSessionOnCwdChange: true });
+    if (this.router.hasPendingRuntimeTransition(record.id)) notes.push("Settings saved; applies when the current reply finishes.");
 
     this.settings!.store.presets.recordApplication(record.id, preset);
     await this.identityEffects.flush(record.id);
@@ -1059,7 +1062,11 @@ export class ConfigApplyPlan {
     else if (mode !== undefined) cfg.messagesWhileBusy = mode;
   }
 
-  async saveEditor(draft: ThreadConfigDraft, actor: MutationActor, canEditChannelPreset: (parent: string) => boolean) {
+  async saveEditor(draft: ThreadConfigDraft, actor: MutationActor, canEditChannelPreset: (parent: string) => boolean): Promise<
+    | { ok: false; error: string }
+    | { ok: true; draft: ThreadConfigDraft; snapshot: ReturnType<ConfigApplyPlan["snapshot"]>;
+        fastRefusal?: string; fastRetireFailed: boolean; selectionPending?: boolean }
+  > {
     const channel: ChannelRef = { platform: "discord", id: draft.threadId,
       ...(!draft.channelOnly && draft.parentRef ? { parentId: draft.parentRef } : {}) };
     const bound = draft.channelOnly ? null : this.settings!.store.getByChannel("discord", draft.threadId);
@@ -1103,7 +1110,7 @@ export class ConfigApplyPlan {
     }
     if (draft.channelOnly) {
       this.publishChannelIdentity();
-      return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal: undefined, fastRetireFailed: false };
+      return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal: undefined, fastRetireFailed: false, selectionPending: false };
     }
     if (plan.messagesWhileBusy !== undefined || plan.permission !== undefined || plan.statusCardStyle !== undefined || plan.simpleCardGif !== undefined) {
       const record = this.router.ensureSessionRecord({
@@ -1147,7 +1154,9 @@ export class ConfigApplyPlan {
     // not read like an ordinary successful save.
     let fastRetireFailed = false;
     const fastNeedsFreshSession = fastModeWillResetSession(draft);
-    if (fastNeedsFreshSession) {
+    if (fastNeedsFreshSession && bound && before && this.router.getRuntime(bound.id)?.busy) {
+      await this.runtime.applySavedSelection(this.store.get(bound.id) ?? bound, before);
+    } else if (fastNeedsFreshSession) {
       if (bound) {
         await this.runtime
           .retire(bound.id, {
@@ -1232,7 +1241,8 @@ export class ConfigApplyPlan {
     }
 
     await this.identityEffects.flush(`discord:${draft.threadId}`);
-    return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal, fastRetireFailed };
+    return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal, fastRetireFailed,
+      selectionPending: bound && before ? this.selectionPending(this.store.get(bound.id) ?? bound, before) : false };
   }
 }
 

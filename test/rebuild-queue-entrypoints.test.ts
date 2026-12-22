@@ -6,6 +6,7 @@ import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
+import { localBridgeWiring } from "./local-bridge-fixture.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { visualConfig } from "./plugin-card-visuals-fixture.js";
 import * as watchdog from "../packages/core/src/core/turn-watchdog.js";
@@ -28,7 +29,7 @@ function fixture(platform = "discord", style: "full" | "simple" = "full") {
     spawn() { throw new Error("no provider may run"); } } as any;
   const catalog = fixtureModelCatalog([profile]);
   const router = new SessionRouter({ store, logger, profiles: [profile], modelCatalog: catalog,
-    defaultAgentId: "codex", defaultModel: "fixture-model", defaultCwd: root });
+    defaultAgentId: "codex", defaultModel: "fixture-model", defaultCwd: root, seamMcp: localBridgeWiring([profile]) });
   const channel = { platform, id: "worker", parentId: "parent" };
   const adapter = { isAllowedUser: () => true, getBotUserId: () => "seam",
     sendMessage: vi.fn(async (_channel: unknown, _text: string) => ({ id: "notice" })),
@@ -95,6 +96,47 @@ describe.each([
   ["admin", "discord"], ["tool", "discord"], ["tool", "google-chat"],
   ["config", "discord"], ["config", "google-chat"], ["browser", "discord"],
 ] as const)("%s Rebuild on %s", (entry, platform) => {
+  if (entry === "config" || entry === "tool") it("applies the saved selection before rebuilding and preserves the rebuilt session on reuse", async () => {
+    const h = fixture(platform), entered = deferred(), release = deferred();
+    let originalCompleted = false;
+    const runtime = { busy: true, lastActivityAtMs: Date.now(),
+      getSessionInfo: () => ({ sessionId: "old-conversation" }),
+      dispose: vi.fn(async () => {}), detach: vi.fn(async () => {}) };
+    (h.router as any).runtimes.set(h.record().id, runtime);
+    const peer = h.queue(async () => { entered.resolve(); await release.promise; originalCompleted = true; runtime.busy = false; });
+    await entered.promise;
+    const before = h.router.describeConfig(h.record());
+    const cwd = path.join(h.root, "selected-folder");
+    h.store.upsert({ ...h.record(), repoPath: cwd,
+      configJson: h.store.writeConfig({ ...h.store.readConfig(h.record()), sessionCwdExplicit: true }) });
+    await h.orch.getRuntimeTransition().applySavedSelection(h.record(), before);
+    expect(h.router.hasPendingRuntimeTransition(h.record().id)).toBe(true);
+    const acquire = vi.spyOn(h.router, "getOrStartRuntime");
+    h.seed.mockImplementationOnce(async () => {
+      expect(originalCompleted).toBe(true);
+      expect(h.router.hasPendingRuntimeTransition(h.record().id)).toBe(false);
+      expect(runtime.dispose).toHaveBeenCalledOnce();
+      expect(acquire).not.toHaveBeenCalled();
+      return "rebuilt-conversation";
+    });
+    const action = h.invoke(entry);
+    cleanup.push(async () => { release.resolve(); await Promise.allSettled([peer, action]); });
+    await vi.waitFor(() => expect(h.adapter.sendMessage).toHaveBeenCalled());
+    expect(runtime.dispose).not.toHaveBeenCalled();
+    expect(h.record().acpSessionId).toBe("old-conversation");
+    release.resolve(); await Promise.all([peer, action]);
+    await vi.waitFor(() => expect(h.orch.pendingContinuationCount).toBe(0));
+    expect(h.seed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd }));
+    expect(h.attach).toHaveBeenCalledOnce();
+    expect(h.record().acpSessionId).toBe("rebuilt-conversation");
+    const rebuilt = { ...runtime, busy: false, markActivity() {},
+      getSessionInfo: () => ({ sessionId: "rebuilt-conversation" }), dispose: vi.fn(async () => {}) };
+    (h.router as any).runtimes.set(h.record().id, rebuilt);
+    expect(await h.router.getOrStartRuntime(h.record())).toBe(rebuilt);
+    expect(rebuilt.dispose).not.toHaveBeenCalled();
+    expect(h.record().acpSessionId).toBe("rebuilt-conversation");
+  });
+
   it("waits for the active reply before seeding and attaching", async () => {
     const h = fixture(platform), entered = deferred(), release = deferred();
     const runtime = { busy: true, lastActivityAtMs: Date.now(), getSessionInfo: () => ({ sessionId: h.record().acpSessionId }),

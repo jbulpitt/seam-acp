@@ -60,7 +60,9 @@ export async function saveConfigEditorCard(draft: ThreadConfigDraft, evt: Compon
               "🚨 Saved, but a session that may be serving Fast could not be " +
               "discarded — run `/seam config reset` before the next turn.",
           }
-        : savedPanel
+        : saved.selectionPending
+          ? { ...savedPanel, footer: "Saved; applies when the current reply finishes." }
+          : savedPanel
     );
   }
   // #37: say plainly that Fast did NOT take, right after the card that now

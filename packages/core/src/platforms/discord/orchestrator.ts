@@ -15,7 +15,7 @@ import os from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { ActionCardManager } from "../../core/action-cards/manager.js";
-import { SessionActions, attachCompactedSession, fitTranscriptToWindow } from "../../core/session-actions.js";
+import { SessionActions, assertConversationFits, attachCompactedSession, fitTranscriptToWindow } from "../../core/session-actions.js";
 import { browserReplyFromInteraction, browserClick } from "./browser-reply.js";
 import type { BrowserReply, SessionBrowserFacade } from "../../core/session-browser.js";
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
@@ -17893,8 +17893,10 @@ export class Orchestrator {
 
   private async compactSessionFromThread(
     channelRef: { platform: string; id: string },
-    record: SessionRecord
+    opened: SessionRecord
   ): Promise<{ newSessionId: string; summary: string }> {
+    // A card's copy of the record can predate a settings change.
+    const record = this.store.get(opened.id) ?? opened;
     const compactBinding = this.router.describeConfig(record);
     const compactAgentId = compactBinding.agent.value;
     const compactLocation = compactBinding.location.value;
@@ -17984,9 +17986,11 @@ export class Orchestrator {
       ...(compactBinding.effort.value ? { effort: compactBinding.effort.value } : {}),
       summary: summaryText,
     });
+    assertConversationFits(this.router, this.store.get(record.id) ?? record,
+      { agent: compactAgentId, location: compactLocation, cwd }, newSessionId);
     await this.router.invalidate(record.id);
     this.store.upsert({
-      ...record,
+      ...(this.store.get(record.id) ?? record),
       acpSessionId: newSessionId,
       updatedUtc: new Date().toISOString(),
     }, { source: "Orchestrator.compactSessionFromThread", cause: "attach compacted provider session" });

@@ -51,10 +51,11 @@ function fixture(profile: AgentAdapter) {
     record, cwd: dir, profile, binding: { agentId: profile.id, location: "local" },
     manager: { getTranscript: async () => "human: source transcript" },
     logger: pino({ level: "silent" }),
-    store: { readConfig: () => ({}), writeConfig: () => "{}", upsert: () => {} },
+    store: { get: () => record, readConfig: () => ({}), writeConfig: () => "{}", upsert: () => {} },
     router: { invalidate: async () => {}, getProfile: (id: string) => id === "target" ? target : profile,
       assertAgentAllowedForRecord: () => {}, permissionOptions: () => ({}),
-      describeConfig: () => ({ model: { value: "analysis-model" }, effort: { value: null } }) },
+      describeConfig: () => ({ model: { value: "analysis-model" }, effort: { value: null },
+        agent: { value: profile.id }, location: { value: "local" }, cwd: { value: dir } }) },
     services: {
       modelCatalog: fixtureModelCatalog([profile, target]), reposRoot: dir,
       compactionModel: () => "analysis-model", compactionWindow: () => 100000,

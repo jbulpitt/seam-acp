@@ -383,6 +383,7 @@ it("retries an unavailable target after spending proof, then parks a second sign
     dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
   orch.setDispatchWatcher(watcher);
   const id = "proof-target-recovery";
+  (orch as any).config.SEAM_TURN_RESUME_ENABLED = true;
   try {
     await watcher.start();
     await enqueueDispatchSpec(h.root, { ...spec(id), target: h.record.channelRef,

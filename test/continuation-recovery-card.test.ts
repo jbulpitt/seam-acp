@@ -376,5 +376,61 @@ describe("refused automatic continuation controls", () => {
     expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringContaining("Chat history scope is not approved"));
     expect(store.getChoiceCard(card.id)?.body).toContain("Chat history scope is not approved");
     expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1 });
+    const retry = store.listOpenChoiceCards("discord", "worker")[0]!;
+    expect(retry).toMatchObject({ messageId: card.messageId, clickCount: 0 });
+    expect(retry.id).not.toBe(card.id);
+    expect(retry.body).toContain("Chat history scope is not approved");
+    await orch.handleChoiceCardInteraction(click(retry, 2));
+    expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
+  });
+
+  it("keeps old and concurrent duplicate clicks consumed after an action fails", async () => {
+    const orch = controller(), card = await refusal(orch, parked());
+    orch.adapter.isAllowedUser = () => true;
+    orch.config.SEAM_CONFIG_ADMIN_USER_IDS.add("second-operator");
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async () => {
+      entered(); await gate; throw new Error("synthetic history fetch failed");
+    });
+    const first = orch.handleChoiceCardInteraction(click(card, 1));
+    await started;
+    await Promise.all([orch.handleChoiceCardInteraction(click(card, 1)),
+      orch.handleChoiceCardInteraction({ ...click(card, 1), userId: "second-operator" })]);
+    release(); await first;
+    await orch.handleChoiceCardInteraction(click(card, 1));
+    expect(rebuild).toHaveBeenCalledOnce();
+    const [retry] = store.listOpenChoiceCards("discord", "worker");
+    expect(retry?.messageId).toBe(card.messageId);
+    expect(orch.adapter.sendChoiceCard).toHaveBeenCalledOnce();
+    await orch.handleChoiceCardInteraction(click(retry!, 2));
+    expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
+  });
+
+  it.each(["discord", "google-chat"])("keeps failed-action controls usable after a %s restart", async platform => {
+    const orch = controller(platform), card = await refusal(orch, parked(platform));
+    vi.spyOn(orch, "continueSuspendedTurn").mockResolvedValue("synthetic session/load refusal");
+    await orch.handleChoiceCardInteraction(click(card, 0));
+    const retry = store.listOpenChoiceCards(platform, "worker")[0]!;
+    expect(retry?.body).toContain("synthetic session/load refusal");
+    store.close(); store = new SessionStore(path.join(dir, "seam.db"));
+    const next = controller(platform);
+    await next.postContinuationRecoveryCard(store.turnAttempts.get(id)!, reason);
+    expect(next.adapter.sendChoiceCard).not.toHaveBeenCalled();
+    expect(store.getChoiceCard(retry.id)?.body).toContain("synthetic session/load refusal");
+    await next.handleChoiceCardInteraction(click(retry, 2));
+    expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
+  });
+
+  it("does not restore controls after a failed action loses its binding", async () => {
+    const orch = controller(), card = await refusal(orch, parked());
+    vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async () => {
+      store.upsert({ ...store.get("discord:worker")!, acpSessionId: "a-newer-conversation" });
+      throw new Error("synthetic attach failed after another binding won");
+    });
+    await orch.handleChoiceCardInteraction(click(card, 1));
+    expect(store.listOpenChoiceCards("discord", "worker")).toEqual([]);
+    expect(store.get("discord:worker")?.acpSessionId).toBe("a-newer-conversation");
   });
 });

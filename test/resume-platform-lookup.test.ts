@@ -49,20 +49,126 @@ function setup(platform: string, source: "dispatch" | "schedule" | "inbound", ov
     adoptedDeliveryRetryAfter: new Map(), attemptBoot: "fixture-boot", resumeScheduler: { run: (fn: () => unknown) => fn() },
     config: { DATA_DIR: dir, REPOS_ROOT: dir, SEAM_TURN_RESUME_ENABLED: true,
       DISCORD_ALLOWED_USER_IDS: new Set(["operator"]), channelPresets: new Map(), threadPresets: new Map() },
+    scheduleExecution: (row: ScheduledPrompt) => ({ agentId: "codex", location: "local",
+      model: row.model ?? "synthetic", cwd: row.cwd ?? dir, effort: null, fingerprint: identity }),
     router: { ensureSessionRecord: () => record },
     adapter: { isAllowedUser: () => true, sendMessage: vi.fn(async () => ({ id: "notice" })),
       sendChoiceCard: vi.fn(async () => ({ id: "notice" })), editChoiceCard: vi.fn(async () => {}),
       getThreadLiveState: vi.fn(async () => ({ locked: false, archived: false })) } });
+  vi.spyOn(orch, "observeRetainedDispatch").mockResolvedValue(undefined);
   return { id, orch, watcher, logger, attempt: store.turnAttempts.get(id)! };
 }
 
+async function automaticLookupFailure(orch: any, id: string): Promise<void> {
+  const attempt = store.turnAttempts.get(id)!;
+  if (attempt.source === "schedule") {
+    await orch.runDurableScheduledPrompt(store.getScheduled("schedule"), store.scheduledOccurrences.get(id));
+  } else {
+    await orch.recoverInterruptedTurns();
+  }
+  const platform = attempt.spec.targetPlatform!;
+  if (!store.listOpenChoiceCards(platform, "worker").length) {
+    await orch.postParkedTurnNotice("worker", store.turnAttempts.get(id)!, "original runtime refusal");
+  }
+}
+
+async function reconcileLookup(orch: any): Promise<void> {
+  await orch.reconcileRemoteRecoveries();
+  await orch.settleTrackedContinuations();
+}
+
 describe.each(["discord", "google-chat"])("%s temporary platform lookup", platform => {
+  it.each(["dispatch", "schedule", "inbound"] as const)("listing, notice and failed Resume never enrol unrelated %s work, including after restart", async source => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.parse("2026-11-01T12:00:00.000Z"); vi.setSystemTime(start);
+    const { id, orch } = setup(platform, source);
+    const reason = source === "schedule" ? "model changed" : "this bridge does not offer agent";
+    store.turnAttempts.markStalled(id, reason);
+    orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary lookup outage"));
+    await orch.collectInterruptedRows("worker");
+    await orch.postParkedTurnNotice("worker", store.turnAttempts.get(id)!, reason);
+    const card = store.listOpenChoiceCards(platform, "worker")[0]!;
+    const reply = vi.fn(async () => {});
+    await orch.handleChoiceCardInteraction({ kind: "button", channel: { platform, id: "worker", parentId: "parent" },
+      customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",
+      replyEphemeral: vi.fn(async () => {}), followUpEphemeral: reply });
+    expect(reply).toHaveBeenCalledWith(expect.stringContaining("temporary lookup outage"));
+    expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+    expect(store.turnAttempts.get(id)?.resumeLookupFailure).toBeUndefined();
+    const restarted = Object.assign(Object.create(Orchestrator.prototype), orch,
+      { resumeLookupRetries: undefined, resumeLookupRetriesLoaded: false, resumeLookupRetryRun: undefined });
+    restarted.loadResumeLookupRetries();
+    await restarted.collectInterruptedRows("worker");
+    const resume = vi.spyOn(restarted, "continueSuspendedTurn").mockResolvedValue(null);
+    orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
+    for (const minute of [1, 2, 16]) { vi.setSystemTime(start + minute * 60_000); await reconcileLookup(restarted); }
+    expect(resume).not.toHaveBeenCalled();
+    expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1, stalledReason: reason });
+    expect(store.turnAttempts.get(id)?.resumeLookupFailure).toBeUndefined();
+  });
+
+  it("a slow lookup does not hold bridge/delivery reconciliation and only one lookup pass runs", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+    const { id, orch } = setup(platform, "dispatch");
+    orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary failure"));
+    await automaticLookupFailure(orch, id);
+    let release!: (state: { locked: boolean; archived: boolean }) => void;
+    const blocked = new Promise<{ locked: boolean; archived: boolean }>(resolve => { release = resolve; });
+    orch.adapter.getThreadLiveState.mockClear().mockImplementation(() => blocked);
+    const owners = vi.spyOn(orch, "reconcileRemoteRecoveriesInner"), delivery = vi.spyOn(orch, "retryAdoptedDeliveries");
+    const resume = vi.spyOn(orch, "continueSuspendedTurn").mockResolvedValue(null);
+    vi.setSystemTime(start + 60_000);
+    const pass = orch.reconcileRemoteRecoveries();
+    let completed = false; void pass.then(() => { completed = true; });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(completed).toBe(true);
+      const inFlight = orch.resumeLookupRetryRun;
+      expect(inFlight).toBeDefined();
+      vi.setSystemTime(start + 61_000); await orch.reconcileRemoteRecoveries();
+      expect(owners).toHaveBeenCalledTimes(2); expect(delivery).toHaveBeenCalledTimes(2);
+      expect(orch.adapter.getThreadLiveState).toHaveBeenCalledTimes(1);
+      expect(orch.resumeLookupRetryRun).toBe(inFlight);
+    } finally {
+      release({ locked: false, archived: false }); await pass; await orch.settleTrackedContinuations();
+    }
+    expect(resume).toHaveBeenCalledExactlyOnceWith(id, false);
+    expect(orch.resumeLookupRetryRun).toBeUndefined();
+  });
+
+  it.each(["another cause", "expired deadline"])("an in-flight lookup cannot continue after %s", async outcome => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+    const { id, orch } = setup(platform, "dispatch");
+    orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary failure"));
+    await automaticLookupFailure(orch, id);
+    let release!: () => void;
+    orch.adapter.getThreadLiveState.mockImplementation(() => new Promise((resolve, reject) => {
+      release = () => outcome === "another cause" ? reject(new Error("late lookup failure"))
+        : resolve({ locked: false, archived: false });
+    }));
+    const resume = vi.spyOn(orch, "continueSuspendedTurn").mockResolvedValue(null);
+    vi.setSystemTime(start + 60_000); await orch.reconcileRemoteRecoveries();
+    if (outcome === "another cause") {
+      store.turnAttempts.markStalled(id, "a different provider refusal");
+      expect(store.turnAttempts.get(id)?.resumeLookupFailure?.waiting).toBe(false);
+    } else vi.setSystemTime(start + 16 * 60_000);
+    release(); await orch.settleTrackedContinuations();
+    expect(resume).not.toHaveBeenCalled();
+    if (outcome === "another cause") expect(store.turnAttempts.get(id)?.resumeLookupFailure?.waiting).toBe(false);
+    const restarted = Object.assign(Object.create(Orchestrator.prototype), orch,
+      { resumeLookupRetries: undefined, resumeLookupRetriesLoaded: false, resumeLookupRetryRun: undefined });
+    restarted.loadResumeLookupRetries();
+    expect(restarted.resumeLookupRetries?.size ?? 0).toBe(0);
+  });
+
   it.each(["dispatch", "schedule", "inbound"] as const)("automatically rechecks only the failed %s lookup once per minute", async source => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch, watcher, attempt } = setup(platform, source);
     orch.adapter.getThreadLiveState.mockRejectedValue(new Error("synthetic platform outage"));
-    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+    await automaticLookupFailure(orch, id);
     const first = store.turnAttempts.get(id)!.resumeLookupFailure!;
     expect(first).toMatchObject({ firstFailedUtc: new Date(start).toISOString(), waiting: true,
       cause: expect.stringContaining("synthetic platform outage") });
@@ -72,15 +178,15 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const inbound = vi.spyOn(orch, "startRecoveredInbound").mockResolvedValue(undefined);
     orch.adapter.getThreadLiveState.mockClear();
     for (const elapsed of [0, 1_000, 30_000, 59_999]) {
-      vi.setSystemTime(start + elapsed); await orch.reconcileRemoteRecoveries();
+      vi.setSystemTime(start + elapsed); await reconcileLookup(orch);
     }
     expect(orch.adapter.getThreadLiveState).not.toHaveBeenCalled();
-    vi.setSystemTime(start + 60_000); await orch.reconcileRemoteRecoveries();
+    vi.setSystemTime(start + 60_000); await reconcileLookup(orch);
     expect(orch.adapter.getThreadLiveState).toHaveBeenCalledTimes(1);
     expect(resume).not.toHaveBeenCalled();
     expect(store.turnAttempts.get(id)!.resumeLookupFailure?.firstFailedUtc).toBe(first.firstFailedUtc);
     orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
-    vi.setSystemTime(start + 120_000); await orch.reconcileRemoteRecoveries();
+    vi.setSystemTime(start + 120_000); await reconcileLookup(orch);
     await orch.settleTrackedContinuations();
     expect(resume).toHaveBeenCalledExactlyOnceWith(id, false);
     if (source === "dispatch") expect(requeue).toHaveBeenCalledExactlyOnceWith(id, false);
@@ -89,7 +195,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(store.turnAttempts.get(id)).toMatchObject({ promptStarted: true, acpSessionId: "original-acp",
       spec: { prompt: "ORIGINAL-NOT-REPLAYED" } });
     const calls = orch.adapter.getThreadLiveState.mock.calls.length;
-    vi.setSystemTime(start + 180_000); await orch.reconcileRemoteRecoveries();
+    vi.setSystemTime(start + 180_000); await reconcileLookup(orch);
     expect(orch.adapter.getThreadLiveState).toHaveBeenCalledTimes(calls);
     expect(resume).toHaveBeenCalledOnce();
     expect(orch.adapter.getThreadLiveState.mock.calls.every(([target]: any) => target.platform === platform)).toBe(true);
@@ -100,7 +206,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch, watcher, attempt } = setup(platform, source);
     orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary failure"));
-    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+    await automaticLookupFailure(orch, id);
     orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
     vi.setSystemTime(start + 30_000);
     const rows = await orch.collectInterruptedRows("worker");
@@ -110,7 +216,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     vi.spyOn(orch, "runScheduledPrompt").mockResolvedValue(undefined);
     vi.spyOn(orch, "startRecoveredInbound").mockResolvedValue(undefined);
     const resume = vi.spyOn(orch, "continueSuspendedTurn");
-    vi.setSystemTime(start + 60_000); await orch.reconcileRemoteRecoveries(); await orch.settleTrackedContinuations();
+    vi.setSystemTime(start + 60_000); await reconcileLookup(orch); await orch.settleTrackedContinuations();
     expect(resume).toHaveBeenCalledExactlyOnceWith(id, false);
   });
 
@@ -119,14 +225,14 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch, watcher, attempt } = setup(platform, source);
     orch.adapter.getThreadLiveState.mockRejectedValue(new Error("still unavailable"));
-    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+    await automaticLookupFailure(orch, id);
     orch.adapter.getThreadLiveState.mockClear();
     const resume = vi.spyOn(orch, "continueSuspendedTurn");
     for (let minute = 1; minute < 15; minute++) {
-      vi.setSystemTime(start + minute * 60_000); await orch.reconcileRemoteRecoveries();
+      vi.setSystemTime(start + minute * 60_000); await reconcileLookup(orch);
     }
     expect(orch.adapter.getThreadLiveState).toHaveBeenCalledTimes(14);
-    for (const minute of [15, 16, 30]) { vi.setSystemTime(start + minute * 60_000); await orch.reconcileRemoteRecoveries(); }
+    for (const minute of [15, 16, 30]) { vi.setSystemTime(start + minute * 60_000); await reconcileLookup(orch); }
     expect(orch.adapter.getThreadLiveState).toHaveBeenCalledTimes(14);
     expect(resume).not.toHaveBeenCalled();
     expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1, acpSessionId: "original-acp" });
@@ -150,7 +256,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch, attempt } = setup(platform, "dispatch");
     orch.adapter.getThreadLiveState.mockRejectedValue(new Error("outage across boot"));
-    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+    await automaticLookupFailure(orch, id);
     const restarted = Object.assign(Object.create(Orchestrator.prototype), orch,
       { resumeLookupRetries: undefined, resumeLookupRetriesLoaded: false });
     vi.setSystemTime(start + 14 * 60_000);
@@ -170,9 +276,9 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
   it("disabled automatic resume performs no minute check even inside the retry window", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
-    const { orch, attempt } = setup(platform, "dispatch");
+    const { id, orch, attempt } = setup(platform, "dispatch");
     orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary failure"));
-    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+    await automaticLookupFailure(orch, id);
     orch.config.SEAM_TURN_RESUME_ENABLED = false;
     orch.adapter.getThreadLiveState.mockClear();
     const get = vi.spyOn(store.turnAttempts, "get"), resume = vi.spyOn(orch, "continueSuspendedTurn");
@@ -187,11 +293,11 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
       const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
       const { id, orch, attempt } = setup(platform, source);
       orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary failure"));
-      await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+      await automaticLookupFailure(orch, id);
       orch.adapter.getThreadLiveState.mockResolvedValue(state === "deleted" ? undefined
         : { locked: state === "locked", archived: state === "archived" });
       const resume = vi.spyOn(orch, "continueSuspendedTurn");
-      vi.setSystemTime(start + 60_000); await orch.reconcileRemoteRecoveries();
+      vi.setSystemTime(start + 60_000); await reconcileLookup(orch);
       expect(resume).not.toHaveBeenCalled();
       expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
       if (source === "schedule") expect(store.scheduledOccurrences.get(id)?.settled).toBe(true);
@@ -207,8 +313,10 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(get).not.toHaveBeenCalled(); expect(list).not.toHaveBeenCalled(); expect(load).not.toHaveBeenCalled();
     expect(orch.adapter.getThreadLiveState).not.toHaveBeenCalled();
     orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary platform failure"));
-    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+    await automaticLookupFailure(orch, id);
     store.turnAttempts.markStalled(id, "a different provider refusal");
+    expect(store.turnAttempts.get(id)?.resumeLookupFailure?.waiting).toBe(false);
+    expect(store.turnAttempts.listResumeLookupFailures()).toEqual([]);
     orch.resumeLookupRetries.get(id).nextCheck = 0;
     orch.adapter.getThreadLiveState.mockClear();
     const resume = vi.spyOn(orch, "continueSuspendedTurn");
@@ -221,7 +329,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch, attempt } = setup(platform, "schedule", { model: "saved-job-model", cwd: "/saved/job-folder" });
     orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary platform failure"));
-    await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
+    await automaticLookupFailure(orch, id);
     orch.scheduleExecution = vi.fn((row: ScheduledPrompt) => ({ agentId: "codex", location: "local",
       model: row.model, cwd: row.cwd, effort: null, fingerprint: attempt.identity }));
     const execute = vi.spyOn(orch, "runScheduledPromptInner").mockImplementation(async (_row: unknown, context: any) => {
@@ -232,7 +340,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     vi.spyOn(orch, "runScheduledPrompt").mockImplementation(async (_schedule: unknown, key: any, manual: any) =>
       orch.runDurableScheduledPrompt(store.getScheduled("schedule"), key, manual));
     orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
-    vi.setSystemTime(start + 60_000); await orch.reconcileRemoteRecoveries(); await orch.settleTrackedContinuations();
+    vi.setSystemTime(start + 60_000); await reconcileLookup(orch); await orch.settleTrackedContinuations();
     expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: "saved-job-model", cwd: "/saved/job-folder" }), expect.anything());
     expect(store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 2,
       acpSessionId: "original-acp", spec: { model: "saved-job-model", cwd: "/saved/job-folder" } });

@@ -401,6 +401,7 @@ it("retries an unavailable target after spending proof, then parks a second sign
         cause: expect.stringContaining("synthetic target temporarily unreachable") } });
     expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1);
 
+    await fs.writeFile(path.join(h.root, "auth.failure"), "still requires sign-in");
     reachable = true;
     vi.setSystemTime(start + 60_000);
     await orch.reconcileRemoteRecoveries();

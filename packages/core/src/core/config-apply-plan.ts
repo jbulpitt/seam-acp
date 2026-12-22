@@ -3,7 +3,7 @@ import type { Config } from "../config.js";
 import type { ChannelRef } from "../platforms/chat-adapter.js";
 import type { Logger } from "../lib/logger.js";
 import type { SessionStore } from "./session-store.js";
-import type { SessionRouter } from "./session-router.js";
+import { normalizeRole, type SessionRouter } from "./session-router.js";
 import type { BridgeHub } from "./bridge-hub.js";
 import type { ModelCatalogService } from "./model-catalog/service.js";
 import type { ThreadSessionControlDeps } from "./runtime-transition.js";
@@ -241,23 +241,40 @@ export class ConfigApplyPlan {
   async applyRepoChange(channel: ChannelRef, record: SessionRecord, requested: string, actor: MutationActor): Promise<
     { ok: true; message: string; sessionReset: boolean; resetPending: boolean } | { ok: false; error: string }
   > {
-    const before = this.router.describeConfig(record);
-    const prepared = await this.prepareRepoChange(before.location.value, requested);
+    const prepared = await this.prepareRepoChange(this.router.describeConfig(record).location.value, requested);
     if (!prepared.ok) return prepared;
+    const original = { ...(this.store.get(record.id) ?? record) };
+    const before = this.router.describeConfig(original);
+    const threadKey = threadPresetKey(channel.platform, channel.id);
+    const overlayBefore = this.readThreadPresetEntry(threadKey);
+    let current = original;
+    let changed = false;
     try {
       const { cwd } = prepared;
       const written = this.configMutation.applyThreadOverlay({ threadId: channel.id, platform: channel.platform,
         ...(channel.parentId ? { parentRef: channel.parentId } : {}), changes: { cwd }, actor });
       if (!written.ok) return written;
-      const current = this.store.get(record.id) ?? record;
-      const changed = before.cwd.value !== this.router.describeConfig(current).cwd.value;
+      current = this.clearLegacyOverrides(original, { cwd });
+      const effective = this.router.describeConfig(current);
+      const error = this.editorSelectionError(current, { cwd }, effective);
+      if (error) throw new Error(error);
+      changed = before.cwd.value !== effective.cwd.value;
+    } catch (err) {
+      const restored = this.restoreThreadPresetEntry(threadKey, overlayBefore);
+      this.store.upsert(original);
+      return { ok: false, error: `${err instanceof Error ? err.message : String(err)}${
+        restored.ok ? "" : ` Overlay rollback failed: ${restored.error}`
+      }` };
+    }
+    try {
       const wasBusy = this.router.getRuntime(record.id)?.busy === true;
       await this.runtime.applySavedSelection(current, before);
       const after = this.store.get(record.id) ?? current;
-      const resetPending = changed && wasBusy && Boolean(record.acpSessionId) && Boolean(after.acpSessionId);
-      const sessionReset = changed && Boolean(record.acpSessionId) && !after.acpSessionId;
+      const latest = this.router.describeConfig(after);
+      const resetPending = changed && wasBusy && Boolean(original.acpSessionId) && Boolean(after.acpSessionId);
+      const sessionReset = changed && Boolean(original.acpSessionId) && !after.acpSessionId;
       return { ok: true, sessionReset, resetPending,
-        message: `Repo set to \`${this.router.describeConfig(after).cwd.value}\`. ${resetPending
+        message: `Repo set to \`${latest.cwd.value}\`. ${resetPending
           ? "Session reset pending; the current turn finishes unchanged, then the next turn starts a fresh session."
           : sessionReset ? "Session reset; the next turn starts a fresh session." : "Session not reset."}` };
     } catch (err) {
@@ -322,14 +339,30 @@ export class ConfigApplyPlan {
     const next = { ...record };
     for (const [field, value] of Object.entries(changes)) {
       if (field === "agent") next.agentId = value as string ?? this.router.describeConfig(record, { inherit: true }).agent.value;
-      else if (value === null) {
-        if (field === "cwd") { next.repoPath = null; delete cfg.sessionCwdExplicit; }
-        else delete (cfg as Record<string, unknown>)[field === "effort" ? "reasoningEffort" : field];
+      else if (field === "cwd") { next.repoPath = null; delete cfg.sessionCwdExplicit; }
+      else if (value === null || field === "role" || field === "disableThreadPrefix") {
+        delete (cfg as Record<string, unknown>)[field === "effort" ? "reasoningEffort" : field];
       }
     }
     next.configJson = this.store.writeConfig(cfg);
     this.store.upsert(next);
     return next;
+  }
+
+  private editorSelectionError(record: SessionRecord, changes: ThreadPresetChanges,
+    effective = this.router.describeConfig(record)): string | undefined {
+    const inherited = this.router.describeConfig(record, { inherit: true });
+    const labels = { cwd: "repo", role: "role", disableThreadPrefix: "thread prefix" } as const;
+    for (const field of Object.keys(labels) as Array<keyof typeof labels>) {
+      const value = changes[field];
+      if (value === undefined) continue;
+      const selected = field === "role" ? normalizeRole(value) : value;
+      const expected = field === "disableThreadPrefix" && selected === false ? inherited.disableThreadPrefix.value
+        : selected ?? inherited[field].value;
+      const actual = effective[field].value;
+      if (actual !== expected) return `Could not apply the selected ${labels[field]}: selected \`${expected ?? "default"}\`, effective \`${actual ?? "default"}\`.`;
+    }
+    return undefined;
   }
 
   async followChannel(channelId: string, fields: readonly ConfigDefaultField[], actor: MutationActor) {
@@ -1078,6 +1111,8 @@ export class ConfigApplyPlan {
     } } : draft);
     const hasPreset = Object.keys(plan.threadPreset).length > 0;
     if (hasPreset) {
+      const original = bound ? { ...bound } : undefined;
+      const overlayBefore = this.readThreadPresetEntry(draft.threadId);
       const written = this.configMutation.applyThreadOverlay({
         threadId: draft.threadId,
         ...(draft.parentRef ? { parentRef: draft.parentRef } : {}),
@@ -1087,7 +1122,19 @@ export class ConfigApplyPlan {
       if (!written.ok && !written.error.includes("No effective change")) {
         return { ok: false as const, error: `Could not save: ${written.error}` };
       }
-      if (bound) this.clearLegacyOverrides(bound, plan.threadPreset);
+      try {
+        if (bound) {
+          const current = this.clearLegacyOverrides(bound, plan.threadPreset);
+          const error = this.editorSelectionError(current, plan.threadPreset);
+          if (error) throw new Error(error);
+        }
+      } catch (error) {
+        const restored = this.restoreThreadPresetEntry(draft.threadId, overlayBefore);
+        if (original) this.store.upsert(original);
+        return { ok: false as const, error: `Could not save: ${error instanceof Error ? error.message : String(error)}${
+          restored.ok ? "" : ` Overlay rollback failed: ${restored.error}`
+        }` };
+      }
     }
     if (plan.channelPreset && Object.keys(plan.channelPreset).length > 0) {
       if (!draft.parentRef) {

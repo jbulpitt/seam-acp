@@ -620,9 +620,10 @@ export class TurnAttemptStore {
     }).immediate();
   }
 
-  /** A completed provider submission is evidence; transport readiness is not. */
+  /** Require a recorded provider message, not a wrapper-only completion. */
   successfulReauthProof(held: TurnAttempt): string | null {
     if (held.automaticReauthProof || !isAwaitingReauth(held.stalledReason) || !held.stalledUtc) return null;
+    const parkedUtc = held.stalledUtc;
     const target = parseExecutionIdentity(held.identity);
     if (!target?.agent || !target.location) return null;
     const rows = this.db.prepare(`SELECT * FROM turn_attempts WHERE state='completed'
@@ -634,7 +635,9 @@ export class TurnAttemptStore {
       if (proof.id === held.id || proof.outcome?.error || proof.outcome?.workerError
         || identity?.agent !== target.agent || identity?.location !== target.location) continue;
       if (proof.submissions?.some(entry => entry.generation === proof.generation
-        && entry.outcome === "completed" && entry.rpcInvokedUtc)) return proof.id;
+        && entry.outcome === "completed" && entry.rpcInvokedUtc && entry.rpcInvokedUtc > parkedUtc
+        && entry.providerMessage?.state === "accepted" && entry.providerMessage.observations > 0
+        && entry.providerMessage.lastId)) return proof.id;
     }
     return null;
   }
@@ -656,7 +659,18 @@ export class TurnAttemptStore {
   canConfirmReauth(id: string): boolean {
     const current = this.get(id);
     const binding = current?.remoteRecovery;
-    if (!current?.promptStarted || !binding) return true;
+    if (!current?.promptStarted) return true;
+    if (!binding) {
+      const identity = parseExecutionIdentity(current.identity);
+      if (!identity || !current.acpSessionId) return true;
+      const peers = this.db.prepare(`SELECT identity FROM turn_attempts
+        WHERE acp_session_id=? AND id<>? AND prompt_started=1`)
+        .all(current.acpSessionId, id) as Array<{ identity: string }>;
+      return !peers.some(peer => {
+        const other = parseExecutionIdentity(peer.identity);
+        return other?.agent === identity.agent && other?.location === identity.location;
+      });
+    }
     // Terminal peers still changed the session head; settling them is not task evidence.
     return !this.db.prepare(`SELECT 1 FROM turn_attempts
       WHERE acp_session_id=? AND id<>? AND prompt_started=1

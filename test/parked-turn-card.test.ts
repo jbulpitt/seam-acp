@@ -142,7 +142,7 @@ describe("recorded parked-turn context", () => {
     expect(context.at(-1)).toContain("Parked <t:1791300620:R>");
   });
 
-  it("keeps the existing card when only notice bookkeeping advances the attempt update", async () => {
+  it("keeps the existing card when notice bookkeeping is repeated", async () => {
     const orch = controller();
     await orch.postParkedTurnNotice("worker", store.turnAttempts.get(id), "connection unavailable");
     const original = store.listOpenChoiceCards("discord", "worker")[0]!;
@@ -447,7 +447,7 @@ describe("durable parked-turn notice actions", () => {
 
     await orch.observeRetainedDispatch(spec);
     expect(orch.adapter.sendChoiceCard).toHaveBeenCalledTimes(1);
-    expect(orch.adapter.editChoiceCard).toHaveBeenCalledTimes(1);
+    expect(orch.adapter.editChoiceCard).toHaveBeenCalledTimes(2);
     expect(store.turnAttempts.get(id)?.state).toBe("suspended");
   });
 

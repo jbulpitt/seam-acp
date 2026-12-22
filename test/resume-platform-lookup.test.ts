@@ -378,7 +378,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     await orch.handleChoiceCardInteraction({ kind: "button", channel: { platform, id: "worker", parentId: "parent" },
       customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",
       replyEphemeral: vi.fn(async () => {}), followUpEphemeral: vi.fn(async () => {}) });
-    if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true);
+    if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true, undefined, expect.any(Function));
     if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined);
   });
 
@@ -480,7 +480,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const inbound = vi.spyOn(orch, "startRecoveredInbound").mockResolvedValue(undefined);
     await orch.handleChoiceCardInteraction(click);
     expect(click.followUpEphemeral).toHaveBeenLastCalledWith(expect.stringMatching(/continuation requested/i));
-    if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true);
+    if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true, undefined, expect.any(Function));
     if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined);
     expect(store.turnAttempts.get(id)?.generation).toBe(attempt.generation);
     expect(orch.adapter.getThreadLiveState.mock.calls.every(([channel]: any) => channel.platform === platform)).toBe(true);

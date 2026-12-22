@@ -10,6 +10,7 @@ import { dispatchDirs } from "../packages/core/src/core/dispatch/types.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { makeChoiceCustomId, type ChoiceCard } from "../packages/core/src/core/choice/types.js";
 import type { TurnAttempt } from "../packages/core/src/core/dispatch/attempt-store.js";
+import type { ScheduledPrompt } from "../packages/core/src/core/scheduled-prompts/types.js";
 
 let dir: string;
 let store: SessionStore;
@@ -20,7 +21,7 @@ const reason = "session/load rejected: recorded conversation is unavailable";
 function controller(platform = "discord") {
   const orch = Object.create(Orchestrator.prototype) as any;
   const watcher = new DispatchWatcher({ dataDir: dir, logger: pino({ level: "silent" }),
-    attempts: store.turnAttempts, onDispatch: async () => {} });
+    attempts: store.turnAttempts, onDispatch: async () => ({ output: "NEXT-ONLY", stopReason: "end_turn" }) });
   watchers.push(watcher);
   Object.assign(orch, {
     store, dispatchWatcher: watcher, logger: pino({ level: "silent" }),
@@ -166,6 +167,60 @@ describe("refused automatic continuation controls", () => {
     expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
     expect(store.get("discord:worker")?.acpSessionId).toBe("recorded-acp");
     expect(orch.adapter.editChoiceCard.mock.calls.at(-1)?.[1]).toMatchObject({ disabled: true, hideButtons: true });
+  });
+
+  it.each([true, false])("Stop settles the exact handoff and respects reportBack=%s", async reportBack => {
+    const attempt = parked(), orch = controller(), origin = "1543323221439414374";
+    store.upsert({ ...store.get("discord:worker")!, id: `discord:${origin}`, channelRef: origin, acpSessionId: "caller-acp" });
+    const spec = { ...attempt.spec, returnTo: origin, reportBack };
+    store.turnAttempts.claim(spec, attempt.identity, attempt.ownerBoot, "dispatch", true);
+    store.turnAttempts.markStalled(id, reason);
+    store.recordDelegation({ id, kind: "handoff", sourceRef: origin, targetRef: "worker", worker: null,
+      promptPreview: "ORIGINAL-NOT-REPLAYED", correlationId: null, status: "interrupted" });
+    for (const directory of Object.values(dispatchDirs(dir))) fs.mkdirSync(directory, { recursive: true });
+    const card = await refusal(orch, store.turnAttempts.get(id)!);
+    await orch.handleChoiceCardInteraction(click(card, 2));
+    await orch.handleChoiceCardInteraction(click(card, 2));
+    const stopped = store.turnAttempts.get(id)!;
+    expect(stopped.state).toBe("cancelled");
+    expect(stopped.outcome?.error).toContain("stopped by operator");
+    const report = store.getReportBackByCorrelation(id);
+    if (reportBack) {
+      expect(report).toMatchObject({ kind: "report_back", targetRef: origin });
+      expect(store.turnAttempts.get(report!.id)?.spec.prompt).toContain("stopped by operator");
+      expect(store.turnAttempts.get(report!.id)?.spec.prompt).not.toContain("ORIGINAL-NOT-REPLAYED");
+      expect(store.listRecentDelegations(20).filter(row => row.kind === "report_back")).toHaveLength(1);
+    } else expect(report).toBeNull();
+    expect(store.getDelegation(id)?.status).toBe("failed");
+    // The ordinary watcher can admit the next item after this exact park is settled.
+    store.turnAttempts.admit({ ...spec, id: "next-work", prompt: "NEXT-ONLY", reportBack: false });
+    await orch.dispatchWatcher.start();
+    orch.dispatchWatcher.stop();
+    expect(store.turnAttempts.get("next-work")?.state).toBe("completed");
+  });
+
+  it("Stop settles a scheduled occurrence through the existing live-marker path", async () => {
+    const prior = parked(), orch = controller(), now = new Date().toISOString();
+    const row: ScheduledPrompt = { id: "schedule", platform: "discord", channelRef: "worker", parentRef: "parent",
+      name: "Synthetic recovery", promptText: "ORIGINAL-NOT-REPLAYED", cron: "0 9 * * *", timezone: "UTC", model: null,
+      cwd: null, targetChannel: null, outputType: "messages", sessionMode: "live", catchupSeconds: 0,
+      enabled: false, legacyAttachmentCount: 0, createdBy: "operator", createdUtc: now, updatedUtc: now,
+      lastRunUtc: null, lastStatus: null, nextRunUtc: null, pinnedSessionId: null };
+    store.upsertScheduled(row);
+    store.scheduledOccurrences.reserve({ id: "scheduled-park", scheduledFor: now }, row);
+    const attempt = store.turnAttempts.claim({ ...prior.spec, id: "scheduled-park", kind: "scheduled" },
+      prior.identity, prior.ownerBoot, "schedule");
+    store.turnAttempts.bind(attempt, "recorded-acp");
+    store.turnAttempts.startPrompt(attempt);
+    store.turnAttempts.markStalled(attempt.id, reason);
+    store.turnAttempts.cancel(prior.id);
+    delete orch.liveTurnInventory;
+    await orch.postContinuationRecoveryCard(store.turnAttempts.get(attempt.id)!, reason);
+    const card = store.listOpenChoiceCards("discord", "worker")[0]!;
+    await orch.handleChoiceCardInteraction(click(card, 2));
+    expect(store.turnAttempts.get(attempt.id)?.state).toBe("cancelled");
+    expect(store.scheduledOccurrences.get(attempt.id)?.settled).toBe(true);
+    expect(store.get("discord:worker")?.acpSessionId).toBe("recorded-acp");
   });
 
   it.each([0, 1, 2])("a concurrent double click of action %s has only one effect", async index => {

@@ -84,11 +84,16 @@ export function parkedTurnAction(payload: string | undefined): { action: ParkedT
 /** Like reauth acceptance, these persisted payloads are actions, not prompts. */
 export function parkedTurnChoiceSpec(attemptId: string, body: string, labels: Record<ParkedTurnAction, string>,
   actions: readonly ParkedTurnAction[] = ["resume", "cancel"], rebuildGeneration?: number): ChoiceSpec {
-  return {
+  const spec: ChoiceSpec = {
     title: "Parked turn", body, maxClicks: 1, defaultTarget: { type: "live" },
-    options: [...actions.map(action => ({
+    options: actions.map(action => ({
       label: labels[action], kind: "prompt", payload: parkedTurnPayload(action, attemptId),
-    } as const)), ...(rebuildGeneration === undefined ? [] : [{ label: "Rebuild", kind: "prompt" as const,
-      payload: `${PREFIX}rebuild:${attemptId}:${rebuildGeneration}` }])],
+    })),
   };
+  return rebuildGeneration === undefined ? spec : withParkedTurnRebuild(spec, attemptId, rebuildGeneration);
+}
+
+export function withParkedTurnRebuild(spec: ChoiceSpec, attemptId: string, generation: number): ChoiceSpec {
+  return { ...spec, body: [spec.body, PARKED_REBUILD_NOTICE].filter(Boolean).join("\n"),
+    options: [...spec.options, { label: "Rebuild", kind: "prompt", payload: `${PREFIX}rebuild:${attemptId}:${generation}` }] };
 }

@@ -17,7 +17,7 @@ export { GoogleChatSessionSpaces, resolveGoogleChatOrgDefaults, prepareGoogleCha
 export interface GoogleChatCommandDeps {
   /** The adapter owns resource-name -> canonical ChannelRef mapping. */
   channelFor(space: string, thread: string | null): ChannelRef;
-  router: Pick<SessionRouter, "ensureSessionRecord" | "describeConfig" | "bindRecordLocation" | "listProfiles">;
+  router: Pick<SessionRouter, "ensureSessionRecord" | "describeConfig" | "bindRecordLocation" | "listProfiles" | "unregisteredAgentMessage">;
   store: Pick<SessionStore, "getByChannel">;
   mutation: Pick<ConfigMutationService, "readThreadPresetEntry" | "applyThreadOverlay">;
   runtimeTransition: Pick<RuntimeTransition, "applyAgentChange" | "applyModelChange" | "configure">;
@@ -57,6 +57,13 @@ export async function executeGoogleChatCommand(
       return { command: "usage", requestedCommand: command.command, channel, message };
     }
     if (!deps.submitUserMessage || !command.messageId) throw new Error("Google Chat user-message admission is not installed");
+    const record = deps.store.getByChannel(channel.platform, channel.id);
+    const agent = record && deps.router.describeConfig(record).agent.value;
+    const refusal = agent === "grok" && deps.router.unregisteredAgentMessage(agent, "");
+    if (refusal) {
+      await deps.respond(channel, refusal);
+      return { command: "usage", requestedCommand: command.command, channel, message: refusal };
+    }
     await deps.submitUserMessage({ channel, messageId: command.messageId, deliveryChannel: command.deliveryChannel,
       text: command.args, attachments: command.attachments, authorId: command.user.id,
       authorName: command.user.name, authorIsBot: false, userMessageAction: command.command });

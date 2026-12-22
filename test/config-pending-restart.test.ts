@@ -530,6 +530,39 @@ it.each([true, false])("reads a dispatched live reply's attachment from the fold
   } finally { await h.close(); }
 }, 35_000);
 
+it.each([
+  { output: "streamed messages", kind: "forward", stream: true },
+  { output: "streamed card", kind: "handoff", stream: true },
+  { output: "non-streamed", kind: "forward", stream: false },
+  { output: "stateless card", kind: "handoff", stream: false },
+] as const)("reads a worker's attachment from its own host and folder ($output)", async ({ kind, stream }) => {
+  const h = await savedSessionHost({ ...executables, promptGate: true, finalText: "\n\n```seam-attach\nproof.txt\n```" });
+  try {
+    const folder = path.join(h.root, "worker");
+    await fs.mkdir(folder);
+    const reads: string[][] = [];
+    const read = async (from: string, cwd: string) => {
+      reads.push([from, cwd]);
+      return { bytes: Buffer.from("proof"), filename: "proof.txt", size: 5 };
+    };
+    const sendFile = vi.fn(async () => ({ channel: { platform: "discord", id: h.record.channelRef }, id: "file" }));
+    const orch = h.makeOrchestrator(h.makeRouter(), { sendFile });
+    (orch as any).config.SEAM_DISPATCH_STATUS_PANEL = false;
+    // The thread's agent is on "fixture"; the fixture bridge also serves the worker's host.
+    orch.setBridgeHub({ isBridgeReady: () => true, onBridgeReady: () => () => {}, muxFor: () => h.mux,
+      get: () => ({ mux: h.mux }), markSessionBridge: () => {}, mcpServersForBridgeSpawn: () => undefined,
+      defaultCwdForLocation: () => folder, rpc: async () => ({}), sessionBridgeId: () => "fixture",
+      readAttachmentOn: read, readAttachmentForSession: read } as any);
+    await orch.loadPlugins();
+    await h.releasePrompt();
+    await orch.dispatchInjectTurn({ id: "worker-reply", target: h.record.channelRef, prompt: "attach the proof",
+      session: "isolated", preset: "codex", location: "worker-host", kind, stream, reportBack: false,
+      createdUtc: new Date().toISOString() });
+    expect(reads).toEqual([["worker-host", folder]]);
+    expect(sendFile).toHaveBeenCalledOnce();
+  } finally { await h.close(); }
+}, 35_000);
+
 it("retires the old process without clearing a session saved after it attached", async () => {
   const f = await restartFixture();
   try {

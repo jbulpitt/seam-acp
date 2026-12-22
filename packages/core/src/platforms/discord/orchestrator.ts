@@ -15695,8 +15695,6 @@ export class Orchestrator {
             await this.emitClosedFence(target, fence, fenceCounter, {
               turnOrigin: attempt.spec,
               notice,
-              // A folder saved mid-reply applies next turn; this reply still runs in its recorded one.
-              preferredRoot: parseExecutionIdentity(attempt.identity)?.cwd || this.effectiveCwd(recoveryRecord!),
             });
             return true;
           },
@@ -16522,20 +16520,17 @@ export class Orchestrator {
     channel = this.deliveryForChannel(channel, messageId).channel;
     const delivery = { nonce, enforceNonce: true as const,
       ...(channel.platform === "google-chat" && admission?.deliveryChannel ? { inboundMessageId: messageId } : {}) };
-    // An isolated worker's files are on the host and folder recorded for its attempt.
-    const ran = turnOrigin && parseExecutionIdentity(this.store.turnAttempts.get(turnOrigin.id)?.identity ?? "");
-    const job = ran?.session === "isolated" ? ran : undefined;
     if (payload.kind === "message") {
       await this.renderCapturedAgentText(authoring, payload.text, async (text) => {
         await this.adapter.sendMessage(channel, text, delivery);
-      }, turnOrigin, channel.platform === "google-chat" ? delivery : undefined, job);
+      }, turnOrigin, channel.platform === "google-chat" ? delivery : undefined);
       return;
     }
     if (payload.kind === "panel") {
       let description = "";
       const body = payload.panel.description ?? "";
       await this.renderCapturedAgentText(authoring, body, async (part) => { description += part; }, turnOrigin,
-        channel.platform === "google-chat" ? delivery : undefined, job);
+        channel.platform === "google-chat" ? delivery : undefined);
       if (description.trim() || !body.trim()) {
         const panel = { ...payload.panel, description };
         if (this.adapter.sendPanel) await this.adapter.sendPanel(channel, panel, delivery);
@@ -19755,14 +19750,15 @@ export class Orchestrator {
     const reqPath = (fence.content.split("\n").find((l) => l.trim()) ?? "").trim();
     if (!reqPath) return;
     const record = this.store.getByChannel(channel.platform, channel.id);
-    // A live reply keeps the folder it started in; one saved since applies next turn.
+    // The attempt records where its reply runs. An isolated worker has its own host and folder; a live
+    // reply keeps its thread's host and the folder it started in.
     const ran = opts.turnOrigin && parseExecutionIdentity(this.store.turnAttempts.get(opts.turnOrigin.id)?.identity ?? "");
-    const preferredRoot = opts.preferredRoot ?? (ran && ran.session !== "isolated" ? ran.cwd : undefined);
-    // An isolated job names its own host and folder; a turn uses its thread's.
-    if (this.bridgeHub && (opts.job || record)) {
+    const job = opts.job ?? (ran?.session === "isolated" ? ran : undefined);
+    const preferredRoot = opts.preferredRoot ?? ran?.cwd;
+    if (this.bridgeHub && (job || record)) {
       try {
-        const cwd = opts.job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
-        const bridgeId = opts.job ? normalizeLocation(opts.job.location)
+        const cwd = job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
+        const bridgeId = job ? normalizeLocation(job.location)
           : this.bridgeHub.sessionBridgeId(record!.id) ?? this.router.describeConfig(record!).location.value;
         let ferried: { bytes: Buffer; filename: string; size: number } | null = null;
         if (this.config.ATTACH_ALLOW_ANY_PATH && this.bridgeHub.muxFor(bridgeId)) {
@@ -19773,7 +19769,7 @@ export class Orchestrator {
           );
           ferried = { bytes: Buffer.from(file.bytesBase64, "base64"), filename: file.filename, size: file.size };
         } else {
-          ferried = await (opts.job ? this.bridgeHub.readAttachmentOn(bridgeId, cwd, reqPath)
+          ferried = await (job ? this.bridgeHub.readAttachmentOn(bridgeId, cwd, reqPath)
             : this.bridgeHub.readAttachmentForSession(record!.id, cwd, reqPath));
         }
         if (ferried) {

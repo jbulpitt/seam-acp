@@ -8,6 +8,10 @@ import {
   supportsSessionFailures,
   CodexReplyGate,
   isSessionRecoveryProgress,
+  resolveError,
+  GROK_SPENDING_LIMIT_RULE,
+  redactProbeText,
+  type AdapterErrorClassification,
   type AdapterErrorKind,
   type RemoteRecoveryResult,
   type RemoteRecoverySnapshot,
@@ -48,7 +52,7 @@ interface ArmedRecovery {
 export interface Rung1RecoveryHooks {
   agentId?: string;
   policyFor(slot: number): RemoteRung1Policy | undefined;
-  classify(slot: number, error: unknown): AdapterErrorKind;
+  classify(slot: number, error: unknown): AdapterErrorKind | AdapterErrorClassification;
   write(slot: number, line: string): boolean;
   publishSnapshot(slot: number, snapshot: RemoteRecoverySnapshot): void;
   publishResult(slot: number, result: RemoteRecoveryResult): void;
@@ -397,8 +401,15 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       }
 
       const error = errorForClassification(message);
-      const kind = hooks.classify(slot, error);
-      const shouldRetry = state.policy.retryableErrorKinds.includes(kind)
+      const classified = hooks.classify(slot, error);
+      const classification = typeof classified === "string"
+        ? { errorKind: classified, agentId: hooks.agentId ?? "unknown" } : classified;
+      const kind = classification.errorKind;
+      const stopped = resolveError(classification, [GROK_SPENDING_LIMIT_RULE]).action === "stop";
+      if (stopped && error.message === "Internal error" && classification.details) {
+        error.message = `Internal error: ${redactProbeText(classification.details, process.env)}`;
+      }
+      const shouldRetry = !stopped && state.policy.retryableErrorKinds.includes(kind)
         && !errorData(error)?.continuationUnavailable;
       if (shouldRetry && scheduleContinuation(slot, state, kind, error, message)) return { forward: null };
       if (kind === "quota_exhausted") notice(slot, state.acpSessionId,

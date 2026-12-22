@@ -241,27 +241,39 @@ export class ConfigApplyPlan {
   async applyRepoChange(channel: ChannelRef, record: SessionRecord, requested: string, actor: MutationActor): Promise<
     { ok: true; message: string; sessionReset: boolean; resetPending: boolean } | { ok: false; error: string }
   > {
-    const before = this.router.describeConfig(record);
-    const prepared = await this.prepareRepoChange(before.location.value, requested);
+    const prepared = await this.prepareRepoChange(this.router.describeConfig(record).location.value, requested);
     if (!prepared.ok) return prepared;
+    const original = { ...(this.store.get(record.id) ?? record) };
+    const before = this.router.describeConfig(original);
+    const threadKey = threadPresetKey(channel.platform, channel.id);
+    const overlayBefore = this.readThreadPresetEntry(threadKey);
     try {
       const { cwd } = prepared;
       const written = this.configMutation.applyThreadOverlay({ threadId: channel.id, platform: channel.platform,
         ...(channel.parentId ? { parentRef: channel.parentId } : {}), changes: { cwd }, actor });
       if (!written.ok) return written;
-      const current = this.store.get(record.id) ?? record;
-      const changed = before.cwd.value !== this.router.describeConfig(current).cwd.value;
+      const current = this.clearLegacyOverrides(original, { cwd });
+      const effective = this.router.describeConfig(current);
+      const error = this.editorSelectionError(current, { cwd }, effective);
+      if (error) throw new Error(error);
+      const changed = before.cwd.value !== effective.cwd.value;
       const wasBusy = this.router.getRuntime(record.id)?.busy === true;
       await this.runtime.applySavedSelection(current, before);
       const after = this.store.get(record.id) ?? current;
-      const resetPending = changed && wasBusy && Boolean(record.acpSessionId) && Boolean(after.acpSessionId);
-      const sessionReset = changed && Boolean(record.acpSessionId) && !after.acpSessionId;
+      const latest = this.router.describeConfig(after);
+      const mismatch = this.editorSelectionError(after, { cwd }, latest);
+      if (mismatch) return { ok: false, error: mismatch };
+      const resetPending = changed && wasBusy && Boolean(original.acpSessionId) && Boolean(after.acpSessionId);
+      const sessionReset = changed && Boolean(original.acpSessionId) && !after.acpSessionId;
       return { ok: true, sessionReset, resetPending,
-        message: `Repo set to \`${this.router.describeConfig(after).cwd.value}\`. ${resetPending
+        message: `Repo set to \`${latest.cwd.value}\`. ${resetPending
           ? "Session reset pending; the current turn finishes unchanged, then the next turn starts a fresh session."
           : sessionReset ? "Session reset; the next turn starts a fresh session." : "Session not reset."}` };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      const restored = this.rollbackThreadSelection(threadKey, overlayBefore, original);
+      return { ok: false, error: `${err instanceof Error ? err.message : String(err)}${
+        restored.ok ? "" : ` Overlay rollback failed: ${restored.error}`
+      }` };
     }
   }
 
@@ -330,6 +342,13 @@ export class ConfigApplyPlan {
     next.configJson = this.store.writeConfig(cfg);
     this.store.upsert(next);
     return next;
+  }
+
+  private rollbackThreadSelection(threadKey: string, overlayBefore: unknown, record?: SessionRecord,
+    binding?: Parameters<SessionStore["upsert"]>[1]) {
+    const restored = this.restoreThreadPresetEntry(threadKey, overlayBefore);
+    if (record) this.store.upsert(record, binding);
+    return restored;
   }
 
   private editorSelectionError(record: SessionRecord, changes: ThreadPresetChanges,
@@ -774,9 +793,10 @@ export class ConfigApplyPlan {
         return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false,
           pending: this.selectionPending(committed, before) };
       } catch (err) {
-        const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
-        this.store.upsert(source, { source: "ConfigApplyPlan.applyPreparedConfigSet",
-          cause: `config rollback: ${err instanceof Error ? err.message : String(err)}` });
+        const binding = { source: "ConfigApplyPlan.applyPreparedConfigSet",
+          cause: `config rollback: ${err instanceof Error ? err.message : String(err)}` };
+        const restored = hasPreset ? this.rollbackThreadSelection(threadPresetKey(channel.platform, channel.id), overlay, source, binding) : { ok: true as const };
+        if (!hasPreset) this.store.upsert(source, binding);
         return { ok: false, message: err instanceof Error ? err.message : String(err), rollbackError: restored.ok ? "" : ` Overlay rollback failed: ${restored.error}` };
       }
     }
@@ -785,8 +805,8 @@ export class ConfigApplyPlan {
     let mutationStarted = false;
     const rollback = (cause: string): string => {
       if (!mutationStarted || !sessionBefore) return "";
-      const restored = this.configMutation.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlayBefore);
-      this.store.upsert(sessionBefore, { source: "ConfigApplyPlan.applyPreparedConfigSet", cause: `config rollback: ${cause}` });
+      const restored = this.rollbackThreadSelection(threadPresetKey(channel.platform, channel.id), overlayBefore,
+        sessionBefore, { source: "ConfigApplyPlan.applyPreparedConfigSet", cause: `config rollback: ${cause}` });
       return restored.ok ? "" : ` Overlay rollback also failed: ${restored.error}`;
     };
     try {
@@ -1118,8 +1138,7 @@ export class ConfigApplyPlan {
           if (error) throw new Error(error);
         }
       } catch (error) {
-        const restored = this.restoreThreadPresetEntry(draft.threadId, overlayBefore);
-        if (original) this.store.upsert(original);
+        const restored = this.rollbackThreadSelection(draft.threadId, overlayBefore, original);
         return { ok: false as const, error: `Could not save: ${error instanceof Error ? error.message : String(error)}${
           restored.ok ? "" : ` Overlay rollback failed: ${restored.error}`
         }` };

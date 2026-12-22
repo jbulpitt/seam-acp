@@ -184,8 +184,8 @@ export class DispatchSuspendedError extends Error {
   }
 
   /** A resume cannot safely proceed and nobody else will finish it. */
-  static defect(dispatchId: string, reason: string): DispatchSuspendedError {
-    return new DispatchSuspendedError(dispatchId, reason, "defect");
+  static defect(dispatchId: string, reason: string, cause?: unknown): DispatchSuspendedError {
+    return new DispatchSuspendedError(dispatchId, reason, "defect", cause);
   }
 
   /**

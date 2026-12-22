@@ -29,6 +29,7 @@ import { newSubmissionEvidence } from "../packages/core/src/agents/submission-ev
 import { executeGoogleChatCommand } from "../packages/core/src/platforms/google-chat/command-actions.js";
 import { queuedBatchActions } from "../packages/core/src/core/parked-prompts/controls.js";
 import type { ParkedPrompt } from "../packages/core/src/core/parked-prompts/types.js";
+import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
 
 const logger = pino({ level: "silent" }) as any;
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -99,6 +100,42 @@ function waitingBatch(h: ReturnType<typeof fixture>, platform: "discord" | "goog
 }
 
 describe("controller Grok off switch", () => {
+  it.each([true, false])("keeps the real disabled cause on an unsent suspended handoff (host online=%s)", async online => {
+    const h = fixture(false, "remote-a", online);
+    const spec = { id: "retained-unsent-grok", target: "worker", prompt: "synthetic unsent brief",
+      kind: "handoff" as const, session: "isolated" as const, agentId: "grok", reportBack: false };
+    h.store.turnAttempts.registerOwner("prior-controller");
+    const old = h.store.turnAttempts.claim(spec, "recorded-identity", "prior-controller");
+    h.store.turnAttempts.suspend(old.id, old.ownerBoot);
+    const before = h.store.turnAttempts.get(spec.id);
+    const refusal = await h.orch.dispatchInjectTurn(spec).catch(error => error);
+    expect(refusal).toBeInstanceOf(DispatchSuspendedError);
+    expect(refusal).toMatchObject({ suspension: "defect", reason: expect.stringContaining(GROK_DISABLED_MESSAGE),
+      cause: expect.objectContaining({ message: GROK_DISABLED_MESSAGE }) });
+    expect(h.store.turnAttempts.get(spec.id)).toEqual(before);
+    expect(before).toMatchObject({ state: "suspended", generation: 1, promptStarted: false,
+      acpSessionId: null, outcome: null, submissions: [] });
+    expect(h.spawn).not.toHaveBeenCalled(); expect(h.mux.rpc).not.toHaveBeenCalled();
+    expect(h.onBridgeReady).not.toHaveBeenCalled();
+  });
+
+  it("keeps an ordinary setup exception as the cause of the same pre-admission suspension", async () => {
+    const h = fixture();
+    const spec = { id: "retained-unsent-setup", target: "worker", preset: "saved-worker",
+      prompt: "synthetic unsent brief", kind: "handoff" as const, session: "isolated" as const };
+    h.store.turnAttempts.registerOwner("prior-controller");
+    const old = h.store.turnAttempts.claim(spec, "recorded-identity", "prior-controller");
+    h.store.turnAttempts.suspend(old.id, old.ownerBoot);
+    const before = h.store.turnAttempts.get(spec.id);
+    const cause = new Error("synthetic preset lookup failed: database is busy");
+    vi.spyOn(h.store, "getPresetByNameScoped").mockImplementation(() => { throw cause; });
+    const refusal = await h.orch.dispatchInjectTurn(spec).catch(error => error);
+    expect(refusal).toBeInstanceOf(DispatchSuspendedError);
+    expect(refusal).toMatchObject({ suspension: "defect", reason: expect.stringContaining(cause.message), cause });
+    expect(h.store.turnAttempts.get(spec.id)).toEqual(before);
+    expect(h.spawn).not.toHaveBeenCalled(); expect(h.mux.rpc).not.toHaveBeenCalled();
+  });
+
   it.each(["discord", "google-chat"] as const)("refuses a disabled %s batch Interrupt before admission, including repeat clicks, and keeps Cancel usable", async platform => {
     const h = fixture();
     const { record, channel, batch } = waitingBatch(h, platform);

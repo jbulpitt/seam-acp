@@ -9845,7 +9845,7 @@ export class Orchestrator {
         // Unclassified setup failures refuse only this dispatch. Acquisition
         // handoffs carry their explicit phase above; other jobs keep running.
         throw DispatchSuspendedError.defect(spec.id,
-          `execution failed before the provider took the turn and the attempt is ${current.state}`);
+          `execution failed before the provider took the turn and the attempt is ${current.state}: ${err instanceof Error ? err.message : String(err)}`, err);
       }
       throw err;
     } finally {

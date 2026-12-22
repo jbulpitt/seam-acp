@@ -53,7 +53,8 @@ function fixture(enabled = false, location = "local", online = true) {
   const now = new Date().toISOString();
   const record = { id: "discord:worker", platform: "discord", channelRef: "worker", parentRef: "parent",
     agentId: "grok", acpSessionId: "saved-grok-session", repoPath: dir, configJson: "{}", createdUtc: now, updatedUtc: now };
-  store.upsert(record);
+  const savedRecord = { ...record, namePrefix: null };
+  store.upsert(savedRecord);
   const preset: Preset = { id: "grok-preset", name: "saved-grok", projectRef: null, description: null,
     agentId: "grok", model: "default", effort: null, repoPath: dir, role: null, disableThreadPrefix: null,
     permission: null, toolsAllow: null, toolsExclude: null, instructions: null, statusCardStyle: null,
@@ -68,7 +69,8 @@ function fixture(enabled = false, location = "local", online = true) {
   const adapter = { sendPanel: vi.fn(async (channel: any, _panel: unknown) => ({ channel, id: "panel" })),
     sendMessage: vi.fn(async (channel: any, _text: string) => ({ channel, id: "message" })),
     editPanel: vi.fn(async () => {}), editMessage: vi.fn(async () => {}),
-    findMessageByNonce: vi.fn(async () => ({ status: "absent" })) };
+    findMessageByNonce: vi.fn(async () => ({ status: "absent" })),
+    getThreadLiveState: vi.fn(async () => ({ archived: false, locked: false })) };
   const orch = new Orchestrator({ logger, store, router, adapter: adapter as any, renderer: discordRenderer,
     modelCatalog: catalog, config: { DATA_DIR: dir, REPOS_ROOT: dir, TURN_TIMEOUT_SECONDS: 30,
       GROK_ENABLED: enabled, REPO_EMOJIS: new Map(), SEAM_TURN_RESUME_ENABLED: true, channelPresets: new Map(), threadPresets,
@@ -77,7 +79,8 @@ function fixture(enabled = false, location = "local", online = true) {
   orch.setBridgeHub({ isBridgeReady: () => online, get: () => online ? { mux } : undefined, markSessionBridge() {},
     installedAgentsByHost: () => new Map(),
     onBridgeReady, defaultCwdForLocation: () => dir, mcpServersForBridgeSpawn: () => undefined } as any);
-  return { dir, store, router, makeRouter, record, preset, row, spawn, mux, adapter, orch, profiles, catalog, onBridgeReady };
+  cleanups.push(() => orch.suspendForRestart());
+  return { dir, store, router, makeRouter, record: savedRecord, preset, row, spawn, mux, adapter, orch, profiles, catalog, onBridgeReady };
 }
 
 function visible(h: ReturnType<typeof fixture>): string {
@@ -332,8 +335,9 @@ describe("controller Grok off switch", () => {
       expect(h.store.getParkedByChannel("discord", "worker")).toBeNull();
       expect(h.store.getInbound(msg.messageId)).toMatchObject({ state: "completed", preemptive: false });
       expect(h.store.turnAttempts.get("inbound-new-message")).toMatchObject({ source: "inbound", state: "completed",
-        promptStarted: false, acpSessionId: null, submissions: [], deliveryDone: true,
+        promptStarted: false, acpSessionId: null, deliveryDone: true,
         outcome: { status: "failed", error: GROK_DISABLED_MESSAGE } });
+      expect(h.store.turnAttempts.get("inbound-new-message")?.submissions ?? []).toEqual([]);
       expect(h.store.turnAttempts.get(old.id)).toEqual(oldAttempt);
       expect(h.store.getInbound("old-message")).toEqual(oldInbound);
       expect(h.router.getRuntime(h.record.id)).toBe(warm);
@@ -429,8 +433,9 @@ describe("controller Grok off switch", () => {
     await h.orch.runScheduledPrompt(h.row.id, key);
     const occurrence = h.store.scheduledOccurrences.get(key.id);
     expect(occurrence).toMatchObject({ settled: true });
-    expect(JSON.stringify(occurrence)).toContain(GROK_DISABLED_MESSAGE);
     const attempt = h.store.turnAttempts.get(key.id);
+    expect(attempt?.outcome).toMatchObject({ status: "failed", error: GROK_DISABLED_MESSAGE });
+    expect(h.store.getScheduled(h.row.id)?.lastStatus).toContain(GROK_DISABLED_MESSAGE);
     expect(attempt?.submissions ?? []).toEqual([]);
     expect(attempt?.remoteRecovery).toBeFalsy();
     expect(visible(h)).toContain(GROK_DISABLED_MESSAGE);
@@ -455,10 +460,13 @@ describe("controller Grok off switch", () => {
       ...(selection === "bare agent" ? { preset: "grok" } : {}),
       ...(selection === "preset" ? { preset: h.preset.name } : {}), createdUtc: new Date().toISOString() };
     h.store.turnAttempts.admit(spec);
+    await h.orch.observeQueuedDispatch(spec);
     await expect(h.orch.dispatchInjectTurn(spec))
       .rejects.toThrow(GROK_DISABLED_MESSAGE);
-    expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", deliveryDone: true,
-      outcome: { status: "failed", error: GROK_DISABLED_MESSAGE }, submissions: [] });
+    expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", deliveryDone: false,
+      outcome: { status: "failed", error: GROK_DISABLED_MESSAGE } });
+    expect(h.store.turnAttempts.get(id)?.submissions ?? []).toEqual([]);
+    expect(h.store.turnAttempts.isDeliveryProven(id)).toBe(false);
     expect(visible(h)).toContain(GROK_DISABLED_MESSAGE);
     expect(h.adapter.sendPanel).toHaveBeenCalledTimes(1);
     expect(h.spawn).not.toHaveBeenCalled();

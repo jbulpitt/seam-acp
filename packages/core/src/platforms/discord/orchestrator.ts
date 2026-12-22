@@ -20202,7 +20202,7 @@ export class Orchestrator {
 
   private async postParkedTurnNotice(channelRef: string, attempt: TurnAttempt, body: string,
     continuationControls = false): Promise<(MessageLink & { messageId: string }) | undefined> {
-    const recoveryCause = body;
+    let recoveryCause = body;
     const isolatedIngest = attempt.spec.kind === "ingest" && attempt.spec.session === "isolated";
     const notifyThread = isolatedIngest && isDiscordSnowflake(attempt.spec.target) ? attempt.spec.target : null;
     if (isolatedIngest && notifyThread) channelRef = notifyThread;
@@ -20213,7 +20213,9 @@ export class Orchestrator {
     const notices = this.store.listOpenChoiceCards(platform, channelRef).filter(card =>
       card.options.some(option => parkedTurnAction(option.payload)?.attemptId === attempt.id));
     if (current?.resumeRefusal && actions.includes("resume")) {
-      body += `\nResume is temporarily unavailable: ${current.resumeRefusal}. Try Resume again after the platform recovers.`;
+      const lookupNotice = `\nResume is temporarily unavailable: ${current.resumeRefusal}. Try Resume again after the platform recovers.`;
+      body += lookupNotice;
+      recoveryCause += lookupNotice;
     }
     if (actions.length === 1 && actions[0] === "cancel" && !isAwaitingReauth(attempt.stalledReason)) {
       const cause = [attempt.stalledReason, current?.resumeRefusal].filter((value, index, values) => value && values.indexOf(value) === index).join("; ");

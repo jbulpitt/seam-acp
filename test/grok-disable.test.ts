@@ -5,11 +5,13 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { pino } from "pino";
-import { readErrorClassification, type AgentAdapter } from "@seam/adapters";
+import { manifestCatalogSource, readErrorClassification, type AgentAdapter } from "@seam/adapters";
 import { BridgeHub } from "../packages/core/src/core/bridge-hub.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
-import { GROK_DISABLED_MESSAGE } from "../packages/core/src/core/parked-agents.js";
+import { GROK_DISABLED_MESSAGE, isGrokDisabled } from "../packages/core/src/core/parked-agents.js";
+import { ModelCatalogService } from "../packages/core/src/core/model-catalog/service.js";
+import { ModelCatalogStore } from "../packages/core/src/core/model-catalog/store.js";
 import { controllerQuotaProfiles } from "../packages/core/src/core/quota/controller-profiles.js";
 import { installAgentLocationDeny } from "../packages/core/src/core/location.js";
 import { SeamTokenRegistry } from "../packages/core/src/core/mcp/token-registry.js";
@@ -149,6 +151,42 @@ describe("controller Grok off switch", () => {
     expect(h.router.getProfile("grok", "local", true)).toBeUndefined();
     expect(() => h.router.planRuntimeSpawn(h.record, true)).toThrow();
     expect(h.spawn).not.toHaveBeenCalled();
+  });
+
+  it("keeps cached offline catalog metadata for adoption and re-enabling, without refreshing disabled Grok", async () => {
+    const h = fixture();
+    const store = new ModelCatalogStore(path.join(h.dir, "catalog.db"));
+    cleanups.push(() => store.close());
+    const source = manifestCatalogSource({ provider: "synthetic", backend: "fixture", credentialProfile: "test",
+      defaultModel: "default", source: "fixture", adapterVersion: 1,
+      models: () => [{ modelId: "default", name: "Synthetic model" }] });
+    const fetch = vi.fn(() => source.fetch());
+    const all = ["grok", "copilot"].map(agentId => ({ agentId, location: "offline-host" }));
+    let enabled = true;
+    const catalog = new ModelCatalogService({ store, logger,
+      bindings: () => all.filter(({ agentId }) => !isGrokDisabled(agentId, enabled)),
+      withheld: ({ agentId }) => isGrokDisabled(agentId, enabled) ? GROK_DISABLED_MESSAGE : null,
+      fetch, isOnline: () => false });
+    cleanups.push(() => catalog.stop());
+    await catalog.refreshAll();
+    const saved = catalog.lookup(all[0]!).snapshot;
+    expect(saved).not.toBeNull();
+    enabled = false; fetch.mockClear();
+    await catalog.refreshAll();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockClear();
+    expect(await catalog.refresh(all[0]!)).toMatchObject({ result: "unavailable", error: expect.stringContaining(GROK_DISABLED_MESSAGE) });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(catalog.lookup(all[0]!).snapshot).toEqual(saved);
+    const cold = new SessionRouter({ logger, store: h.store, profiles: [], modelCatalog: catalog,
+      profileIds: () => catalog.knownBindings().map(binding => binding.agentId), grokEnabled: false,
+      defaultAgentId: "copilot", defaultModel: "default" });
+    expect(cold.listProfiles("offline-host").map(profile => profile.id)).toEqual(["copilot"]);
+    expect(cold.getProfile("grok", "offline-host")).toBeUndefined();
+    expect(cold.getProfile("grok", "offline-host", true)?.id).toBe("grok");
+    enabled = true;
+    expect((await catalog.refresh(all[0]!)).ok).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it.each((["live", "isolated"] as const).flatMap(mode => [true, false].map(online => ({ mode, online }))))

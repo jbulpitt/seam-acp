@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -25,6 +26,9 @@ import { scheduledOccurrenceKey } from "../packages/core/src/core/scheduled-prom
 import type { Preset } from "../packages/core/src/core/types.js";
 import type { ScheduledPrompt } from "../packages/core/src/core/scheduled-prompts/types.js";
 import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
+import { executeGoogleChatCommand } from "../packages/core/src/platforms/google-chat/command-actions.js";
+import { queuedBatchActions } from "../packages/core/src/core/parked-prompts/controls.js";
+import type { ParkedPrompt } from "../packages/core/src/core/parked-prompts/types.js";
 
 const logger = pino({ level: "silent" }) as any;
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -80,7 +84,74 @@ function visible(h: ReturnType<typeof fixture>): string {
     h.adapter.sendMessage.mock.calls, h.adapter.editMessage.mock.calls]);
 }
 
+function waitingBatch(h: ReturnType<typeof fixture>, platform: "discord" | "google-chat") {
+  const record = { ...h.record, id: `${platform}:worker`, platform };
+  h.store.upsert(record);
+  const channel = { platform, id: record.channelRef, parentId: record.parentRef };
+  const batch: ParkedPrompt = { id: "waiting-grok", platform, channelRef: record.channelRef,
+    parentRef: record.parentRef, location: "local", kind: "user_queue", prompt: "KEEP THIS BATCH",
+    authorId: "fixture", authorName: "Fixture", noticeMessageId: "notice", revision: 1,
+    deliveryChannel: platform === "google-chat" ? { platform, id: "worker.topic", parentId: "worker" } : channel,
+    attachments: [{ filename: "keep.bin", mime: "application/octet-stream", size: 4, storageId: "contribution" }],
+    createdUtc: new Date().toISOString() };
+  h.store.upsertParked(batch);
+  return { record, channel, batch: h.store.getParked(batch.id)! };
+}
+
 describe("controller Grok off switch", () => {
+  it.each(["discord", "google-chat"] as const)("refuses a disabled %s batch Interrupt before admission, including repeat clicks, and keeps Cancel usable", async platform => {
+    const h = fixture();
+    const { record, channel, batch } = waitingBatch(h, platform);
+    const submit = vi.spyOn(h.orch, "submitUserMessage").mockResolvedValue(undefined);
+    const abort = vi.spyOn(h.router, "abortTurn");
+    const cleanup = vi.spyOn(h.orch as any, "cleanupParkedAttachments").mockResolvedValue(undefined);
+    const warm = { busy: true, kill: vi.fn() };
+    (h.router as any).runtimes.set(record.id, warm);
+    const replyEphemeral = vi.fn(async (_text: string) => {});
+    const controls = queuedBatchActions(batch)[0]!;
+    const event = { channel, interactionId: "blocked-interrupt", messageId: batch.noticeMessageId,
+      customId: controls.find(button => button.label === "Interrupt")!.customId, userId: "fixture", replyEphemeral };
+    await (h.orch as any).handleQueuedBatchComponent(event);
+    await (h.orch as any).handleQueuedBatchComponent(event);
+    expect(replyEphemeral.mock.calls.map(call => call[0])).toEqual([GROK_DISABLED_MESSAGE, GROK_DISABLED_MESSAGE]);
+    expect(h.store.getParked(batch.id)).toEqual(batch);
+    expect(h.store.getInbound(`batch_${createHash("sha256").update(`${platform}:${event.interactionId}`).digest("base64url")}`)).toBeNull();
+    expect(submit).not.toHaveBeenCalled(); expect(abort).not.toHaveBeenCalled();
+    expect(cleanup).not.toHaveBeenCalled(); expect(warm.kill).not.toHaveBeenCalled();
+    expect(h.router.getRuntime(record.id)).toBe(warm);
+    await (h.orch as any).handleQueuedBatchComponent({ ...event, interactionId: "still-can-cancel",
+      customId: controls.find(button => button.label === "Cancel")!.customId });
+    expect(h.store.getParked(batch.id)).toBeNull();
+    expect(replyEphemeral).toHaveBeenLastCalledWith(expect.stringContaining("Cancelled the waiting batch"));
+    expect(abort).not.toHaveBeenCalled(); expect(warm.kill).not.toHaveBeenCalled();
+  });
+
+  it.each(["queue", "interrupt"] as const)("Discord /%s refuses disabled Grok before a success acknowledgement and leaves the batch intact", async action => {
+    const h = fixture(); const { channel, batch } = waitingBatch(h, "discord");
+    const submit = vi.spyOn(h.orch, "submitUserMessage").mockResolvedValue(undefined);
+    const reply = vi.fn(async () => {});
+    await (h.orch as any).cmdUserMessage({ id: "disabled-command", channelId: channel.id,
+      channel: { id: channel.id, parentId: channel.parentId, isThread: () => true },
+      user: { id: "fixture", username: "Fixture" }, options: { getString: () => "REPLACEMENT" },
+      replied: false, deferred: false, reply }, action);
+    expect(reply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ content: GROK_DISABLED_MESSAGE }));
+    expect(submit).not.toHaveBeenCalled(); expect(h.store.getParked(batch.id)).toEqual(batch);
+    expect(h.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each(["queue", "interrupt"] as const)("Chat /%s refuses disabled Grok before admission and leaves the batch intact", async action => {
+    const h = fixture(); const { channel, batch } = waitingBatch(h, "google-chat");
+    const submitUserMessage = vi.fn(async () => {}), respond = vi.fn(async (_channel: unknown, _text: string) => {});
+    const result = await executeGoogleChatCommand({ command: action, args: "REPLACEMENT", space: "spaces/worker",
+      thread: "spaces/worker/threads/topic", messageId: "disabled-command", user: { id: "fixture", name: "Fixture" } }, {
+      channelFor: () => channel, router: h.router, store: h.store, submitUserMessage, respond,
+    } as any);
+    expect(result).toMatchObject({ command: "usage", requestedCommand: action, message: GROK_DISABLED_MESSAGE });
+    expect(respond).toHaveBeenCalledExactlyOnceWith(channel, GROK_DISABLED_MESSAGE);
+    expect(submitUserMessage).not.toHaveBeenCalled(); expect(h.store.getParked(batch.id)).toEqual(batch);
+    expect(h.spawn).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("accepts host inventory with GROK_ENABLED=%s without changing the bridge advertisement", async enabled => {
     const hub = Object.assign(Object.create(BridgeHub.prototype), { config: { GROK_ENABLED: enabled },
       connections: new Map(), readyEvents: new EventEmitter(), logger });

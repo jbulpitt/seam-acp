@@ -1080,7 +1080,7 @@ export class AgentRuntime {
           if (opts.acquisitionModelFallback && readErrorClassification(err)?.errorKind === "model_not_found") throw err;
           if (opts.strictModel) {
             const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`failed to set initial model "${wantedModel}": ${detail}`);
+            throw new Error(`failed to set initial model "${wantedModel}" for agent "${this.profile.id}": ${detail}`);
           }
           this.logger.warn({ err, wantedModel }, "failed to set initial model");
           this.queueRejectedModelNotice(wantedModel, err);
@@ -1189,7 +1189,7 @@ export class AgentRuntime {
           if (opts.strictModel) {
             const detail = err instanceof Error ? err.message : String(err);
             throw new Error(
-              `failed to re-apply model "${wantedModel}" on session load: ${detail}`
+              `failed to re-apply model "${wantedModel}" for agent "${this.profile.id}" on session load: ${detail}`
             );
           }
           this.logger.warn({ err, wantedModel }, "failed to re-apply model on session load");
@@ -1842,7 +1842,7 @@ export class AgentRuntime {
     const codeDetail = typeof code === "number" || typeof code === "string" ? ` (code ${code})` : "";
     const selected = this.sessionInfo?.currentModelId;
     this.pendingModelNotices.push(
-      `⚠️ Could not apply requested model \`${modelId}\`: ${errorMessage(error) || String(error)}${codeDetail}. ` +
+      `⚠️ Could not apply requested model \`${modelId}\` for agent \`${this.profile.id}\`: ${errorMessage(error) || String(error)}${codeDetail}. ` +
       `Continuing with ${selected ? `the provider-selected model \`${selected}\`` : "the provider's current model"}.`
     );
   }
@@ -1872,7 +1872,14 @@ export class AgentRuntime {
         // Only a rejected model selection can advance this list. Auth, transport,
         // cancellation and unknown failures retain their cause and session. No
         // prompt is retried and no process/session is replaced here (#448/#467).
-        if (readErrorClassification(err)?.errorKind !== "model_not_found" || i + 1 === candidates.length) throw err;
+        if (readErrorClassification(err)?.errorKind !== "model_not_found" || i + 1 === candidates.length) {
+          const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+          if (readErrorClassification(err)?.errorKind === "model_not_found" || code === -32602) {
+            const message = `Agent "${this.profile.id}" rejected model "${candidate.model}": ${errorMessage(err) || String(err)}`;
+            throw Object.assign(new Error(message, { cause: err }), err, { message, cause: err });
+          }
+          throw err;
+        }
         continue;
       }
       selected = candidate.model;

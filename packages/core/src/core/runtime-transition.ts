@@ -31,6 +31,7 @@ import {
 } from "./fast-mode.js";
 import type { SessionConfigState, SessionRecord } from "./types.js";
 import { assessModelSelection, type CatalogBinding, type ModelCatalogService, type ModelVerification } from "./model-catalog/service.js";
+import { typedModelWarnings } from "./model-catalog/typed-model-advice.js";
 
 export interface ConfigureThreadInput {
   agent?: string;
@@ -1053,8 +1054,10 @@ export class RuntimeTransition {
   }
 
   async applyModelChange(channel: ChannelRef, record: SessionRecord, id: string, actor: MutationActor, respond: (message: string) => Promise<void>): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+    let warnings: string[] = [];
     const fail = async (error: string): Promise<{ ok: false; error: string }> => {
-      await respond(error.startsWith("Could not") ? error : `Could not set model: ${error}`);
+      const message = error.startsWith("Could not") ? error : `Could not set model: ${error}`;
+      await respond(`${message}${warnings.length ? `\n${warnings.join("\n")}` : ""}`);
       return { ok: false, error };
     };
 
@@ -1074,9 +1077,10 @@ export class RuntimeTransition {
     const canonicalId = selection.id;
     const defaultEffort = selected?.effort.selectionDefault;
     const current = describedBefore.model.value;
+    warnings = typedModelWarnings(this.modelCatalog, binding, canonicalId, channel.platform);
     if (canonicalId === current) {
       await this.identityEffects.flush(record.id);
-      const message = `🧠 Model already set to \`${canonicalId}\` (no change).`;
+      const message = `🧠 Model already set to \`${canonicalId}\` (no change).${warnings.length ? `\n${warnings.join("\n")}` : ""}`;
       await respond(message);
       return { ok: true, message };
     }
@@ -1136,7 +1140,7 @@ export class RuntimeTransition {
       } else {
         message = `🧠 Model will be \`${canonicalId}\`${effortDescription} on the next turn.`;
       }
-      if (selection.verification === "unverified") message += ` ${unverifiedModelWarning(canonicalId, binding)}`;
+      if (warnings.length) message += `\n${warnings.join("\n")}`;
 
       await this.identityEffects.flush(record.id);
       await respond(message);

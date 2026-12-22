@@ -62,6 +62,21 @@ function makeRuntime(profile = fakeProfile) {
 }
 
 describe("AgentRuntime strictModel", () => {
+  it("names the rejected model and agent while retaining Invalid params code and cause", async () => {
+    const { rt, conn } = makeRuntime({ ...fakeProfile, id: "codex", classifyError: classifyCodexError });
+    await rt.newSession({ cwd: "/tmp", model: "default" });
+    const cause = new RequestError(-32602, "Invalid params", null);
+    conn.setModelError = cause;
+    try {
+      await rt.setModel("typed-wrong-model", { allowFallback: false });
+      throw new Error("expected model rejection");
+    } catch (error) {
+      expect(error).toMatchObject({ code: -32602, cause });
+      expect((error as Error).message).toContain('Agent "codex" rejected model "typed-wrong-model"');
+      expect((error as Error).message).toContain("Invalid params");
+    }
+  });
+
   it.each(["newSession", "loadSession"] as const)("surfaces the real Codex model rejection and continued selection once from %s", async method => {
     const { rt, conn } = makeRuntime({ ...fakeProfile, id: "codex", classifyError: classifyCodexError });
     conn.setModelError = new RequestError(-32602, "Invalid params", null);
@@ -82,6 +97,7 @@ describe("AgentRuntime strictModel", () => {
     const notices = events.filter(event => event.kind === "recovery");
     expect(notices).toHaveLength(1);
     expect(notices[0]!.message).toContain("seam-629-not-a-model");
+    expect(notices[0]!.message).toContain('agent `codex`');
     expect(notices[0]!.message).toContain("Invalid params");
     expect(notices[0]!.message).toContain("-32602");
     expect(notices[0]!.message).toContain("gpt-6-astra");

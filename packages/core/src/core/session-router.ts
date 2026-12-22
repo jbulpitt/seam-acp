@@ -505,7 +505,9 @@ export class SessionRouter {
     const snapshot = this.modelCatalog.lookup({ agentId: id, location }).snapshot;
     const cached = !known && !metadata && snapshot ? asRemoteCatalogAdapter(id, snapshot.candidate) : undefined;
     const catalog = this.profileCatalog?.(id, location) ?? cached?.catalog ?? known?.catalog;
-    if (!known && !metadata && !cached && !catalog) return undefined;
+    // A lazy catalog fetcher does not establish that the host offers this id.
+    if (!known && !metadata && !cached
+      && !(catalog && this.profileIds && [...this.profileIds(location)].includes(id))) return undefined;
     const profile = metadata || !known
       ? controllerMetadataAdapter(known ?? cached ?? { id, catalog: catalog! }, metadata, catalog, this.claudeSessionOptions)
       : { ...known, ...UNKNOWN_AGENT_IDENTITY, brand: undefined };

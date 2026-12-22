@@ -215,6 +215,9 @@ export class AgyTurnLifecycle {
         await Promise.all(this.temporaryFiles.map(file => fs.unlink(file).catch(() => {})));
         this.finish();
       }
-    })();
+    })().catch(error => {
+      this.cleanup = undefined;
+      throw error;
+    });
   }
 }

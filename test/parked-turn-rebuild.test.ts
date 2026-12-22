@@ -12,6 +12,7 @@ import { parkedTurnAction, parkedTurnChoiceSpec, PARKED_REBUILD_NOTICE } from ".
 import { makeChoiceCustomId, type ChoiceCard } from "../packages/core/src/core/choice/types.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { visualConfig } from "./plugin-card-visuals-fixture.js";
+import * as watchdog from "../packages/core/src/core/turn-watchdog.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -167,6 +168,64 @@ describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => 
     expect(events).toEqual(["seed started", "seed finished", "prompt on rebuilt-conversation"]);
     expect(h.attach).toHaveBeenCalledOnce(); expect(execute).toHaveBeenCalledOnce();
     expect(h.store.turnAttempts.get(attemptId)?.state).toBe("cancelled");
+  });
+
+  it.each(["watchdog", "epoch"] as const)("drops a late seed after %s release without attaching or reporting twice", async mode => {
+    const h = fixture(platform), card = await h.post();
+    const seedEntered = deferred(), releaseSeed = deferred(), nextEntered = deferred(), releaseNext = deferred();
+    const nextRuntime = { busy: true, lastActivityAtMs: Date.now(),
+      getSessionInfo: () => ({ sessionId: "old-conversation" }),
+      dispose: vi.fn(async () => {}), detach: vi.fn(async () => {}) };
+    if (mode === "watchdog") {
+      const original = watchdog.turnWatchdogTimeoutMs;
+      const timeout = vi.spyOn(watchdog, "turnWatchdogTimeoutMs").mockImplementation(original).mockReturnValueOnce(250);
+      cleanup.push(async () => { timeout.mockRestore(); });
+    }
+    h.seed.mockImplementationOnce(async () => {
+      seedEntered.resolve(); await releaseSeed.promise; return "late-conversation";
+    });
+    const reconstruction = vi.spyOn(h.orch as any, "reconstructSessionFromDiscord");
+    const execute = vi.spyOn(h.orch as any, "handleIncomingMessageInner").mockImplementation(async () => {
+      (h.router as any).runtimes.set(h.record().id, nextRuntime);
+      nextEntered.resolve(); await releaseNext.promise; nextRuntime.busy = false;
+    });
+    const evt = click(card, "rebuild");
+    const action = (h.orch as any).handleChoiceCardInteraction(evt) as Promise<void>;
+    void action.catch(() => {});
+    let later: Promise<void> | undefined, lateSeed: Promise<unknown> | undefined;
+    cleanup.push(async () => {
+      releaseSeed.resolve(); releaseNext.resolve();
+      await Promise.allSettled([action, later, lateSeed]);
+    });
+    await seedEntered.promise;
+    lateSeed = reconstruction.mock.results[0]!.value;
+    void lateSeed?.catch(() => {});
+    const queueRef = (h.orch as any).queueChannelRef("worker", platform);
+    const epoch = (h.orch as any).queueEpoch(queueRef);
+    if (mode === "epoch") (h.orch as any).advanceChannelQueueEpoch(queueRef);
+    later = (h.orch as any).handleIncomingMessage({ messageId: `after-${mode}`, channel: {
+      platform, id: "worker", parentId: "parent" }, authorId: "owner", authorIsBot: false, text: "SYNTHETIC NEXT REPLY" });
+    await nextEntered.promise;
+    if (mode === "watchdog") {
+      await action.catch(() => {});
+      expect((h.orch as any).queueEpoch(queueRef)).toBe(epoch);
+      expect(evt.followUpEphemeral).toHaveBeenCalledOnce();
+    }
+    expect(execute).toHaveBeenCalledOnce();
+    releaseSeed.resolve(); await lateSeed?.catch(() => {}); await action.catch(() => {});
+    await new Promise(resolve => setImmediate(resolve));
+    expect(h.attach).not.toHaveBeenCalled();
+    expect(h.record().acpSessionId).toBe("old-conversation");
+    expect(h.router.getRuntime(h.record().id)).toBe(nextRuntime);
+    expect(nextRuntime.dispose).not.toHaveBeenCalled(); expect(nextRuntime.busy).toBe(true);
+    expect(evt.followUpEphemeral).toHaveBeenCalledOnce();
+    const result = evt.followUpEphemeral.mock.calls[0]![0];
+    expect(result).toContain("The attempt was stopped"); expect(result).toContain("dropped");
+    expect(result).toContain("old conversation"); expect(result).toContain("/seamadmin rebuild");
+    if (mode === "watchdog") expect(result).toContain("took too long");
+    expect(h.store.turnAttempts.get(attemptId)?.state).toBe("cancelled");
+    expect(h.prompt).not.toHaveBeenCalled();
+    releaseNext.resolve(); await later;
   });
 
   it("does not reconstruct when the existing cancellation path refuses", async () => {

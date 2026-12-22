@@ -127,6 +127,21 @@ describe.each([
 });
 
 describe("queued Rebuild lifecycle", () => {
+  it("keeps a Detach made while the admin rebuild waits behind a reply", async () => {
+    const h = fixture(), entered = deferred(), release = deferred();
+    const peer = h.queue(async () => { entered.resolve(); await release.promise; });
+    await entered.promise;
+    const action = h.invoke("admin");
+    cleanup.push(async () => { release.resolve(); await Promise.allSettled([peer, action]); });
+    await vi.waitFor(() => expect(h.interaction.reply).toHaveBeenCalled());
+    expect(h.seed).not.toHaveBeenCalled();
+    h.store.compareAndSwapAcpSession(h.record().id, "old-conversation", "",
+      { source: "test", cause: "Detach while the requested rebuild waits" });
+    release.resolve(); await Promise.all([peer, action]);
+    expect(h.attach).toHaveBeenCalledWith(expect.objectContaining({ observedAtStart: "old-conversation" }));
+    expect(h.record().acpSessionId).toBe("");
+  });
+
   it.each(["admin", "tool", "config", "browser"] as const)("%s starts idle without changing the prompt or conversation early", async entry => {
     const h = fixture(); const result = await h.invoke(entry) as any;
     if (entry === "tool") {

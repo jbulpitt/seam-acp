@@ -326,6 +326,8 @@ function makeHarness(opts: HarnessOpts = {}) {
   const casCalls: Array<{ expected: string; next: string; ok: boolean }> = [];
   const store = testSessionStore({
     get: () => ({ ...record, acpSessionId: bound.value }),
+    getByChannel: (platform: string, channelRef: string) => platform === record.platform && channelRef === record.channelRef
+      ? { ...record, acpSessionId: bound.value } : null,
     compareAndSwapAcpSession: (_id: string, expected: string, next: string) => {
       opts.onCasRead?.(bound);
       const ok = bound.value === expected;

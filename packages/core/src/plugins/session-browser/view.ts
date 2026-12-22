@@ -381,7 +381,15 @@ export function createBrowser(ports: SessionBrowserFacade, actions: SessionActio
     } else if (customId === "sessions:attach") {
       const session = state.sessions[state.currentIndex];
       if (session) {
-        await actions.attach(session.sessionId);
+        try {
+          await actions.attach(session.sessionId);
+        } catch (err: any) {
+          await btnInteraction.followUp({
+            content: `❌ Failed to attach session: ${err.message}`,
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         await lifecycle.terminal("attached", {
           embeds: [
             new EmbedBuilder()

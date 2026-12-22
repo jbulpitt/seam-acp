@@ -120,6 +120,14 @@ export async function attachCompactedSession(
   return outcome;
 }
 
+/** A new conversation only fits the agent, host and folder it was made with; a newer choice wins. */
+export function assertConversationFits(router: SessionRouter, current: SessionRecord,
+  made: { agent: string; location: string; cwd: string }, sessionId: string): void {
+  const now = router.describeConfig(current);
+  if (now.agent.value === made.agent && now.location.value === made.location && now.cwd.value === made.cwd) return;
+  throw new Error(`This thread's agent, host or folder changed, so that newer choice was kept and \`${sessionId}\` was not attached. Run \`/seam info sessions\` to see its current sessions.`);
+}
+
 /** Internal operations bound to the browser's original execution host and cwd. */
 export class SessionActions {
   constructor(private readonly deps: BindingDeps & {
@@ -229,9 +237,11 @@ export class SessionActions {
   }
 
   async attach(sessionId: string): Promise<void> {
-    const { record, store, router } = this.deps;
+    const { record, store, router, binding, cwd } = this.deps;
+    assertConversationFits(router, store.get(record.id) ?? record,
+      { agent: binding.agentId, location: binding.location, cwd }, sessionId);
     await router.invalidate(record.id);
-    store.upsert({ ...record, acpSessionId: sessionId, updatedUtc: new Date().toISOString() }, {
+    store.upsert({ ...(store.get(record.id) ?? record), acpSessionId: sessionId, updatedUtc: new Date().toISOString() }, {
       source: "SessionActions.attach", cause: "operator attached provider session",
     });
     const fresh = store.get(record.id);
@@ -265,14 +275,18 @@ export class SessionActions {
 
   import(sessionId: string, targetCwd: string, compactionModel: string,
     complete: (newSessionId: string) => Promise<void>, failed?: (error: unknown) => Promise<void>): Promise<void> {
-    const { record, store, router } = this.deps;
+    const { record, store, router, binding } = this.deps;
+    const startCwd = router.describeConfig(store.get(record.id) ?? record).cwd.value;
     return this.summarize(sessionId, "import", targetCwd, async (summary) => {
       const newSessionId = await this.seedThread(targetCwd, summary);
+      assertConversationFits(router, store.get(record.id) ?? record,
+        { agent: binding.agentId, location: binding.location, cwd: startCwd }, newSessionId);
       await router.invalidate(record.id);
-      const importedCfg = store.readConfig(record);
+      const current = store.get(record.id) ?? record;
+      const importedCfg = store.readConfig(current);
       importedCfg.sessionCwdExplicit = true;
       store.upsert({
-        ...record, repoPath: targetCwd, acpSessionId: newSessionId,
+        ...current, repoPath: targetCwd, acpSessionId: newSessionId,
         configJson: store.writeConfig(importedCfg), updatedUtc: new Date().toISOString(),
       }, { source: "SessionActions.import", cause: "attach imported provider session" });
       await complete(newSessionId);

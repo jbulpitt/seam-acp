@@ -21,12 +21,13 @@ export function vertexModelUrl(opts: {
   model: string;
   method: "generateContent" | "streamGenerateContent";
   sse?: boolean;
+  apiVersion?: "v1" | "v1beta1";
 }): string {
   const project = encodeURIComponent(opts.projectId);
   const location = encodeURIComponent(opts.location);
   const model = encodeURIComponent(opts.model);
   const suffix = opts.sse ? "?alt=sse" : "";
-  return `https://aiplatform.googleapis.com/v1beta1/projects/${project}/locations/${location}/publishers/google/models/${model}:${opts.method}${suffix}`;
+  return `https://aiplatform.googleapis.com/${opts.apiVersion ?? "v1beta1"}/projects/${project}/locations/${location}/publishers/google/models/${model}:${opts.method}${suffix}`;
 }
 
 export function vertexLiveWsUrl(): string {

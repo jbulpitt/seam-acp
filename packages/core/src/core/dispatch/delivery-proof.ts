@@ -45,5 +45,6 @@ export type DurableDeliveryPayload =
         filename: string;
         mimeType: string;
         caption?: string;
+        speech?: boolean;
       };
     };

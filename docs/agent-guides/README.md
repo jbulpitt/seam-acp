@@ -169,8 +169,14 @@ permissions, not the workspace root. These tools are absent in other channels.
   `cancel_ingest`. Ingest-triggered agents return declared JSON with
   `submit_result`.
 
+### GIFs in replies
+
+Use `gif_pick` for a [reply GIF](reply-gifs.md) or `gif_search` to compare matches.
+
 ### Voice
 
+- A spoken excerpt with your final Discord or Google Chat reply: `tts_attach({text})`
+  or `tts_attach({ssml})`. See [spoken excerpts](tts-attachments.md).
 - Gemini joins a voice channel for a parallel audio conversation:
   `create_live_help` / `cancel_live_help`.
 - The admin-operated Shared Voice Console that routes speech among ACP threads

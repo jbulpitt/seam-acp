@@ -59,6 +59,14 @@ survives a controller restart. ACP permission requests and config proposals use
 persistent component routes backed by durable action-card records (#775); the
 registry routes clicks, and the records own storage and expiry.
 
+## Spoken reply attachments
+
+The built-in `tts-attach` plugin exposes `tts_attach({text})` or
+`tts_attach({ssml})` for one prepared spoken excerpt with the calling turn’s final
+Discord or Google Chat reply. It shares automatic TTS settings, synthesis and
+encoding. The kernel owns the attempt binding and delivery. See
+[spoken excerpts](tts-attachments.md) for examples, SSML grammar and receipts.
+
 ## Phone notifications
 
 Set `SEAM_NTFY_TOPIC_PREFIX` to the controller's ntfy publisher prefix once
@@ -210,7 +218,8 @@ at boot; changes are validated in the existing audited `ConfigMutationService`.
 Session > thread > channel > default precedence stays in the router.
 
 The card-visuals built-in owns brand icon resolution, full/simple selection,
-the GIF catalog and `/seam config card|gif`. Its internal facade reads effective
+the GIF catalog, [reply GIF tools](reply-gifs.md), the `seam-gif` fence and
+`/seam config card|gif`. Its internal facade reads effective
 visual settings and writes the two keys through the mutation service; it never
 receives sessions or the router. The GIF manifest refresh is an after-admission
 job, and rendering reads only its cache. `SIMPLE_CARD_GIF_MANIFEST_URL` and

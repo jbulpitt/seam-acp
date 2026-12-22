@@ -27,8 +27,6 @@ function fixture(path = ":memory:") {
   const logger = pino({ level: "silent" });
   const router = new SessionRouter({ store, logger, profiles: [], modelCatalog: fixtureModelCatalog([]),
     defaultAgentId: "codex", defaultModel: "default", defaultCwd: "/fixture" }); routers.push(router);
-  const cause = new Error("fixture");
-  const drive = { upload: vi.fn(async () => "https://drive.google.com/file/d/original/view") };
   const history = new Map<string, any>();
   let ordinal = 0;
   const request = vi.fn(async (scope: string, r: any): Promise<any> => {
@@ -50,12 +48,12 @@ function fixture(path = ":memory:") {
       ? { messages: [...history.values()].filter((v, i, a) => a.indexOf(v) === i) } : history.get(r.url.split("/v1/")[1]) }) });
   const make = (native = true) => {
     const adapter = new GoogleChatAdapter({ api: { request }, subscription: "unused", allowedUserIds: new Set([user]),
-      defaultCwd: "/fixture", logger, writeIntervalMs: 0, driveUploader: drive, historyReader: reader,
+      defaultCwd: "/fixture", logger, writeIntervalMs: 0, historyReader: reader,
       ...(native ? { mediaUser: user, nativeImages: true } : {}) } as any);
     adapter.setCommandDeps({ store, router, mutation: {}, deliveryForChannel: () => ({ channel }) } as any);
     return adapter;
   };
-  return { store, router, logger, cause, drive, request, reader, history, make, adapter: make() };
+  return { store, router, logger, request, reader, history, make, adapter: make() };
 }
 
 async function echo(adapter: GoogleChatAdapter, message: any, source: "direct" | "workspace") {
@@ -70,7 +68,6 @@ describe("Google Chat native images", () => {
   it("uploads bytes and filename using user auth, then posts the native attachment with a durable client identity", async () => {
     const h = fixture();
     const ref = await h.adapter.sendFile(channel, image, { nonce: "image-turn" });
-    expect(h.drive.upload).not.toHaveBeenCalled();
     const upload = h.request.mock.calls.find(([, r]) => r.url.includes("/attachments:upload"));
     expect(upload?.[0]).toBe("media");
     expect(upload?.[1]).toMatchObject({ method: "POST", params: { uploadType: "multipart" }, headers: { "Content-Type": expect.stringContaining("multipart/related") } });
@@ -181,7 +178,6 @@ describe("Google Chat native images", () => {
     await h.adapter.sendFile(channel, { ...image, filename: `image.${extension}`, mimeType: "application/octet-stream" });
     const upload = h.request.mock.calls.find(([, r]) => r.url.includes("/attachments:upload"));
     expect(upload?.[1].data.toString()).toContain(`Content-Type: image/${extension}`);
-    expect(h.drive.upload).not.toHaveBeenCalled();
   });
 
   it("does not let an app write bypass an in-flight native upload's per-space lane", async () => {
@@ -205,7 +201,7 @@ describe("Google Chat native images", () => {
     expect(h.request.mock.calls.filter(([, r]) => r.url.endsWith("/messages"))).toHaveLength(2);
   });
 
-  it("keeps Drive delivery in a DM and for an upload user who is not a Space member", async () => {
+  it("posts a space-scoped app attachment in a DM and when the media user is absent", async () => {
     for (const membership of ["DM", "absent", "INVITED"]) {
       const h = fixture();
       const original = h.request.getMockImplementation()!;
@@ -218,17 +214,16 @@ describe("Google Chat native images", () => {
         return original(scope, r);
       });
       await h.adapter.sendFile(channel, image);
-      expect(h.drive.upload).toHaveBeenCalledOnce();
+      expect(h.request.mock.calls.some(([scope, r]) => scope === "chat" && r.url.includes("/attachments:upload"))).toBe(true);
       expect(h.request.mock.calls.some(([scope]) => scope === "media")).toBe(false);
     }
   });
 
-  it("leaves non-images and unconfigured native images on the existing Drive path", async () => {
+  it("uses native files when no Drive destination is configured", async () => {
     const h = fixture();
     await h.adapter.sendFile(channel, { ...image, filename: "notes.pdf", mimeType: "application/pdf" });
     await h.make(false).sendFile(channel, image);
-    expect(h.drive.upload).toHaveBeenCalledTimes(2);
-    expect(h.request.mock.calls.some(([scope]) => scope === "media")).toBe(false);
+    expect(h.request.mock.calls.filter(([, r]) => r.url.includes("/attachments:upload")).map(([scope]) => scope)).toEqual(["media", "chat"]);
   });
 
   it.each(["membership", "upload", "create"])("surfaces a configured native %s failure with its real cause instead of silently using Drive", async step => {
@@ -241,7 +236,6 @@ describe("Google Chat native images", () => {
       return original(scope, r);
     });
     await expect(h.adapter.sendFile(channel, image)).rejects.toBe(cause);
-    expect(h.drive.upload).not.toHaveBeenCalled();
     expect(logged).toHaveBeenCalledWith(expect.objectContaining({ err: cause }), expect.any(String));
   });
 

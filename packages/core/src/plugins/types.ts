@@ -20,6 +20,7 @@ export interface PluginContext {
 
 export interface FenceOutput {
   sendText(text: string): Promise<void>;
+  sendImage?: (url: string) => Promise<void>;
   sendFile?: (file: { data: Buffer; filename: string; mimeType: string }) => Promise<void>;
   fallback(notice?: string): Promise<void>;
 }

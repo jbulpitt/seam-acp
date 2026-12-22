@@ -14,7 +14,7 @@ const cause = (message = "Permission denied to perform the requested action on t
 function fixture(options: { mediaUser?: string | null; state?: string } = {}) {
   const request = vi.fn(async (_scope: string, r: any): Promise<any> => r.url.includes("/members/")
     ? { state: options.state ?? "JOINED" } : bytes);
-  const drive = { upload: vi.fn(), download: vi.fn(async () => bytes) };
+  const drive = { uploadForSpace: vi.fn(), download: vi.fn(async () => bytes) };
   const adapter = new GoogleChatAdapter({ api: { request }, subscription: "unused", allowedUserIds: new Set([sender]),
     defaultCwd: "/projects", logger, writeIntervalMs: 0, driveUploader: drive,
     ...(options.mediaUser === null ? {} : { mediaUser: options.mediaUser ?? "users/media", nativeImages: true }),

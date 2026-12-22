@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pino } from "pino";
+import { ExplicitReplyAudio } from "../packages/core/src/core/audio/explicit-reply-audio.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/adapter.js";
@@ -23,7 +24,7 @@ const audio = { name: "spaces/team/messages/voice/attachments/audio", contentNam
 const audioBytes = Buffer.from("fixture audio bytes");
 
 // Native mobile metadata: omitted text, audio/mpeg for AAC/M4A. IDs and bytes are synthetic.
-function setup() {
+function setup(options?: { speech: string; answer: string; drive?: boolean; joined?: boolean }) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-chat-voice-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const store = new SessionStore(path.join(dir, "test.db"));
@@ -38,7 +39,11 @@ function setup() {
     getProcessId: () => undefined, getProviderIdentity: () => "synthetic", getFastModeOutcome: () => undefined,
     getPromptCapabilities: () => ({ image: true }),
     prompt: vi.fn(async (_text: string, _attachments?: MessageAttachment[]) => {
-      await onEvent({ kind: "agent-text", text: "VOICE_TURN_REPLY" });
+      if (options) {
+        await orch.prepareReplyAudio({ platform: record.platform, threadId: record.channelRef, sessionId: record.id,
+          acpSessionId: record.acpSessionId, args: {} }, { text: options.speech });
+      }
+      if (options?.answer !== "") await onEvent({ kind: "agent-text", text: options?.answer ?? "VOICE_TURN_REPLY" });
       return { stopReason: "end_turn" };
     }), idle: async () => {}, cancel: async () => {},
   };
@@ -55,14 +60,17 @@ function setup() {
     getOrStartRuntime: vi.fn(async () => runtime) });
   const logger = pino({ level: "silent" });
   const request = vi.fn(async (_scope: string, r: any): Promise<any> => {
+    if (r.url.endsWith("/attachments:upload")) return { attachmentDataRef: { attachmentUploadToken: "uploaded" } };
     if (r.responseType === "arraybuffer") return r.url === `https://chat.googleapis.com/v1/media/${audio.attachmentDataRef.resourceName}`
       ? audioBytes : Buffer.from("image bytes");
-    if (r.url.includes("/members/")) return { state: "JOINED" };
+    if (r.url.includes("/members/")) return { state: options?.joined === false ? "LEFT" : "JOINED" };
     return { name: `spaces/team/messages/reply-${request.mock.calls.length}`, sender: { name: "users/seam", type: "BOT" },
       thread: r.data?.thread ?? { name: "spaces/team/threads/reply" } };
   });
+  const uploadForSpace = vi.fn(async () => "https://drive.google.com/file/d/example/view");
   const chat = new GoogleChatAdapter({ api: { request }, subscription: "projects/test/subscriptions/events",
-    allowedUserIds: new Set(["users/42"]), defaultCwd: "/synthetic", mediaUser: "users/media", logger, writeIntervalMs: 0 });
+    ...(options?.drive ? { driveUploader: { uploadForSpace } as any } : {}),
+    allowedUserIds: new Set(["users/42"]), defaultCwd: "/synthetic", mediaUser: "users/media", nativeImages: true, logger, writeIntervalMs: 0 });
   chat.setCommandDeps({ store, router, mutation: {}, runtimeTransition: {},
     deliveryForChannel: (channel: any, messageId?: string) => orch.deliveryForChannel(channel, messageId) } as any);
   const discord = { platform: "discord", sendMessage: vi.fn(async (channel: any) => ({ channel, id: "discord-reply" })),
@@ -75,6 +83,9 @@ function setup() {
     SEAM_GEMINI_STT_MODEL: "gemini-3.7-flash" };
   const orch = new Orchestrator({ logger, store, router: router as any, adapter,
     renderer: discordRenderer, config: config as any, modelCatalog: fixtureModelCatalog([]) });
+  const synthesize = vi.fn(async () => ({ ok: true as const, ogg: Buffer.from("OggS-excerpt"),
+    filename: "speech.ogg", mimeType: "audio/ogg", voiceMessage: { durationSeconds: 1, waveform: "AA==" } }));
+  if (options) Object.assign(orch, { replyAudio: new ExplicitReplyAudio(store.turnAttempts, synthesize) });
   const incoming: IncomingMessage[] = [], pending: Promise<void>[] = [];
   const run = async (msg: IncomingMessage) => {
     await (orch as any).handleIncomingMessage(msg);
@@ -101,7 +112,7 @@ function setup() {
   });
   const sentText = () => request.mock.calls.flatMap(([, r]) => r.data?.text ? [r.data.text as string] : []);
   const mediaCalls = () => request.mock.calls.filter(([, r]) => r.responseType === "arraybuffer");
-  return { store, runtime, request, chat, incoming, message, deliver, stt, sentText, mediaCalls, discord, run };
+  return { store, runtime, request, chat, synthesize, uploadForSpace, incoming, message, deliver, stt, sentText, mediaCalls, discord, run };
 }
 
 describe("Google Chat audio reaches the shared voice-note turn path", () => {
@@ -186,5 +197,61 @@ describe("Google Chat audio reaches the shared voice-note turn path", () => {
     expect(h.discord.sendMessage.mock.calls.map(call => (call as any)[1])).toContain('_Heard:_ "Spoken words from Taylor"');
     expect(h.mediaCalls()).toHaveLength(0);
     expect(h.stt.mock.calls.filter(([input]) => String(input) === url)).toHaveLength(1);
+  });
+});
+
+describe("selected Google Chat speech on a real inbound turn", () => {
+  it.each([true, false])("prefers one native Ogg alongside the written response with Drive enabled (topic=%s)", async topic => {
+    const h = setup({ speech: "Short excerpt", answer: "Longer written answer", drive: true });
+    const message = h.message(topic, "Please read this", []);
+    await h.deliver(message, true);
+    await h.deliver(message, true);
+    expect(h.synthesize).toHaveBeenCalledExactlyOnceWith("google-chat:team", { text: "Short excerpt" });
+    expect(h.uploadForSpace).not.toHaveBeenCalled();
+    const uploads = h.request.mock.calls.filter(([, r]) => r.url.endsWith("/attachments:upload"));
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]![0]).toBe("media");
+    expect(uploads[0]![1].data.includes("Content-Type: audio/ogg")).toBe(true);
+    expect(uploads[0]![1].data.includes("OggS-excerpt")).toBe(true);
+    const posts = h.request.mock.calls.filter(([, r]) => r.method === "POST" && (r.data?.text || r.data?.attachment));
+    expect(posts.map(([scope]) => scope)).toEqual(["chat", "media"]);
+    expect(posts[0]![1].data.text).toBe("Longer written answer");
+    expect(posts[1]![1].data.attachment).toEqual([{ attachmentDataRef: { attachmentUploadToken: "uploaded" } }]);
+    expect(posts.every(([, r]) => topic ? r.data.thread?.name === "spaces/team/threads/topic" : !r.data.thread)).toBe(true);
+    expect(new Set(posts.map(([, r]) => r.params.messageId)).size).toBe(2);
+    expect(h.store.turnAttempts.get(inboundAttemptId(h.incoming[0]!.messageId!))).toMatchObject({
+      deliveryDone: true, replyAudio: { state: "delivered", messageId: expect.stringContaining("spaces/team/messages/") } });
+    expect(h.discord.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps Drive delivery when the media user has not joined", async () => {
+    const h = setup({ speech: "Short excerpt", answer: "Written answer", drive: true, joined: false });
+    await h.deliver(h.message(true, "Read this", []), true);
+    expect(h.uploadForSpace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      data: Buffer.from("OggS-excerpt"), mimeType: "audio/ogg" }), "spaces/team", expect.any(Function));
+    expect(h.sentText()).toEqual(["Written answer", expect.stringContaining("drive.google.com")]);
+    expect(h.request.mock.calls.some(([, r]) => r.url.endsWith("/attachments:upload"))).toBe(false);
+  });
+
+  it("keeps ordinary Ogg files on Drive", async () => {
+    const h = setup({ speech: "unused", answer: "", drive: true });
+    const file = { data: Buffer.from("OggS"), filename: "recording.ogg", mimeType: "audio/ogg" };
+    await h.chat.sendFile({ platform: "google-chat", id: "team" }, file);
+    expect(h.uploadForSpace).toHaveBeenCalledExactlyOnceWith(file, "spaces/team", expect.any(Function));
+  });
+
+  it.each([true, false])("sends one native attachment for audio-only completion in a topic (Drive=%s)", async drive => {
+    const h = setup({ speech: "Just speech", answer: "", drive });
+    await h.deliver(h.message(true, "Read aloud", []), true);
+    const uploads = h.request.mock.calls.filter(([, r]) => r.url.endsWith("/attachments:upload"));
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]![1].data.includes("OggS-excerpt")).toBe(true);
+    const posts = h.request.mock.calls.filter(([, r]) => r.method === "POST" && (r.data?.text || r.data?.attachment));
+    expect(posts).toHaveLength(1);
+    expect(posts[0]![0]).toBe("media");
+    expect(posts[0]![1].data).toMatchObject({ thread: { name: "spaces/team/threads/topic" },
+      attachment: [{ attachmentDataRef: { attachmentUploadToken: "uploaded" } }] });
+    expect(h.store.turnAttempts.get(inboundAttemptId(h.incoming[0]!.messageId!))).toMatchObject({
+      deliveryDone: true, replyAudio: { state: "delivered" } });
   });
 });

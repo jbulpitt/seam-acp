@@ -62,9 +62,15 @@ it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, b
       h.store.turnAttempts.startPrompt(attempt);
       original = old.prompt("held synthetic reply", [], { onRemoteRecovery: binding => {
         expect(h.store.turnAttempts.recordRemoteRecovery(attempt, { ...binding, location: "fixture" })).toBe(true);
+      }, onRemoteRecoveryReleased: binding => {
+        h.store.turnAttempts.releaseRemoteRecovery(attempt, { ...binding, location: "fixture" });
       } });
       void original.catch(() => {});
       await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+      expect(h.store.turnAttempts.get(attempt.id)?.remoteRecovery).toMatchObject({
+        slot, acpSessionId: SAVED_SESSION, location: "fixture", submissionId: expect.any(String),
+      });
+      expect(h.commands.filter(row => row.action === "armRung1Recovery")).toHaveLength(1);
 
       const presetsFile = path.join(h.root, "presets.json");
       await fs.writeFile(presetsFile, JSON.stringify({ channels: {}, threads: { [h.record.channelRef]: { location: "fixture" } } }));
@@ -172,9 +178,19 @@ it.each(["unchanged-default", "wrong-slot", "wrong-submission", "wrong-session"]
           ...(mismatch === "wrong-slot" ? { slot: slot + 1000 } : {}),
           ...(mismatch === "wrong-submission" ? { submissionId: "another-submission" } : {}),
         })).toBe(true);
+      }, onRemoteRecoveryReleased: binding => {
+        h.store.turnAttempts.releaseRemoteRecovery(attempt, { ...binding, location: "fixture" });
       } });
       void original.catch(() => {});
       await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+      const delegated = (await h.client.listSlots()).health.find(row => row.slot === slot)?.recovery;
+      expect(delegated).toBeDefined();
+      expect(h.store.turnAttempts.get(attempt.id)?.remoteRecovery).toMatchObject({
+        slot: mismatch === "wrong-slot" ? slot + 1000 : slot,
+        submissionId: mismatch === "wrong-submission" ? "another-submission" : delegated!.submissionId,
+        acpSessionId: SAVED_SESSION, location: "fixture",
+      });
+      expect(h.commands.filter(row => row.action === "armRung1Recovery")).toHaveLength(1);
       await previous.disposeAll();
       h.reconnectController(true);
       const cold = h.makeRouter();

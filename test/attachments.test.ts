@@ -232,6 +232,7 @@ describe("text attachment delivery", () => {
   it("stages text above 5 MiB with its real bytes and host path", async () => {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "seam-large-text-delivery-"));
     const { attachment, bytes, tail } = textAttachment(MAX_BYTES_PER_ATTACHMENT + 1);
+    const download = vi.spyOn(globalThis, "fetch").mockImplementation(fakeFetch({ [attachment.url]: { body: bytes } }));
     let stagedPath = "";
     const hostWriter = vi.fn(async (filename: string, content: Buffer) => {
       const written = await writeHostAttachment({ requestedCwd: cwd, fallbackCwd: cwd,
@@ -245,8 +246,8 @@ describe("text attachment delivery", () => {
         [attachment], true, false, "discord:owned-attachment-test", hostWriter, true
       );
       expect(hostWriter).toHaveBeenCalledOnce();
-      expect(hostWriter.mock.calls[0]![1]).toEqual(bytes);
-      expect(await fs.readFile(stagedPath)).toEqual(bytes);
+      expect(Buffer.compare(hostWriter.mock.calls[0]![1], bytes)).toBe(0);
+      expect(Buffer.compare(await fs.readFile(stagedPath), bytes)).toBe(0);
       expect(path.dirname(stagedPath)).toBe(path.join(cwd, ".seam-attachments"));
       expect(result.hint).toContain(`\`${stagedPath}\``);
       expect(result.hint).not.toContain("attachment://");
@@ -255,6 +256,7 @@ describe("text attachment delivery", () => {
       expect(await mapAttachmentsToBlocks(result.inline, { capabilities: { embeddedContext: true } }))
         .toEqual({ blocks: [], rejected: [] });
     } finally {
+      download.mockRestore();
       await fs.rm(cwd, { recursive: true, force: true });
     }
   });

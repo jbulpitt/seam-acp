@@ -4,7 +4,7 @@ import {
   CATALOG_EVIDENCE_MAX_RECORDS,
   type CatalogModelEvidence,
 } from "@seam/adapters";
-import { matchArtificialAnalysis, normalizeAaEffort, normalizeExternalModelName } from "../model-intelligence/matching.js";
+import { matchArtificialAnalysis, normalizeExternalModelName, prepareMatchingSources, type PreparedMatchingSources } from "../model-intelligence/matching.js";
 import type {
   AgentModelAvailability,
   CachedAgentModel,
@@ -23,7 +23,7 @@ export function buildModelMetadataSnapshot(input: {
   sourceModels: MetadataSourceModel[];
   source: string;
   fetchedAt: string;
-}): BuildModelMetadataResult {
+}, prepared: PreparedMatchingSources = prepareMatchingSources(input.sourceModels, [])): BuildModelMetadataResult {
   const grouped = new Map<string, AgentModelAvailability[]>();
   for (const item of input.catalog) {
     // Punctuation-only spelling differences are safe to group for metadata;
@@ -50,7 +50,7 @@ export function buildModelMetadataSnapshot(input: {
       effortChoices: representative.effortChoices,
       effortDefault: representative.effortDefault,
       effortMechanism: representative.effortMechanism,
-    }, input.sourceModels);
+    }, prepared);
     ignoredSourceVariants.push(...match.ignored);
     if (!match.row) unmatchedModels.push(id);
     const contextWindows = availability.flatMap((row) =>
@@ -119,11 +119,11 @@ export function buildModelMetadataSnapshot(input: {
       catalog_generation: representative.catalogGeneration,
       catalog_scope: representative.catalogScope,
       catalog_fetched_at: representative.catalogFetchedAt,
-      benchmark_variants: input.sourceModels
-        .filter((row) => match.candidates.includes(row.slug))
-        .map((row) => ({
+      benchmark_variants: prepared.artificialAnalysis
+        .filter(({ row }) => match.candidates.includes(row.slug))
+        .map(({ row, name, slug }) => ({
           source_id: row.id, slug: row.slug, name: row.name,
-          effort: normalizeAaEffort(row.name) ?? normalizeAaEffort(row.slug),
+          effort: name.benchmarkEffort ?? slug.benchmarkEffort,
           intelligence_index: row.intelligenceIndex,
           benchmarks: row.benchmarks,
         })),

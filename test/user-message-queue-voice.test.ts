@@ -39,6 +39,7 @@ describe.each(["discord", "google-chat"])("%s cached voice uses the ordinary tra
     expect(h.prompts).toHaveLength(1);
     expect(h.prompts[0]).toContain("ORIGINAL_CAPTION");
     expect(h.prompts[0]).toContain("SPOKEN_PARKED_INSTRUCTIONS");
+    expect(h.prompts[0]).not.toContain("data:audio/");
     const heard = h.posted.filter(p => p.text?.includes("Heard:"));
     expect(heard).toHaveLength(1);
     expect(heard[0]?.channel.id).toBe(platform === "google-chat" ? "home.topic-a" : h.channel.id);
@@ -93,6 +94,21 @@ describe.each(["discord", "google-chat"])("%s cached voice uses the ordinary tra
     expect(h.prompts[0]).toContain("KEEP_CAPTION_ON_ERROR");
     expect(h.prompts[0]).toMatch(/transcription failed/i);
     expect(h.posted.some(p => p.text?.includes("Couldn't transcribe"))).toBe(true);
+  });
+
+  it("also transcribes the same cached input when its waiting card Interrupt is chosen", async () => {
+    const h = await fixture(platform); h.installComponents(); speech(h);
+    await h.command("mode", "queue-mode", "on");
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    await h.message("voice-interrupt", "INTERRUPT_CAPTION", "topic-a", voice);
+    await h.click(h.batchCard(), "Interrupt");
+    await wait(() => expect(h.prompts).toHaveLength(2));
+    expect(h.prompts[1]).toContain("INTERRUPT_CAPTION");
+    expect(h.prompts[1]).toContain("SPOKEN_PARKED_INSTRUCTIONS");
+    expect(h.prompts[1]).not.toContain("data:audio/");
+    expect(h.posted.filter(p => p.text?.includes("Heard:")).map(p => p.channel.id))
+      .toEqual([platform === "google-chat" ? "home.topic-a" : h.channel.id]);
+    expect(h.maxConcurrent()).toBe(1);
   });
 });
 

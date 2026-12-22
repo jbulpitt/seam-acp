@@ -317,3 +317,151 @@ it.each(["boot", "sweep"].flatMap(via => ["agent", "host", "model", "effort"].ma
       vi.restoreAllMocks();
     }
   }, 35_000);
+
+
+/** A turn held open on the real bridge fixture, whose controller then goes away. */
+async function restartFixture() {
+  const h = await savedSessionHost({ ...executables, promptGate: true });
+  const profile = { id: "codex", defaultModel: "old",
+    staticModels: ["old", "new"].map(modelId => ({ modelId, name: modelId })),
+    effort: { mechanism: "meta", configId: "effort", levels: ["low", "high"] },
+    spawn() { throw new Error("only the owned bridge fixture may spawn"); },
+  } as unknown as AgentAdapter;
+  // "other" is saved or recorded only; the bridge fixture spawns codex.
+  const other = { ...profile, id: "other" } as AgentAdapter;
+  const catalog = fixtureModelCatalog([profile, other]);
+  const model = catalog.model.bind(catalog);
+  vi.spyOn(catalog, "model").mockImplementation((binding, id) => {
+    const row = model(binding, id);
+    return row ? { ...row, applicationMode: "freshSession" } : null;
+  });
+  const threadPresets = new Map<string, ThreadPreset>([[h.record.channelRef, { location: "fixture" }]]);
+  const routers: SessionRouter[] = [];
+  const makeRouter = () => {
+    const router = new SessionRouter({ store: h.store, logger, profiles: [profile, other], modelCatalog: catalog,
+      defaultAgentId: "codex", defaultModel: "old", defaultCwd: h.root, threadPresets,
+      seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
+        bindSessionLocation: () => {}, muxForLocation: () => h.mux } });
+    routers.push(router);
+    return router;
+  };
+  const save = (agentId: string, selected: string, acpSessionId: string) => h.store.upsert({ ...h.store.get(h.record.id)!,
+    agentId, acpSessionId, configJson: JSON.stringify({ model: selected, reasoningEffort: "low" }) });
+  let original: Promise<unknown> | undefined;
+
+  /** Claim the attempt, then `switchBeforeStart`, then prompt: the order dispatch uses. */
+  const interrupt = async (recorded: { agent: string; model: string }, kind: "parked" | "migrate_self",
+    switchBeforeStart?: () => void) => {
+    const previous = makeRouter();
+    h.store.turnAttempts.registerOwner("original-controller");
+    const attempt = h.store.turnAttempts.claim({ id: "interrupted-original", target: h.record.channelRef,
+      targetPlatform: "discord", prompt: "held synthetic reply", session: "live", kind },
+    executionIdentity({ agent: recorded.agent, location: "fixture", model: recorded.model, effort: "low", cwd: h.root,
+      config: h.store.get(h.record.id)!.configJson }), "original-controller");
+    switchBeforeStart?.();
+    const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
+    const slot = runtime.getSlot()!;
+    const session = h.store.get(h.record.id)!.acpSessionId;
+    h.store.turnAttempts.bind(attempt, session);
+    h.store.turnAttempts.startPrompt(attempt);
+    original = runtime.prompt("held synthetic reply", [], { onRemoteRecovery: binding => {
+      h.store.turnAttempts.recordRemoteRecovery(attempt, { ...binding, location: "fixture" });
+    }, onRemoteRecoveryReleased: binding => {
+      h.store.turnAttempts.releaseRemoteRecovery(attempt, { ...binding, location: "fixture" });
+    } });
+    void original.catch(() => {});
+    await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+    const submissionId = h.store.turnAttempts.get(attempt.id)!.remoteRecovery!.submissionId;
+    await previous.disposeAll();
+    h.store.turnAttempts.suspend(attempt.id, "original-controller");
+    h.reconnectController(true);
+    const owner = (await h.slots.listSlots()).health.find(row => row.slot === slot) as any;
+    expect(owner.session).toMatchObject({ agentId: "codex", acpSessionId: session });
+    return { attempt, slot, session, submissionId, owner };
+  };
+  type Turn = Awaited<ReturnType<typeof interrupt>>;
+  const attach = (router: SessionRouter, turn: Turn) => router.adoptRecoveryRuntime(h.store.get(h.record.id)!,
+    h.mux.adopt!(turn.slot, { allowAppTraffic: true, afterSeq: turn.owner.outputAckedThrough }), turn.session,
+    undefined, turn.submissionId, "fixture", turn.owner.session.agentId);
+  const finish = async (router: SessionRouter, runtime: ReturnType<typeof attach>, turn: Turn) => {
+    await h.releasePrompt();
+    await vi.waitFor(async () => expect((await h.slots.listSlots()).health
+      .find(row => row.slot === turn.slot)?.recovery?.phase).toBe("succeeded"));
+    const replay = await h.slots.replay(turn.slot, 0);
+    replay.activate();
+    const result = replay.result.frames.find(frame => frame.type === "recovery_result")?.recoveryResult as RemoteRecoveryResult;
+    expect(h.store.turnAttempts.adoptRemoteResult(h.store.turnAttempts.get(turn.attempt.id)!, result, {
+      id: turn.attempt.id, target: h.record.channelRef, status: "completed", output: result.text,
+      stopReason: "end_turn", finishedUtc: result.finishedUtc,
+    })).toBe(true);
+    router.releaseRecoveryRuntime(h.record.id, runtime, true);
+    await router.applyPendingRuntimeTransition(h.record.id);
+  };
+  const close = async () => {
+    await h.releasePrompt();
+    for (const router of routers) await router.disposeAll();
+    await h.close();
+    await original?.catch(() => {});
+    vi.restoreAllMocks();
+  };
+  return { h, catalog, makeRouter, save, interrupt, attach, finish, close };
+}
+
+it.each([
+  { name: "migrate_self to another agent", kind: "migrate_self", from: { agent: "other", model: "old" }, model: "old" },
+  { name: "migrate_self to another model", kind: "migrate_self", from: { agent: "codex", model: "old" }, model: "new" },
+  { name: "an agent switch before the start", kind: "parked", from: { agent: "other", model: "old" }, model: "old" },
+] as const)("keeps the running conversation when the attempt predates $name", async ({ kind, from, model }) => {
+  const f = await restartFixture();
+  try {
+    f.save(from.agent, from.model, SAVED_SESSION);
+    const turn = await f.interrupt(from, kind, () => f.save("codex", model, ""));
+    expect(turn.session).toBe("replacement-conversation");
+    const cold = f.makeRouter();
+    // The idle sweep must own this slot too.
+    expect(cold.retainedSlotSession("fixture", turn.owner)?.id).toBe(f.h.record.id);
+    const retained = f.attach(cold, turn);
+    expect((retained as any).profile.id).toBe("codex");
+    expect(retained.modelOverride).toBe(model);
+    expect(cold.hasPendingRuntimeTransition(f.h.record.id)).toBe(false);
+    await f.finish(cold, retained, turn);
+    expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe(turn.session);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("retires the old process without clearing a session saved after it attached", async () => {
+  const f = await restartFixture();
+  try {
+    f.save("codex", "old", SAVED_SESSION);
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked");
+    // A session-browser Migrate saves the new agent and its seeded session at once.
+    f.save("other", "old", "seeded-conversation");
+    const cold = f.makeRouter();
+    const retained = f.attach(cold, turn);
+    expect(cold.hasPendingRuntimeTransition(f.h.record.id)).toBe(true);
+    await f.finish(cold, retained, turn);
+    expect(cold.hasRuntime(f.h.record.id)).toBe(false);
+    expect(f.h.store.get(f.h.record.id)).toMatchObject({ agentId: "other", acpSessionId: "seeded-conversation" });
+  } finally { await f.close(); }
+}, 35_000);
+
+it("re-attaches a running turn whose agent is now barred, but starts nothing new on it", async () => {
+  const f = await restartFixture();
+  try {
+    f.save("codex", "old", SAVED_SESSION);
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked");
+    f.save("other", "old", SAVED_SESSION);
+    const cold = f.makeRouter();
+    const mutation = new ConfigMutationService({ store: f.h.store, logger, modelCatalog: f.catalog,
+      presetsFile: path.join(f.h.root, "presets.json"), tierCEnabled: true,
+      describeConfig: record => cold.describeConfig(record), isAgentAvailable: () => true,
+      reloadPresets: () => ({ ok: true }) });
+    expect(mutation.setAgentChannelRestriction({ agentId: "codex", allowedChannelIds: ["another-channel"], actor }).ok).toBe(true);
+    const retained = f.attach(cold, turn);
+    expect((retained as any).profile.id).toBe("codex");
+    expect(() => cold.planRuntimeSpawn({ ...f.h.store.get(f.h.record.id)!, agentId: "codex" })).toThrow(/cannot run in channel/);
+    await f.finish(cold, retained, turn);
+    // An ordinary agent switch still resets the conversation it was saved against.
+    expect(f.h.store.get(f.h.record.id)).toMatchObject({ agentId: "other", acpSessionId: "" });
+  } finally { await f.close(); }
+}, 35_000);

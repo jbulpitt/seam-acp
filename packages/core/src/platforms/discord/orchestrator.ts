@@ -15579,6 +15579,7 @@ export class Orchestrator {
           alive?: boolean;
           attached?: boolean;
           outputAckedThrough?: number;
+          session?: { agentId: string };
         } | undefined;
     } catch (err) {
       this.deferRemoteRecoveryAdoption(attempt);
@@ -15625,6 +15626,7 @@ export class Orchestrator {
           undefined,
           binding.submissionId,
           binding.location,
+          snapshot.session?.agentId,
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;

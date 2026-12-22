@@ -10,8 +10,9 @@ export interface BulkRequest {
   name?: string;
   preset?: string;
   presetScope?: string | null;
-  targetModel: string;
+  targetModel?: string;
   targetAgent?: string;
+  targetEffort?: string;
 }
 export interface BulkSnapshot {
   id: string; name: string; parentId: string; guildId: string;

@@ -835,6 +835,7 @@ export class Orchestrator {
   private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
+  private reauthProofBootChecked = false;
   private readonly dispatchAcquisitions = new Set<DispatchAcquisitionPhase>();
 
   /** Final restart cutoff, NOT ordinary drain/admission or intentional cancel.
@@ -1237,6 +1238,8 @@ export class Orchestrator {
       },
     });
     this.store.turnAttempts.onSettled(id => {
+      this.trackContinuation(this.confirmProvenSignins(id).catch(err =>
+        this.logger.warn({ err, attemptId: id }, "completed-turn sign-in confirmation failed")));
       this.trackContinuation(this.retireParkedTurnCards(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "parked-turn card retirement failed")));
       this.trackContinuation(this.actionCards.finishAttempt(id).catch(err =>
@@ -15469,7 +15472,11 @@ export class Orchestrator {
   reconcileRemoteRecoveries(): Promise<void> {
     if (this.remoteRecoveryReconciliation) return this.remoteRecoveryReconciliation;
     const run = this.reconcileRemoteRecoveriesInner().then(() => this.retryAdoptedDeliveries())
-      .then(() => this.confirmProvenSignins())
+      .then(async () => {
+        if (this.reauthProofBootChecked) return;
+        await this.confirmProvenSignins();
+        this.reauthProofBootChecked = true;
+      })
       .finally(() => { this.remoteRecoveryReconciliation = undefined; });
     this.remoteRecoveryReconciliation = run;
     return run;
@@ -15592,11 +15599,17 @@ export class Orchestrator {
   }
 
   /** Parked auth failures release ownership, never adopt their terminal result. */
-  private async confirmProvenSignins(): Promise<void> {
+  private async confirmProvenSignins(completedId?: string): Promise<void> {
     if (this.restartCutoff) return;
+    const completed = completedId ? this.store.turnAttempts.get(completedId) : undefined;
+    const completedIdentity = completed && parseExecutionIdentity(completed.identity);
+    if (completedId && (completed?.state !== "completed" || !completedIdentity)) return;
     for (const held of this.store.turnAttempts.list("suspended")) {
       if (!isAwaitingReauth(held.stalledReason)) continue;
-      const proof = this.store.turnAttempts.successfulReauthProof(held);
+      const heldIdentity = parseExecutionIdentity(held.identity);
+      if (completedIdentity && (completedIdentity.agent !== heldIdentity?.agent
+        || completedIdentity.location !== heldIdentity?.location)) continue;
+      const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
       if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
       if (!acceptReauthWait(this.store.turnAttempts, held.id)) continue;
       this.logger.info({ attempt: held.id, proof }, "confirming sign-in after a completed turn on the same agent and host");

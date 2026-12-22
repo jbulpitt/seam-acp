@@ -621,15 +621,16 @@ export class TurnAttemptStore {
   }
 
   /** Require a recorded provider message, not a wrapper-only completion. */
-  successfulReauthProof(held: TurnAttempt): string | null {
+  successfulReauthProof(held: TurnAttempt, proofId?: string): string | null {
     if (held.automaticReauthProof || !isAwaitingReauth(held.stalledReason) || !held.stalledUtc) return null;
     const parkedUtc = held.stalledUtc;
     const target = parseExecutionIdentity(held.identity);
     if (!target?.agent || !target.location) return null;
     const rows = this.db.prepare(`SELECT * FROM turn_attempts WHERE state='completed'
       AND prompt_started=1 AND json_extract(outcome_json, '$.status')='completed'
-      AND json_extract(outcome_json, '$.finishedUtc') > ? ORDER BY updated_utc DESC`)
-      .all(held.stalledUtc) as TurnAttemptRow[];
+      AND json_extract(outcome_json, '$.finishedUtc') > ? ${proofId ? "AND id=?" : ""}
+      ORDER BY updated_utc DESC`)
+      .all(...(proofId ? [held.stalledUtc, proofId] : [held.stalledUtc])) as TurnAttemptRow[];
     for (const row of rows) {
       const proof = this.decode(row), identity = parseExecutionIdentity(proof.identity);
       if (proof.id === held.id || proof.outcome?.error || proof.outcome?.workerError
@@ -648,7 +649,7 @@ export class TurnAttemptStore {
       const current = this.get(held.id);
       if (!current || current.generation !== held.generation || current.state !== "suspended"
         || current.stalledReason !== held.stalledReason || !this.canConfirmReauth(held.id)
-        || this.successfulReauthProof(current) !== proofId) return false;
+        || this.successfulReauthProof(current, proofId) !== proofId) return false;
       return this.db.prepare(`UPDATE turn_attempts SET automatic_reauth_proof=?
         WHERE id=? AND generation=? AND state='suspended' AND automatic_reauth_proof IS NULL`)
         .run(proofId, held.id, held.generation).changes === 1;

@@ -6,7 +6,7 @@ import type { TurnStatusSnapshot } from "../status-panel.js";
 import { compareExecutionIdentity, parseExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
-import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX } from "./recovery-story.js";
+import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
 
 export interface ReplyAudio {
   requestKey: string;
@@ -643,16 +643,19 @@ export class TurnAttemptStore {
     return null;
   }
 
-  /** One automatic confirmation per logical request, including after restart. */
+  /** Spend the proof and record acceptance atomically, including after restart. */
   claimReauthProof(held: TurnAttempt, proofId: string): boolean {
     return this.db.transaction(() => {
       const current = this.get(held.id);
       if (!current || current.generation !== held.generation || current.state !== "suspended"
         || current.stalledReason !== held.stalledReason || !this.canConfirmReauth(held.id)
         || this.successfulReauthProof(current, proofId) !== proofId) return false;
-      return this.db.prepare(`UPDATE turn_attempts SET automatic_reauth_proof=?
+      return this.db.prepare(`UPDATE turn_attempts SET automatic_reauth_proof=?,
+        stalled_reason=?, updated_utc=?,
+        stall_notice_utc=CASE WHEN COALESCE(stall_notice_reason, stalled_reason) IS ? THEN stall_notice_utc ELSE NULL END
         WHERE id=? AND generation=? AND state='suspended' AND automatic_reauth_proof IS NULL`)
-        .run(proofId, held.id, held.generation).changes === 1;
+        .run(proofId, REAUTH_PROVEN_REPLY_TEXT, new Date().toISOString(), REAUTH_PROVEN_REPLY_TEXT,
+          held.id, held.generation).changes === 1;
     }).immediate();
   }
 

@@ -15613,7 +15613,6 @@ export class Orchestrator {
         || completedIdentity.location !== heldIdentity?.location)) continue;
       const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
       if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
-      if (!acceptReauthWait(this.store.turnAttempts, held.id, new Date(), "provider-reply")) continue;
       this.logger.info({ attempt: held.id, proof }, "confirming sign-in after a completed turn on the same agent and host");
       this.trackContinuation(this.continueSuspendedTurn(held.id, false).then(refusal => {
         if (refusal) this.logger.warn({ attempt: held.id, cause: refusal }, "proven sign-in continuation deferred");

@@ -6,6 +6,7 @@ import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { newSubmissionEvidence, observeClaudeSubmission } from "../packages/core/src/agents/submission-evidence.js";
 import { acceptReauthWait, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
+import { REAUTH_PROVEN_REPLY_TEXT } from "../packages/core/src/core/dispatch/recovery-story.js";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
@@ -107,7 +108,7 @@ describe("completed-turn sign-in proof", () => {
     expect(acceptReauthWait(a, held.id)).not.toBeNull(); // the human path stays available
   });
 
-  it("retains the consumed proof after reopening the durable store", async () => {
+  it("persists proof and acceptance together across failure and reopening", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "seam-auth-proof-"));
     const file = path.join(dir, "store.db");
     let store = new SessionStore(file);
@@ -116,11 +117,24 @@ describe("completed-turn sign-in proof", () => {
       const held = a.claim(spec("parked"), identity(), "park-owner");
       a.markStalled(held.id, REAUTH_WAITING_TEXT, "2026-12-22T00:00:00.000Z");
       successfulTurn(store, "working", identity(), "2026-12-22T00:00:01.000Z");
-      expect(a.claimReauthProof(a.get(held.id)!, "working")).toBe(true);
+      (store as any).db.exec(`CREATE TRIGGER reject_proof_acceptance
+        BEFORE UPDATE OF stalled_reason ON turn_attempts
+        WHEN NEW.id='parked' AND NEW.stalled_reason='${REAUTH_PROVEN_REPLY_TEXT}'
+        BEGIN SELECT RAISE(ABORT, 'synthetic acceptance write failure'); END`);
+      expect(() => a.claimReauthProof(a.get(held.id)!, "working"))
+        .toThrow("synthetic acceptance write failure");
       store.close(); store = new SessionStore(file);
-      expect(store.turnAttempts.get(held.id)?.automaticReauthProof).toBe("working");
+      expect(store.turnAttempts.get(held.id)).toMatchObject({
+        state: "suspended", automaticReauthProof: null, stalledReason: REAUTH_WAITING_TEXT,
+      });
+      expect(store.turnAttempts.successfulReauthProof(store.turnAttempts.get(held.id)!)).toBe("working");
+      (store as any).db.exec("DROP TRIGGER reject_proof_acceptance");
+      expect(store.turnAttempts.claimReauthProof(store.turnAttempts.get(held.id)!, "working")).toBe(true);
+      store.close(); store = new SessionStore(file);
+      expect(store.turnAttempts.get(held.id)).toMatchObject({
+        state: "suspended", automaticReauthProof: "working", stalledReason: REAUTH_PROVEN_REPLY_TEXT,
+      });
       expect(store.turnAttempts.successfulReauthProof(store.turnAttempts.get(held.id)!)).toBeNull();
-      expect(acceptReauthWait(store.turnAttempts, held.id)).not.toBeNull();
     } finally { store.close(); await fs.rm(dir, { recursive: true, force: true }); }
   });
 

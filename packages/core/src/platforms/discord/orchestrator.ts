@@ -6102,6 +6102,7 @@ export class Orchestrator {
         let actualPrompt = prompt;
         if (prompt.length > LARGE_PROMPT_THRESHOLD) {
           if (!hub) throw new Error("bridge hub is not ready");
+          await this.waitForTurnHost(`compaction-${randomUUID()}`, location);
           const staged = await hub.writeAttachment(location, cwd, `compaction-prompt-${randomUUID()}.txt`,
             Buffer.from(prompt, "utf8"), { temporary: true });
           tempFile = staged.path;

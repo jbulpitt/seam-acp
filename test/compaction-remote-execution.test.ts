@@ -53,7 +53,8 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
       .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
         calls.prompts.push(params);
         await options.inspectPrompt?.(params.prompt.map(part => part.type === "text" ? part.text : "").join(""));
-        if (options.failPrompt) throw RequestError.invalidParams({}, "fixture compaction helper failed");
+        if (options.failPrompt) throw RequestError.invalidParams({ errorKind: "invalid_request",
+          agentId: options.agentId ?? "agy" }, "fixture compaction helper failed");
         await client.notify(methods.client.session.update, { sessionId: params.sessionId,
           update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "synthetic result" } } });
         return { stopReason: "end_turn" };
@@ -83,7 +84,7 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
       cwd: { value: cwd }, location: { value: location }, fastMode: { value: false } }) });
   const mux = { spawn: remoteSpawn, rpc: vi.fn(async () => ({ projectMcpInjection: true })), releaseStdin: vi.fn() };
   const hub = { markSessionBridge: vi.fn(), get: vi.fn(() => ({ mux })),
-    isBridgeReady: vi.fn(() => true), onBridgeReady: vi.fn(() => () => {}),
+    isBridgeReady: vi.fn(() => true), onBridgeReady: vi.fn((_listener: (location: string) => void) => () => {}),
     mcpServersForBridgeSpawn: vi.fn(() => remoteSeam),
     rpc: vi.fn(async () => ({})),
     writeAttachment: vi.fn(async (_location: string, _cwd: string, filename: string, bytes: Uint8Array,
@@ -107,6 +108,41 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
 }
 
 describe("#480 compaction execution boundary", () => {
+  it.each(["local", REMOTE])("waits for %s to reconnect before staging a large input", async location => {
+    let available = false;
+    let reconnect: ((location: string) => void) | undefined;
+    let observedText: string | undefined;
+    const text = "x".repeat(120 * 1024) + "RECONNECT-TAIL";
+    const h = setup(location, { inspectPrompt: async prompt => {
+      const stagedPath = /saved to the file: ([^\n]+)/.exec(prompt)?.[1] ?? "";
+      if (stagedPath.startsWith(h.remoteCwd + path.sep)) observedText = await fs.readFile(stagedPath, "utf8");
+    } });
+    h.hub.isBridgeReady.mockImplementation(() => available);
+    h.hub.get.mockImplementation(() => available ? { mux: h.mux } : undefined as any);
+    h.hub.onBridgeReady.mockImplementation(listener => {
+      reconnect = listener;
+      return () => { reconnect = undefined; };
+    });
+    const run = (h.make() as any).makeCompactionRunAgent(h.profile, h.manager, {
+      model: MODEL, cwd: h.cwd, location, restrictionChannelId: "parent",
+    });
+    const work = run(text, "reconnecting-stage");
+    try {
+      await vi.waitFor(() => expect(h.hub.onBridgeReady).toHaveBeenCalledOnce());
+      expect(h.hub.writeAttachment).not.toHaveBeenCalled();
+      expect(h.remoteSpawn).not.toHaveBeenCalled();
+      expect(h.calls.prompts).toHaveLength(0);
+    } finally {
+      available = true;
+      reconnect?.(location);
+      await work;
+    }
+    expect(observedText).toBe(text);
+    expect(h.hub.writeAttachment).toHaveBeenCalledOnce();
+    expect(h.hub.removeTemporaryAttachment).toHaveBeenCalledOnce();
+    expect(h.calls.prompts).toHaveLength(1);
+  });
+
   it.each(["agy", "claude", "codex"])("delivers an entire over-limit %s stage on the remote host and removes it", async agentId => {
     const tail = "FINAL-STAGE-TAIL-\u03bb";
     const text = "synthetic history\n".repeat(9_000) + tail;

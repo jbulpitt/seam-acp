@@ -321,8 +321,8 @@ it.each(["boot", "sweep"].flatMap(via => ["agent", "host", "model", "effort"].ma
 
 
 /** A turn held open on the real bridge fixture, whose controller then goes away. */
-async function restartFixture() {
-  const h = await savedSessionHost({ ...executables, promptGate: true });
+async function restartFixture(finalText?: string) {
+  const h = await savedSessionHost({ ...executables, promptGate: true, finalText });
   const profile = { id: "codex", defaultModel: "old",
     staticModels: ["old", "new"].map(modelId => ({ modelId, name: modelId })),
     effort: { mechanism: "meta", configId: "effort", levels: ["low", "high"] },
@@ -353,13 +353,13 @@ async function restartFixture() {
 
   /** Claim the attempt, then `switchBeforeStart`, then prompt: the order dispatch uses. */
   const interrupt = async (recorded: { agent: string; model: string }, kind: "parked" | "migrate_self",
-    switchBeforeStart?: () => void, migration?: DispatchSpec["migration"]) => {
+    switchBeforeStart?: () => void, migration?: DispatchSpec["migration"], mode: "live" | "isolated" = "live") => {
     const previous = makeRouter();
     h.store.turnAttempts.registerOwner("original-controller");
     const attempt = h.store.turnAttempts.claim({ id: "interrupted-original", target: h.record.channelRef,
-      targetPlatform: "discord", prompt: "held synthetic reply", session: "live", kind,
+      targetPlatform: "discord", prompt: "held synthetic reply", session: mode, kind,
       ...(migration ? { migration } : {}) },
-    executionIdentity({ agent: recorded.agent, location: "fixture", model: recorded.model, effort: "low", cwd: h.root,
+    executionIdentity({ agent: recorded.agent, location: "fixture", session: mode, model: recorded.model, effort: "low", cwd: h.root,
       config: h.store.get(h.record.id)!.configJson }), "original-controller");
     switchBeforeStart?.();
     const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
@@ -472,6 +472,31 @@ it("boot adoption names the re-attached process by the agent its slot reports", 
     expect(cold.hasPendingRuntimeTransition(f.h.record.id)).toBe(false);
     f.h.store.turnAttempts.cancel(turn.attempt.id);
     await expect(adoption).resolves.toBe(true);
+  } finally { await f.close(); }
+}, 35_000);
+
+it.each(["live", "isolated"] as const)("reads a re-attached %s reply's attachment from the folder it started in", async mode => {
+  const f = await restartFixture("\n\n```seam-attach\nreport.md\n```");
+  try {
+    f.save("codex", "old", SAVED_SESSION);
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked", undefined, undefined, mode);
+    // The folder is changed while the reply is still running; it applies next turn.
+    f.h.store.upsert({ ...f.h.store.get(f.h.record.id)!, repoPath: path.join(f.h.root, "next-folder") });
+    const folders: string[] = [];
+    const read = async (_id: string, cwd: string) => {
+      folders.push(cwd);
+      return { bytes: Buffer.from("report"), filename: "report.md", size: 6 };
+    };
+    const sendFile = vi.fn(async () => ({ channel: { platform: "discord", id: f.h.record.channelRef }, id: "file" }));
+    const orch = f.h.makeOrchestrator(f.makeRouter(), { sendFile });
+    orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => f.h.mux, onBridgeReady: () => () => {},
+      sessionBridgeId: () => "fixture", readAttachmentForSession: read, readAttachmentOn: read } as any);
+    await orch.loadPlugins();
+    const adoption = (orch as any).adoptRemoteRecoveryOwned(f.h.store.turnAttempts.get(turn.attempt.id));
+    await f.h.releasePrompt();
+    await expect(adoption).resolves.toBe(true);
+    expect(folders).toEqual([f.h.root]);
+    expect(sendFile).toHaveBeenCalledOnce();
   } finally { await f.close(); }
 }, 35_000);
 

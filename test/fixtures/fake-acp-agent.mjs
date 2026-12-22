@@ -140,7 +140,7 @@ process.stdin.on("data", (chunk) => {
           const timer = setInterval(() => {
             if (!fs.existsSync(process.env.FAKE_AGENT_PROMPT_GATE)) return;
             clearInterval(timer);
-            update("ORIGINAL_FINISHED");
+            update(process.env.FAKE_AGENT_FINAL_TEXT ?? "ORIGINAL_FINISHED");
             send({ id: message.id, result: { stopReason: "end_turn" } });
           }, 20);
         }

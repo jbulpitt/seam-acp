@@ -15695,7 +15695,8 @@ export class Orchestrator {
             await this.emitClosedFence(target, fence, fenceCounter, {
               turnOrigin: attempt.spec,
               notice,
-              preferredRoot: this.effectiveCwd(recoveryRecord!),
+              // A folder saved mid-reply applies next turn; this reply still runs in its recorded one.
+              preferredRoot: parseExecutionIdentity(attempt.identity)?.cwd || this.effectiveCwd(recoveryRecord!),
             });
             return true;
           },
@@ -16521,17 +16522,20 @@ export class Orchestrator {
     channel = this.deliveryForChannel(channel, messageId).channel;
     const delivery = { nonce, enforceNonce: true as const,
       ...(channel.platform === "google-chat" && admission?.deliveryChannel ? { inboundMessageId: messageId } : {}) };
+    // An isolated worker's files are on the host and folder recorded for its attempt.
+    const ran = turnOrigin && parseExecutionIdentity(this.store.turnAttempts.get(turnOrigin.id)?.identity ?? "");
+    const job = ran?.session === "isolated" ? ran : undefined;
     if (payload.kind === "message") {
       await this.renderCapturedAgentText(authoring, payload.text, async (text) => {
         await this.adapter.sendMessage(channel, text, delivery);
-      }, turnOrigin, channel.platform === "google-chat" ? delivery : undefined);
+      }, turnOrigin, channel.platform === "google-chat" ? delivery : undefined, job);
       return;
     }
     if (payload.kind === "panel") {
       let description = "";
       const body = payload.panel.description ?? "";
       await this.renderCapturedAgentText(authoring, body, async (part) => { description += part; }, turnOrigin,
-        channel.platform === "google-chat" ? delivery : undefined);
+        channel.platform === "google-chat" ? delivery : undefined, job);
       if (description.trim() || !body.trim()) {
         const panel = { ...payload.panel, description };
         if (this.adapter.sendPanel) await this.adapter.sendPanel(channel, panel, delivery);

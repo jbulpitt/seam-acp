@@ -5373,6 +5373,7 @@ export class Orchestrator {
   ): Promise<void> {
     let captured = "";
     runtime.onEvent(async (event) => {
+      if (event.kind === "submission-evidence") return;
       if (event.kind === "agent-text") {
         captured += event.text;
         return;

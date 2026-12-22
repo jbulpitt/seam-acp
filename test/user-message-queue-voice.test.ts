@@ -3,15 +3,19 @@ import { userQueueFixture } from "./helpers/user-message-queue.js";
 import { parseDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 
 const fixtures: Awaited<ReturnType<typeof userQueueFixture>>[] = [];
-async function fixture(platform: string, inbox = false, directory?: string) {
-  const h = await userQueueFixture(platform, inbox, { directory }); fixtures.push(h); return h;
+async function fixture(platform: string, inbox = false, directory?: string, config?: Record<string, unknown>) {
+  const h = await userQueueFixture(platform, inbox, { directory, config }); fixtures.push(h); return h;
 }
 afterEach(async () => { for (const h of fixtures.splice(0).reverse()) await h.close(); vi.restoreAllMocks(); });
 const wait = (check: () => void) => vi.waitFor(check, { timeout: 3000, interval: 10 });
 const voice = [{ filename: "native.ogg", contentType: "audio/ogg", size: 4, url: "data:audio/ogg;base64,T2dnUw==" }];
 
+const speechConfig = { SEAM_GEMINI_API_KEY: "synthetic-only", SEAM_GEMINI_STT_MODEL: "gemini-3.7-flash" };
 function speech(h: Awaited<ReturnType<typeof fixture>>, fail = false) {
-  Object.assign((h.host as any).config, { SEAM_GEMINI_API_KEY: "synthetic-only", SEAM_GEMINI_STT_MODEL: "gemini-3.7-flash" });
+  Object.assign((h.host as any).config, speechConfig);
+  return mockSpeech(fail);
+}
+function mockSpeech(fail = false) {
   const originalFetch = globalThis.fetch;
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -77,7 +81,8 @@ describe.each(["discord", "google-chat"])("%s cached voice uses the ordinary tra
     if (platform === "google-chat") expect(wire.deliveryChannel?.id).toBe("home.topic-a");
     expect(h.store.getParkedByChannel(platform, h.channel.id)).toBeNull();
     const directory = h.dir; await h.close(true);
-    h = await fixture(platform, false, directory); speech(h);
+    // Startup drains the retained batch, so speech must be ready first, as at a real boot.
+    mockSpeech(); h = await fixture(platform, false, directory, speechConfig);
     await h.watcher.tick();
     expect(h.prompts).toHaveLength(1);
     expect(h.prompts[0]).toContain("RESTART_CAPTION");

@@ -21,7 +21,7 @@ export function deferred() {
   return { promise, resolve };
 }
 
-export async function userQueueFixture(platform = "discord", inbox = false, options: { directory?: string; legacyTopics?: boolean } = {}) {
+export async function userQueueFixture(platform = "discord", inbox = false, options: { directory?: string; legacyTopics?: boolean; config?: Record<string, unknown> } = {}) {
   const dir = options.directory ?? mkdtempSync(path.join(tmpdir(), "seam-user-queue-"));
   const store = new SessionStore(path.join(dir, "seam.db"));
   const channel: ChannelRef = platform === "discord" ? { platform, id: "100", parentId: "10" }
@@ -89,7 +89,7 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
     config: { DATA_DIR: dir, REPOS_ROOT: dir, DEFAULT_MODEL: "test", TURN_TIMEOUT_SECONDS: 60,
       SEAM_MIDTURN_REPLY_MODE: inbox ? "inbox" : "abort", SEAM_TURN_RESUME_ENABLED: true,
       DISCORD_ALLOWED_USER_IDS: new Set(["42", "43"]), SEAM_CONFIG_ADMIN_USER_IDS: new Set(["42"]),
-      SEAM_PARTICIPANT_USER_IDS: new Set(["43"]), SEAM_DISPATCH_STATUS_PANEL: false, REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map() } as any });
+      SEAM_PARTICIPANT_USER_IDS: new Set(["43"]), SEAM_DISPATCH_STATUS_PANEL: false, REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map(), ...options.config } as any });
   const readyListeners = new Set<(host: string) => void>();
   const hub = { isBridgeReady: () => ready, onBridgeReady: (listener: (host: string) => void) => { readyListeners.add(listener); return () => readyListeners.delete(listener); },
     markSessionBridge: () => {}, rpc: vi.fn(async () => null), writeAttachment: vi.fn(async (_host: string, _cwd: string, name: string) => ({ path: `${dir}/${name}` })) };

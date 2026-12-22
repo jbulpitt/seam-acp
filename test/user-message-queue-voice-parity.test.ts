@@ -10,8 +10,8 @@ import { parkedTurnContext } from "../packages/core/src/core/parked-turn-card.js
 import { projectAttemptCard } from "../packages/core/src/core/attempt-card-projection.js";
 
 const all: Awaited<ReturnType<typeof userQueueFixture>>[] = [];
-async function fixture(platform: string, directory?: string) {
-  const h = await userQueueFixture(platform, false, directory ? { directory } : {}); all.push(h); return h;
+async function fixture(platform: string, directory?: string, config?: Record<string, unknown>) {
+  const h = await userQueueFixture(platform, false, { directory, config }); all.push(h); return h;
 }
 afterEach(async () => { for (const h of all.splice(0).reverse()) await h.close(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 const wait = (check: () => void) => vi.waitFor(check, { timeout: 4000, interval: 10 });
@@ -34,9 +34,10 @@ function speech(outcome: Outcome) {
   return { bytes, count: () => calls, reset: () => { calls = 0; } };
 }
 
+const speechConfig = (outcome: Outcome) => ({ SEAM_GEMINI_STT_MODEL: "gemini-3.7-flash",
+  ...(outcome === "unavailable" ? {} : { SEAM_GEMINI_API_KEY: "synthetic-only" }) });
 function configureSpeech(h: Awaited<ReturnType<typeof fixture>>, outcome: Outcome) {
-  Object.assign((h.host as any).config, { SEAM_GEMINI_STT_MODEL: "gemini-3.7-flash",
-    ...(outcome === "unavailable" ? {} : { SEAM_GEMINI_API_KEY: "synthetic-only" }) });
+  Object.assign((h.host as any).config, speechConfig(outcome));
 }
 const heard = (h: Awaited<ReturnType<typeof fixture>>) => h.posted.filter(p => /Heard:|Couldn't transcribe voice note/.test(p.text ?? ""));
 function block(text: string): string {
@@ -114,7 +115,8 @@ it("retains a maximum accepted waiting voice note through SQL, ingress and resta
   expect(existsSync(path.join(h.dir, "parked-attachments", batch.id))).toBe(false);
   const beforeRestart = { logs: h.logs, posted: h.posted, panels: [...h.panels.values()] };
   const directory = h.dir; await h.close(true);
-  h = await fixture("google-chat", directory); configureSpeech(h, "transcribed");
+  // Startup drains the retained batch, so speech must be ready first, as at a real boot.
+  h = await fixture("google-chat", directory, speechConfig("transcribed"));
   const reopened = h.store.turnAttempts.get(a.id)!;
   const restored = Buffer.from(reopened.spec.voiceNotes!.attachments[0]!.url.split(",")[1]!, "base64");
   expect(restored.length).toBe(PARKED_ATTACH_MAX_BYTES);

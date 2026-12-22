@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { pino } from "pino";
@@ -7,6 +7,10 @@ import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recover
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { acceptReauthWait, REAUTH_CHECKING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
+import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
+import { provenDead } from "../packages/core/src/core/dispatch/process-owner.js";
+
+afterEach(() => vi.restoreAllMocks());
 
 const ttl = 8 * 60 * 60 * 1000;
 async function until(check: () => boolean, label: string) {
@@ -46,8 +50,17 @@ describe("auth confirmation survives runtime lifecycle", () => {
       }
       for (const id of ids) h.store.turnAttempts.markStalled(id, checking);
       const before = ids.map(id => h.store.turnAttempts.get(id)!);
-      expect(new Set(before.map(a => a.remoteRecovery!.slot)).size).toBe(1);
-      expect(new Set(before.map(a => a.remoteRecovery!.submissionId)).size).toBe(8);
+      const arms = h.commands.filter(frame => frame.type === "cmd" && frame.action === "armRung1Recovery");
+      const ownedSubmissions = new Map(arms.map(frame => [frame.payload.submissionId, frame.payload]));
+      expect(ownedSubmissions.size).toBe(8);
+      expect(arms.every(frame => frame.payload.acpSessionId === SAVED_SESSION)).toBe(true);
+      expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(8);
+      for (const attempt of before) {
+        const arm = ownedSubmissions.get(attempt.submissions![0]!.id)!;
+        expect(arm).toBeDefined();
+        if (attempt.remoteRecovery) expect(attempt.remoteRecovery).toMatchObject({
+          slot: arm.slot, submissionId: arm.submissionId, acpSessionId: SAVED_SESSION });
+      }
       expect(before.every(a => a.submissions?.[0]?.failure?.kind === "auth_expired")).toBe(true);
       const runtime = router.getRuntime(h.record.id)!;
       expect(await router.sweepIdleRuntimes(runtime.lastActivityAtMs + ttl + 1)).toBe(1);
@@ -64,8 +77,9 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(8);
       for (const [i, id] of ids.entries()) {
         expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1,
-          stalledReason: checking, remoteRecovery: before[i]!.remoteRecovery,
+          stalledReason: checking,
           submissions: before[i]!.submissions, outcome: null, deliveryDone: false });
+        expect(h.store.turnAttempts.get(id)?.remoteRecovery).toEqual(before[i]!.remoteRecovery);
       }
 
       // Sign-in confirmation does not identify an older task in shared history.
@@ -90,20 +104,23 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect(requeue).not.toHaveBeenCalled();
       expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(8);
       expect(h.store.turnAttempts.get(ids[0]!)).toMatchObject({ state: "suspended", generation: 1,
-        stalledReason: confirmed.stalledReason, remoteRecovery: before[0]!.remoteRecovery,
+        stalledReason: confirmed.stalledReason,
         submissions: before[0]!.submissions, outcome: null, deliveryDone: false });
+      expect(h.store.turnAttempts.get(ids[0]!)?.remoteRecovery).toEqual(before[0]!.remoteRecovery);
       for (const id of ids.slice(1)) h.store.turnAttempts.cancel(id, "fixture peer cancelled");
       await restarted.reconcileRemoteRecoveries();
       await watcher.tick();
       expect(requeue).not.toHaveBeenCalled();
       expect(acceptReauthWait(h.store.turnAttempts, ids[0]!)).toBeNull();
       expect(h.store.turnAttempts.get(ids[0]!)).toMatchObject({ state: "suspended", generation: 1,
-        stalledReason: checking, remoteRecovery: before[0]!.remoteRecovery, submissions: before[0]!.submissions });
+        stalledReason: checking, submissions: before[0]!.submissions });
+      expect(h.store.turnAttempts.get(ids[0]!)?.remoteRecovery).toEqual(before[0]!.remoteRecovery);
       expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(8);
     } finally { watcher.stop(); requeue.mockRestore(); await h.close(); }
   }, 60_000);
 
   it.each([false, true])("does not probe sign-in with native prompts across timer, reconnect and boot (old checking=%s)", async oldChecking => {
+    simulateRetiredOwnerProcess();
     const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
     const router = h.makeRouter();
     let orch = h.makeOrchestrator(router);
@@ -140,6 +157,9 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(1);
       expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: held.generation,
         stalledReason: reason, remoteRecovery: held.remoteRecovery, submissions: held.submissions, outcome: null });
+      const db = (h.store as any).db;
+      const owner = JSON.parse(db.prepare("SELECT process_json FROM turn_attempt_owners WHERE id=?").get(held.ownerBoot).process_json);
+      expect(provenDead(owner)).toBe(true);
 
       await fs.rm(authFile);
       expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
@@ -189,6 +209,36 @@ describe("auth confirmation survives runtime lifecycle", () => {
       await watcher.tick();
       expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(2);
     } finally { watcher.stop(); await h.close(); }
+  }, 30_000);
+
+  it("does not transfer a confirmed task from a controller whose registered process is still alive", async () => {
+    const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+    const router = h.makeRouter();
+    let orch = h.makeOrchestrator(router);
+    let watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+      dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
+    orch.setDispatchWatcher(watcher);
+    const id = "auth-owner-still-live";
+    try {
+      await watcher.start();
+      await enqueueDispatchSpec(h.root, { id, target: h.record.channelRef, session: "live", location: "fixture",
+        prompt: "ORIGINAL-LIVE-OWNER", createdUtc: new Date().toISOString(), kind: "wake", reportBack: false }, h.store.turnAttempts);
+      await watcher.tick();
+      const held = h.store.turnAttempts.get(id)!;
+      const owner = JSON.parse((h.store as any).db.prepare("SELECT process_json FROM turn_attempt_owners WHERE id=?").get(held.ownerBoot).process_json);
+      expect(provenDead(owner)).toBe(false);
+      watcher.stop(); await watcher.drain(); orch.suspendForRestart();
+      orch = h.makeOrchestrator(router);
+      watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+        dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
+      orch.setDispatchWatcher(watcher); await watcher.start();
+      expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(id)).toBeNull();
+      await watcher.tick();
+      expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: held.generation,
+        ownerBoot: held.ownerBoot, submissions: held.submissions });
+      expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(1);
+    } finally { watcher.stop(); await watcher.drain(); orch.suspendForRestart(); await h.close(); }
   }, 30_000);
 
   it("does not let a stale loss callback release a same-generation auth hold", async () => {

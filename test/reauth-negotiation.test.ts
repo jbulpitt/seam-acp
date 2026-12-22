@@ -204,4 +204,43 @@ describe("acceptReauthWait", () => {
     expect(attempts.get("other")!.stalledReason).toBe("provider acquisition failed during execution: rpc timed out");
     expect(acceptReauthWait(attempts, "missing")).toBeNull();
   });
+
+  it("a scheduled retry does not claim authentication was confirmed and shares the click gate", () => {
+    started("schedule-auth");
+    attempts.markStalled("schedule-auth", REAUTH_WAITING_TEXT);
+    const retry = acceptReauthWait(attempts, "schedule-auth", new Date(), "schedule-tick");
+    expect(retry?.prompt).toContain("Rechecking provider sign-in by continuing this session.");
+    expect(retry?.prompt).not.toContain("Authentication was completed outside this turn.");
+    expect(isAwaitingReauth(attempts.get("schedule-auth")?.stalledReason)).toBe(false);
+    expect(acceptReauthWait(attempts, "schedule-auth")).toBeNull();
+  });
+
+  it.each([false, true])("refuses a shared submitted task after peer binding handback (current bound=%s)", bound => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    if (bound) attempts.recordRemoteRecovery(original, { version: 1, location: "local", slot: 7,
+      submissionId: "current-submission", acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
+    const peer = attempts.claim({ ...original.spec, id: "peer" }, original.identity!, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    const before = attempts.get("parked");
+    expect(attempts.canConfirmReauth("parked")).toBe(false);
+    expect(acceptReauthWait(attempts, "parked")).toBeNull();
+    expect(acceptReauthWait(attempts, "parked", new Date(), "schedule-tick")).toBeNull();
+    attempts.cancel(peer.id, "fixture peer cancelled");
+    expect(attempts.canConfirmReauth("parked")).toBe(false);
+    expect(attempts.get("parked")).toEqual(before);
+  });
+
+  it.each([{ agent: "codex", location: "local" }, { agent: "claude", location: "other-host" }])
+  ("a matching ACP id on $agent@$location is not a shared provider session", binding => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    const peer = attempts.claim({ ...original.spec, id: "peer" }, executionIdentity({
+      ...binding, session: "live", model: "m", cwd: "/repo", config: {} }), "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.canConfirmReauth("parked")).toBe(true);
+    expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
+  });
 });

@@ -18,6 +18,7 @@ import { attachLocalBridge } from "./local-bridge-fixture.js";
 import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
 import { acceptReauthWait, ReauthParked, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
 import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
+import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
 const transport = vi.hoisted(() => ({ prompt: vi.fn(), load: vi.fn(), fresh: vi.fn(), delete: vi.fn(), dispose: vi.fn() }));
 const RIDERS = ["SCHEDULE_CHANNEL_RIDER", "SCHEDULE_THREAD_RIDER"];
@@ -295,6 +296,95 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(transport.prompt.mock.calls[1]![0]).toContain("continue");
     expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
     expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe("ok");
+  });
+
+  it.each(["live", "isolated"] as const)("three signed-out %s ticks make three attempts; passive recovery adds none", async mode => {
+    const h = setup(mode, "claude");
+    const orch = h.make();
+    const manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }) as any,
+      resolveExecution: row => orch.scheduleExecution(row), onFire: (id, key) => orch.runScheduledPrompt(id, key) });
+    cleanups.push(() => manager.stop());
+    transport.prompt.mockRejectedValue(new ReauthParked({ action: "park", reason: "Authentication required",
+      park: { errorKind: "auth_required" } }, new Error("Authentication required")));
+    const first = scheduledOccurrenceKey(h.row.id, "2026-12-22T10:00:00.000Z");
+    for (const [i, due] of ["2026-12-22T10:00:00.000Z", "2026-12-22T10:01:00.000Z", "2026-12-22T10:02:00.000Z"].entries()) {
+      await manager["fire"](h.row.id, scheduledOccurrenceKey(h.row.id, due));
+      await orch["settleTrackedContinuations"]();
+      expect(transport.prompt).toHaveBeenCalledTimes(i + 1);
+      expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "suspended", generation: i + 1 });
+    }
+    const held = h.store.turnAttempts.get(first.id)!;
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    try {
+      for (const elapsed of [60_000, 15 * 60_000, 8 * 60 * 60_000]) {
+        await vi.advanceTimersByTimeAsync(elapsed);
+        await orch.recoverWaitingTurns("local");
+        await orch.reconcileRemoteRecoveries();
+        await orch["settleTrackedContinuations"]();
+      }
+      const restarted = h.make();
+      await restarted.recoverInterruptedTurns();
+      await restarted.runScheduledPrompt(h.row.id, first);
+      await restarted["settleTrackedContinuations"]();
+      expect(transport.prompt).toHaveBeenCalledTimes(3);
+      expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "suspended", generation: held.generation,
+        stalledReason: held.stalledReason, acpSessionId: held.acpSessionId });
+      expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("catch-up of many missed ticks grants only one retry of the parked occurrence", async () => {
+    const h = setup("isolated", "claude");
+    const orch = h.make();
+    transport.prompt.mockRejectedValue(new ReauthParked({ action: "park", reason: "Authentication required",
+      park: { errorKind: "auth_required" } }, new Error("Authentication required")));
+    const first = scheduledOccurrenceKey(h.row.id, "2026-12-22T08:00:00.000Z");
+    await orch.runScheduledPrompt(h.row.id, first);
+    const manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }) as any,
+      resolveExecution: row => orch.scheduleExecution(row), onFire: (id, key) => orch.runScheduledPrompt(id, key) });
+    cleanups.push(() => manager.stop());
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-22T12:00:00.000Z"));
+      h.store.upsertScheduled({ ...h.store.getScheduled(h.row.id)!, nextRunUtc: "2026-12-22T09:00:00.000Z" });
+      manager.start();
+      await manager.drain();
+      await orch["settleTrackedContinuations"]();
+      expect(transport.prompt).toHaveBeenCalledTimes(2);
+      expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "suspended", generation: 2 });
+      expect(h.store.scheduledOccurrences.pending()).toHaveLength(1);
+      expect(h.store.getScheduled(h.row.id)?.nextRunUtc).toBe("2026-12-22T12:01:00.000Z");
+    } finally { manager.stop(); vi.useRealTimers(); }
+  });
+
+  it.each(["click-first", "tick-first"] as const)("a concurrent card and genuine tick retry once: %s", async order => {
+    const h = setup("isolated", "claude");
+    Object.assign(h.adapter, { sendChoiceCard: vi.fn(async (channel: unknown) => ({ channel, id: "reauth-card" })),
+      editChoiceCard: vi.fn(async () => {}) });
+    const orch = h.make();
+    (orch as any).config.DISCORD_ALLOWED_USER_IDS = new Set(["user"]);
+    const manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }) as any,
+      resolveExecution: row => orch.scheduleExecution(row), onFire: (id, key) => orch.runScheduledPrompt(id, key) });
+    cleanups.push(() => manager.stop());
+    transport.prompt.mockRejectedValueOnce(new ReauthParked({ action: "park", reason: "Authentication required",
+      park: { errorKind: "auth_required" } }, new Error("Authentication required")));
+    const first = scheduledOccurrenceKey(h.row.id, "2026-12-22T10:00:00.000Z");
+    await orch.runScheduledPrompt(h.row.id, first);
+    const card = h.store.listOpenChoiceCards("discord", h.row.channelRef)[0]!;
+    expect(card).toBeDefined();
+    transport.prompt.mockResolvedValueOnce({ stopReason: "end_turn" });
+    const click = () => orch["handleChoiceCardInteraction"]({ kind: "button", channel: { platform: "discord", id: "worker" },
+      customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId!, userId: "user", userName: "Fixture",
+      deferUpdate: async () => {}, replyEphemeral: async () => {}, followUpEphemeral: async () => {}, showModal: async () => {} });
+    const tick = () => manager["fire"](h.row.id, scheduledOccurrenceKey(h.row.id, "2026-12-22T10:01:00.000Z"));
+    await Promise.all(order === "click-first" ? [click(), tick()] : [tick(), click()]);
+    await orch["settleTrackedContinuations"]();
+    expect(transport.prompt).toHaveBeenCalledTimes(2);
+    expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
+      acpSessionId: "new-disposable-session" });
+    expect(transport.fresh).toHaveBeenCalledOnce();
+    expect(transport.load).toHaveBeenCalledOnce();
+    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
   });
 
   it("retains the exact live schedule suspension from runtime binding", async () => {

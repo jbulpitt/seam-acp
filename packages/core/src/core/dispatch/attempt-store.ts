@@ -3,7 +3,7 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import type { DispatchResult, DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity } from "./execution-identity.js";
+import { compareExecutionIdentity, parseExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
 import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX } from "./recovery-story.js";
@@ -621,7 +621,18 @@ export class TurnAttemptStore {
   canConfirmReauth(id: string): boolean {
     const current = this.get(id);
     const binding = current?.remoteRecovery;
-    if (!current?.promptStarted || !binding) return true;
+    if (!current?.promptStarted) return true;
+    const identity = parseExecutionIdentity(current.identity);
+    if (identity && current.acpSessionId) {
+      const peers = this.db.prepare(`SELECT identity FROM turn_attempts
+        WHERE acp_session_id=? AND id<>? AND prompt_started=1`)
+        .all(current.acpSessionId, id) as Array<{ identity: string }>;
+      if (peers.some(peer => {
+        const other = parseExecutionIdentity(peer.identity);
+        return other?.agent === identity.agent && other?.location === identity.location;
+      })) return false;
+    }
+    if (!binding) return true;
     // Terminal peers still changed the session head; settling them is not task evidence.
     return !this.db.prepare(`SELECT 1 FROM turn_attempts
       WHERE acp_session_id=? AND id<>? AND prompt_started=1

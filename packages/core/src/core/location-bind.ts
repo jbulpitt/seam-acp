@@ -29,6 +29,8 @@ export function planIsolatedBridgeSpawn(opts: {
   hub: BridgeHub;
   sessionId: string;
   location: string;
+  /** Host of the thread's running agent; a shared session entry stays on it. */
+  threadHost?: string;
   agentId: string;
   cwd: string;
   model?: string;
@@ -43,12 +45,12 @@ export function planIsolatedBridgeSpawn(opts: {
   mcpServers: McpServer[];
 } {
   const loc = normalizeLocation(opts.location);
-  bindSessionLocation(opts.hub, opts.sessionId, loc);
+  bindSessionLocation(opts.hub, opts.sessionId, opts.threadHost ?? loc);
   const mux = opts.hub.get(loc)?.mux;
   if (!mux) {
     throw new Error(`bridge "${loc}" is not connected`);
   }
-  const entry = opts.hub.mcpServersForBridgeSpawn(opts.sessionId);
+  const entry = opts.hub.mcpServersForBridgeSpawn(opts.sessionId, loc);
   const mcpServers = entry
     ? [...(opts.globalMcpServers ?? []), entry]
     : (opts.globalMcpServers ?? []);

@@ -6662,6 +6662,7 @@ export class Orchestrator {
       startupRecovery: args.startupRecovery,
       sessionId: args.sessionId,
       location: args.location,
+      threadHost: this.router.runtimeLocation(args.sessionId),
       agentId: args.profile.id,
       cwd: args.cwd,
       ...(args.model ? { model: args.model } : {}),
@@ -12966,7 +12967,8 @@ export class Orchestrator {
           attempt.id
         );
       } else await this.postScheduledVisibleResult(target, row.id, row.name, result.output ?? "", row.outputType,
-        row.sessionMode === "isolated" ? this.isolatedScheduleIdentityFields(occurrence.execution) : [], occurrence.id);
+        row.sessionMode === "isolated" ? this.isolatedScheduleIdentityFields(occurrence.execution) : [], occurrence.id,
+        row.sessionMode === "isolated" ? occurrence.execution : undefined);
       this.store.turnAttempts.markDeliveryDone(attempt.id);
       this.patchScheduledStatus(row.id, this.scheduledOutcomeStatus(result));
     }
@@ -13233,7 +13235,8 @@ export class Orchestrator {
       );
     } else {
       this.patchScheduledStatus(id, "ok");
-      await this.postScheduledVisibleResult(target, id, row.name, result.text, row.outputType, identityFields, owned?.occurrence.id);
+      await this.postScheduledVisibleResult(target, id, row.name, result.text, row.outputType, identityFields,
+        owned?.occurrence.id, { location, cwd });
     }
     if (owned) this.store.turnAttempts.markDeliveryDone(owned.attempt.id);
     await this.maybeSpeakCapturedTurn(target, result, owned?.attempt.id);
@@ -13248,14 +13251,15 @@ export class Orchestrator {
     text: string,
     outputType: "card" | "messages",
     identityFields: StructuredPanel["fields"] = [],
-    occurrenceId?: string
+    occurrenceId?: string,
+    job?: { location: string; cwd: string }
   ): Promise<void> {
     const speech = text.trim()
       ? this.voiceConsole?.beginVisibleTurn(target.id, `scheduled:${scheduleId}:${Date.now()}`) ?? null
       : null;
     if (speech) this.voiceConsole?.acceptVisibleAgentText(speech, 1, text);
     try {
-      await this.postScheduledResult(target, name, text, outputType, identityFields, occurrenceId);
+      await this.postScheduledResult(target, name, text, outputType, identityFields, occurrenceId, job);
     } finally {
       if (occurrenceId) this.scheduledActivity?.phase(occurrenceId, "cleanup");
       if (speech) {
@@ -13422,10 +13426,11 @@ export class Orchestrator {
     text: string,
     outputType: "card" | "messages",
     identityFields: StructuredPanel["fields"] = [],
-    deliveryAttemptId?: string
+    deliveryAttemptId?: string,
+    job?: { location: string; cwd: string }
   ): Promise<void> {
     let prose = "";
-    await this.renderCapturedAgentText(channel, text, async (part) => { prose += part; });
+    await this.renderCapturedAgentText(channel, text, async (part) => { prose += part; }, undefined, undefined, job);
     if (prose.trim() || !text.trim()) {
       await this.postScheduledProse(channel, name, prose, outputType, identityFields, deliveryAttemptId);
     }
@@ -19630,12 +19635,13 @@ export class Orchestrator {
     postProse: (text: string) => Promise<void>,
     turnOrigin?: DispatchSpec,
     delivery?: DeliveryNonceOptions,
+    job?: { location: string; cwd: string },
   ): Promise<void> {
     text = agentChoiceOutput(text, turnOrigin);
     const parts = this.capturedAgentTextParts(text);
     let counter = 0;
     for (const part of parts) {
-      if ("fence" in part) await this.emitClosedFence(channel, part.fence, ++counter, { notice: part.notice, turnOrigin, delivery });
+      if ("fence" in part) await this.emitClosedFence(channel, part.fence, ++counter, { notice: part.notice, turnOrigin, delivery, job });
       else if (part.text.trim()) await postProse(part.text);
     }
     if (!text.trim()) await postProse(text);
@@ -19646,7 +19652,8 @@ export class Orchestrator {
     channel: ChannelRef,
     fence: CompletedFence,
     counter: number,
-    opts: { notice?: string; preferredRoot?: string | null; turnOrigin?: DispatchSpec; delivery?: DeliveryNonceOptions } = {}
+    opts: { notice?: string; preferredRoot?: string | null; turnOrigin?: DispatchSpec; delivery?: DeliveryNonceOptions;
+      job?: { location: string; cwd: string } } = {}
   ): Promise<void> {
     // Explicit file-attach signal: a fence tagged `seam-attach` whose body is a
     // workspace file path. Upload the real file (resolved against the thread's
@@ -19722,7 +19729,8 @@ export class Orchestrator {
   private async emitAttachFence(
     channel: ChannelRef,
     fence: CompletedFence,
-    opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions }
+    opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions;
+      job?: { location: string; cwd: string } }
   ): Promise<void> {
     const note = opts.notice ? `\n\n${opts.notice}` : "";
     if (!this.adapter.sendFile) {
@@ -19738,11 +19746,12 @@ export class Orchestrator {
     const reqPath = (fence.content.split("\n").find((l) => l.trim()) ?? "").trim();
     if (!reqPath) return;
     const record = this.store.getByChannel(channel.platform, channel.id);
-    if (record && this.bridgeHub) {
+    // An isolated job names its own host and folder; a turn uses its thread's.
+    if (this.bridgeHub && (opts.job || record)) {
       try {
-        const cwd = opts.preferredRoot ?? this.effectiveCwd(record);
-        const bridgeId = this.bridgeHub.sessionBridgeId(record.id)
-          ?? this.router.describeConfig(record).location.value;
+        const cwd = opts.job?.cwd ?? opts.preferredRoot ?? this.effectiveCwd(record!);
+        const bridgeId = opts.job ? normalizeLocation(opts.job.location)
+          : this.bridgeHub.sessionBridgeId(record!.id) ?? this.router.describeConfig(record!).location.value;
         let ferried: { bytes: Buffer; filename: string; size: number } | null = null;
         if (this.config.ATTACH_ALLOW_ANY_PATH && this.bridgeHub.muxFor(bridgeId)) {
           // The operator allowed any readable path; the host's user permissions are the limit.
@@ -19752,7 +19761,8 @@ export class Orchestrator {
           );
           ferried = { bytes: Buffer.from(file.bytesBase64, "base64"), filename: file.filename, size: file.size };
         } else {
-          ferried = await this.bridgeHub.readAttachmentForSession(record.id, cwd, reqPath);
+          ferried = await (opts.job ? this.bridgeHub.readAttachmentOn(bridgeId, cwd, reqPath)
+            : this.bridgeHub.readAttachmentForSession(record!.id, cwd, reqPath));
         }
         if (ferried) {
           const MAX = 25 * 1024 * 1024;
@@ -19770,7 +19780,7 @@ export class Orchestrator {
           return;
         }
       } catch (err) {
-        this.logger.warn({ err, reqPath, session: record.id }, "remote seam-attach ferry failed");
+        this.logger.warn({ err, reqPath, session: record?.id }, "remote seam-attach ferry failed");
         const cause = err instanceof Error ? err.message : String(err);
         await this.adapter
           .sendMessage(channel, `_(couldn't read \`${reqPath}\` from the host: ${cause})_${note}`)

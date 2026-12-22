@@ -340,12 +340,12 @@ export class BridgeHub {
    * MCP servers entry for a session spawned on a bridge. Reuses the
    * X-Seam-Session header; URL is reachable from the bridge host (#84).
    */
-  mcpServersForBridgeSpawn(sessionId: string): ReturnType<typeof buildSeamMcpServerEntry> | undefined {
+  mcpServersForBridgeSpawn(sessionId: string,
+    bridgeId = this.sessionBridge.get(sessionId)): ReturnType<typeof buildSeamMcpServerEntry> | undefined {
     const port = this.getMcpPort?.();
     const registry = this.getMcpRegistry?.();
     if (port === undefined || !registry) return undefined;
     const token = registry.peek(sessionId) ?? registry.mint(sessionId);
-    const bridgeId = this.sessionBridge.get(sessionId);
     if (!bridgeId) return undefined;
     if (isLocalLocation(bridgeId)) {
       return buildSeamMcpServerEntry(port, token, {
@@ -496,7 +496,14 @@ export class BridgeHub {
     requested: string
   ): Promise<{ bytes: Buffer; filename: string; size: number } | null> {
     const bridgeId = this.sessionBridge.get(sessionId);
-    if (!bridgeId) return null;
+    return bridgeId ? this.readAttachmentOn(bridgeId, cwd, requested) : null;
+  }
+
+  async readAttachmentOn(
+    bridgeId: string,
+    cwd: string,
+    requested: string
+  ): Promise<{ bytes: Buffer; filename: string; size: number } | null> {
     const conn = this.connections.get(bridgeId);
     if (!conn) return null;
     const agentId = [...conn.agents.keys()][0];

@@ -33,7 +33,7 @@ describe("actual continuation refusal presentation", () => {
       await watcher.tick();
       const held = h.store.turnAttempts.get(spec.id)!;
       expect(held.state).toBe("suspended");
-      expect(held.stalledReason).toMatch(/session|load|rollout/i);
+      expect(held.stalledReason).toMatch(/provider acquisition failed.*Internal error/);
       const card = h.store.listOpenChoiceCards("discord", h.record.channelRef)[0]!;
       expect(card).toBeDefined();
       expect(card.options.map(option => option.label)).toEqual(["Resume", "Rebuild", "Stop"]);

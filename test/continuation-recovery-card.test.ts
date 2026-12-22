@@ -434,7 +434,7 @@ describe("refused automatic continuation controls", () => {
 
   it("Stop cannot cancel a generation that changed during the inventory read", async () => {
     const orch = controller(), attempt = parked(), card = await refusal(orch, attempt);
-    orch.liveTurnInventory.mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+    orch.liveTurnInventory.mockImplementationOnce(async () => {
       store.turnAttempts.claim(attempt.spec, attempt.identity, attempt.ownerBoot);
       return [];
     });

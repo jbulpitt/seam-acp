@@ -144,9 +144,9 @@ function simpleSuccess(state: Extract<RebuildCardState, { kind: "success" }>): S
   const { attachment, attachLine } = state.stats;
   return {
     color: COLOR_SUCCESS,
-    title: attachment.attached ? SIMPLE_SUCCESS_TITLE : "Kept your current conversation",
+    title: attachment.attached ? SIMPLE_SUCCESS_TITLE : "Rebuilt copy wasn't used",
     description: attachment.attached ? SIMPLE_SUCCESS_LINE : attachment.reason === "record-gone" ? attachLine
-      : "It changed while the rebuild was waiting or running, so the rebuilt copy wasn't used. To rebuild it as it is now, run /seamadmin rebuild again.",
+      : "This conversation changed while the rebuild was waiting or running, so it was kept as it is. To try again, start another rebuild or ask an admin to.",
     fields: [],
     footer: elapsedFooter(state.startedAt, state.now),
     actions: [],

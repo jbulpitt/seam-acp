@@ -187,8 +187,8 @@ describe("queued Rebuild lifecycle", () => {
     expect(h.record().acpSessionId).toBe("");
     const panel = h.adapter.editPanel.mock.calls.at(-1)![1];
     if (style === "simple") {
-      expect(panel.title).toBe("Kept your current conversation");
-      expect(panel.description).toBe("It changed while the rebuild was waiting or running, so the rebuilt copy wasn't used. To rebuild it as it is now, run /seamadmin rebuild again.");
+      expect(panel.title).toBe("Rebuilt copy wasn't used");
+      expect(panel.description).toBe("This conversation changed while the rebuild was waiting or running, so it was kept as it is. To try again, start another rebuild or ask an admin to.");
     } else {
       expect(panel.title).toBe("Rebuild complete");
       expect(panel.fields.find(field => field.name === "Attach")?.value).toContain("Left unattached");

@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
-import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
+import { newSubmissionEvidence, observeClaudeSubmission } from "../packages/core/src/agents/submission-evidence.js";
 import { acceptReauthWait, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
@@ -16,14 +16,31 @@ afterEach(() => { for (const store of stores.splice(0)) store.close(); });
 const spec = (id: string) => ({ id, target: id, prompt: "original request", session: "live" as const,
   kind: "wake" as const, createdUtc: new Date().toISOString() });
 const identity = (agent = "fixture", location = "fixture") => executionIdentity({ agent, location });
-function successfulTurn(store: SessionStore, id: string, who: string, finished: string, submitted = true) {
+function successfulTurn(store: SessionStore, id: string, who: string, finished: string, submitted = true,
+  providerReply = true, output = "actual synthetic result", invoked = finished) {
   const a = store.turnAttempts;
   a.registerOwner("proof-owner");
   const proof = a.claim(spec(id), who, "proof-owner");
   a.bind(proof, `acp-${id}`); a.startPrompt(proof);
-  if (submitted) a.recordSubmission(proof, { ...newSubmissionEvidence(`acp-${id}`),
-    outcome: "completed", phase: "rpc_invoked", rpcInvokedUtc: finished, finishedUtc: finished });
-  a.complete(proof, { id, target: id, status: "completed", output: "actual synthetic result", finishedUtc: finished });
+  if (submitted) {
+    const evidence = { ...newSubmissionEvidence(`acp-${id}`), outcome: "completed" as const,
+      phase: "rpc_invoked" as const, rpcInvokedUtc: invoked, finishedUtc: finished };
+    if (providerReply) observeClaudeSubmission(evidence, { sessionId: `acp-${id}`, message: {
+      type: "stream_event", parent_tool_use_id: null,
+      event: { type: "message_start", message: { id: `msg-${id}`, model: "claude-fixture" } },
+    } });
+    else {
+      observeClaudeSubmission(evidence, { sessionId: `acp-${id}`, message: {
+        type: "command_lifecycle", command_uuid: `cmd-${id}`, state: "completed",
+      } });
+      observeClaudeSubmission(evidence, { sessionId: `acp-${id}`, message: {
+        type: "stream_event", parent_tool_use_id: null,
+        event: { type: "message_start", message: { id: `msg-${id}`, model: "<synthetic>" } },
+      } });
+    }
+    a.recordSubmission(proof, evidence);
+  }
+  a.complete(proof, { id, target: id, status: "completed", output, finishedUtc: finished });
   return proof;
 }
 function waiting() {
@@ -35,14 +52,43 @@ function waiting() {
 }
 
 describe("completed-turn sign-in proof", () => {
-  it.each(["wrong agent", "wrong host", "older turn", "no provider submission"])("does not confirm from %s", kind => {
+  it.each(["wrong agent", "wrong host", "older turn", "no provider submission", "invoked before park"])("does not confirm from %s", kind => {
     const { store, a, held } = waiting();
     successfulTurn(store, "unrelated", identity(kind === "wrong agent" ? "other" : "fixture",
       kind === "wrong host" ? "other-host" : "fixture"),
       kind === "older turn" ? "2026-12-21T23:59:59.000Z" : "2026-12-22T00:00:01.000Z",
-      kind !== "no provider submission");
+      kind !== "no provider submission", true, undefined,
+      kind === "invoked before park" ? "2026-12-21T23:59:59.000Z" : undefined);
     expect(a.successfulReauthProof(held)).toBeNull();
     expect(a.get(held.id)).toMatchObject({ state: "suspended", automaticReauthProof: null });
+  });
+
+  it.each(["login notice only", "setup/check only"])("does not confirm from a completed %s turn", kind => {
+    const { store, a, held } = waiting();
+    successfulTurn(store, "wrapper-only", identity(), "2026-12-22T00:00:01.000Z", true, false,
+      kind === "login notice only" ? "Sign-in is required. Open the sign-in page." : "Setup check completed.");
+    expect(a.successfulReauthProof(held)).toBeNull();
+    expect(a.claimReauthProof(held, "wrapper-only")).toBe(false);
+    expect(a.get(held.id)).toMatchObject({ state: "suspended", automaticReauthProof: null });
+    expect(acceptReauthWait(a, held.id)).not.toBeNull();
+  });
+
+  it.each(["claude", "codex", "agy", "copilot"])("does not infer provider proof from a %s wrapper completion", agent => {
+    const { store, a } = waiting();
+    const held = a.claim(spec(`parked-${agent}`), identity(agent), "park-owner");
+    a.markStalled(held.id, REAUTH_WAITING_TEXT, "2026-12-22T00:00:00.000Z");
+    successfulTurn(store, "local-completion", identity(agent), "2026-12-22T00:00:01.000Z", true, false);
+    expect(a.successfulReauthProof(a.get(held.id)!)).toBeNull();
+    expect(acceptReauthWait(a, held.id)).not.toBeNull();
+  });
+
+  it("confirms from an observed non-synthetic provider reply even if its text mentions sign-in", () => {
+    const { store, a, held } = waiting();
+    const proof = successfulTurn(store, "genuine-reply", identity(), "2026-12-22T00:00:01.000Z", true, true,
+      "The sign-in page is documented here.");
+    expect(a.successfulReauthProof(held)).toBe(proof.id);
+    expect(a.claimReauthProof(held, proof.id)).toBe(true);
+    expect(acceptReauthWait(a, held.id)).not.toBeNull();
   });
 
   it("consumes proof once and keeps the latch through reclaim and another auth refusal", () => {
@@ -77,21 +123,49 @@ describe("completed-turn sign-in proof", () => {
     } finally { store.close(); await fs.rm(dir, { recursive: true, force: true }); }
   });
 
-  it("leaves shared submitted histories parked without consuming proof", () => {
+  it.each([[false, false], [false, true], [true, false], [true, true]])(
+    "leaves shared submitted histories parked without consuming proof; remote binding=%s, terminal peer=%s", (remoteBinding, terminalPeer) => {
+      const { store, a, held } = waiting();
+      expect(acceptReauthWait(a, held.id)).not.toBeNull();
+      const active = a.claim(held.spec, held.identity, held.ownerBoot);
+      const bind = (request: typeof active) => {
+        a.bind(request, "shared-acp"); a.startPrompt(request);
+        if (remoteBinding) a.recordRemoteRecovery(request, { version: 1, location: "fixture", slot: 7,
+          submissionId: request.id, acpSessionId: "shared-acp", delegatedUtc: new Date().toISOString() });
+      };
+      bind(active);
+      const peer = a.claim(spec("peer"), held.identity, held.ownerBoot); bind(peer);
+      if (terminalPeer) a.complete(peer, { id: peer.id, target: peer.spec.target, status: "completed",
+        output: "peer finished", finishedUtc: "2026-12-21T23:59:59.000Z" });
+      a.markStalled(active.id, REAUTH_WAITING_TEXT, "2026-12-22T00:00:00.000Z");
+      const proof = successfulTurn(store, "working", identity(), "2026-12-22T00:00:01.000Z");
+      expect(a.claimReauthProof(a.get(active.id)!, proof.id)).toBe(false);
+      expect(a.get(active.id)).toMatchObject({ state: "suspended", automaticReauthProof: null });
+      expect(acceptReauthWait(a, active.id)).toBeNull();
+  });
+
+  it("does not consume proof after cancellation wins", () => {
+    const { store, a, held } = waiting();
+    const proof = successfulTurn(store, "working", identity(), "2026-12-22T00:00:01.000Z");
+    expect(a.cancel(held.id)).toBe(true);
+    expect(a.claimReauthProof(held, proof.id)).toBe(false);
+    expect(acceptReauthWait(a, held.id)).toBeNull();
+    expect(a.get(held.id)).toMatchObject({ state: "cancelled", automaticReauthProof: null });
+  });
+
+  it.each(["other agent", "other host", "unsubmitted"])("does not count an %s peer as shared submitted history", kind => {
     const { store, a, held } = waiting();
     expect(acceptReauthWait(a, held.id)).not.toBeNull();
     const active = a.claim(held.spec, held.identity, held.ownerBoot);
-    const bind = (request: typeof active) => {
-      a.bind(request, "shared-acp"); a.startPrompt(request);
-      a.recordRemoteRecovery(request, { version: 1, location: "fixture", slot: 7,
-        submissionId: request.id, acpSessionId: "shared-acp", delegatedUtc: new Date().toISOString() });
-    };
-    bind(active);
-    const peer = a.claim(spec("peer"), held.identity, held.ownerBoot); bind(peer);
+    a.bind(active, "shared-acp"); a.startPrompt(active);
+    const peer = a.claim(spec("peer"), identity(kind === "other agent" ? "other" : "fixture",
+      kind === "other host" ? "other-host" : "fixture"), held.ownerBoot);
+    a.bind(peer, "shared-acp");
+    if (kind !== "unsubmitted") a.startPrompt(peer);
     a.markStalled(active.id, REAUTH_WAITING_TEXT, "2026-12-22T00:00:00.000Z");
     const proof = successfulTurn(store, "working", identity(), "2026-12-22T00:00:01.000Z");
-    expect(a.claimReauthProof(a.get(active.id)!, proof.id)).toBe(false);
-    expect(a.get(active.id)).toMatchObject({ state: "suspended", automaticReauthProof: null });
+    expect(a.claimReauthProof(a.get(active.id)!, proof.id)).toBe(true);
+    expect(acceptReauthWait(a, active.id)).not.toBeNull();
   });
 });
 
@@ -119,7 +193,7 @@ it.each([false, true])("uses the existing native continuation once; auth fails a
     expect(held).toMatchObject({ state: "suspended", promptStarted: true });
     if (failsAgain) await fs.writeFile(path.join(h.root, "auth.failure"), "still requires sign-in");
     else await fs.rm(path.join(h.root, "auth.failure"), { force: true });
-    // Boundary fixture records a different completed provider turn; original continuation is real sessiond/ACP.
+    // The independent provider-message observation is synthetic; continuation uses real sessiond/ACP.
     const proof = successfulTurn(h.store, "independent-proof", held.identity, new Date(Date.now() + 1).toISOString());
     await orch.reconcileRemoteRecoveries();
     await (orch as any).settleTrackedContinuations();

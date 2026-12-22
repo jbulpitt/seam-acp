@@ -212,3 +212,108 @@ it.each(["unchanged-default", "wrong-slot", "wrong-submission", "wrong-session"]
       await original?.catch(() => {});
     }
   }, 25_000);
+
+
+it.each(["boot", "sweep"].flatMap(via => ["agent", "host", "model", "effort"].map(change => ({ change, via }))))(
+  "cold controller re-attaches as started, then applies a saved $change ($via path)", async ({ change, via }) => {
+    const h = await savedSessionHost({ ...executables, promptGate: true });
+    const profile = { id: "codex", defaultModel: "old",
+      staticModels: ["old", "new"].map(modelId => ({ modelId, name: modelId })),
+      effort: { mechanism: "meta", configId: "effort", levels: ["low", "high"] },
+      spawn() { throw new Error("only the owned bridge fixture may spawn"); },
+    } as unknown as AgentAdapter;
+    const other = { ...profile, id: "other" } as AgentAdapter;
+    const catalog = fixtureModelCatalog([profile, other]);
+    const model = catalog.model.bind(catalog);
+    vi.spyOn(catalog, "model").mockImplementation((binding, id) => {
+      const row = model(binding, id);
+      return row ? { ...row, applicationMode: "reload" } : null;
+    });
+    const threadPresets = new Map<string, ThreadPreset>([[h.record.channelRef, { location: "fixture" }]]);
+    const routers: SessionRouter[] = [];
+    const bound: string[] = [];
+    const makeRouter = () => {
+      const router = new SessionRouter({ store: h.store, logger, profiles: [profile, other], modelCatalog: catalog,
+        defaultAgentId: "codex", defaultModel: "old", defaultCwd: h.root, threadPresets,
+        seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
+          bindSessionLocation: (_id: string, location: string) => { bound.push(location); },
+          // The newly chosen host is offline: re-attaching must not depend on it.
+          muxForLocation: (location: string) => location === "fixture" ? h.mux : undefined } });
+      routers.push(router);
+      return router;
+    };
+    const saved = (selected: { model: string; reasoningEffort: string }, agentId = "codex") =>
+      h.store.upsert({ ...h.store.get(h.record.id)!, agentId, configJson: JSON.stringify(selected) });
+    let original: Promise<unknown> | undefined;
+    try {
+      saved({ model: "old", reasoningEffort: "low" });
+      const previous = makeRouter();
+      const old = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
+      const slot = old.getSlot()!;
+      h.store.turnAttempts.registerOwner("original-controller");
+      const attempt = h.store.turnAttempts.claim({ id: "started-original", target: h.record.channelRef,
+        targetPlatform: "discord", prompt: "held synthetic reply", session: "live", kind: "parked" },
+      executionIdentity({ agent: "codex", location: "fixture", model: "old", effort: "low", cwd: h.root,
+        config: h.store.get(h.record.id)!.configJson }), "original-controller");
+      h.store.turnAttempts.bind(attempt, SAVED_SESSION);
+      h.store.turnAttempts.startPrompt(attempt);
+      original = old.prompt("held synthetic reply", [], { onRemoteRecovery: binding => {
+        h.store.turnAttempts.recordRemoteRecovery(attempt, { ...binding, location: "fixture" });
+      }, onRemoteRecoveryReleased: binding => {
+        h.store.turnAttempts.releaseRemoteRecovery(attempt, { ...binding, location: "fixture" });
+      } });
+      void original.catch(() => {});
+      await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+      const submissionId = h.store.turnAttempts.get(attempt.id)!.remoteRecovery!.submissionId;
+      await previous.disposeAll();
+      h.store.turnAttempts.suspend(attempt.id, "original-controller");
+      h.reconnectController(true);
+
+      // The change was saved while the turn ran; the restart dropped its queue entry.
+      if (change === "agent") saved({ model: "old", reasoningEffort: "low" }, "other");
+      if (change === "host") threadPresets.set(h.record.channelRef, { location: "elsewhere" });
+      if (change === "model") saved({ model: "new", reasoningEffort: "low" });
+      if (change === "effort") saved({ model: "old", reasoningEffort: "high" });
+      const cold = makeRouter();
+      const owner = (await h.slots.listSlots()).health.find(row => row.slot === slot) as any;
+      let retained;
+      if (via === "boot") {
+        const child = h.mux.adopt!(slot, { allowAppTraffic: true, afterSeq: owner.outputAckedThrough });
+        retained = cold.adoptRecoveryRuntime(h.store.get(h.record.id)!, child, SAVED_SESSION,
+          undefined, submissionId, "fixture");
+      } else {
+        const record = cold.retainedSlotSession("fixture", owner);
+        expect(record?.id).toBe(h.record.id);
+        retained = cold.rebindRetainedSlot(record!, owner, "fixture")!;
+      }
+      expect(retained.getSlot()).toBe(slot);
+      expect((retained as any).profile.id).toBe("codex");
+      expect(retained.modelOverride).toBe("old");
+      expect(retained.effortOverride).toBe("low");
+      expect(bound.at(-1)).toBe("fixture");
+      expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+      expect(h.commands.filter(row => row.type === "kill")).toHaveLength(0);
+
+      await h.releasePrompt();
+      await vi.waitFor(async () => expect((await h.slots.listSlots()).health
+        .find(row => row.slot === slot)?.recovery?.phase).toBe("succeeded"));
+      const replay = await h.slots.replay(slot, 0);
+      replay.activate();
+      const result = replay.result.frames.find(frame => frame.type === "recovery_result")?.recoveryResult as RemoteRecoveryResult;
+      expect(h.store.turnAttempts.adoptRemoteResult(h.store.turnAttempts.get(attempt.id)!, result, {
+        id: attempt.id, target: h.record.channelRef, status: "completed", output: result.text,
+        stopReason: "end_turn", finishedUtc: result.finishedUtc,
+      })).toBe(true);
+      cold.releaseRecoveryRuntime(h.record.id, retained, true);
+      await cold.applyPendingRuntimeTransition(h.record.id);
+      expect(cold.hasRuntime(h.record.id)).toBe(false);
+      expect(h.store.get(h.record.id)?.acpSessionId)
+        .toBe(change === "agent" || change === "host" ? "" : SAVED_SESSION);
+    } finally {
+      await h.releasePrompt();
+      for (const router of routers) await router.disposeAll();
+      await h.close();
+      await original?.catch(() => {});
+      vi.restoreAllMocks();
+    }
+  }, 35_000);

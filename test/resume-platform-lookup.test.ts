@@ -78,6 +78,32 @@ async function reconcileLookup(orch: any): Promise<void> {
 }
 
 describe.each(["discord", "google-chat"])("%s temporary platform lookup", platform => {
+  it.each(["dispatch", "schedule", "inbound"] as const)("a person can cancel parked %s work during a lookup outage", async source => {
+    const { id, orch, watcher } = setup(platform, source);
+    orch.adapter.getThreadLiveState.mockRejectedValue(new Error("lookup remains unavailable during Cancel"));
+    await orch.postParkedTurnNotice("worker", store.turnAttempts.get(id)!, "original runtime refusal");
+    expect(store.turnAttempts.get(id)?.state).toBe("suspended");
+    const card = store.listOpenChoiceCards(platform, "worker")[0]!;
+    const cancelIndex = card.options.findIndex(option => parkedTurnAction(option.payload)?.action === "cancel");
+    expect(cancelIndex).toBeGreaterThanOrEqual(0);
+    const requeue = vi.spyOn(watcher, "requeueStale"), schedule = vi.spyOn(orch, "runScheduledPrompt"),
+      inbound = vi.spyOn(orch, "startRecoveredInbound");
+    orch.adapter.getThreadLiveState.mockClear();
+    const reply = vi.fn(async () => {});
+    await orch.handleChoiceCardInteraction({ kind: "button", channel: { platform, id: "worker", parentId: "parent" },
+      customId: makeChoiceCustomId(card.id, cancelIndex), messageId: card.messageId, userId: "operator", userName: "Operator",
+      replyEphemeral: vi.fn(async () => {}), followUpEphemeral: reply });
+    expect(reply).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Cancelled"));
+    expect(store.turnAttempts.get(id)).toMatchObject({ state: "cancelled", promptStarted: true, acpSessionId: "original-acp" });
+    expect(store.getChoiceCard(card.id)?.status).not.toBe("open");
+    expect(requeue).not.toHaveBeenCalled(); expect(schedule).not.toHaveBeenCalled(); expect(inbound).not.toHaveBeenCalled();
+    if (source === "schedule") {
+      expect(orch.adapter.getThreadLiveState).not.toHaveBeenCalled();
+      expect(store.scheduledOccurrences.get(id)?.settled).toBe(true);
+    }
+    if (source === "inbound") expect(store.getInbound("message")?.state).toBe("completed");
+  });
+
   it("an already-expired scheduled reclaim stays suspended with its cause and usable Resume/Cancel card", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);

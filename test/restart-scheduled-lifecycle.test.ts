@@ -774,25 +774,31 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       expect(transport.prompt).toHaveBeenCalledTimes(1);
     });
 
-  it.each(['live', 'isolated'] as const)("cancels submitted %s work when target preconditions leave only Cancel", async mode => {
+  it.each(['live', 'isolated'] as const)("retains submitted %s work on lookup failure until the operator cancels", async mode => {
     const h = setup(mode); simulateRetiredOwnerProcess();
     const first = h.make(); const key = scheduledOccurrenceKey(h.row.id);
     transport.prompt.mockImplementationOnce(async () => { first.suspendForRestart(); throw new Error('cutoff'); });
     await first.runScheduledPrompt(h.row.id, key);
-    Object.assign(h.adapter, { getThreadLiveState: async () => { throw new Error('synthetic precondition outage'); } });
-    await h.make().runScheduledPrompt(h.row.id, key);
+    const lookup = vi.fn(async () => { throw new Error('synthetic precondition outage'); });
+    Object.assign(h.adapter, { getThreadLiveState: lookup });
+    const recovery = h.make();
+    await recovery.runScheduledPrompt(h.row.id, key);
+    expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: 'suspended', promptStarted: true,
+      stalledReason: expect.stringContaining('synthetic precondition outage') });
+    expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(false);
+    expect(transport.prompt).toHaveBeenCalledTimes(1);
+    expect(h.adapter.sendMessage.mock.calls.some(call => call[1].includes('Cancelled turn'))).toBe(false);
+    lookup.mockClear();
+    expect(await recovery['performWorkflowAction']('cancel', key.id, h.row.channelRef)).toContain('Cancelled');
+    expect(lookup).not.toHaveBeenCalled();
     expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: 'cancelled', promptStarted: true });
     expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(true);
     expect(transport.prompt).toHaveBeenCalledTimes(1);
-    const causes = h.adapter.sendMessage.mock.calls.filter(call => call[1].includes('Cancelled turn'));
-    expect(causes).toHaveLength(1);
-    expect(causes[0]?.[1]).toContain('synthetic precondition outage');
-    expect(causes[0]?.[1]).not.toContain('prompt was never sent');
+    expect(h.store.turnAttempts.get(key.id)?.stalledReason).toContain('synthetic precondition outage');
     Object.assign(h.adapter, { getThreadLiveState: async () => ({ locked: false, archived: false }) });
     transport.prompt.mockResolvedValue({ stopReason: 'end_turn' });
     await h.make().runScheduledPrompt(h.row.id, key);
     expect(transport.prompt).toHaveBeenCalledTimes(1);
-    expect(h.adapter.sendMessage.mock.calls.filter(call => call[1].includes('Cancelled turn'))).toHaveLength(1);
   });
 
   it("freezes identity before publication even if the later runner setup fails", async () => {

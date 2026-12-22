@@ -222,7 +222,7 @@ import {
 } from "../../core/reauth-negotiation.js";
 import { reauthAcceptAttemptId, reauthChoiceSpec } from "../../core/reauth-card.js";
 import { parkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext, type ParkedTurnAction } from "../../core/parked-turn-card.js";
-import { continuationRecoveryAction, continuationRecoveryBinding, continuationRecoveryCardId,
+import { continuationRecoveryAction, continuationRecoveryBinding, continuationRecoveryCardId, continuationRecoveryCardPrefix,
   continuationRecoveryChoice, continuationRecoveryMatches, type ContinuationRecoveryAction } from "../../core/continuation-recovery-card.js";
 import { readDefaultBranchHead } from "../../core/dispatch/default-branch-head.js";
 
@@ -19940,17 +19940,13 @@ export class Orchestrator {
 
   private async retireParkedTurnCards(attemptId: string): Promise<void> {
     const attempt = this.store.turnAttempts.get(attemptId);
+    for (const card of this.store.listChoiceCardsByIdPrefix(continuationRecoveryCardPrefix(attemptId))) {
+      await this.settleContinuationRecoveryCard(card, attempt);
+    }
     const target = attempt?.spec.target;
     // A human accept closes its card first; an open sign-in card survived automatic recovery.
     const automatic = attempt?.state === "completed" && attempt.outcome?.status === "completed";
     for (const card of this.store.listOpenChoiceCards(attempt ? this.platformForAttempt(attempt) : target ? this.platformForChannel(target) : PLATFORM)) {
-      if (card.options.some(option => continuationRecoveryAction(option.payload)?.attemptId === attemptId)) {
-        if (this.store.completeChoiceCard(card.id, card.channelRef,
-          attempt?.state === "cancelled" ? "This attempt was stopped." : "This attempt has recovered or finished.")) {
-          await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
-        }
-        continue;
-      }
       if (card.options.some(option => parkedTurnAction(option.payload)?.attemptId === attemptId)
         && (automatic && card.options.some(option => reauthAcceptAttemptId(option.payload) === attemptId)
           ? this.store.completeChoiceCard(card.id, card.channelRef, "Resumed automatically after provider sign-in was restored.")
@@ -20026,11 +20022,25 @@ export class Orchestrator {
     return null;
   }
 
+  private async settleContinuationRecoveryCard(card: ChoiceCard, attempt: TurnAttempt | null): Promise<void> {
+    if (attempt?.state !== "completed" && attempt?.state !== "cancelled") return;
+    const status = attempt.state === "cancelled" ? "Stopped"
+      : attempt.outcome?.status === "failed" ? `Failed: ${attempt.outcome.error}` : "Completed";
+    const note = `Recovery settled: ${status}.`;
+    if (card.body?.endsWith(note)) return;
+    this.store.completeChoiceCard(card.id, card.channelRef, note);
+    this.store.setChoiceBody(card.id, `${card.body ?? ""}\n\n${note}`);
+    await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
+  }
+
   private async refreshContinuationRecoveryCards(): Promise<void> {
-    for (const platform of [PLATFORM, "google-chat"]) {
-      for (const card of this.store.listOpenChoiceCards(platform)) {
-        const request = card.options.map(option => continuationRecoveryAction(option.payload)).find(Boolean);
-        if (!request) continue;
+    for (const card of this.store.listChoiceCardsByIdPrefix("recovery-")) {
+      const request = card.options.map(option => continuationRecoveryAction(option.payload)).find(Boolean);
+      if (!request) continue;
+      const attempt = this.store.turnAttempts.get(request.attemptId);
+      if (attempt?.state === "completed" || attempt?.state === "cancelled") {
+        await this.settleContinuationRecoveryCard(card, attempt);
+      } else if (card.status === "open") {
         const refusal = this.continuationRecoveryRefusal(request);
         if (refusal && this.store.completeChoiceCard(card.id, card.channelRef, refusal)) {
           await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);

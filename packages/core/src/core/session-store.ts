@@ -2902,6 +2902,12 @@ export class SessionStore {
       .map(mapChoice);
   }
 
+  listChoiceCardsByIdPrefix(prefix: string): ChoiceCard[] {
+    return this.db.prepare<[string, string], ChoiceRow>(
+      "SELECT * FROM choice_cards WHERE id >= ? AND id < ? ORDER BY created_utc")
+      .all(prefix, prefix + "\uffff").map(mapChoice);
+  }
+
   /**
    * Atomic first claim (D10): insert (choice_id, user_id) and increment
    * click_count, or abort. Unique PK makes double-click a loser.

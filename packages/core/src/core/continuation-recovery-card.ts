@@ -38,7 +38,11 @@ export function continuationRecoveryAction(payload?: string): ContinuationRecove
 }
 
 export function continuationRecoveryCardId(attempt: TurnAttempt): string {
-  return `recovery-${identityHash(attempt.id).slice(0, 24)}-${attempt.generation}`;
+  return continuationRecoveryCardPrefix(attempt.id) + attempt.generation;
+}
+
+export function continuationRecoveryCardPrefix(attemptId: string): string {
+  return `recovery-${identityHash(attemptId).slice(0, 24)}-`;
 }
 
 /** Persistent choice actions carry ownership, never a replacement prompt. */

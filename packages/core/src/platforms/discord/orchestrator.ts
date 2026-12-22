@@ -16726,18 +16726,21 @@ export class Orchestrator {
 
   /** Release terminal occurrences before timers start; delivery remains recoverable. */
   private async recoverScheduledOutput(): Promise<void> {
-    for (const attempt of this.store.turnAttempts.listScheduledOutputCandidates()) {
-      const occurrence = this.store.scheduledOccurrences.get(attempt.id);
-      if (!occurrence) continue;
-      if (attempt.state === "cancelled") {
-        if (!occurrence.settled) await this.settleScheduleCancellation(occurrence);
-        continue;
-      }
-      this.store.scheduledOccurrences.settle(attempt.id);
-      try {
-        await this.deliverScheduledCompletion(occurrence, attempt);
-      } catch (err) {
-        this.logger.warn({ id: attempt.id, err }, "captured scheduled output delivery deferred");
+    for (const state of ["cancelled", "completed"] as const) {
+      for (const attempt of this.store.turnAttempts.listScheduledOutputCandidates(state)) {
+        const occurrence = this.store.scheduledOccurrences.get(attempt.id);
+        if (!occurrence) continue;
+        if (state === "cancelled") {
+          if (!occurrence.settled) await this.settleScheduleCancellation(occurrence);
+          continue;
+        }
+        if (occurrence.settled && this.store.turnAttempts.isDeliveryDispositionTerminal(attempt.id)) continue;
+        this.store.scheduledOccurrences.settle(attempt.id);
+        try {
+          await this.deliverScheduledCompletion(occurrence, attempt);
+        } catch (err) {
+          this.logger.warn({ id: attempt.id, err }, "captured scheduled output delivery deferred");
+        }
       }
     }
   }

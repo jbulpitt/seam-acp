@@ -1273,20 +1273,26 @@ export class TurnAttemptStore {
 
   /** Completed SQL attempts also suppress obsolete legacy ledger rows. */
   hasWorkflowAttempt(id: string, target?: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM turn_attempts WHERE id=? AND state IN ('completed','suspended')
+    const exists = this.db.prepare(`SELECT 1 FROM turn_attempts WHERE id=? AND state IN ('completed','suspended')
       ${target ? "AND json_valid(spec_json) AND json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.target')=?" : ""}`)
       .get(id, ...(target ? [target] : []));
+    if (!exists) return false;
+    // Only overlapping legacy rows need this read; unreadable modern rows did
+    // not suppress them in the original inventory either.
+    try { return this.get(id) !== null; }
+    catch (err) {
+      console.error("dispatch: unreadable SQL attempt; other attempts remain available", id, err);
+      return false;
+    }
   }
 
-  listScheduledOutputCandidates(): TurnAttempt[] {
+  listScheduledOutputCandidates(state: "cancelled" | "completed"): TurnAttempt[] {
     return this.readSelected(this.db.prepare(`SELECT a.id FROM turn_attempts a
       JOIN scheduled_occurrences o ON o.id=a.id
-      WHERE a.source='schedule' AND (
-        (a.state='cancelled' AND o.settled IS NOT 1) OR
-        (a.state='completed' AND (o.settled IS NOT 1 OR
-          (a.delivery_done IS NOT 1 AND COALESCE(a.delivery_abandoned_reason,'')=''
-            AND COALESCE(a.delivery_uncertain_reason,'')=''))))
-      ORDER BY CASE a.state WHEN 'cancelled' THEN 0 ELSE 1 END,a.id`).all() as { id: string }[]);
+      WHERE a.source='schedule' AND a.state=? AND ${state === "cancelled" ? "o.settled IS NOT 1"
+        : `(o.settled IS NOT 1 OR (a.delivery_done IS NOT 1 AND COALESCE(a.delivery_abandoned_reason,'')=''
+          AND COALESCE(a.delivery_uncertain_reason,'')=''))`}
+      ORDER BY a.id`).all(state) as { id: string }[]);
   }
 
   listInboundOutputCandidates(state: "cancelled" | "completed", unfinished: readonly string[] = []): TurnAttempt[] {

@@ -80,7 +80,7 @@ it("matches scheduled and inbound recovery candidates before decoding settled hi
     const o = store.scheduledOccurrences.get(a.id);
     return o && (state === "cancelled" ? !o.settled : !o.settled || !store.turnAttempts.isDeliveryDispositionTerminal(a.id));
   }));
-  expect(store.turnAttempts.listScheduledOutputCandidates()).toEqual(oldScheduled);
+  expect(["cancelled", "completed"].flatMap(state => store.turnAttempts.listScheduledOutputCandidates(state as any))).toEqual(oldScheduled);
   const unfinished = ["inbound-legacy"];
   for (const [id, state, admission, patch] of [
     ["inbound-cancel-pending", "cancelled", "pending", {}],

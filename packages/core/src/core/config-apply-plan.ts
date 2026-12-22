@@ -787,7 +787,7 @@ export class ConfigApplyPlan {
           current = this.store.get(record.id) ?? current;
         }
         if (prepared.permission) await this.runtime.applyPermissionMode(current);
-        await this.runtime.applySavedSelection(current, before);
+        await this.runtime.applySavedSelection(current, before, { keepSessionOnCwdChange: true });
         if (opts.applyName) await this.identityEffects.flush(record.id);
         const committed = this.store.get(record.id) ?? current;
         return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false,

@@ -6,7 +6,7 @@ import { executionIdentity } from "../packages/core/src/core/dispatch/execution-
 
 describe("actual continuation refusal presentation", () => {
   it("routes a refused fixture session/load through the runtime watcher to one recovery card", async () => {
-    const h = await savedSessionHost({ sessionGone: true });
+    const h = await savedSessionHost({ failLoad: true });
     const router = h.makeRouter();
     const sendChoiceCard = vi.fn(async (channel: unknown) => ({ channel, id: "real-refusal-card" }));
     const orch = h.makeOrchestrator(router, { sendChoiceCard, editChoiceCard: async () => {},

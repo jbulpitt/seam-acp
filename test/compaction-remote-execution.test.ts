@@ -11,7 +11,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
-import { classifyAgyError, type AgentAdapter } from "@seam/adapters";
+import { classifyAgyError, claudeSessionMetadata, type AgentAdapter } from "@seam/adapters";
 import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
@@ -26,6 +26,7 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 function setup(location = REMOTE, options: { agentId?: string; failPrompt?: boolean;
+  effort?: AgentAdapter["effort"]; newSessionMeta?: AgentAdapter["newSessionMeta"];
   inspectPrompt?: (text: string) => Promise<void>; logger?: any } = {}) {
   const cwd = mkdtempSync(path.join(tmpdir(), "seam-480-"));
   cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
@@ -38,7 +39,8 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
   } }));
   const store = new SessionStore(path.join(cwd, "test.db"));
   cleanups.push(() => store.close());
-  const calls = { prompts: [] as any[], children: [] as any[] };
+  const calls = { prompts: [] as any[], children: [] as any[], newSessions: [] as any[],
+    configChanges: [] as any[], servedEfforts: [] as string[] };
   function spawn() {
     const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
     const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr, slot: calls.children.length,
@@ -47,11 +49,28 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
     calls.children.push(child);
     const configOptions = [{ id: "model", name: "Model", type: "select" as const, currentValue: MODEL,
       options: [{ value: MODEL, name: MODEL }] }];
+    let currentEffort = "high";
+    if (options.effort?.mechanism === "configOption") configOptions.push({
+      id: options.effort.configId!, name: "Effort", type: "select", currentValue: currentEffort,
+      options: ["low", "high"].map(value => ({ value, name: value })),
+    });
     agent({ name: "synthetic-480" })
       .onRequest(methods.agent.initialize, () => ({ protocolVersion: PROTOCOL_VERSION, agentCapabilities: { loadSession: true } }))
-      .onRequest(methods.agent.session.new, () => ({ sessionId: "compaction-acp", configOptions }))
+      .onRequest(methods.agent.session.new, ({ params }) => {
+        calls.newSessions.push(params);
+        currentEffort = (params._meta?.claudeCode as any)?.options?.effort ?? currentEffort;
+        return { sessionId: "compaction-acp", configOptions };
+      })
+      .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
+        calls.configChanges.push(params);
+        const option = configOptions.find(option => option.id === params.configId);
+        if (option && typeof params.value === "string") option.currentValue = params.value;
+        if (params.configId === options.effort?.configId && typeof params.value === "string") currentEffort = params.value;
+        return { configOptions };
+      })
       .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
         calls.prompts.push(params);
+        calls.servedEfforts.push(currentEffort);
         await options.inspectPrompt?.(params.prompt.map(part => part.type === "text" ? part.text : "").join(""));
         if (options.failPrompt) throw RequestError.invalidParams({ errorKind: "invalid_request",
           agentId: options.agentId ?? "agy" }, "fixture compaction helper failed");
@@ -66,7 +85,8 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
   const localSpawn = vi.fn(spawn), remoteSpawn = vi.fn(spawn), localDelete = vi.fn(async () => {});
   const profile = { id: options.agentId ?? "agy", displayName: "Synthetic", defaultModel: MODEL,
     classifyError: classifyAgyError,
-    effort: { mechanism: "spawnArgs", levels: ["high"] }, spawn: localSpawn,
+    effort: options.effort ?? { mechanism: "spawnArgs", levels: ["high"] }, spawn: localSpawn,
+    ...(options.newSessionMeta ? { newSessionMeta: options.newSessionMeta } : {}),
     sessionManager: { deleteSession: localDelete, getTranscript: async () => "" } } as unknown as AgentAdapter;
   const now = new Date().toISOString();
   const record = { id: "discord:author", platform: "discord", channelRef: "author", parentRef: "parent",
@@ -108,6 +128,41 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
 }
 
 describe("#480 compaction execution boundary", () => {
+  it.each(["local", REMOTE])("applies pinned Codex seed effort before prompting on %s", async location => {
+    const h = setup(location, { agentId: "codex",
+      effort: { mechanism: "configOption", configId: "reasoning_effort", levels: ["low", "high"] } });
+    const orch = h.make() as any;
+    expect(await orch.seedNewSession({ profile: h.profile, restrictionChannelId: "parent", cwd: h.cwd,
+      location, sessionId: h.record.id, model: MODEL, effort: "low", summary: "rebuild seed", leadIn: null,
+    })).toBe("compaction-acp");
+    expect(h.calls.configChanges).toEqual([{ sessionId: "compaction-acp", configId: "reasoning_effort", value: "low" }]);
+    expect(h.calls.servedEfforts).toEqual(["low"]);
+    expect(h.calls.prompts[0].prompt[0].text).toBe("rebuild seed");
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("live-session-untouched");
+  });
+
+  it.each(["codex", "claude"])("leaves unset %s seed effort at the provider default", async agentId => {
+    const h = setup(REMOTE, { agentId,
+      effort: { mechanism: agentId === "codex" ? "configOption" : "meta", configId: "reasoning_effort", levels: ["low", "high"] },
+      ...(agentId === "claude" ? { newSessionMeta: (model, effort) => claudeSessionMetadata({ defaultModel: MODEL }, model, effort) } : {}),
+    });
+    await (h.make() as any).seedNewSession({ profile: h.profile, restrictionChannelId: "parent", cwd: h.cwd,
+      location: REMOTE, sessionId: h.record.id, model: MODEL, summary: "compaction seed" });
+    expect(h.calls.configChanges).toEqual([]);
+    expect(h.calls.servedEfforts).toEqual(["high"]);
+  });
+
+  it("preserves Claude's pinned effort metadata for the seed", async () => {
+    const h = setup(REMOTE, { agentId: "claude", effort: { mechanism: "meta", levels: ["low", "high"] },
+      newSessionMeta: (model, effort) => claudeSessionMetadata({ defaultModel: MODEL }, model, effort),
+    });
+    await (h.make() as any).seedNewSession({ profile: h.profile, restrictionChannelId: "parent", cwd: h.cwd,
+      location: REMOTE, sessionId: h.record.id, model: MODEL, effort: "low", summary: "rebuild seed", leadIn: null });
+    expect(h.calls.newSessions[0]._meta.claudeCode.options.effort).toBe("low");
+    expect(h.calls.configChanges).toEqual([]);
+    expect(h.calls.servedEfforts).toEqual(["low"]);
+  });
+
   it.each(["local", REMOTE])("waits for %s to reconnect before staging a large input", async location => {
     let available = false;
     let reconnect: ((location: string) => void) | undefined;

@@ -32,8 +32,9 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.store.getParkedByChannel(platform, h.channel.id)?.prompt).toBe("NEXT_BATCH");
   });
 
-  it("interrupts using all queued text and distinct attachments, with no prompt entry or overlap", async () => {
+  it.each([true, false])("interrupts using all queued text and distinct attachments without overlap (embeddedContext=%s)", async embeddedContext => {
     const h = await fixture(platform);
+    h.runtime.getPromptCapabilities = () => ({ embeddedContext });
     await h.command("mode", "queue-mode", "on");
     await h.message("a", "ACTIVE"); await h.began.promise;
     const file = (s: string) => [{ filename: "same.txt", contentType: "text/plain", size: s.length, url: `data:text/plain;base64,${Buffer.from(s).toString("base64")}` }];
@@ -48,10 +49,12 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.prompts[1]).toContain("FIRST\n\n---\n\nSECOND");
     expect(h.maxConcurrent()).toBe(1);
     expect(h.store.get(h.record.id)?.acpSessionId).toBe("same-acp");
-    expect(h.hub.writeAttachment.mock.calls.map((c: any) => c[3]?.toString())).toEqual(["binary"]);
-    const inline = (h.runtime.prompt.mock.calls[1] as any)[1] as Array<{ filename: string; url: string }>;
-    expect(inline.map(a => Buffer.from(a.url.split(",")[1]!, "base64").toString()).sort()).toEqual(["one", "two"]);
-    expect(new Set(inline.map(a => a.filename)).size).toBe(2);
+    const staged = h.hub.writeAttachment.mock.calls;
+    expect(staged.map((c: any) => c[3]?.toString())).toEqual(embeddedContext ? ["binary"] : ["one", "binary", "two"]);
+    expect(new Set(staged.map((c: any) => c[2])).size).toBe(staged.length);
+    const inline = ((h.runtime.prompt.mock.calls[1] as any)[1] ?? []) as Array<{ filename: string; url: string }>;
+    expect(inline.map(a => Buffer.from(a.url.split(",")[1]!, "base64").toString()).sort()).toEqual(embeddedContext ? ["one", "two"] : []);
+    expect(new Set(inline.map(a => a.filename)).size).toBe(inline.length);
     expect(h.panels.get(card.messageId)?.panel.actions ?? []).toEqual([]);
     if (platform === "google-chat") expect(h.posted.filter(p => p.text?.includes("SYNTHETIC_FINAL")).at(-1)?.channel.id).toBe("home.topic-a");
   });

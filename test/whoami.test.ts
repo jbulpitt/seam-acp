@@ -3,6 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import { asLocalAdapter } from "@seam/adapters";
 import { dispatchBridgeRpc } from "../packages/bridge/src/rpc.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pino } from "pino";
+import { SessionRouter } from "../packages/core/src/core/session-router.js";
+import { SessionStore } from "../packages/core/src/core/session-store.js";
+import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 
 function fixture(agentId: string, location: string, rpcOverride?: () => Promise<unknown>, whoami?: () => Promise<any>) {
   const profile = asLocalAdapter({
@@ -29,6 +36,28 @@ function fixture(agentId: string, location: string, rpcOverride?: () => Promise<
 }
 
 describe("/seam whoami", () => {
+  it("keeps the old-bridge cause through the real SessionRouter with missing host metadata", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-whoami-metadata-"));
+    const store = new SessionStore(path.join(dir, "sessions.db"));
+    try {
+      const spawn = vi.fn(() => { throw new Error("provider must not start"); });
+      const profiles = [asLocalAdapter({ id: "codex", harness: "codex", displayName: "codex", defaultModel: "default", spawn })];
+      const router = new SessionRouter({ logger: pino({ level: "silent" }) as any, store, profiles,
+        modelCatalog: fixtureModelCatalog(profiles), profileMetadata: () => undefined,
+        defaultAgentId: "codex", defaultModel: "default", defaultCwd: dir,
+        threadPresets: new Map([["thread", { location: "remote" }]]) });
+      expect(router.getProfile("codex", "remote")?.harness).toBe("unknown");
+      const h = fixture("codex", "remote", async () => null);
+      Object.assign(h.orch, { router, config: { REPOS_ROOT: dir } });
+      await h.orch.cmdWhoami(h.interaction);
+      expect(h.rpc).toHaveBeenCalledWith("remote", "whoami", {}, "codex");
+      expect(h.interaction.editReply).toHaveBeenCalledWith({ content: "Agent `codex` (codex) does not expose account info." });
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      store.close(); fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each(["codex", "agy", "grok"])("reports %s's absent account-info capability on either host", async agentId => {
     for (const location of ["local", "remote"]) {
       const { orch, interaction, rpc } = fixture(agentId, location);

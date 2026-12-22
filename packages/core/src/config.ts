@@ -384,8 +384,6 @@ const Schema = z.object({
   AGY_DEFAULT_MODEL: z.string().default(""),
   /** Optional native static catalog; the package collector does not consume it. */
   AGY_MODELS: ModelsListSchema,
-  /** Package-backed model used by the tool-mediated image inspector. */
-  AGY_VISION_MODEL: z.string().default("gemini-3.7-flash-high"),
 
   /**
    * Register the OpenAI Codex agent: `@agentclientprotocol/codex-acp` — a
@@ -407,7 +405,8 @@ const Schema = z.object({
    * Register the xAI Grok Build agent.  The `grok` CLI speaks ACP natively
    * via `grok agent stdio` — no separate adapter is needed.
    * When enabled, a "Grok Build" profile appears in `/seam config agent`.
-   * false → not registered.
+   * false hides Grok fleet-wide and refuses new turns. Saved settings and
+   * already-running work are retained; true plus a redeploy restores access.
    */
   GROK_ENABLED: z
     .enum(["true", "false"])

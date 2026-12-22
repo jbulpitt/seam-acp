@@ -227,15 +227,18 @@ Session history recovery (four distinct operations):
 - `/seam config reset` — blank ACP session, no history loaded.
 - **Rebuild** (`/seamadmin rebuild` or the sessions-card Rebuild button) — deterministic Discord reconstruction. No summarizer/model calls except the one destination seed turn. The seed can use up to 60% of the destination model's context window.
 - **Compact from Thread** (`/seamadmin compact-thread` or the sessions-card Compact from Thread button) — the former Rebuild: Discord history summarized by a model, then seeded.
-- **Premium Compact (Discord)** — multi-stage AGY analysis, then a destination seed.
+- **Premium Compact (Discord)** — multi-stage AGY analysis, selecting `gemini-helium-high` or `gemini-3.8-flash-high` in that order from the executor’s own catalog, then a destination seed.
 
 Interactive pickers use buttons for ≤15 choices (laid out across up to 3 rows of 5) and a select menu for 16–25.
 
 Free-form messages in a thread are sent straight to the agent. You can attach
 files to a message and they'll be forwarded as ACP content blocks: images and
 text-ish files (markdown, source code, JSON, CSV, logs, etc.) are inlined when
-the agent supports it; everything else is sent as a CDN link the agent can
-fetch. Limits per message: 8 attachments, 5 MB each, text inlined up to 256 KB.
+the agent supports it. Text is embedded only when the agent supports embedded
+context and the file is at most 256 KiB. Other files, including larger text,
+are saved on the agent host and passed by path (up to 100 MiB per file).
+The inline mapper accepts at most 8 attachments; its existing limits apply to
+inline images.
 
 If the agent emits an image, audio file, or embedded resource (in a tool
 result or its own message stream), the bot uploads it to the thread as a

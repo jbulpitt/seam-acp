@@ -35,6 +35,7 @@ interface SlotBinding {
   gap?: { afterSeq: number; firstAvailableSeq: number; droppedFrames: number };
   exitSeen?: boolean;
   reportingRecovery?: boolean;
+  initializing?: Promise<void>;
   /** Dead bindings retain output; only a fresh configure permits a replacement child.
    * Unlike exitSeen, this survives replay cursor resets. */
   dead?: boolean;
@@ -128,26 +129,14 @@ export class SupervisedSlots {
 
   async rebind(): Promise<SessiondListSlotsResult> {
     const listed = await this.options.client.listSlots();
-    for (const health of listed.health) {
-      // Dead slots remain replayable but cannot accept input.
-      this.bindings.set(health.slot, {
-        mode: "idle",
-        buffered: new Map(),
-        ...(!health.alive ? { dead: true } : {}),
-      });
-      // Idle subscription: rebuilds stderr and recovery records from the
-      // retained log and keeps them current, without forwarding anything.
-      try {
-        await this.options.client.subscribe({ slot: health.slot, afterSeq: 0 }, (event) => this.onEvent(health.slot, event));
-      } catch (error) {
-        if (!(error instanceof SessiondClientError) || error.code !== "slot_not_alive") throw error;
-        this.undeliverable.set(health.slot, error.message);
-        console.error(`[bridge] slot ${health.slot} disabled: ${error.message}`);
-      }
-    }
-    // Read output expires from the log after a few minutes, so a long turn's
-    // recovery record may no longer be there. Ask each live child for it.
-    const live = listed.health.filter((health) => health.alive && health.attached);
+    for (const health of listed.health) await this.bindRetainedSlot(health);
+    await this.refreshRetainedState(listed.health);
+    return listed;
+  }
+
+  private async refreshRetainedState(health: SessiondListSlotsResult["health"]): Promise<void> {
+    // Acknowledged identity can expire from the retained output log.
+    const live = health.filter((health) => health.alive && health.attached);
     await Promise.all(live.map((health) => this.writeControl(health.slot, {
       v: ADAPTER_CHILD_PROTOCOL_VERSION,
       type: "report_recovery",
@@ -156,7 +145,25 @@ export class SupervisedSlots {
     while (Date.now() < deadline && live.some((health) => !this.recoveries.has(health.slot) && !this.sessions.has(health.slot))) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    return listed;
+  }
+
+  private bindRetainedSlot(health: SessiondListSlotsResult["health"][number], refresh = false): Promise<void> {
+    // Dead bindings retain replay; only fresh configuration permits replacement.
+    const binding: SlotBinding = {
+      mode: "idle", buffered: new Map(), ...(!health.alive ? { dead: true } : {}),
+    };
+    this.bindings.set(health.slot, binding);
+    binding.initializing = (async () => {
+      try {
+        await this.options.client.subscribe({ slot: health.slot, afterSeq: 0 }, (event) => this.onEvent(health.slot, event));
+      } catch (error) {
+        if (!(error instanceof SessiondClientError) || error.code !== "slot_not_alive") throw error;
+        this.undeliverable.set(health.slot, error.message);
+        console.error(`[bridge] slot ${health.slot} disabled: ${error.message}`);
+      }
+      if (refresh) await this.refreshRetainedState([health]);
+    })().finally(() => { delete binding.initializing; });
+    return binding.initializing;
   }
 
   configure(slot: number, config: SlotSpawnConfig): void {
@@ -173,6 +180,14 @@ export class SupervisedSlots {
     health: Array<SessiondListSlotsResult["health"][number] & { session?: BridgeSessionSnapshot; recovery?: RemoteRecoverySnapshot }>;
   }> {
     const listed = await this.options.client.listSlots(params);
+    for (const health of listed.health) {
+      // A surviving holder can become visible after the bridge's boot inventory.
+      if (health.alive && !this.configs.has(health.slot)) {
+        const binding = this.bindings.get(health.slot);
+        if (!binding) await this.bindRetainedSlot(health, true);
+        else await binding.initializing;
+      }
+    }
     return {
       ...listed,
       health: listed.health.map((entry) => ({
@@ -357,7 +372,8 @@ export class SupervisedSlots {
       try {
         await this.options.client.kill({ slot });
       } finally {
-        this.bindings.delete(slot);
+        const binding = this.bindings.get(slot);
+        if (binding) { binding.dead = true; binding.mode = "idle"; }
         this.configs.delete(slot);
         this.recoveries.delete(slot);
       }

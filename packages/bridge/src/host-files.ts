@@ -23,14 +23,27 @@ export async function writeHostAttachment(opts: {
   fallbackCwd: string;
   filename: string;
   base64: string;
+  temporary?: boolean;
 }): Promise<{ path: string }> {
   const cwd = attachmentCwd(opts.requestedCwd, opts.fallbackCwd);
   const safe = path.basename(opts.filename).replace(/[\/\\]/g, "_");
-  const dir = path.join(cwd, ".seam-attachments");
-  await fsp.mkdir(dir, { recursive: true });
+  const root = path.join(cwd, ".seam-attachments");
+  await fsp.mkdir(root, { recursive: true });
+  const dir = opts.temporary ? await fsp.mkdtemp(path.join(root, "temporary-")) : root;
   const absPath = path.join(dir, safe);
-  await fsp.writeFile(absPath, Buffer.from(opts.base64, "base64"));
+  try {
+    await fsp.writeFile(absPath, Buffer.from(opts.base64, "base64"), opts.temporary ? { mode: 0o600 } : undefined);
+  } catch (error) {
+    if (opts.temporary) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
   return { path: absPath };
+}
+
+export async function removeTemporaryHostAttachment(stagedPath: string): Promise<void> {
+  await fsp.rm(stagedPath, { force: true });
+  try { await fsp.rmdir(path.dirname(stagedPath)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 }
 
 export function hostSecretsRoot(home = os.homedir()): string {

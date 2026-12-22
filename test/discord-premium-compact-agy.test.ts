@@ -41,6 +41,8 @@ function makePolicyOrch(opts: {
   destModel: string;
   destEffort: string;
   destCwd?: string;
+  cloud?: boolean;
+  location?: string;
   agy?: false | { manager?: boolean; models?: string[] };
   agyError?: string;
 }) {
@@ -49,8 +51,10 @@ function makePolicyOrch(opts: {
   const dest = {
     id: opts.destId,
     displayName: opts.destId,
+    ...(opts.cloud ? { harness: "agy", provider: "google-cloud" } : {}),
     defaultModel: opts.destModel,
-    staticModels: [{ modelId: opts.destModel, name: opts.destModel }],
+    staticModels: [opts.destModel, ...(opts.cloud ? [DISCORD_COMPACTION_MODEL] : [])]
+      .map(modelId => ({ modelId, name: modelId })),
     effort: { mechanism: "configOption", levels: [opts.destEffort] },
     sessionManager: destMgr,
   };
@@ -80,6 +84,7 @@ function makePolicyOrch(opts: {
     label?: string;
     prompt?: string;
     jsonSchema?: Record<string, unknown>;
+    location?: string;
   }> = [];
   const seedCalls: any[] = [];
   const fetches: number[] = [];
@@ -103,7 +108,7 @@ function makePolicyOrch(opts: {
       agent: { value: opts.destId, source: "session config" },
       model: { value: opts.destModel, source: "session config" },
       effort: { value: opts.destEffort, source: "session config" },
-      location: { value: "local", source: "default" },
+      location: { value: opts.location ?? "local", source: "default" },
       cwd: { value: record.repoPath, source: "session config" },
     }),
     getProfile: (id?: string) => (id === "agy" ? agy : dest),
@@ -157,8 +162,9 @@ function makePolicyOrch(opts: {
       label: injectOpts.logContext?.compaction,
       prompt,
       jsonSchema: injectOpts.jsonSchema,
+      location: injectOpts.location,
     });
-    if (injectOpts.profile?.id !== "agy") {
+    if (injectOpts.profile?.id !== (opts.cloud ? opts.destId : "agy")) {
       return {
         text: "",
         error: "destination provider must not run Discord premium analysis",
@@ -181,6 +187,18 @@ function makePolicyOrch(opts: {
 }
 
 describe("Premium Compact (Discord) AGY executor boundary", () => {
+  it("keeps Cloud analysis on the selected account and host instead of subscription AGY", async () => {
+    const t = makePolicyOrch({ destId: "cloud-project", destModel: "gemini-4-neon-high",
+      destEffort: "default", cloud: true, location: "cloud-host" });
+    const result = await t.orch.compactThread(t.record, { source: "discord" });
+    expect(t.injectCalls.length).toBeGreaterThan(0);
+    expect(t.injectCalls.every(call => call.profileId === "cloud-project"
+      && call.location === "cloud-host" && call.model === DISCORD_COMPACTION_MODEL)).toBe(true);
+    expect(t.seedCalls).toHaveLength(1);
+    expect(t.seedCalls[0].profile.id).toBe("cloud-project");
+    expect(result.analysisExecutor.id).toBe("cloud-project");
+  });
+
   it.each(DESTINATIONS)(
     "runs every analysis call through AGY + exact model for destination $agentId",
     async (dest) => {
@@ -194,7 +212,7 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       expect(t.injectCalls.length).toBeGreaterThan(0);
       for (const call of t.injectCalls) {
         expect(call.profileId).toBe("agy");
-        expect(call.model).toBe("gemini-3.8-flash-high");
+        expect(call.model).toBe("gemini-helium-high");
         expect(call.model).not.toBe("default");
         expect(call.strictModel).toBe(true);
         expect(call.cwd).toBe("/tmp");
@@ -219,12 +237,29 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       expect(res.analysisExecutor).toEqual({
         id: "agy",
         displayName: "AGY",
-        model: "gemini-3.8-flash-high",
+        model: "gemini-helium-high",
       });
-      expect(res.reportMarkdown).toContain("AGY · gemini-3.8-flash-high");
+      expect(res.reportMarkdown).toContain("AGY · gemini-helium-high");
       expect(res.reportMarkdown).not.toMatch(/using Gemini\./);
     }
   );
+
+  it.each(["gemini-helium-high", "gemini-3.8-flash-high"])("passes selected %s through every analysis call and report", async model => {
+    const t = makePolicyOrch({ destId: "codex", destModel: "gpt-5.4", destEffort: "medium", agy: { models: [model] } });
+    const result = await t.orch.compactThread(t.record, { source: "discord" });
+    expect(t.injectCalls.length).toBeGreaterThan(0);
+    expect(t.injectCalls.every(call => call.profileId === "agy" && call.model === model && call.strictModel === true)).toBe(true);
+    expect(result.analysisExecutor.model).toBe(model);
+    expect(result.reportMarkdown).toContain(`AGY · ${model}`);
+  });
+
+  it("does not borrow Helium from the destination catalogue", async () => {
+    const t = makePolicyOrch({ destId: "codex", destModel: "gemini-helium-high", destEffort: "medium",
+      agy: { models: ["gemini-3.8-flash-high"] } });
+    const result = await t.orch.compactThread(t.record, { source: "discord" });
+    expect(result.analysisExecutor.model).toBe("gemini-3.8-flash-high");
+    expect(t.injectCalls.every(call => call.profileId === "agy" && call.model === "gemini-3.8-flash-high")).toBe(true);
+  });
 
   it("fails closed when AGY is missing and never calls the destination", async () => {
     const t = makePolicyOrch({
@@ -263,7 +298,7 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       agy: { models: ["gemini-3.7-flash-high", "default"] },
     });
     await expect(t.orch.compactThread(t.record, { source: "discord" })).rejects.toThrow(
-      /gemini-3\.8-flash-high/
+      /gemini-helium-high, gemini-3\.8-flash-high/
     );
     expect(t.injectCalls).toHaveLength(0);
     expect(t.seedCalls).toHaveLength(0);
@@ -294,10 +329,10 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       destId: "codex",
       destModel: "gpt-5.4",
       destEffort: "medium",
-      agyError: "agy rejected gemini-3.8-flash-high",
+      agyError: "agy rejected gemini-helium-high",
     });
     await expect(t.orch.compactThread(t.record, { source: "discord" })).rejects.toThrow(
-      /agy\/gemini-3\.8-flash-high/
+      /agy\/gemini-helium-high/
     );
     expect(t.injectCalls.length).toBeGreaterThan(0);
     expect(t.injectCalls.every((c) => c.profileId === "agy")).toBe(true);

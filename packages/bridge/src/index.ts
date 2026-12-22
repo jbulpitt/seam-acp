@@ -71,6 +71,7 @@ import { bridgeHello } from "./hello.js";
 import { acquireProcessLease } from "./process-lease.js";
 import {
   startHostSecretSweeper,
+  removeTemporaryHostAttachment,
   writeHostAttachment,
   writeHostSecret,
 } from "./host-files.js";
@@ -552,13 +553,17 @@ async function makeSlotManager(opts: {
           await supervised.ack(slot, throughSeq);
         }
         result = null;
-      } else if (action === "writeAttachment") {
+      } else if (action === "writeAttachment" || action === "writeTemporaryAttachment") {
         result = await writeHostAttachment({
           requestedCwd: payload.cwd,
           fallbackCwd: localCwd,
           filename: payload.filename,
           base64: payload.base64,
+          temporary: action === "writeTemporaryAttachment",
         });
+      } else if (action === "removeTemporaryAttachment") {
+        await removeTemporaryHostAttachment(payload.path);
+        result = null;
       } else if (action === "writeSecret") {
         result = await writeHostSecret({
           threadId: payload.threadId,

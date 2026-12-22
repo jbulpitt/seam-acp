@@ -364,7 +364,7 @@ describe("#440 journal corpus — agy", () => {
     // Native probe errors are classified before ACP serialization.
     const naked = src.match(/RequestError\.(invalidParams|internalError)\(\s*\{(?!\s*\.\.\.errorData\()/g);
     expect(naked).toBeNull();
-    expect(src.includes("agyData(")).toBe(true);
+    expect(src.includes("this.errorData(")).toBe(true);
     expect(src.includes("classifiedErrorData")).toBe(true);
   });
 });

@@ -99,10 +99,9 @@ import {
 import { parseSessionCoverage, detectGaps, type TimeRange, type GapReport } from "../../core/compaction/gap-detector.js";
 import { runPremiumCompaction, type PremiumCompactionResult, type RunAgent } from "../../core/compaction/pipeline.js";
 import {
-  DISCORD_COMPACTION_EXECUTOR_LABEL,
   DISCORD_COMPACTION_MODEL,
   discordCompactionExecutor,
-  requireExactCatalogModel,
+  selectDiscordCompactionModel,
   resolveDiscordCompactionProfile,
 } from "../../core/compaction/discord-executor.js";
 import { pinnedFactsPrompt, parseJsonOutput, mergePinnedFacts, coercePinnedFacts, PINNED_FACTS_JSON_SCHEMA, assembleNewSession, type PinnedFacts } from "../../core/compaction/prompts.js";
@@ -347,6 +346,7 @@ import {
 } from "../../core/elicitation/manager.js";
 import type { InboundAdmission } from "../../core/inbound-admission/types.js";
 import { CANCEL_SIGNAL_TIMEOUT_MS, DefaultAgentUnavailableError, SessionRouter, simpleCardGifForRender, statusCardStyleForRender } from "../../core/session-router.js";
+import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "../../core/parked-agents.js";
 import {
   describeFastModeOutcome,
 } from "../../core/fast-mode.js";
@@ -1342,6 +1342,7 @@ export class Orchestrator {
       ? this.modelCatalog.knownBindings()
       : [];
     for (const { agentId, location } of knownBindings) {
+      if (isGrokDisabled(agentId, this.config.GROK_ENABLED)) continue;
       if (this.bridgeHub?.get(location)) continue;
       const ids = out.get(location) ?? new Set<string>();
       ids.add(agentId);
@@ -2479,6 +2480,45 @@ export class Orchestrator {
     throw error;
   }
 
+  /** A refused input cannot supersede the thread's executing turn. */
+  private async refuseDisabledGrokInput(msg: IncomingMessage): Promise<boolean> {
+    if (this.config.GROK_ENABLED !== false) return false;
+    const record = this.store.getByChannel(msg.channel.platform, msg.channel.id)
+      ?? this.router.previewSessionRecord({ platform: msg.channel.platform, channelRef: msg.channel.id,
+        ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
+    const described = this.router.describeConfig(record);
+    if (!isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)) return false;
+    if (!msg.messageId) {
+      await this.adapter.sendMessage(msg.channel, GROK_DISABLED_MESSAGE);
+      return true;
+    }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(msg.messageId)) throw new Error(`invalid ${msg.channel.platform} message id`);
+    const now = new Date().toISOString();
+    if (!this.store.get(record.id)) this.store.upsert(record);
+    // Admission must not cancel earlier inbound work for a refused prompt.
+    const admitted = this.store.admitInbound({ messageId: msg.messageId, platform: msg.channel.platform,
+      channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, sessionRecordId: record.id,
+      authorId: msg.authorId, authorName: msg.authorName ?? null, text: msg.text, attachments: msg.attachments ?? [],
+      preemptive: false, deliveryChannel: msg.deliveryChannel, createdUtc: now });
+    msg.onAdmitted?.();
+    if (!admitted) return true;
+    const epoch = this.queueEpoch(this.queueChannelRef(msg.channel.id, msg.channel.platform));
+    if (!this.store.claimInbound(msg.messageId, epoch, now)) return true;
+    const { lastContextUsage: _usage, ...config } = this.store.readConfig(record);
+    const identity = executionIdentity({ agent: described.agent.value, location: described.location.value,
+      model: described.model.value, effort: described.effort.value, cwd: described.cwd.value, config });
+    this.store.turnAttempts.registerOwner(this.attemptBoot);
+    const attempt = this.store.turnAttempts.claim({ id: inboundAttemptId(msg.messageId), target: msg.channel.id,
+      targetPlatform: msg.channel.platform, prompt: msg.text, session: "live", kind: "parked", createdUtc: now },
+      identity, this.attemptBoot, "inbound");
+    if (!this.store.turnAttempts.complete(attempt, { id: attempt.id, target: msg.channel.id,
+      status: "failed", error: GROK_DISABLED_MESSAGE, output: "", finishedUtc: now })) return true;
+    await this.sendTerminalAttemptDelivery(attempt.id, msg.channel, { kind: "message", text: GROK_DISABLED_MESSAGE });
+    this.store.turnAttempts.markDeliveryDone(attempt.id);
+    this.store.completeInbound(msg.messageId, epoch, new Date().toISOString());
+    return true;
+  }
+
   private readonly userAdmissionTails = new Map<string, Promise<void>>();
 
   messagesWhileBusy(channel: ChannelRef): "interrupt" | "queue" | "inbox" {
@@ -2531,6 +2571,15 @@ export class Orchestrator {
 
   private async handleAdmittedUserMessage(msg: IncomingMessage, recovered?: InboundAdmission,
     releaseInterruptAdmission?: () => void, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
+    // Refuse before interrupt/queue admission can change existing work.
+    if (!msg.userMessageAction && await this.tryConsumeConfigEditorRiderUpload(msg)) return;
+    if (!recovered) {
+      try {
+        if (await this.refuseDisabledGrokInput(msg)) return;
+      } catch (error) {
+        return this.reportDefaultAgentRefusal(msg, error);
+      }
+    }
     const channelId = msg.channel.id;
     const preemptive = msg.preemptive !== false;
     let admissionId = recovered?.messageId;
@@ -2552,10 +2601,6 @@ export class Orchestrator {
         await this.cleanupParkedAttachments(accepted.parked);
       }
     }
-
-    // Config editor: next file from the editor owner becomes the draft rider.
-    // Must run before abort / park so the upload is not treated as a new turn.
-    if (!msg.userMessageAction && await this.tryConsumeConfigEditorRiderUpload(msg)) return;
 
     const waiting = this.isChannelBusy(msg.channel) || !!this.store.getParkedByChannel(msg.channel.platform, channelId);
     const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
@@ -4137,7 +4182,7 @@ export class Orchestrator {
         status.setState("Waiting");
         status.setAction("Reconnecting to session…");
         await refresh(true);
-      });
+      }, undefined, described.agent.value);
       this.assertQueueFence(queueFence);
       const refusal = humanRefusal();
       if (refusal) throw refusal;
@@ -4462,7 +4507,7 @@ export class Orchestrator {
             // A corrected window can clear an earlier conservative estimate.
             agyAutoCompactNeeded =
               this.config.AGY_AUTO_COMPACT_THRESHOLD > 0 &&
-              described.agent.value.startsWith("agy") &&
+              (described.agent.value.startsWith("agy") || this.router.getProfile(described.agent.value, described.location.value)?.harness === "agy") &&
               used / size >= this.config.AGY_AUTO_COMPACT_THRESHOLD;
             void refresh();
             return;
@@ -4593,8 +4638,9 @@ export class Orchestrator {
           { agentId: described.agent.value, location: described.location.value },
           selectedModel
         )?.visionMode;
+        const promptCapabilities = activeRuntime.getPromptCapabilities();
         const visionRouting = resolveModelVisionRouting(
-          activeRuntime.getPromptCapabilities()?.image,
+          promptCapabilities?.image,
           visionMode
         );
         const { inline, hint } = await this.partitionAndStageAttachments(
@@ -4607,7 +4653,8 @@ export class Orchestrator {
                 effectiveCwd,
                 filename,
                 bytes
-              ).then((result) => result.path)
+              ).then((result) => result.path),
+          promptCapabilities?.embeddedContext
         );
         if (hint) promptText = promptText ? `${promptText}${hint}` : hint.trimStart();
         promptAttachments = inline.length > 0 ? withoutVoiceNotes(inline) : undefined;
@@ -5024,7 +5071,8 @@ export class Orchestrator {
       status.setState("Failed");
       status.setAction(this.renderer.trimShort(isSessionGoneError(err) ? "Session lost — please resend your message." : errMsg, 120));
       if (humanAttempt && humanOutcomeOwned && !humanDelivered) {
-        await this.adapter.sendMessage(channel, `The turn failed before its response was delivered.${
+        await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
+          ? GROK_DISABLED_MESSAGE : `The turn failed before its response was delivered.${
           readErrorClassification(err)?.errorKind === "output_overflow" ? ` ${errMsg}` : ""
         }`);
         // A captured successful output must remain deliverable even if a
@@ -5474,6 +5522,7 @@ export class Orchestrator {
   ): Promise<void> {
     let captured = "";
     runtime.onEvent(async (event) => {
+      if (event.kind === "submission-evidence") return;
       if (event.kind === "agent-text") {
         captured += event.text;
         return;
@@ -5786,12 +5835,13 @@ export class Orchestrator {
     };
     const acquire = <T>(operation: () => Promise<T>): Promise<T> =>
       opts.lifecycle?.acquire ? opts.lifecycle.acquire(operation) : operation();
-    const waitForHost = (location: string): Promise<void> => this.waitForTurnHost(
+    const waitForHost = (location: string, agentId = activityBinding?.agentId): Promise<void> => this.waitForTurnHost(
       typeof opts.logContext?.dispatch === "string" ? opts.logContext.dispatch
         : opts.correlationId ?? (target && isSessionRecord(target) ? target.id : activityTurnId),
       location, undefined, outputTo
         ? async () => { await this.adapter.sendMessage(outputTo, "Reconnecting to session…"); }
         : undefined,
+      undefined, agentId,
     );
     const runPrompt = async (rt: AgentRuntime): Promise<PromptOutcome | "timeout"> => {
       if (activityBinding) await waitForHost(activityBinding.location);
@@ -6035,7 +6085,8 @@ export class Orchestrator {
           cwd: opts.cwd ?? this.config.REPOS_ROOT,
         });
     try {
-      await waitForHost(this.router.describeConfig(record).location.value);
+      const binding = this.router.describeConfig(record);
+      await waitForHost(binding.location.value, binding.agent.value);
       if (!opts.resumeSessionId) await this.ensureOwnSession(record, target);
       const liveConfig = this.router.describeConfig(record);
       const resumeSessionId = opts.resumeSessionId || record.acpSessionId;
@@ -6195,11 +6246,19 @@ export class Orchestrator {
     const LARGE_PROMPT_THRESHOLD = 100 * 1024; // 100 KB
     return async (prompt: string, label: string, runOpts?: { jsonSchema?: Record<string, unknown> }): Promise<string> => {
       let tempFile: string | undefined;
+      const location = opts?.location ?? "local";
+      const hub = this.bridgeHub;
+      const stageContext = { compaction: label, analysisAgent: profile.id, analysisModel: model,
+        analysisHost: location, promptChars: prompt.length, structured: Boolean(runOpts?.jsonSchema) };
+      this.logger.info(stageContext, "compaction analysis stage started");
       try {
         let actualPrompt = prompt;
         if (prompt.length > LARGE_PROMPT_THRESHOLD) {
-          tempFile = path.join(os.tmpdir(), `compaction-prompt-${label}-${Date.now()}.txt`);
-          await fsp.writeFile(tempFile, prompt, "utf8");
+          if (!hub) throw new Error("bridge hub is not ready");
+          await this.waitForTurnHost(`compaction-${randomUUID()}`, location);
+          const staged = await hub.writeAttachment(location, cwd, `compaction-prompt-${randomUUID()}.txt`,
+            Buffer.from(prompt, "utf8"), { temporary: true });
+          tempFile = staged.path;
           actualPrompt =
             `Your full instructions and content have been saved to the file: ${tempFile}\n` +
             `Read that file NOW and follow all instructions in it. ` +
@@ -6224,20 +6283,18 @@ export class Orchestrator {
           ...(effort ? { effort } : {}),
           ...(runOpts?.jsonSchema ? { jsonSchema: runOpts.jsonSchema } : {}),
           awaitIdle: true,
-          logContext: {
-            compaction: label,
-            analysisAgent: profile.id,
-            analysisModel: model,
-            structured: Boolean(runOpts?.jsonSchema),
-          },
+          logContext: stageContext,
         });
         // The pipeline treats a rejected stage as a recoverable per-chunk
         // failure, so propagate the ORIGINAL error, not a re-wrapped one.
         if (result.error) throw result.cause ?? new Error(result.error);
         return result.text;
       } finally {
-        if (tempFile) {
-          await fsp.unlink(tempFile).catch(() => {});
+        if (tempFile && hub) {
+          try { await hub.removeTemporaryAttachment(location, tempFile); }
+          catch (error) {
+            this.logger.warn({ err: error, compaction: label, location, stagedPath: tempFile }, "compaction input cleanup failed");
+          }
         }
       }
     };
@@ -6371,10 +6428,15 @@ export class Orchestrator {
     cwd: string;
     channel?: ChannelRef;
     restrictionChannelId?: string;
+    location?: string;
     onProgress?: (msg: string) => void;
   }): Promise<PremiumCompactionResult> {
     const { sessionId, channel, onProgress } = args;
-    const analysisExecutor = discordCompactionExecutor();
+    const cloud = args.profile.harness === "agy" && args.profile.provider === "google-cloud";
+    const analysisExecutor = cloud
+      ? { id: args.profile.id, displayName: args.profile.displayName, model: DISCORD_COMPACTION_MODEL }
+      : discordCompactionExecutor();
+    const location = cloud ? args.location ?? "local" : "local";
     const log = (m: string) => {
       onProgress?.(m);
       this.logger.debug(
@@ -6387,18 +6449,20 @@ export class Orchestrator {
       );
     };
 
-    const { profile: analysisProfile, manager: analysisManager } =
-      resolveDiscordCompactionProfile((id) => this.router.getProfile(id));
+    const { profile: analysisProfile, manager: analysisManager } = cloud
+      ? { profile: args.profile, manager: args.manager }
+      : resolveDiscordCompactionProfile((id) => this.router.getProfile(id));
     const catalog = this.modelCatalog.models({
       agentId: analysisProfile.id,
-      location: "local",
+      location,
     }, { includeHidden: true }).map((model) => ({
       modelId: model.id,
       name: model.displayName,
       ...(model.context.effective ? { contextLimit: model.context.effective } : {}),
     }));
-    requireExactCatalogModel(catalog, DISCORD_COMPACTION_MODEL);
-    log(`analysis executor: ${DISCORD_COMPACTION_EXECUTOR_LABEL}`);
+    const analysisModel = selectDiscordCompactionModel(catalog);
+    analysisExecutor.model = analysisModel;
+    log(`analysis executor: ${analysisExecutor.displayName} · ${analysisModel}`);
 
     if (!channel) {
       throw new Error("Discord compaction requires an active channel context.");
@@ -6453,9 +6517,10 @@ export class Orchestrator {
 
     const runAgent = this.makeCompactionRunAgent(analysisProfile, analysisManager, {
       bindingThread: channel,
-      model: DISCORD_COMPACTION_MODEL,
+      location,
+      model: analysisModel,
       strictModel: true,
-      effort: this.compactionEffortFor(analysisProfile, DISCORD_COMPACTION_MODEL, "premium"),
+      effort: this.compactionEffortFor(analysisProfile, analysisModel, "premium"),
       ...(args.restrictionChannelId ? { restrictionChannelId: args.restrictionChannelId } : {}),
     });
     return runPremiumCompaction({
@@ -6821,6 +6886,7 @@ export class Orchestrator {
             manager,
             sessionId,
             cwd,
+            location,
             channel,
             restrictionChannelId: record.parentRef ?? record.channelRef,
             ...(onProgress ? { onProgress } : {}),
@@ -6999,7 +7065,8 @@ export class Orchestrator {
   }
 
   private async waitForTurnHost(attemptId: string, location: string, acquisition?: DispatchAcquisitionPhase,
-    onWaiting?: () => Promise<void>, transportReady?: () => boolean): Promise<void> {
+    onWaiting?: () => Promise<void>, transportReady?: () => boolean, agentId?: string): Promise<void> {
+    assertGrokEnabled(agentId, this.config.GROK_ENABLED);
     const hub = this.bridgeHub;
     if (!hub) return;
     const readiness = transportReady ? {
@@ -7726,13 +7793,13 @@ export class Orchestrator {
    */
   async fireWake(wake: WakeEvent, consume = () => this.store.deleteWake(wake.id)): Promise<void> {
     const target: ChannelRef = {
-      platform: PLATFORM,
+      platform: wake.platform,
       id: wake.channelRef,
       ...(wake.parentRef ? { parentId: wake.parentRef } : {}),
     };
 
     // Preconditions: is the thread postable? (deleted → drop; Discord-locked → drop.)
-    if (typeof this.adapter.getThreadLiveState === "function") {
+    if (target.platform === PLATFORM && typeof this.adapter.getThreadLiveState === "function") {
       let state: { locked: boolean; archived: boolean } | undefined;
       let lookupFailed = false;
       try {
@@ -7762,6 +7829,7 @@ export class Orchestrator {
     const spec: DispatchSpec = {
       id: `wake-${wake.id}`,
       target: wake.channelRef,
+      targetPlatform: wake.platform,
       prompt: wake.prompt,
       originPrompt: wake.prompt,
       harnessProvenance: this.wakeHarnessProvenance(wake),
@@ -7970,6 +8038,12 @@ export class Orchestrator {
   private async handleQueuedBatchComponent(evt: ComponentEvent): Promise<void> {
     const action = parseQueuedBatchAction(evt.customId);
     if (!action) return;
+    const record = this.store.getByChannel(evt.channel.platform, evt.channel.id);
+    if (action.action === "interrupt" && record
+      && isGrokDisabled(this.router.describeConfig(record).agent.value, this.config.GROK_ENABLED)) {
+      await evt.replyEphemeral(GROK_DISABLED_MESSAGE);
+      return;
+    }
     const messageId = `batch_${createHash("sha256").update(`${evt.channel.platform}:${evt.interactionId}`).digest("base64url")}`;
     const prior = this.store.getInbound(messageId);
     if (prior) {
@@ -9231,6 +9305,9 @@ export class Orchestrator {
     if (!prompt) { await replyToInteraction(i, { content: "Pass a `prompt:`.", flags: MessageFlags.Ephemeral }); return; }
     const record = this.recordFromInteraction(i);
     if (!record) { await replyToInteraction(i, { content: "Use inside a thread.", flags: MessageFlags.Ephemeral }); return; }
+    if (isGrokDisabled(this.router.describeConfig(record).agent.value, this.config.GROK_ENABLED)) {
+      await replyToInteraction(i, { content: GROK_DISABLED_MESSAGE, flags: MessageFlags.Ephemeral }); return;
+    }
     if (action === "queue" && this.store.hasThreadVoiceBufferedSegments(record.platform, record.channelRef)) {
       await replyToInteraction(i, { content: "Thread Voice already has buffered or batched text for this thread. Wait for it to dispatch, or stop with `discard-pending:true`, before using `/seam queue`.", flags: MessageFlags.Ephemeral });
       return;
@@ -9768,7 +9845,7 @@ export class Orchestrator {
         // Unclassified setup failures refuse only this dispatch. Acquisition
         // handoffs carry their explicit phase above; other jobs keep running.
         throw DispatchSuspendedError.defect(spec.id,
-          `execution failed before the provider took the turn and the attempt is ${current.state}`);
+          `execution failed before the provider took the turn and the attempt is ${current.state}: ${err instanceof Error ? err.message : String(err)}`, err);
       }
       throw err;
     } finally {
@@ -9808,50 +9885,10 @@ export class Orchestrator {
     const target = spec.deliveryChannel ?? bindingTarget;
     let record = await this.bindThreadRecord(bindingTarget, spec.cwd);
 
-    // Preset worker (#23): dispatch to a reusable stateless identity instead of
-    // the target thread's own session. Resolve the preset, force an isolated run
-    // under its agent/model/effort/cwd, and prepend its instructions as cold-start
-    // identity. `target` remains where output is posted for visibility.
-    const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
     const threadLocation = this.router.describeConfig(record).location?.value
       ?? resolveThreadLocation(this.config, spec.target);
-    const requestedWorkerLocation = spec.location ?? threadLocation;
-    const restrictionChannelId = record.parentRef ?? record.channelRef;
-    // #308: protects handoff, forward, steer, parked, wake, and chain dispatch
-    // identities; deleting it lets that durable dispatch source run a barred agent.
-    const agentOverride =
-      spec.agentId ??
-      (!preset && spec.preset && this.router.resolveProfileForChannel(
-        spec.preset,
-        restrictionChannelId,
-        requestedWorkerLocation
-      )
-        ? spec.preset
-        : undefined);
-    if (spec.preset && !preset && !agentOverride) {
-      throw new Error(`dispatch: unknown preset "${spec.preset}"`);
-    }
-    const effectiveSession = preset || agentOverride ? "isolated" : spec.session;
+    const effectiveSession = spec.preset || spec.agentId ? "isolated" : spec.session;
     const workerLocation = effectiveSession === "live" ? threadLocation : spec.location ?? threadLocation;
-    const requestedAgentId = preset?.agentId ?? agentOverride;
-    const presetProfile = requestedAgentId
-      ? this.router.resolveProfileForChannel(requestedAgentId, restrictionChannelId, workerLocation)
-      : operatorResume && effectiveSession === "isolated"
-        ? this.router.getProfile(this.router.describeConfig(record).agent.value, workerLocation)
-        : undefined;
-    if (requestedAgentId && !presetProfile) {
-      throw new Error(`dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`);
-    }
-    const isolatedWorkerCwd = effectiveSession === "isolated"
-      ? this.isolatedDispatchCwd({ spec, preset, record, workerLocation })
-      : undefined;
-    const isolatedConfig = effectiveSession === "isolated"
-      ? this.router.describeConfig(record, { agent: requestedAgentId, location: workerLocation,
-          model: preset?.model ?? spec.model, effort: preset?.effort ?? spec.effort })
-      : undefined;
-    const workerProfile = isolatedConfig
-      ? this.router.resolveProfileForChannel(isolatedConfig.agent.value, restrictionChannelId, workerLocation)
-      : presetProfile;
     // #76: a resume is the SAME spec with two substitutions — prompt →
     // "continue", session acquisition → loadSession(recorded id). Everything
     // else (returnTo / correlationId / kind / chainId) rides along untouched
@@ -9894,7 +9931,10 @@ export class Orchestrator {
         await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
           (next, resume) => this.dispatchInjectTurn(next, resume, queueFence));
       }
-      await this.waitForTurnHost(spec.id, workerLocation, phase);
+      const readinessAgent = spec.agentId
+        ?? (spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef)?.agentId ?? spec.preset
+          : this.router.describeConfig(record).agent.value);
+      await this.waitForTurnHost(spec.id, workerLocation, phase, undefined, undefined, readinessAgent);
       if (effectiveSession === "live") {
         if (spec.interrupt?.fresh && !isResume) {
           await this.router.invalidate(record.id, {
@@ -9908,6 +9948,55 @@ export class Orchestrator {
     };
     // Keep the FIFO position while the host is away; execution clocks start after readiness.
     if (effectiveSession === "isolated") await prepareRun();
+    // Preset worker (#23): dispatch to a reusable stateless identity instead of
+    // the target thread's own session. Resolve the preset, force an isolated run
+    // under its agent/model/effort/cwd, and prepend its instructions as cold-start
+    // identity. `target` remains where output is posted for visibility.
+    const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
+    const restrictionChannelId = record.parentRef ?? record.channelRef;
+    // #308: protects handoff, forward, steer, parked, wake, and chain dispatch
+    // identities; deleting it lets that durable dispatch source run a barred agent.
+    const agentOverride =
+      spec.agentId ??
+      (!preset && spec.preset && this.router.resolveProfileForChannel(
+        spec.preset,
+        restrictionChannelId,
+        workerLocation
+      )
+        ? spec.preset
+        : undefined);
+    if (spec.preset && !preset && !agentOverride) {
+      const retained = this.store.turnAttempts.get(spec.id);
+      if (retained?.state === "suspended" && !retained.promptStarted
+        && !retained.acpSessionId && !retained.remoteRecovery) {
+        // Claim only the unsent owner so the ordinary failure path can settle it.
+        this.store.turnAttempts.registerOwner(this.attemptBoot);
+        this.store.turnAttempts.claim(spec, retained.identity, this.attemptBoot, "dispatch", operatorResume);
+      } else if (retained?.state === "suspended") {
+        throw DispatchSuspendedError.defect(spec.id, `dispatch: unknown preset "${spec.preset}"`);
+      }
+      throw new Error(this.router.unregisteredAgentMessage(spec.preset, `dispatch: unknown preset "${spec.preset}"`));
+    }
+    const requestedAgentId = preset?.agentId ?? agentOverride;
+    const presetProfile = requestedAgentId
+      ? this.router.resolveProfileForChannel(requestedAgentId, restrictionChannelId, workerLocation)
+      : operatorResume && effectiveSession === "isolated"
+        ? this.router.getProfile(this.router.describeConfig(record).agent.value, workerLocation)
+        : undefined;
+    if (requestedAgentId && !presetProfile) {
+      throw new Error(this.router.unregisteredAgentMessage(requestedAgentId,
+        `dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`));
+    }
+    const isolatedWorkerCwd = effectiveSession === "isolated"
+      ? this.isolatedDispatchCwd({ spec, preset, record, workerLocation })
+      : undefined;
+    const isolatedConfig = effectiveSession === "isolated"
+      ? this.router.describeConfig(record, { agent: requestedAgentId, location: workerLocation,
+          model: preset?.model ?? spec.model, effort: preset?.effort ?? spec.effort })
+      : undefined;
+    const workerProfile = isolatedConfig
+      ? this.router.resolveProfileForChannel(isolatedConfig.agent.value, restrictionChannelId, workerLocation)
+      : presetProfile;
     const isolatedSpawn =
       effectiveSession === "isolated"
         ? this.remoteDispatchSpawnOpts({
@@ -10323,8 +10412,13 @@ export class Orchestrator {
               return;
             }
             if (attempt && effectiveSession === "live") {
-              await this.sendStreamAttemptText(attempt, target, text, streamIndex);
-              streamIndex += 1;
+              try {
+                await this.sendStreamAttemptText(attempt, target, text, streamIndex);
+                streamIndex += 1;
+              } catch (err) {
+                if (err instanceof DispatchSuspendedError && err.suspension === "superseded") msgRenderer!.stop();
+                throw err;
+              }
             } else await this.adapter.sendMessage(target, text);
             deliveredOutput += text;
           },
@@ -13075,6 +13169,15 @@ export class Orchestrator {
     });
     if (!identity.ok) {
       this.patchScheduledStatus(id, `error: ${identity.error}`);
+      if (isGrokDisabled(identity.agentId, this.config.GROK_ENABLED)) {
+        if (owned && !this.store.turnAttempts.complete(owned.attempt, { id: owned.attempt.id,
+          target: row.channelRef, status: "failed", error: identity.error, finishedUtc: new Date().toISOString() })) {
+          throw DispatchSuspendedError.superseded(owned.attempt.id, "another generation owns this occurrence");
+        }
+        await this.sendResultCard(target, `⏰ ${row.name} — failed`, identity.error, 0xe74c3c, [], owned?.attempt.id);
+        if (owned) this.store.turnAttempts.markDeliveryDone(owned.attempt.id);
+        return;
+      }
       skip(identity.error);
       return;
     }
@@ -13543,7 +13646,8 @@ export class Orchestrator {
     agentHasVision?: boolean,
     toolVision = false,
     stagingOwnerId?: string,
-    hostWriter?: (filename: string, bytes: Buffer) => Promise<string>
+    hostWriter?: (filename: string, bytes: Buffer) => Promise<string>,
+    embeddedContext?: boolean
   ): Promise<{ inline: MessageAttachment[]; hint: string | null }> {
     const STAGE_MAX = 100 * 1024 * 1024; // don't fill /tmp with huge files
     const inline: MessageAttachment[] = [];
@@ -13556,7 +13660,10 @@ export class Orchestrator {
     for (const a of attachments) {
       // Voice notes are transcribed into the prompt; never stage or inline audio.
       if (isVoiceNoteAttachment(a)) continue;
-      if (isInlineableForAgent(a.contentType ?? "", a.filename, agentHasVision)) {
+      if (isInlineableForAgent(a.contentType ?? "", a.filename, agentHasVision, {
+        size: a.size,
+        embeddedContext,
+      })) {
         inline.push(a);
         continue;
       }
@@ -13592,9 +13699,7 @@ export class Orchestrator {
     if (stagedLines.length === 0) return { inline, hint: null };
     if (!hostWriter) void sweepStagedAttachments();
     const one = stagedLines.length === 1;
-    const action = toolVision && !hostWriter
-      ? "call `inspect_image` for staged PNG/JPEG/WebP images and use file tools for other files"
-      : `read ${one ? "it" : "them"} with your file tools`;
+    const action = `read ${one ? "it" : "them"} with your file tools`;
     const location = hostWriter
       ? "on the agent host"
       : "to a temporary directory (auto-cleaned after ~48h)";
@@ -15416,7 +15521,7 @@ export class Orchestrator {
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;
-        const profile = this.router.getProfile(identity.agent, binding.location)!;
+        const profile = this.router.getProfile(identity.agent, binding.location, true)!;
         const platform = this.platformForAttempt(attempt);
         const source = this.recordForChannel(attempt.spec.target, platform);
         const record: SessionRecord = {
@@ -15786,6 +15891,7 @@ export class Orchestrator {
     }
     for (const attempt of pending) {
       if (!attempt.remoteRecovery || !attempt.deliveryNonce
+        || [...this.dispatchAcquisitions].some(phase => phase.dispatchId === attempt.id)
         || this.adoptingRemoteResults.has(attempt.id) || this.remoteAdoptionFinishers.has(attempt.id)
         || this.liveTurnByChannel.get(attempt.spec.target) === attempt.id
         || this.activeLiveDispatch.get(attempt.spec.target) === attempt.id) continue;
@@ -16505,8 +16611,7 @@ export class Orchestrator {
       }
     }
     await this.deliverReplyAudio(attempt.id, channel, file, propagateError ? undefined : sinceMs);
-    this.store.turnAttempts.markDeliveryDone(attempt.id);
-    return "delivered";
+    return this.store.turnAttempts.markDeliveryDone(attempt.id, attempt) ? "delivered" : "deferred";
   }
 
   /** Release terminal occurrences before timers start; delivery remains recoverable. */
@@ -19072,7 +19177,7 @@ export class Orchestrator {
     }
     if (!id) {
       await replyToInteraction(i, {
-        content: ["codex", "agy", "grok"].includes(profile.id)
+        content: ["codex", "agy", "grok"].includes(profile.harness) || ["codex", "agy", "grok"].includes(profile.id)
           ? `Agent \`${profile.id}\` (${profile.displayName}) does not expose account info.`
           :
           `Agent \`${profile.id}\` (${profile.displayName}) — no logged-in account found. ` +

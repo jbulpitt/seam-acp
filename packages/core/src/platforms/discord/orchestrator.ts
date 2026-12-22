@@ -6093,11 +6093,16 @@ export class Orchestrator {
     const LARGE_PROMPT_THRESHOLD = 100 * 1024; // 100 KB
     return async (prompt: string, label: string, runOpts?: { jsonSchema?: Record<string, unknown> }): Promise<string> => {
       let tempFile: string | undefined;
+      const location = opts?.location ?? "local";
+      const hub = this.bridgeHub;
+      let failed = false;
       try {
         let actualPrompt = prompt;
         if (prompt.length > LARGE_PROMPT_THRESHOLD) {
-          tempFile = path.join(os.tmpdir(), `compaction-prompt-${label}-${Date.now()}.txt`);
-          await fsp.writeFile(tempFile, prompt, "utf8");
+          if (!hub) throw new Error("bridge hub is not ready");
+          const staged = await hub.writeAttachment(location, cwd, `compaction-prompt-${randomUUID()}.txt`,
+            Buffer.from(prompt, "utf8"), { temporary: true });
+          tempFile = staged.path;
           actualPrompt =
             `Your full instructions and content have been saved to the file: ${tempFile}\n` +
             `Read that file NOW and follow all instructions in it. ` +
@@ -6133,9 +6138,16 @@ export class Orchestrator {
         // failure, so propagate the ORIGINAL error, not a re-wrapped one.
         if (result.error) throw result.cause ?? new Error(result.error);
         return result.text;
+      } catch (error) {
+        failed = true;
+        throw error;
       } finally {
-        if (tempFile) {
-          await fsp.unlink(tempFile).catch(() => {});
+        if (tempFile && hub) {
+          try { await hub.removeTemporaryAttachment(location, tempFile); }
+          catch (error) {
+            if (!failed) throw error;
+            this.logger.warn({ err: error, compaction: label, location, stagedPath: tempFile }, "compaction input cleanup failed");
+          }
         }
       }
     };

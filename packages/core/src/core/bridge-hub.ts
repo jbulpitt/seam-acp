@@ -433,16 +433,24 @@ export class BridgeHub {
     location: string,
     cwd: string,
     filename: string,
-    bytes: Uint8Array
+    bytes: Uint8Array,
+    options?: { temporary?: boolean },
   ): Promise<{ path: string }> {
     const id = normalizeLocation(location);
     const conn = this.connections.get(id);
     if (!conn) throw new Error(`bridge "${id}" is not connected`);
-    return conn.mux.sendCmd("writeAttachment", {
+    return conn.mux.sendCmd(options?.temporary ? "writeTemporaryAttachment" : "writeAttachment", {
       cwd,
       filename,
       base64: Buffer.from(bytes).toString("base64"),
     }) as Promise<{ path: string }>;
+  }
+
+  async removeTemporaryAttachment(location: string, stagedPath: string): Promise<void> {
+    const id = normalizeLocation(location);
+    const conn = this.connections.get(id);
+    if (!conn) throw new Error(`bridge "${id}" is not connected`);
+    await conn.mux.sendCmd("removeTemporaryAttachment", { path: stagedPath });
   }
 
   async writeSecret(

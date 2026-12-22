@@ -5,18 +5,19 @@ import { testSessionRouter } from "./helpers/session-fixture.js";
  * the assertion is which spawn ran. Same shape as #466.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, promises as fs, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough, Readable, Writable } from "node:stream";
-import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import { classifyAgyError, type AgentAdapter } from "@seam/adapters";
 import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
+import * as hostFiles from "../packages/bridge/src/host-files.js";
 
 const REMOTE = "remote-synthetic";
 const MODEL = "synthetic-exact-model";
@@ -24,9 +25,12 @@ const silent = pino({ level: "silent" }) as any;
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
-function setup(location = REMOTE) {
+function setup(location = REMOTE, options: { agentId?: string; failPrompt?: boolean;
+  inspectPrompt?: (text: string) => Promise<void> } = {}) {
   const cwd = mkdtempSync(path.join(tmpdir(), "seam-480-"));
   cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+  const remoteCwd = path.join(cwd, "execution-host");
+  mkdirSync(remoteCwd);
   // Present on the controller. A local spawn would be able to read it; the
   // remote spawn must not be handed this server.
   writeFileSync(path.join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: {
@@ -48,6 +52,8 @@ function setup(location = REMOTE) {
       .onRequest(methods.agent.session.new, () => ({ sessionId: "compaction-acp", configOptions }))
       .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
         calls.prompts.push(params);
+        await options.inspectPrompt?.(params.prompt.map(part => part.type === "text" ? part.text : "").join(""));
+        if (options.failPrompt) throw RequestError.invalidParams({}, "fixture compaction helper failed");
         await client.notify(methods.client.session.update, { sessionId: params.sessionId,
           update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "synthetic result" } } });
         return { stopReason: "end_turn" };
@@ -57,7 +63,7 @@ function setup(location = REMOTE) {
     return child as any;
   }
   const localSpawn = vi.fn(spawn), remoteSpawn = vi.fn(spawn), localDelete = vi.fn(async () => {});
-  const profile = { id: "agy", displayName: "Synthetic", defaultModel: MODEL,
+  const profile = { id: options.agentId ?? "agy", displayName: "Synthetic", defaultModel: MODEL,
     classifyError: classifyAgyError,
     effort: { mechanism: "spawnArgs", levels: ["high"] }, spawn: localSpawn,
     sessionManager: { deleteSession: localDelete, getTranscript: async () => "" } } as unknown as AgentAdapter;
@@ -79,7 +85,15 @@ function setup(location = REMOTE) {
   const hub = { markSessionBridge: vi.fn(), get: vi.fn(() => ({ mux })),
     isBridgeReady: vi.fn(() => true), onBridgeReady: vi.fn(() => () => {}),
     mcpServersForBridgeSpawn: vi.fn(() => remoteSeam),
-    rpc: vi.fn(async () => ({})) };
+    rpc: vi.fn(async () => ({})),
+    writeAttachment: vi.fn(async (_location: string, _cwd: string, filename: string, bytes: Uint8Array,
+      writeOptions?: { temporary?: boolean }) => hostFiles.writeHostAttachment({
+      requestedCwd: remoteCwd, fallbackCwd: remoteCwd, filename, base64: Buffer.from(bytes).toString("base64"),
+      temporary: writeOptions?.temporary,
+    })),
+    removeTemporaryAttachment: vi.fn(async (_location: string, stagedPath: string) =>
+      hostFiles.removeTemporaryHostAttachment(stagedPath)),
+  };
   const make = () => {
     const orch = new Orchestrator({ logger: silent, store, router: router as any, adapter: {} as any,
       renderer: discordRenderer, modelCatalog: fixtureModelCatalog([profile]),
@@ -89,10 +103,78 @@ function setup(location = REMOTE) {
     orch.setBridgeHub(hub as any);
     return orch;
   };
-  return { cwd, store, calls, localSpawn, remoteSpawn, localDelete, profile, record, manager, router, mux, hub, make, remoteSeam, location };
+  return { cwd, remoteCwd, store, calls, localSpawn, remoteSpawn, localDelete, profile, record, manager, router, mux, hub, make, remoteSeam, location };
 }
 
 describe("#480 compaction execution boundary", () => {
+  it.each(["agy", "claude", "codex"])("delivers an entire over-limit %s stage on the remote host and removes it", async agentId => {
+    const tail = "FINAL-STAGE-TAIL-\u03bb";
+    const text = "synthetic history\n".repeat(9_000) + tail;
+    let stagedPath = "";
+    let observedText: string | undefined;
+    let observedMode: number | undefined;
+    const h = setup(REMOTE, { agentId, inspectPrompt: async prompt => {
+      stagedPath = /saved to the file: ([^\n]+)/.exec(prompt)?.[1] ?? "";
+      if (stagedPath.startsWith(h.remoteCwd + path.sep)) {
+        observedText = await fs.readFile(stagedPath, "utf8");
+        observedMode = (await fs.stat(stagedPath)).mode & 0o777;
+      }
+    } });
+    const run = (h.make() as any).makeCompactionRunAgent(h.profile, h.manager, {
+      model: MODEL, cwd: h.cwd, location: REMOTE, restrictionChannelId: "parent",
+    });
+    expect(await run(text, "large-stage")).toBe("synthetic result");
+    expect(stagedPath.startsWith(h.remoteCwd + path.sep)).toBe(true);
+    expect(observedText).toBe(text);
+    expect(observedText?.endsWith(tail)).toBe(true);
+    expect(observedMode).toBe(0o600);
+    expect(h.calls.prompts[0].prompt[0].text).not.toContain(tail);
+    expect(h.hub.writeAttachment).toHaveBeenCalledExactlyOnceWith(REMOTE, h.cwd, expect.any(String),
+      Buffer.from(text, "utf8"), { temporary: true });
+    expect(h.hub.removeTemporaryAttachment).toHaveBeenCalledExactlyOnceWith(REMOTE, stagedPath);
+    expect(existsSync(stagedPath)).toBe(false);
+    expect(existsSync(path.dirname(stagedPath))).toBe(false);
+    expect(h.calls.prompts).toHaveLength(1);
+    expect(h.localSpawn).not.toHaveBeenCalled();
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("live-session-untouched");
+  });
+
+  it.each([false, true])("removes the remote stage after helper failure, preserving its cause; cleanup ACK failure=%s", async cleanupAckFailure => {
+    let stagedPath = "";
+    let observedText: string | undefined;
+    const text = "x".repeat(120 * 1024) + "FAILURE-TAIL";
+    const h = setup(REMOTE, { failPrompt: true, inspectPrompt: async prompt => {
+      stagedPath = /saved to the file: ([^\n]+)/.exec(prompt)?.[1] ?? "";
+      if (stagedPath.startsWith(h.remoteCwd + path.sep)) observedText = await fs.readFile(stagedPath, "utf8");
+    } });
+    const run = (h.make() as any).makeCompactionRunAgent(h.profile, h.manager, {
+      model: MODEL, cwd: h.cwd, location: REMOTE, restrictionChannelId: "parent",
+    });
+    if (cleanupAckFailure) h.hub.removeTemporaryAttachment.mockImplementationOnce(async (_location, file) => {
+      await hostFiles.removeTemporaryHostAttachment(file);
+      throw new Error("fixture cleanup acknowledgement lost");
+    });
+    await expect(run(text, "failed-stage")).rejects.toThrow("fixture compaction helper failed");
+    expect(observedText?.endsWith("FAILURE-TAIL")).toBe(true);
+    expect(h.hub.removeTemporaryAttachment).toHaveBeenCalledExactlyOnceWith(REMOTE, stagedPath);
+    expect(existsSync(stagedPath)).toBe(false);
+    expect(existsSync(path.dirname(stagedPath))).toBe(false);
+    expect(h.calls.prompts).toHaveLength(1);
+  });
+
+  it("keeps a small stage inline on the selected host", async () => {
+    let observed = "";
+    const h = setup(REMOTE, { inspectPrompt: async prompt => { observed = prompt; } });
+    const run = (h.make() as any).makeCompactionRunAgent(h.profile, h.manager, {
+      model: MODEL, cwd: h.cwd, location: REMOTE, restrictionChannelId: "parent",
+    });
+    expect(await run("SHORT-STAGE-TAIL", "small-stage")).toBe("synthetic result");
+    expect(observed).toContain("SHORT-STAGE-TAIL");
+    expect(h.hub.writeAttachment).not.toHaveBeenCalled();
+    expect(h.hub.removeTemporaryAttachment).not.toHaveBeenCalled();
+    expect(h.calls.prompts).toHaveLength(1);
+  });
+
   it("runs analysis and the write-back seed on the remote bridge even though local spawn would succeed", async () => {
     const h = setup();
     const orch = h.make() as any;

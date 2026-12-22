@@ -647,7 +647,8 @@ export class TurnAttemptStore {
       const receipts = peer.submissions?.filter(entry => entry.acpSessionId === peer.acpSessionId);
       if (receipts?.length && receipts.every(entry => entry.outcome === "not_sent")) return false;
       const peerStarted = firstSubmission(peer);
-      // Missing or tied legacy times cannot establish that a terminal peer was earlier.
+      // A terminal row's last update bounds its settlement, not its submission order.
+      if (peerStarted === undefined && started !== undefined && Date.parse(peer.updatedUtc) < started) return false;
       return started === undefined || peerStarted === undefined || peerStarted >= started;
     });
   }

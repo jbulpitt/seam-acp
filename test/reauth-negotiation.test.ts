@@ -316,6 +316,23 @@ describe("acceptReauthWait", () => {
     expect(acceptReauthWait(attempts, "newest")).not.toBeNull();
   });
 
+  it.each([
+    { updatedUtc: "2026-09-22T02:00:00.000Z", allowed: true },
+    { updatedUtc: "2026-09-22T04:00:00.000Z", allowed: false },
+  ])("a terminal legacy peer's update is only a settlement upper bound ($updatedUtc)", ({ updatedUtc, allowed }) => {
+    started("parked");
+    const original = attempts.get("parked")!;
+    const peer = attempts.claim({ ...original.spec, id: "legacy-terminal" }, original.identity, "boot");
+    attempts.bind(peer, "acp-1"); attempts.startPrompt(peer);
+    attempts.complete(peer, { id: peer.id, target: "thread", status: "completed", finishedUtc: updatedUtc });
+    db.prepare("UPDATE turn_attempts SET updated_utc=? WHERE id=?").run(updatedUtc, peer.id);
+    attempts.markStalled("parked", REAUTH_WAITING_TEXT);
+    expect(attempts.get(peer.id)?.submissions).toBeUndefined();
+    expect(attempts.canConfirmReauth("parked")).toBe(allowed);
+    if (allowed) expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
+    else expect(acceptReauthWait(attempts, "parked")).toBeNull();
+  });
+
   it.each(["current", "peer", "tied"])("does not infer submission order from mutable timestamps (%s)", missing => {
     started("parked");
     const original = attempts.get("parked")!;

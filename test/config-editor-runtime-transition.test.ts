@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createServer } from "node:http";
+import { BridgeHub } from "../packages/core/src/core/bridge-hub.js";
+import { planIsolatedBridgeSpawn } from "../packages/core/src/core/location-bind.js";
 import { pino } from "pino";
 import type { AgentAdapter } from "@seam/adapters";
 import { PresetsFileSchema, type Config, type ThreadPreset } from "../packages/core/src/config.js";
@@ -68,11 +71,12 @@ const logger = pino({ level: "silent" });
 const actor = { id: "operator", name: "Operator" };
 const threadId = "111111111111111111";
 const parentRef = "222222222222222222";
-const profiles = ["claude", "codex", "ollama-cloud", "copilot", "agy"].map(id => ({
+const profiles = ["claude", "codex", "ollama-cloud", "copilot", "agy", "native-agy"].map(id => ({
   id, defaultModel: "old", staticModels: ["old", "new"].map(modelId => ({ modelId, name: modelId })),
   effort: id === "copilot" || id === "codex"
     ? { mechanism: "configOption", configId: "effort", levels: ["low", "high"] }
     : { mechanism: "meta", levels: ["low", "high"] },
+  ...(id === "agy" || id === "native-agy" ? { harness: "agy" } : {}),
   ...(id === "codex" ? { fastMode: { configId: "fast-mode", onValue: "on", offValue: "off", applicationMode: "live" } } : {}),
 })) as unknown as AgentAdapter[];
 let dir: string;
@@ -87,14 +91,30 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-async function fixture(agent = "claude") {
+async function fixture(agent = "claude", realHosts = false) {
   const modelCatalog = fixtureModelCatalog(profiles);
   const threadPresets = new Map<string, ThreadPreset>();
   const presetsFile = path.join(dir, "presets.json");
   fs.writeFileSync(presetsFile, JSON.stringify({ channels: {}, threads: {} }));
+  const wiring = localBridgeWiring(profiles);
+  const http = realHosts ? createServer() : undefined;
+  const hub = http ? new BridgeHub({ logger, config: { REPOS_ROOT: dir, bridgePresets: new Map() } as Config,
+    mutation: {} as ConfigMutationService, httpServer: http, healthPort: 0, dataDir: dir, localBridgeTokenHash: "fixture" }) : undefined;
+  if (hub) {
+    for (const host of ["local", "other"]) {
+      const mux = { ...wiring.muxForSession!("fixture"), rpc: vi.fn(async (method: string) => {
+        if (method === "readAttachment") return { bytesBase64: Buffer.from(`attachment from ${host}`).toString("base64"), filename: "proof.txt" };
+        return { ok: true };
+      }) };
+      (hub as any).connections.set(host, { bridgeId: host, host: { workspaceRoot: dir },
+        agents: new Map(profiles.map(profile => [profile.id, { installed: true, ready: true }])), mux });
+    }
+    wiring.bindSessionLocation = (id, host) => hub.markSessionBridge(id, host);
+    wiring.muxForSession = id => hub.get(hub.sessionBridgeId(id)!)?.mux;
+  }
   const router = new SessionRouter({
     store, logger, profiles, modelCatalog, threadPresets, defaultAgentId: agent,
-    defaultModel: "old", defaultPermissionMode: "ask", seamMcp: localBridgeWiring(profiles),
+    defaultModel: "old", defaultPermissionMode: "ask", seamMcp: wiring,
   });
   const row = router.ensureSessionRecord({ platform: "discord", channelRef: threadId, parentRef, cwd: dir });
   store.upsert({ ...row, acpSessionId: "existing-context", configJson: JSON.stringify({ model: "old", reasoningEffort: "low" }) }, { source: "fixture", cause: "set provider binding for test" });
@@ -111,7 +131,7 @@ async function fixture(agent = "claude") {
     },
   });
   const { plan, runtime } = createConfigFacades({
-    store, router, mutation, modelCatalog, logger,
+    store, router, mutation, modelCatalog, logger, ...(hub ? { bridgeHub: hub } : {}),
     config: { REPOS_ROOT: dir, channelPresets: new Map(), threadPresets } as Config,
     identityCommitted: async () => {}, persistConfig: (record, cfg) => { record.configJson = store.writeConfig(cfg); store.upsert(record); }, repoDisplay: repo => repo ?? "",
     unregisteredAgentMessage: (_id, fallback) => fallback, parkedSelectMessage: () => null,
@@ -127,7 +147,8 @@ async function fixture(agent = "claude") {
     }),
   };
   return {
-    router, record, warm, plan, runtime,
+    router, record, warm, plan, runtime, hub, modelCatalog,
+    close: async () => { await router.disposeAll(); hub?.close(); http?.close(); },
     save: (overlay: DraftOverlay) => plan.saveEditor({ ...draft, overlay }, actor, () => true),
     next: () => router.getOrStartRuntime(store.get(record.id)!),
   };
@@ -149,6 +170,107 @@ async function applySet(h: Awaited<ReturnType<typeof fixture>>, request: ConfigS
 }
 
 describe("saved settings during an active reply", () => {
+  it.each(["fields", "agent", "configure", "card"])("keeps real host routing on the running runtime after a %s host save", async entry => {
+    const h = await fixture("claude", true), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    try {
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("local");
+      if (entry === "fields") expect((await applySet(h, setRequest({ agent: "claude@other" }))).ok).toBe(true);
+      if (entry === "agent") expect((await h.runtime.applyAgentChange(
+        { platform: "discord", id: threadId, parentId: parentRef }, store.get(h.record.id)!, "claude@other", actor, async () => {})).ok).toBe(true);
+      if (entry === "configure") expect((await h.runtime.configure(h.record, store.get(h.record.id)!, { agent: "claude@other" }, actor)).ok).toBe(true);
+      if (entry === "card") expect((await h.save({ location: "other" })).ok).toBe(true);
+      expect(h.router.describeConfig(store.get(h.record.id)!).location.value).toBe("other");
+      // Verification plans must not move attachment/implicit host operations either.
+      h.router.planRuntimeSpawn(store.get(h.record.id)!);
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("local");
+      expect((await h.hub!.readAttachmentForSession(h.record.id, dir, "proof.txt"))?.bytes.toString()).toBe("attachment from local");
+      const isolated = planIsolatedBridgeSpawn({ hub: h.hub!, sessionId: "dispatch:isolated", location: "other", agentId: "claude", cwd: dir });
+      expect(isolated.location).toBe("other");
+      expect(h.hub!.sessionBridgeId("dispatch:isolated")).toBe("other");
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("local");
+      (h.warm as any).finishPrompt(); await running;
+      const next = await h.next();
+      expect(next).not.toBe(h.warm);
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("other");
+      expect((await h.hub!.readAttachmentForSession(h.record.id, dir, "proof.txt"))?.bytes.toString()).toBe("attachment from other");
+      const nextTurn = next.prompt("next request"); (next as any).finishPrompt();
+      expect(await nextTurn).toMatchObject({ stopReason: "end_turn" });
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it("keeps cached host routing after a failed configure save rolls back", async () => {
+    const h = await fixture("claude", true), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    const plan = h.router.planRuntimeSpawn.bind(h.router);
+    vi.spyOn(h.router, "planRuntimeSpawn").mockImplementation(record => {
+      const result = plan(record);
+      throw new Error(`fixture rejects ${result.location}`);
+    });
+    try {
+      expect(await h.runtime.configure(h.record, store.get(h.record.id)!, { agent: "claude@other" }, actor))
+        .toMatchObject({ ok: false, error: expect.stringContaining("fixture rejects other") });
+      expect(h.router.describeConfig(store.get(h.record.id)!).location.value).toBe("local");
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("local");
+      expect((await h.hub!.readAttachmentForSession(h.record.id, dir, "proof.txt"))?.bytes.toString()).toBe("attachment from local");
+      expect((h.warm as any).disposed).toBe(false);
+    } finally { vi.restoreAllMocks(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it.each(["model", "effort"] as const)("retires a failed deferred %s setter instead of reusing the old selection", async field => {
+    const h = await fixture("copilot"), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    const cause = new Error(`provider rejected ${field} once`);
+    const setter = vi.spyOn(h.warm, field === "model" ? "setModel" : "setConfigOption").mockRejectedValueOnce(cause);
+    try {
+      expect((await applySet(h, setRequest({ [field]: field === "model" ? "new" : "high" }))).ok).toBe(true);
+      (h.warm as any).finishPrompt(); await running;
+      await expect(h.next()).rejects.toBe(cause);
+      expect(h.router.getRuntime(h.record.id)).toBeUndefined();
+      expect((h.warm as any).disposeCalls).toBe(1);
+      expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+      const next = await h.next();
+      expect(next).not.toBe(h.warm);
+      const following = next.prompt("next request"); (next as any).finishPrompt();
+      expect(await following).toMatchObject({ model: field === "model" ? "new" : "old", effort: field === "effort" ? "high" : "low" });
+    } finally { setter.mockRestore(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it.each(["agy", "native-agy"].flatMap(agent => ["fields", "preset"].map(entry => ({ agent, entry }))))(
+    "clears a foreign ACP for Codex to $agent plus repo through $entry", async ({ agent, entry }) => {
+    const h = await fixture("codex"), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    const repo = path.join(dir, "new-repo"); fs.mkdirSync(repo);
+    try {
+      if (entry === "fields") expect((await applySet(h, setRequest({ agent, repo }))).ok).toBe(true);
+      else await h.plan.applyPresetToSession({ platform: "discord", id: threadId, parentId: parentRef }, store.get(h.record.id)!, {
+        id: "agy-preset", name: "AGY", description: null, agentId: agent, model: "old", effort: "low", repoPath: repo,
+        role: null, disableThreadPrefix: null, permission: null, toolsAllow: null, toolsExclude: null, instructions: null,
+        statusCardStyle: null, createdBy: actor.id, createdUtc: new Date().toISOString(), updatedUtc: new Date().toISOString(),
+      });
+      expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+      (h.warm as any).finishPrompt(); await running;
+      const load = vi.spyOn((h.warm as any).constructor.prototype, "loadSession");
+      try {
+        const next = await h.next();
+        expect(load).not.toHaveBeenCalled();
+        expect(next.getSessionInfo()?.sessionId).toBe(`fresh-${agent}`);
+        expect(store.get(h.record.id)?.repoPath).toBe(repo);
+      } finally { load.mockRestore(); }
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it.each(["agy", "native-agy"])("keeps a %s conversation id for a repo-only change", async agent => {
+    const h = await fixture(agent), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    const repo = path.join(dir, "new-repo"); fs.mkdirSync(repo);
+    try {
+      expect((await applySet(h, setRequest({ repo }))).ok).toBe(true);
+      (h.warm as any).finishPrompt(); await running;
+      expect((await h.next()).getSessionInfo()?.sessionId).toBe("existing-context");
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
   it.each(["fields-model", "fields-effort", "fields-agent", "fields-host", "json", "model", "effort", "agent", "host", "preset",
     "configure", "configure-agent", "configure-effort", "configure-host"] as const)(
     "%s saves immediately and leaves the original prompt and binding intact", async entry => {

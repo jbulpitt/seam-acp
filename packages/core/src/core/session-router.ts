@@ -1013,6 +1013,10 @@ export class SessionRouter {
       if (pending.reload && runtime && this.runtimes.get(sessionId) === runtime) {
         await this.invalidate(sessionId, { clearAcpSession: false });
       }
+    }).catch(async err => {
+      this.logger.warn({ err, sessionId }, "failed to apply saved runtime selection");
+      await this.invalidate(sessionId, { clearAcpSession: false });
+      throw err;
     }).finally(() => {
       this.pendingRuntimeTransitions.delete(sessionId);
     });
@@ -1022,18 +1026,13 @@ export class SessionRouter {
   /** The shared idle transition for a saved selection, including retained adoption. */
   async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription): Promise<void> {
     const after = this.describeConfig(record);
-    if (before.cwd?.value !== after.cwd?.value) {
-      await this.invalidate(record.id, { clearAcpSession: true, clearStartFailure: true,
-        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
-        operatorIntent: "replace-session" });
-      return;
-    }
+    const cwdChanged = before.cwd?.value !== after.cwd?.value;
     const agentChanged = before.agent.value !== after.agent.value;
     const locationChanged = before.location.value !== after.location.value;
     const modelChanged = before.model.value !== after.model.value;
     const effortChanged = before.effort.value !== after.effort.value;
     const fastModeChanged = before.fastMode.value !== after.fastMode.value;
-    if (!agentChanged && !locationChanged && !modelChanged && !effortChanged && !fastModeChanged) return;
+    if (!cwdChanged && !agentChanged && !locationChanged && !modelChanged && !effortChanged && !fastModeChanged) return;
 
     const binding = { agentId: after.agent.value, location: after.location.value };
     const model = this.modelCatalog.model(binding, after.model.value);
@@ -1057,6 +1056,13 @@ export class SessionRouter {
       this.store.upsert({ ...current, acpSessionId: "", updatedUtc: new Date().toISOString() }, {
         source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}`,
       });
+      return;
+    }
+
+    if (cwdChanged) {
+      await this.invalidate(record.id, { clearAcpSession: true, clearStartFailure: true,
+        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
+        operatorIntent: "replace-session" });
       return;
     }
 
@@ -1647,7 +1653,8 @@ export class SessionRouter {
     const location =
       locationOverride ??
       resolveThreadLocation({ threadPresets: this.threadPresets }, record.channelRef);
-    this.bindSessionLocationFn?.(record.id, location);
+    // Saved selections do not reroute a reply still owned by the cached runtime.
+    if (!this.runtimes.has(record.id)) this.bindSessionLocationFn?.(record.id, location);
     return location;
   }
 

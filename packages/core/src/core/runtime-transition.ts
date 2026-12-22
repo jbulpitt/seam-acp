@@ -8,7 +8,6 @@ import type { Logger } from "../lib/logger.js";
 import { logger as journal } from "../lib/logger.js";
 import type { MutationActor } from "./config-mutation.js";
 import { ConfigApplyPlan, type TargetIdentityChanges } from "./config-apply-plan.js";
-import { bindSessionLocation } from "./location-bind.js";
 import { parseAgentAtLocation, formatAgentAtLocation } from "./location.js";
 
 import type { AgentAdapter } from "@seam/adapters";
@@ -326,7 +325,6 @@ export class RuntimeTransition {
   private get configMutation() { return this.settings!.mutation; }
   private get modelCatalog() { return this.settings!.modelCatalog; }
   private get logger() { return this.settings!.logger; }
-  private get bridgeHub() { return this.settings!.bridgeHub; }
   private get identityEffects() { return { flush: this.settings!.identityCommitted }; }
   private refuseUnregisteredAgent(id: string, fallback: string) { return this.settings!.unregisteredAgentMessage(id, fallback); }
   private persistConfig(record: SessionRecord, cfg: SessionConfigState): void {
@@ -749,11 +747,11 @@ export class RuntimeTransition {
     if (locationChanged) {
       try {
         this.router.planRuntimeSpawn(this.deps.store.get(target.id) ?? target);
-        bindSessionLocation(this.bridgeHub, target.id, location);
+        this.router.bindRecordLocation(this.deps.store.get(target.id) ?? target, location);
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
         const rolled = selectionBefore!.rollback(error);
-        bindSessionLocation(this.bridgeHub, target.id, previousLocation);
+        this.router.bindRecordLocation(this.deps.store.get(target.id) ?? target, previousLocation);
         return { ok: false, error: error + (rolled.acpRestored ? ""
           : " Previous ACP session was not restored because the effective agent/model/location no longer match.") };
       }
@@ -1221,7 +1219,7 @@ export class RuntimeTransition {
       }
 
       await this.applySavedSelection(verified, describedBefore);
-      bindSessionLocation(this.bridgeHub, verified.id, nextLocation);
+      this.router.bindRecordLocation(verified, nextLocation);
       await this.identityEffects.flush(record.id);
       const at = formatAgentAtLocation(parsed.agentId, nextLocation);
       const message = this.router.hasPendingRuntimeTransition(verified.id)

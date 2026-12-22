@@ -150,3 +150,44 @@ it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, b
     }
   }, 35_000);
 
+
+it.each(["unchanged-default", "wrong-slot", "wrong-submission", "wrong-session"] as const)(
+  "cold controller queues nothing for %s identity", async mismatch => {
+    const h = await savedSessionHost({ ...executables, promptGate: true });
+    let original: Promise<unknown> | undefined;
+    try {
+      const previous = h.makeRouter();
+      const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
+      const slot = runtime.getSlot()!;
+      h.store.turnAttempts.registerOwner("old-controller");
+      const attempt = h.store.turnAttempts.claim({ id: "negative-original", target: h.record.channelRef,
+        targetPlatform: "discord", prompt: "held negative control", session: "live", kind: "parked" },
+      executionIdentity({ agent: "codex", location: "fixture", model: mismatch === "unchanged-default" ? "default" : "old",
+        effort: null, cwd: h.root, config: h.record.configJson }), "old-controller");
+      h.store.turnAttempts.bind(attempt, mismatch === "wrong-session" ? "another-conversation" : SAVED_SESSION);
+      h.store.turnAttempts.startPrompt(attempt);
+      original = runtime.prompt("held negative control", [], { onRemoteRecovery: binding => {
+        expect(h.store.turnAttempts.recordRemoteRecovery(attempt, { ...binding, location: "fixture",
+          ...(mismatch === "wrong-slot" ? { slot: slot + 1000 } : {}),
+          ...(mismatch === "wrong-submission" ? { submissionId: "another-submission" } : {}),
+        })).toBe(true);
+      } });
+      void original.catch(() => {});
+      await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+      await previous.disposeAll();
+      h.reconnectController(true);
+      const cold = h.makeRouter();
+      const retained = await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+      expect(retained.getSlot()).toBe(slot);
+      expect(retained.busy).toBe(true);
+      expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+      expect((await h.requests()).filter(row => row.method === "initialize")).toHaveLength(1);
+      expect(h.commands.filter(row => row.type === "kill")).toHaveLength(0);
+      await h.releasePrompt();
+      await vi.waitFor(() => expect(retained.busy).toBe(false));
+    } finally {
+      await h.releasePrompt();
+      await h.close();
+      await original?.catch(() => {});
+    }
+  }, 25_000);

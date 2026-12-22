@@ -14,7 +14,6 @@ import { parseStatusCardStyle, parseSimpleCardGif, type SessionRecord, type Sess
 import { parseAgentAtLocation } from "./location.js";
 import { isWithinRoot, resolveRepoPath } from "./path-utils.js";
 import path from "node:path";
-import { bindSessionLocation } from "./location-bind.js";
 import { buildSavePlan, snapshotFromDescribe, fastModeWillResetSession, willVerifyFastMode, type ThreadConfigDraft } from "../platforms/discord/config-editor.js";
 import { FAST_MODE_CONFIG_ID, settleFastMode, fastModeRetirementFailure } from "./fast-mode.js";
 import type { ReloadResult } from "./config-reload.js";
@@ -862,7 +861,7 @@ export class ConfigApplyPlan {
           throw new Error("the effective agent/model/effort/location did not match the requested values");
         }
         if (prepared.parsedAgent?.explicit) {
-          bindSessionLocation(this.bridgeHub, committed.id, prepared.nextLocation);
+          this.router.bindRecordLocation(committed, prepared.nextLocation);
         }
         restartRequested = (["agent", "model", "effort", "cwd", "location"] as const)
           .some(field => before[field].value !== effective[field].value);

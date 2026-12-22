@@ -128,6 +128,22 @@ describe("config UI built-in", () => {
     expect(h.panels.at(-1).footer).toMatch(/saved/i);
   });
 
+  it.each(["json", "fields"])("keeps waiting text through the real config facade for a busy %s save", async kind => {
+    const h = await fixture({ profileCapabilities: { codex: { effort: { mechanism: "meta", levels: ["low", "high"] } } } });
+    const record = h.store.getByChannel("discord", THREAD)!;
+    const runtime = { busy: true, getSessionInfo: () => ({ sessionId: "running-context" }) };
+    (h.router as any).runtimes.set(record.id, runtime);
+    try {
+      const i = interaction("set", kind === "json" ? { json: '{"reasoningEffort":"high"}' } : { effort: "high" });
+      await h.orchestrator.handleSlashInteraction(i as never);
+      const payload = i.editReply.mock.calls.at(-1)?.[0] as any;
+      expect(payload?.content).toContain("applies when the current reply finishes");
+      expect(h.router.hasPendingRuntimeTransition(record.id)).toBe(true);
+      expect(h.router.getRuntime(record.id)).toBe(runtime);
+      expect(h.store.readConfig(h.store.get(record.id)!).reasoningEffort).toBe("high");
+    } finally { (h.router as any).runtimes.delete(record.id); }
+  });
+
   it("keeps show, set and audit output on the registry dispatch path", async () => {
     const h = await fixture();
     const set = interaction("set", { agent: "codex@local", role: "qa" });

@@ -41,12 +41,14 @@ import {
   attachErrorClassification,
   errorData,
   errorMessage,
+  redactProbeText,
   SESSION_FAILURE_CAPABILITIES,
   readSessionFailure,
   sessionFailureError,
   supportsSessionFailures,
   CodexReplyGate,
   isSessionRecoveryProgress,
+  providerRetryBackoff,
   providerRetryWindow,
   readErrorClassification,
   resolveError,
@@ -106,11 +108,6 @@ interface PromptOptions {
 }
 
 /** Events surfaced from the ACP `session/update` stream. */
-export interface AsyncUserInputQuestion {
-  title: string;
-  options: string[] | null;
-}
-
 export type AgentEvent =
   | ({ kind: "notice"; agent: string } & Notice)
   | { kind: "submission-evidence"; evidence: SubmissionEvidence }
@@ -118,13 +115,6 @@ export type AgentEvent =
   | { kind: "recovery"; message: string }
   | { kind: "cwd-fallback"; requested: string; used: string }
   | { kind: "agent-text"; text: string; messageId?: string }
-  | {
-      kind: "async-user-input";
-      itemId: string;
-      threadId: string;
-      turnId: string;
-      questions: AsyncUserInputQuestion[];
-    }
   | { kind: "agent-thought"; text: string }
   | {
       kind: "tool-start";
@@ -310,12 +300,6 @@ export const ACP_CLIENT_CAPABILITIES = Object.freeze({
   _meta: SESSION_FAILURE_CAPABILITIES,
 }) satisfies ClientCapabilities;
 
-const ASYNC_INPUT_MAX_QUESTIONS = 20;
-const ASYNC_INPUT_MAX_TITLE = 100;
-const ASYNC_INPUT_MAX_OPTIONS = 25;
-const ASYNC_INPUT_MAX_ID = 256;
-const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
-
 function objectRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -352,62 +336,6 @@ function toolActivityLabel(update: unknown): string | undefined {
   }
 
   return title ?? kind;
-}
-
-function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
-  return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
-}
-
-/** Decode the reviewed codex-acp async-question extension. Fail closed on any
- * extra/sensitive field or malformed correlation so opaque provider metadata
- * can never become a Discord form accidentally. */
-export function codexAsyncUserInputFromUpdate(update: SessionUpdate): {
-  itemId: string;
-  threadId: string;
-  turnId: string;
-  questions: AsyncUserInputQuestion[];
-} | null {
-  if (update.sessionUpdate !== "agent_message_chunk") return null;
-  const root = objectRecord((update as unknown as { _meta?: unknown })._meta);
-  const codex = objectRecord(root?.codex);
-  const input = objectRecord(codex?.asyncUserInput);
-  if (!input) return null;
-  if (!exactKeys(input, ["delivery", "threadId", "turnId", "itemId", "questions"]) ||
-      input.delivery !== "async") return null;
-  const printableId = (value: unknown): value is string =>
-    typeof value === "string" && value.length > 0 && value.length <= ASYNC_INPUT_MAX_ID &&
-    !CONTROL_CHARACTER.test(value);
-  if (!printableId(input.threadId) || !printableId(input.turnId) || !printableId(input.itemId) ||
-      update.messageId !== input.itemId || !Array.isArray(input.questions) ||
-      input.questions.length < 1 || input.questions.length > ASYNC_INPUT_MAX_QUESTIONS) return null;
-  const questions: AsyncUserInputQuestion[] = [];
-  for (const raw of input.questions) {
-    const question = objectRecord(raw);
-    if (!question || !exactKeys(question, ["title", "options"]) ||
-        typeof question.title !== "string" || !question.title.trim() ||
-        question.title.length > ASYNC_INPUT_MAX_TITLE || CONTROL_CHARACTER.test(question.title)) return null;
-    if (question.options === null) {
-      questions.push({ title: question.title, options: null });
-      continue;
-    }
-    if (!Array.isArray(question.options) || question.options.length < 2 ||
-        question.options.length > ASYNC_INPUT_MAX_OPTIONS) return null;
-    const options: string[] = [];
-    for (const option of question.options) {
-      if (typeof option !== "string" || !option.trim() || option.length > 100 ||
-          CONTROL_CHARACTER.test(option) || options.includes(option)) return null;
-      options.push(option);
-    }
-    questions.push({ title: question.title, options });
-  }
-  return {
-    itemId: input.itemId,
-    threadId: input.threadId,
-    turnId: input.turnId,
-    questions,
-  };
 }
 
 function withTimeout<T = never>(ms: number, message: string): Promise<T> {
@@ -1080,7 +1008,7 @@ export class AgentRuntime {
           if (opts.acquisitionModelFallback && readErrorClassification(err)?.errorKind === "model_not_found") throw err;
           if (opts.strictModel) {
             const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`failed to set initial model "${wantedModel}": ${detail}`);
+            throw new Error(`failed to set initial model "${wantedModel}" for agent "${this.profile.id}": ${detail}`);
           }
           this.logger.warn({ err, wantedModel }, "failed to set initial model");
           this.queueRejectedModelNotice(wantedModel, err);
@@ -1189,7 +1117,7 @@ export class AgentRuntime {
           if (opts.strictModel) {
             const detail = err instanceof Error ? err.message : String(err);
             throw new Error(
-              `failed to re-apply model "${wantedModel}" on session load: ${detail}`
+              `failed to re-apply model "${wantedModel}" for agent "${this.profile.id}" on session load: ${detail}`
             );
           }
           this.logger.warn({ err, wantedModel }, "failed to re-apply model on session load");
@@ -1252,6 +1180,66 @@ export class AgentRuntime {
         throw error;
       }
       return arm();
+    }
+  }
+
+  private abortRecovery(errorKind: "cancelled" | "connection_closed", message: string): void {
+    const error = new Error(message);
+    attachErrorClassification(error, { agentId: this.profile.id, errorKind, details: message });
+    this.recoveryAbort?.abort(error);
+  }
+
+  private async armUnsentRecovery(
+    send: BridgeHealthSource["sendCmd"], slot: number, sid: string,
+    evidence: SubmissionEvidence, signal: AbortSignal,
+  ): Promise<unknown> {
+    const child = this.child;
+    let firstRefusal: unknown;
+    try {
+      const snapshot = await runBoundedRecovery({
+        signal,
+        windowMs: () => providerRetryWindow("unclassified"),
+        delays: error => {
+          // sessiond refused before writing any control bytes; an absent ACK is not this proof.
+          if ((error as { code?: unknown } | null)?.code !== "slot_not_alive") return [];
+          firstRefusal ??= error;
+          return providerRetryBackoff("unclassified") ?? [];
+        },
+        run: async () => {
+          signal.throwIfAborted();
+          if (firstRefusal) {
+            if (this.child !== child || this.sessionId !== sid || this.getSlot() !== slot) {
+              throw new Error("pre-submit recovery attachment changed; input was not submitted", { cause: firstRefusal });
+            }
+            const listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
+            signal.throwIfAborted();
+            const ownerSid = listed?.health?.find(row => row.slot === slot)?.session?.acpSessionId;
+            if (ownerSid && ownerSid !== sid) {
+              throw new Error(`pre-submit recovery slot belongs to ACP session ${ownerSid}, expected ${sid}`, { cause: firstRefusal });
+            }
+          }
+          return this.armRemoteRecovery(send, slot, sid, evidence.id);
+        },
+        onRetry: async (error, retry, delayMs) => {
+          evidence.outcome = "not_sent";
+          evidence.acceptance = { state: "not_accepted", scope: "provider_submission", reason: "rpc_never_invoked" };
+          await this.publishSubmission(evidence);
+          const message = `Reconnecting to the same session before submitting; retry in ${delayMs / 1000}s.\n${errorMessage(firstRefusal)}`;
+          this.logger.warn({ err: error, firstRefusal, slot, sessionId: sid, retry, delayMs }, message);
+          await this.emit({ kind: "recovery", message });
+        },
+      });
+      if (firstRefusal) {
+        evidence.outcome = "unknown";
+        evidence.acceptance = { state: "unknown", scope: "provider_submission", reason: "no_correlated_provider_ack" };
+      }
+      return snapshot;
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === "slot_not_alive") {
+        signal.throwIfAborted();
+        throw firstRefusal ?? error;
+      }
+      throw error;
     }
   }
 
@@ -1372,11 +1360,10 @@ export class AgentRuntime {
       }
       this.logger.warn({ agentId: this.profile.id, errorKind: classification.errorKind, operation, ...cause },
         "adapter error classified");
-      // A bare JSON-RPC "Internal error" hides the sign-in cause the adapter found.
-      if (classification.errorKind === "auth_required" && error instanceof Error
-        && error.message === "Internal error" && classification.details
-        && classification.details !== error.message) {
-        error.message = `Internal error: ${classification.details}`;
+      // Preserve the ACP cause before classification replaces a generic detail.
+      const detail = (typeof data?.details === "string" ? data.details.trim() : "") || classification.details;
+      if (error instanceof Error && error.message === "Internal error" && detail && detail !== error.message) {
+        error.message = `Internal error: ${redactProbeText(detail, process.env)}`;
       }
       throw error;
     }
@@ -1459,13 +1446,14 @@ export class AgentRuntime {
         && opts.onRemoteRecoveryReleased
       ) {
         try {
-          const snapshot = await this.armRemoteRecovery(this.bridgeHealth.sendCmd, slot, sid, receipt.submission.id);
+          const snapshot = await this.armUnsentRecovery(this.bridgeHealth.sendCmd, slot, sid, receipt.submission, recoveryAbort.signal);
           if (!isRemoteRecoverySnapshot(snapshot)
             || snapshot.submissionId !== receipt.submission.id
             || snapshot.acpSessionId !== sid
             || snapshot.phase !== "armed") {
             throw new Error("remote rung-1 recovery acknowledgement was invalid");
           }
+          recoveryAbort.signal.throwIfAborted();
           const binding: RemoteRecoveryDelegation = {
             version: 1,
             slot,
@@ -1478,26 +1466,18 @@ export class AgentRuntime {
           remoteRecoveryDelegated = true;
           remoteRecoveryBinding = binding;
           this.delegatedTurn = true;
+          recoveryAbort.signal.throwIfAborted();
         } catch (error) {
+          if (this.detached) throw error;
           // No prompt RPC was invoked; the child decides whether this exact arm is still unsent.
-          await this.bridgeHealth.sendCmd("disarmRung1Recovery", {
+          const disarmed = await this.bridgeHealth.sendCmd("disarmRung1Recovery", {
             slot, submissionId: receipt.submission.id,
           }).catch(err => this.logger.warn({ err, slot }, "pre-submit recovery disarm could not be confirmed"));
+          if (disarmed?.disarmed === true && remoteRecoveryBinding) {
+            try { await opts.onRemoteRecoveryReleased(remoteRecoveryBinding); }
+            catch (err) { this.logger.warn({ err, slot }, "pre-submit recovery release could not be confirmed"); }
+          }
           throw error;
-        }
-      }
-      if (firstResumedPrompt) {
-        this.justResumed = false; // consume: only the first prompt after a resume
-        if (!this.replayLoadedDuringLoad) {
-          this.suppressResumeReplay = true;
-          this.resumeLiveSegment = true; // no replayed user echo yet ⇒ treat as live
-          this.resumeSawUserEcho = false;
-          this.resumePreEchoBuffer = [];
-          this.resumeEchoBuffer = "";
-          // Match the echoed user message against the sent text. An
-          // attachment-only prompt has no text to match — leave suppression armed
-          // but harmless: `resumeLiveSegment` stays true, so nothing is eaten.
-          this.resumePromptText = text.trim() || undefined;
         }
       }
 
@@ -1510,7 +1490,7 @@ export class AgentRuntime {
         new Promise<{ stopReason: string }>((resolve, reject) => {
           this.rejectInFlightPrompt = reject;
           this.providerReplyGate = this.profile.id === "codex" && !this.sessionFailuresSupported ? new CodexReplyGate() : undefined;
-          const context = this.profile.id === "agy" ? this.catalogContext?.(
+          const context = (this.profile.harness === "agy" || this.profile.id === "agy") ? this.catalogContext?.(
             this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel ?? "default") : undefined;
           const meta = {
             ...(opts?.jsonSchema ? { [SEAM_AGY_JSON_SCHEMA_META]: opts.jsonSchema } : {}),
@@ -1522,6 +1502,18 @@ export class AgentRuntime {
             prompt: continuing ? [{ type: "text" as const, text: this.continuationText }] : prompt,
             ...(Object.keys(meta).length ? { _meta: meta } : {}),
           };
+          if (firstResumedPrompt && this.justResumed) {
+            this.justResumed = false; // consume only when the prompt is invoked
+            if (!this.replayLoadedDuringLoad) {
+              this.suppressResumeReplay = true;
+              this.resumeLiveSegment = true; // no replayed user echo yet ⇒ treat as live
+              this.resumeSawUserEcho = false;
+              this.resumePreEchoBuffer = [];
+              this.resumeEchoBuffer = "";
+              // Attachment-only input has no user echo to match.
+              this.resumePromptText = text.trim() || undefined;
+            }
+          }
           this.submissionRequests.set(params, receipt.submission);
           conn.prompt(params).then(async result => {
             await this.sessionUpdates.idle();
@@ -1540,11 +1532,19 @@ export class AgentRuntime {
       // identity transactions; #467 owns the eventual daemon executor.
       let retryBudget = 0;
       const run = async () => {
+          recoveryAbort.signal.throwIfAborted();
           const evidence = receipt.submission;
           evidence.phase = "rpc_invoked";
           evidence.rpcInvokedUtc = new Date().toISOString();
           this.receivingSubmission = evidence;
           await this.publishSubmission(evidence);
+          try {
+            recoveryAbort.signal.throwIfAborted();
+          } catch (error) {
+            evidence.phase = "intent";
+            delete evidence.rpcInvokedUtc;
+            throw error;
+          }
           return this.withClassifiedErrors("session/prompt", sendPrompt);
         };
       let res: { stopReason: string };
@@ -1842,7 +1842,7 @@ export class AgentRuntime {
     const codeDetail = typeof code === "number" || typeof code === "string" ? ` (code ${code})` : "";
     const selected = this.sessionInfo?.currentModelId;
     this.pendingModelNotices.push(
-      `⚠️ Could not apply requested model \`${modelId}\`: ${errorMessage(error) || String(error)}${codeDetail}. ` +
+      `⚠️ Could not apply requested model \`${modelId}\` for agent \`${this.profile.id}\`: ${errorMessage(error) || String(error)}${codeDetail}. ` +
       `Continuing with ${selected ? `the provider-selected model \`${selected}\`` : "the provider's current model"}.`
     );
   }
@@ -1872,7 +1872,14 @@ export class AgentRuntime {
         // Only a rejected model selection can advance this list. Auth, transport,
         // cancellation and unknown failures retain their cause and session. No
         // prompt is retried and no process/session is replaced here (#448/#467).
-        if (readErrorClassification(err)?.errorKind !== "model_not_found" || i + 1 === candidates.length) throw err;
+        if (readErrorClassification(err)?.errorKind !== "model_not_found" || i + 1 === candidates.length) {
+          const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+          if (readErrorClassification(err)?.errorKind === "model_not_found" || code === -32602) {
+            const message = `Agent "${this.profile.id}" rejected model "${candidate.model}": ${errorMessage(err) || String(err)}`;
+            throw Object.assign(new Error(message, { cause: err }), err, { message, cause: err });
+          }
+          throw err;
+        }
         continue;
       }
       selected = candidate.model;
@@ -2208,7 +2215,7 @@ export class AgentRuntime {
   }
 
   async cancel(): Promise<void> {
-    this.recoveryAbort?.abort();
+    this.abortRecovery("cancelled", "prompt cancelled before submission");
     await this.cancelElicitations?.(this.sessionId).catch((err) => {
       this.logger.warn({ err }, "elicitation cancellation failed");
     });
@@ -2229,7 +2236,7 @@ export class AgentRuntime {
    */
   async detach(): Promise<void> {
     this.detached = true;
-    this.recoveryAbort?.abort();
+    this.abortRecovery("connection_closed", "controller detached before prompt submission");
     const child = this.child as { detach?: () => void } | undefined;
     child?.detach?.();
     this.transportConnection?.close();
@@ -2456,7 +2463,7 @@ export class AgentRuntime {
     const fallback = objectRecord(objectRecord(update._meta)?.[SEAM_AGY_STDOUT_FALLBACK_META]);
     // Refuse only malformed/foreign telemetry. The answer and existing caveat
     // still flow; neither prose nor an unrelated adapter can assert this fact.
-    if (this.profile.id === "agy" &&
+    if ((this.profile.harness === "agy" || this.profile.id === "agy") &&
         (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
         typeof fallback?.code === "string" && permitsAgyStdoutFallback(fallback.code)) {
       await this.emit({ kind: "agy-stdout-fallback", code: fallback.code });
@@ -2475,11 +2482,6 @@ export class AgentRuntime {
         return;
       }
       case "agent_message_chunk": {
-        const asyncInput = codexAsyncUserInputFromUpdate(update);
-        if (asyncInput) {
-          await this.emit({ kind: "async-user-input", ...asyncInput });
-          return;
-        }
         const content = update.content.type === "text" && this.providerReplyGate
           ? { ...update.content, text: this.providerReplyGate.push(update.content.text) } : update.content;
         if (content.type === "text" && !content.text) return;

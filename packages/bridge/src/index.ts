@@ -65,12 +65,13 @@ import {
 } from "./inventory.js";
 import { createReleaseReceiptWriter, readRunningReleaseSha, type ReleaseReceiptWriter } from "./release-receipt.js";
 import { connectSessiond } from "./sessiond-connect.js";
-import type { SessiondClient } from "./sessiond-client.js";
+import { SessiondClientError, type SessiondClient } from "./sessiond-client.js";
 import { SupervisedSlots, forwardInput, type SupervisedBridgeFrame } from "./supervised-slots.js";
 import { bridgeHello } from "./hello.js";
 import { acquireProcessLease } from "./process-lease.js";
 import {
   startHostSecretSweeper,
+  removeTemporaryHostAttachment,
   writeHostAttachment,
   writeHostSecret,
 } from "./host-files.js";
@@ -552,13 +553,17 @@ async function makeSlotManager(opts: {
           await supervised.ack(slot, throughSeq);
         }
         result = null;
-      } else if (action === "writeAttachment") {
+      } else if (action === "writeAttachment" || action === "writeTemporaryAttachment") {
         result = await writeHostAttachment({
           requestedCwd: payload.cwd,
           fallbackCwd: localCwd,
           filename: payload.filename,
           base64: payload.base64,
+          temporary: action === "writeTemporaryAttachment",
         });
+      } else if (action === "removeTemporaryAttachment") {
+        await removeTemporaryHostAttachment(payload.path);
+        result = null;
       } else if (action === "writeSecret") {
         result = await writeHostSecret({
           threadId: payload.threadId,
@@ -573,7 +578,8 @@ async function makeSlotManager(opts: {
       activateReplay?.();
     } catch (err: any) {
       console.error(`[bridge] Error handling cmd ${action}:`, err);
-      wsSend({ type: "cmd_reply", cmdId, error: err.message });
+      wsSend({ type: "cmd_reply", cmdId, error: err.message,
+        ...(err instanceof SessiondClientError ? { errorCode: err.code } : {}) });
     }
   }
 

@@ -18,6 +18,7 @@ import { makeSessionId } from "./session-store.js";
 import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
 import type { ChannelPreset, ThreadPreset } from "../config.js";
 import { retiredAgentMessage } from "./retired-agents.js";
+import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "./parked-agents.js";
 import type { ModelCatalogService } from "./model-catalog/service.js";
 import { controllerMetadataAdapter } from "../agents/controller-metadata.js";
 import type { CatalogEffort } from "@seam/adapters";
@@ -289,6 +290,7 @@ export interface ConfigDescription {
    */
   fastMode: ResolvedSetting<boolean>;
   fastModeDescriptor?: import("@seam/adapters").FastModeDescriptor;
+  messagesWhileBusy?: ResolvedSetting<"interrupt" | "queue" | "inbox">;
 }
 
 /** Preview inherited or explicitly selected values through the same resolver. */
@@ -338,7 +340,7 @@ export class SessionRouter {
   private readonly profileCatalog?: (id: string, location: string) => AgentAdapter["catalog"] | undefined;
   private readonly profileSessions?: (id: string, location: string) => AgentAdapter["sessionManager"];
   private readonly modelCatalog: ModelCatalogService;
-  private readonly profileMetadata?: (id: string, location: string) => AgentClientMetadata | undefined;
+  private readonly profileMetadata?: (id: string, location: string, retained?: boolean) => AgentClientMetadata | undefined;
   private readonly claudeSessionOptions?: AgentClientMetadata["claudeSessionOptions"];
   private readonly modelMetadata?: Pick<ModelMetadataStore, "getAll">;
   private readonly defaultAgentId: string;
@@ -348,6 +350,7 @@ export class SessionRouter {
   private readonly seamMcp?: SeamMcpWiring;
   private readonly executionBridge?: ExecutionBridgeWiring;
   private readonly defaultAgentDisabledReason?: string;
+  private readonly grokEnabled?: boolean;
   private readonly agyMigrationErrors: ReadonlyMap<string, string>;
   private readonly bindSessionLocationFn?: (sessionId: string, location: string) => void;
   private readonly channelPresets: Map<string, ChannelPreset>;
@@ -375,6 +378,7 @@ export class SessionRouter {
   private readonly turnStalenessBoundMs: number;
   private readonly runtimeIdleSweepMs: number;
   private readonly sessionLoadTimeoutMs: number | undefined;
+  private readonly midturnReplyMode: "abort" | "inbox";
   private idleReaperTimer?: ReturnType<typeof setInterval>;
   private idleSweepInFlight = false;
 
@@ -383,7 +387,7 @@ export class SessionRouter {
     store: SessionStore;
     profiles: AgentAdapter[];
     modelCatalog: ModelCatalogService;
-    profileMetadata?: (id: string, location: string) => AgentClientMetadata | undefined;
+    profileMetadata?: (id: string, location: string, retained?: boolean) => AgentClientMetadata | undefined;
     claudeSessionOptions?: AgentClientMetadata["claudeSessionOptions"];
     profileIds?: (location: string) => Iterable<string>;
     profileCatalog?: (id: string, location: string) => AgentAdapter["catalog"] | undefined;
@@ -391,6 +395,7 @@ export class SessionRouter {
     modelMetadata?: Pick<ModelMetadataStore, "getAll">;
     defaultAgentId: string;
     defaultAgentDisabledReason?: string;
+    grokEnabled?: boolean;
     agyMigrationErrors?: ReadonlyMap<string, string>;
     defaultModel: string;
     defaultPermissionMode?: PermissionPolicyMode;
@@ -413,6 +418,7 @@ export class SessionRouter {
     runtimeIdleSweepMs?: number;
     /** Test/embedding override forwarded to AgentRuntime. */
     sessionLoadTimeoutMs?: number;
+    midturnReplyMode?: "abort" | "inbox";
     /** #442: silence past this means a `busy` belief is stale. Derived from
      *  TURN_TIMEOUT_SECONDS by the caller; 0 disables the staleness verdict. */
     turnStalenessBoundMs?: number;
@@ -429,6 +435,7 @@ export class SessionRouter {
     this.modelMetadata = opts.modelMetadata;
     this.defaultAgentId = opts.defaultAgentId;
     this.defaultAgentDisabledReason = opts.defaultAgentDisabledReason;
+    this.grokEnabled = opts.grokEnabled;
     this.agyMigrationErrors = opts.agyMigrationErrors ?? new Map();
     this.defaultPermissionMode = opts.defaultPermissionMode ?? "ask";
     this.defaultPermissionModes = opts.defaultPermissionModes ?? new Map();
@@ -440,6 +447,7 @@ export class SessionRouter {
     this.channelPresets = opts.channelPresets ?? new Map();
     this.threadPresets = opts.threadPresets ?? new Map();
     this.defaultCwd = opts.defaultCwd ?? process.cwd();
+    this.midturnReplyMode = opts.midturnReplyMode ?? "abort";
     this.runtimeIdleTtlMs = Math.max(0, opts.runtimeIdleTtlMs ?? 0);
     this.turnStalenessBoundMs = Math.max(0, opts.turnStalenessBoundMs ?? 0);
     this.runtimeIdleSweepMs = Math.max(
@@ -495,13 +503,17 @@ export class SessionRouter {
   }
 
   /** Client metadata from the host and its cache-backed catalog. */
-  getProfile(id: string, location = "local"): AgentAdapter | undefined {
+  getProfile(id: string, location = "local", retained = false): AgentAdapter | undefined {
+    // Retained-child adoption needs metadata even when new work is disabled.
+    if (!retained && isGrokDisabled(id, this.grokEnabled)) return undefined;
     const known = this.profileById.get(id);
-    const metadata = this.profileMetadata?.(id, location);
+    const metadata = this.profileMetadata?.(id, location, retained);
     const snapshot = this.modelCatalog.lookup({ agentId: id, location }).snapshot;
     const cached = !known && !metadata && snapshot ? asRemoteCatalogAdapter(id, snapshot.candidate) : undefined;
     const catalog = this.profileCatalog?.(id, location) ?? cached?.catalog ?? known?.catalog;
-    if (!known && !metadata && !cached && !catalog) return undefined;
+    // A lazy catalog fetcher does not establish that the host offers this id.
+    if (!known && !metadata && !cached
+      && !(catalog && this.profileIds && [...this.profileIds(location)].includes(id))) return undefined;
     const profile = metadata || !known
       ? controllerMetadataAdapter(known ?? cached ?? { id, catalog: catalog! }, metadata, catalog, this.claudeSessionOptions)
       : { ...known, ...UNKNOWN_AGENT_IDENTITY, brand: undefined };
@@ -514,10 +526,11 @@ export class SessionRouter {
   resolveProfileForChannel(
     agentId: string,
     channelId: string | null | undefined,
-    location = "local"
+    location = "local",
+    retained = false,
   ): AgentAdapter | undefined {
     this.assertAgentAllowedForChannel(agentId, channelId);
-    return this.getProfile(agentId, location);
+    return this.getProfile(agentId, location, retained);
   }
 
   /** #308: protects every agent resolution from a prohibited channel; deleting
@@ -549,10 +562,12 @@ export class SessionRouter {
 
   /** Missing or retired ids are reported without controller-local availability rules. */
   unregisteredAgentMessage(agentId: string, fallback: string): string {
+    if (isGrokDisabled(agentId, this.grokEnabled)) return GROK_DISABLED_MESSAGE;
     return retiredAgentMessage(agentId) ?? fallback;
   }
 
   unregisteredAgentSessionMessage(agentId: string, fallback: string): string {
+    if (isGrokDisabled(agentId, this.grokEnabled)) return GROK_DISABLED_MESSAGE;
     return retiredAgentMessage(agentId) ?? fallback;
   }
 
@@ -776,6 +791,9 @@ export class SessionRouter {
       disableThreadPrefix,
       fastMode,
       fastModeDescriptor: this.getProfile(agent.value, location.value)?.fastMode,
+      messagesWhileBusy: cfg.messagesWhileBusy
+        ? { value: cfg.messagesWhileBusy, source: "session config" }
+        : { value: this.midturnReplyMode === "inbox" ? "inbox" : "interrupt", source: "default" },
       ...(effortIgnoredNote ? { effortIgnoredNote } : {}),
     };
   }
@@ -1044,7 +1062,7 @@ export class SessionRouter {
       if (record?.acpSessionId) {
         // Native AGY keeps its durable cascade key across fresh process spawns.
         // Invalidation leaves it available for the next turn.
-        if (record.agentId === "agy") {
+        if (record.agentId === "agy" || this.getProfile(record.agentId, this.describeConfig(record).location.value)?.harness === "agy") {
           this.logger.info(
             { sessionId },
             "preserving agy acp/cascade id across invalidate (durable across agy -p spawns)"
@@ -1327,7 +1345,7 @@ export class SessionRouter {
     if (this.runtimes.has(record.id) || this.creationLocks.has(record.id) || this.retirements.has(record.id)) {
       throw new Error("thread runtime is already owned by this controller");
     }
-    const runtime = this.makeAttachedRuntime(record, this.planRuntimeSpawn(record), child, acpSessionId, retained);
+    const runtime = this.makeAttachedRuntime(record, this.planRuntimeSpawn(record, true), child, acpSessionId, retained);
     this.runtimes.set(record.id, runtime);
     return runtime;
   }
@@ -1357,7 +1375,7 @@ export class SessionRouter {
   rebindRetainedSlot(record: SessionRecord, slot: BridgeSlotHealth): AgentRuntime | undefined {
     const cached = this.runtimes.get(record.id);
     if (cached || this.creationLocks.has(record.id) || this.retirements.has(record.id)) return cached;
-    const plan = this.planRuntimeSpawn(record);
+    const plan = this.planRuntimeSpawn(record, true);
     const mux = this.executionBridge?.muxForSession(record.id);
     if (!mux?.adopt || mux.isBound?.(slot.slot)) return undefined;
     const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
@@ -1403,20 +1421,21 @@ export class SessionRouter {
    * are courtesy refusals, not sufficient alone. Throwaway runtimes must call
    * assertAgentAllowedForChannel directly when they cannot use this plan.
    */
-  planRuntimeSpawn(record: SessionRecord): RuntimeSpawnPlan {
+  planRuntimeSpawn(record: SessionRecord, retained = false): RuntimeSpawnPlan {
     if (this.store.needsAgyIdentityRebuild(record.id)) {
       throw new Error("Native restoration requires Discord reconstruction before this session can run");
     }
     const location = this.bindRecordLocation(record);
     const described = this.describeConfig(record);
     const agentId = described.agent.value;
+    if (!retained) assertGrokEnabled(agentId, this.grokEnabled);
     const migrationError = this.agyMigrationErrors.get(record.id);
     if (migrationError && ["agy", "agy-old"].includes(agentId)) {
       throw new Error(migrationError);
     }
     // #308: protects normal live turns, queued prompts, wakes, and interrupt
     // redirects; deleting it lets those shared runtime paths bypass the rule.
-    const profile = this.resolveProfileForChannel(agentId, record.parentRef ?? record.channelRef, location);
+    const profile = this.resolveProfileForChannel(agentId, record.parentRef ?? record.channelRef, location, retained);
     if (!profile) {
       // #220 / #12: a parked or retired agent gets a message that names the
       // state and the fix. We deliberately do NOT substitute the default

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { makeAgyNativeRuntime, makeAgyUnpinnedRuntime, type AgyNativeRuntime } from "@seam/adapters";
+import { makeAgyNativeRuntime, makeAgyUnpinnedRuntime, type AgyNativeRuntime, type AgyAdcConfig } from "@seam/adapters";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const defaultSource = path.join(here, "..", "fixtures", "fake-agy-command.mjs");
@@ -24,6 +24,7 @@ interface AgyFixtureOptions {
   cwd?: string;
   baseEnv?: NodeJS.ProcessEnv;
   environment?: Readonly<Record<string, string>>;
+  adc?: AgyAdcConfig;
 }
 
 function fixtureEnvironment(options: AgyFixtureOptions) {
@@ -42,6 +43,7 @@ export function createOrdinaryAgyFixture(options: AgyFixtureOptions = {}) {
   const baseEnv = options.baseEnv ?? process.env;
   const runtime = makeAgyUnpinnedRuntime({
     credentialScope: options.credentialScope ?? "antigravity-oauth:test",
+    ...(options.adc ? { adc: options.adc } : {}),
     cwd: options.cwd ?? os.tmpdir(),
     baseEnv: { ...baseEnv, PATH: `${root}${path.delimiter}${baseEnv.PATH ?? ""}` },
   });

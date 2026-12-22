@@ -131,7 +131,8 @@ describe("AGY provenance is platform-correct and cannot take down the host (#330
       }
       expect(reached).toBeDefined();
       expect(reached).not.toMatch(/EBADF|bad file descriptor/);
-      expect(reached).toMatch(/bounded probe|does not match AGY_VERSION/);
+      expect(reached).toMatch(/version verification failed|does not match AGY_VERSION/);
+      expect(reached).toContain("fixture-version");
       expect(describeProvenanceMode()).toBe("immutable-path");
     });
   });

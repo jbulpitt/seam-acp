@@ -10,6 +10,8 @@ import path from "node:path";
 import type { AdapterRuntimeDescriptor } from "./agent-profile.js";
 import { AGY_MANAGED_EXECUTABLE_LABEL } from "./agy-pin-mode.js";
 import { registerOwnedProcessGroup } from "./process-group.js";
+import { agyAdcEnvironment, type AgyAdcConfig } from "./agy-adc.js";
+import { redactProbeText } from "./probe-process.js";
 import { THREAD_ENV_KEYS } from "./thread-environment.js";
 
 const SAFE_ENV_KEYS = [
@@ -30,6 +32,7 @@ export interface AgyNativeRuntimeOptions {
   credentialScope: string;
   cwd: string;
   baseEnv?: NodeJS.ProcessEnv;
+  adc?: AgyAdcConfig;
 }
 
 export interface AgyNativeSpawnOptions {
@@ -43,7 +46,15 @@ export interface AgyNativeSpawnOptions {
   ];
 }
 
+export interface AgyLaunchProvenance {
+  mode: "descriptor" | "immutable-path" | "ordinary-path";
+  version: string | null;
+  sha256: string | null;
+}
+
 export interface AgyNativePreparedLaunch {
+  /** Facts bound to this prepared launch, not a catalog or registration label. */
+  readonly provenance?: AgyLaunchProvenance;
   spawn(): ChildProcess;
   close(): void;
 }
@@ -366,17 +377,46 @@ function openVerifiedSnapshot(
 }
 
 export function buildApprovedEnvironment(
-  base: NodeJS.ProcessEnv
+  base: NodeJS.ProcessEnv,
+  adc?: AgyAdcConfig,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of SAFE_ENV_KEYS) {
     if (base[key] !== undefined) env[key] = base[key];
+  }
+  if (adc) {
+    Object.assign(env, agyAdcEnvironment(adc));
+    delete env.USERPROFILE;
   }
   const home = env.HOME ?? env.USERPROFILE;
   if (!home || !path.isAbsolute(home)) {
     throw new Error("AGY launch environment requires an absolute HOME or USERPROFILE");
   }
   return env;
+}
+
+function probePinnedVersion(snapshot: VerifiedSnapshot, cwd: string, env: NodeJS.ProcessEnv, expectedVersion: string): string {
+  const result = spawnSync(snapshot.executable, ["--version"], {
+    cwd, env, encoding: "utf8", timeout: VERSION_TIMEOUT_MS, killSignal: "SIGKILL",
+    maxBuffer: VERSION_OUTPUT_LIMIT, stdio: ["ignore", "pipe", "pipe", snapshot.fd],
+  });
+  if (result.error || result.status !== 0 || result.signal) {
+    const details = [
+      result.error?.message,
+      result.status !== null ? `exit=${result.status}` : undefined,
+      result.signal ? `signal=${result.signal}` : undefined,
+      result.stderr?.trim(),
+    ].filter(Boolean).join("; ");
+    throw new Error(`AGY executable version verification failed (expected AGY_VERSION ${JSON.stringify(expectedVersion)}): ${redactProbeText(details, env)}`,
+      { cause: result.error });
+  }
+  const observed = result.stdout.trim().split(/\r?\n/, 1)[0] ?? "";
+  if (observed !== expectedVersion) {
+    const safeObserved = redactProbeText(observed, env).slice(0, 256);
+    const safeExpected = redactProbeText(expectedVersion, env);
+    throw new Error(`AGY executable version does not match AGY_VERSION: expected ${JSON.stringify(safeExpected)}; observed ${JSON.stringify(safeObserved)}`);
+  }
+  return observed;
 }
 
 export function verifyAgyManagedRuntimeIdentity(options: {
@@ -397,22 +437,7 @@ export function verifyAgyManagedRuntimeIdentity(options: {
     if (cached?.digest === snapshot.digest && cached.version === options.version) {
       return { ...snapshot, version: options.version };
     }
-    const result = spawnSync(snapshot.executable, ["--version"], {
-      cwd: options.cwd,
-      env: options.env,
-      encoding: "utf8",
-      timeout: VERSION_TIMEOUT_MS,
-      killSignal: "SIGKILL",
-      maxBuffer: VERSION_OUTPUT_LIMIT,
-      stdio: ["ignore", "pipe", "ignore", snapshot.fd],
-    });
-    if (result.error || result.status !== 0 || result.signal) {
-      throw new Error("AGY executable version verification failed within the bounded probe");
-    }
-    const observed = result.stdout.trim().split(/\r?\n/, 1)[0]?.slice(0, 256) ?? "";
-    if (observed !== options.version) {
-      throw new Error("AGY executable version does not match AGY_VERSION");
-    }
+    const observed = probePinnedVersion(snapshot, options.cwd, options.env, options.version);
     const current = verificationCache.get(options.executable);
     if (current?.digest === snapshot.digest) current.version = observed;
     return { ...snapshot, version: observed };
@@ -423,6 +448,7 @@ export function verifyAgyManagedRuntimeIdentity(options: {
 
 /** What catalog, quota, and turns call. Pinned and unpinned both satisfy it. */
 export interface AgyLaunchRuntime {
+  readonly adc?: AgyAdcConfig;
   readonly descriptor: AdapterRuntimeDescriptor;
   readonly identityKey: string;
   readonly credentialScope: string;
@@ -449,7 +475,10 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
   private readonly expectedSha256: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
 
+  readonly adc?: AgyAdcConfig;
+
   constructor(options: AgyNativeRuntimeOptions) {
+    this.adc = options.adc;
     this.executable = requireAbsolute("AGY_CLI_PATH", options.executable);
     this.runtimeRoot = requireAbsolute("AGY_RUNTIME_ROOT", options.runtimeRoot);
     this.expectedVersion = validateExpectedVersion(options.version);
@@ -458,7 +487,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
     this.credentialScope = credentialScope;
     const cwd = requireAbsolute("AGY runtime cwd", options.cwd);
     this.baseEnv = { ...(options.baseEnv ?? process.env) };
-    const env = buildApprovedEnvironment(this.baseEnv);
+    const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     const environmentFingerprint = createHash("sha256").update(JSON.stringify(
       Object.entries(env).sort(([a], [b]) => a.localeCompare(b))
     )).digest("hex");
@@ -502,7 +531,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
   ): AgyNativePreparedLaunch {
     const normalizedCwd = requireAbsolute("AGY launch cwd", cwd);
     if (argv.some((arg) => arg.includes("\0"))) throw new Error("AGY launch argv contains NUL");
-    const env = buildApprovedEnvironment(this.baseEnv);
+    const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     if (options.mcpHome) {
       const home = requireAbsolute("AGY MCP HOME", options.mcpHome);
       const homeStat = fs.lstatSync(home);
@@ -522,27 +551,13 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
     try {
       const cached = verificationCache.get(this.executable);
       if (cached?.digest !== snapshot.digest || cached.version !== this.expectedVersion) {
-        const result = spawnSync(snapshot.executable, ["--version"], {
-          cwd: normalizedCwd,
-          env,
-          encoding: "utf8",
-          timeout: VERSION_TIMEOUT_MS,
-          killSignal: "SIGKILL",
-          maxBuffer: VERSION_OUTPUT_LIMIT,
-          stdio: ["ignore", "pipe", "ignore", snapshot.fd],
-        });
-        if (result.error || result.status !== 0 || result.signal) {
-          throw new Error("AGY executable version verification failed within the bounded probe");
-        }
-        const observed = result.stdout.trim().split(/\r?\n/, 1)[0]?.slice(0, 256) ?? "";
-        if (observed !== this.expectedVersion) {
-          throw new Error("AGY executable version does not match AGY_VERSION");
-        }
+        const observed = probePinnedVersion(snapshot, normalizedCwd, env, this.expectedVersion);
         const current = verificationCache.get(this.executable);
         if (current?.digest === snapshot.digest) current.version = observed;
       }
       let consumed = false;
       return {
+        provenance: { mode: snapshot.provenance, version: this.expectedVersion, sha256: snapshot.digest },
         spawn(): ChildProcess {
           if (consumed) throw new Error("native AGY prepared launch was already consumed");
           consumed = true;
@@ -585,7 +600,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
 
   verify(cwd: string): void {
     const normalizedCwd = requireAbsolute("AGY verification cwd", cwd);
-    const env = buildApprovedEnvironment(this.baseEnv);
+    const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     verifyAgyManagedRuntimeIdentity({
       executable: this.executable,
       runtimeRoot: this.runtimeRoot,

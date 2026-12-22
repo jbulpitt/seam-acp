@@ -189,9 +189,11 @@ export async function finalizeChoicePick(opts: {
       await opts.showFailure(result.error, result.failurePanel);
       return { applied: false, error: result.error };
     }
-    await opts.showSuccess(
-      result.successPanel ?? opts.successPanel?.(opts.picked, opts.username)
-    );
+    try {
+      await opts.showSuccess(result.successPanel ?? opts.successPanel?.(opts.picked, opts.username));
+    } catch (err) {
+      return { applied: true, error: err instanceof Error ? err.message : String(err) };
+    }
     return { applied: true };
   }
   await opts.showSuccess(opts.successPanel?.(opts.picked, opts.username));

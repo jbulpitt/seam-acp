@@ -28,7 +28,6 @@ describe("package-backed agy configuration gates", () => {
       AGY_SHA256: "a".repeat(64),
       AGY_RUNTIME_ROOT: "/opt/agy/runtime",
       AGY_ACP_STATE_DIR: path.join(os.homedir(), ".agy-acp"),
-      AGY_CONVERSATIONS_DIR: "/srv/agy/conversations",
       AGY_DEFAULT_MODEL: "gemini-3.7-pro-high",
       AGY_CREDENTIAL_SCOPE: "antigravity-oauth:primary",
       ...extra,

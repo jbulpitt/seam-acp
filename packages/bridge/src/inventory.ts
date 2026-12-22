@@ -22,6 +22,7 @@ import {
   type CopilotCatalogProbe,
   type HelloAgentInventory,
 } from "@seam/adapters";
+import { readAgyAdcProfiles } from "./agy-adc-profiles.js";
 import path from "node:path";
 import os from "node:os";
 
@@ -48,7 +49,7 @@ export interface HostAdapterRuntimeOptions {
   env?: NodeJS.ProcessEnv;
   exists?: (bin: string) => boolean;
   copilotCatalogProbe?: (launch: CopilotCatalogLaunch) => Promise<CopilotCatalogProbe>;
-  /** #330: observe a strict adapter refusing to load instead of it killing the bridge. */
+  /** Observe an installed adapter refusing to load while the bridge keeps serving. */
   onAdapterRefused?: (agentId: string, reason: string) => void;
   /**
    * #329: structured, secret-free evidence that an installed/configured
@@ -218,6 +219,39 @@ export function loadHostAdapters(
   // it — a reinstall must not silently re-enable a seat this host is not
   // licensed to use. Mirrors AGY_ENABLED: explicit opt-out, refused loudly.
   const copilotExplicitlyDisabled = env.COPILOT_ENABLED === "false";
+  const adcEntries = readAgyAdcProfiles(env.AGY_ADC_PROFILES, env.HOME || os.homedir());
+  const cloudFactories: Array<{ id: string; bin: string; make: () => AgentAdapter; strict: boolean }> = [];
+  for (const entry of adcEntries) {
+    if ("missing" in entry) {
+      reportUnavailable(options, { agentId: entry.id, code: "configuration_incomplete", missing: entry.missing });
+      continue;
+    }
+    const cfg = entry.profile;
+    const missing = agyUnpinned ? [] : [
+      ...(!agyNativeBin || !path.isAbsolute(agyNativeBin) ? [AGY_NATIVE_REQUIREMENTS[1]] : []),
+      ...(!agyVersion ? [AGY_NATIVE_REQUIREMENTS[3]] : []),
+      ...(!agySha256 ? [AGY_NATIVE_REQUIREMENTS[4]] : []),
+      ...(!agyRuntimeRoot || !path.isAbsolute(agyRuntimeRoot) ? [AGY_NATIVE_REQUIREMENTS[5]] : []),
+    ];
+    if (missing.length) {
+      reportUnavailable(options, { agentId: cfg.id, code: "configuration_incomplete", missing });
+      continue;
+    }
+    cloudFactories.push({ id: cfg.id, bin: agyUnpinned ? "agy" : agyNativeBin!, strict: true,
+      make: () => {
+        if (out.has(cfg.id)) throw new Error("AGY_ADC_PROFILES id conflicts with an existing agent");
+        return makeAgyProfile({ id: cfg.id, displayName: cfg.displayName ?? cfg.id,
+        runtime: agyUnpinned
+          ? makeAgyUnpinnedRuntime({ credentialScope: `adc:${createHash("sha256").update(JSON.stringify(cfg)).digest("hex").slice(0, 48)}`,
+              cwd: options.cwd ?? process.cwd(), baseEnv: env, adc: cfg })
+          : makeAgyNativeRuntime({ executable: agyNativeBin!, runtimeRoot: agyRuntimeRoot!, version: agyVersion!, sha256: agySha256!,
+              credentialScope: `adc:${createHash("sha256").update(JSON.stringify(cfg)).digest("hex").slice(0, 48)}`,
+              cwd: options.cwd ?? process.cwd(), baseEnv: env, adc: cfg }),
+        defaultModel: cfg.defaultModel, printTimeoutSeconds: options.turnTimeoutSeconds,
+      });
+      },
+    });
+  }
   const factories: Array<{
     id: string;
     bin: string;
@@ -334,6 +368,7 @@ export function loadHostAdapters(
       },
     },
   ];
+  factories.push(...cloudFactories);
   for (const f of factories) {
     // Explicit opt-out outranks discovery: refuse before probing the binary, so
     // the reason recorded is the licence decision rather than "not installed".
@@ -355,23 +390,12 @@ export function loadHostAdapters(
         console.error(`[bridge] adapter ${f.id} loaded; provenance mode: ${provenance}`);
       }
     } catch (error) {
-      // Factory threw (missing optional deps) — skip.
-      //
-      // #330: a strict adapter must NOT be able to take the bridge down with
-      // it. Rethrowing here escaped loadHostAdapters and killed the process,
-      // so one agent failing verification became a HOST outage — and on a
-      // single-agent host those are the same event with very different blast
-      // radii. An agy provenance failure on macOS took an entire host
-      // offline this way. Refuse the agent loudly and keep serving the rest.
+      // Report installed adapters that failed construction without failing the host.
       const reason = error instanceof Error ? error.message : String(error);
-      if (f.strict) {
-        // Refusal is the case you most want the mode for, so report it here too.
-        console.error(
-          `[bridge] adapter ${f.id} refused to load (provenance mode: ${describeProvenanceMode() ?? "not reached"}): ${reason}`
-        );
-        options.onAdapterRefused?.(f.id, reason);
-        options.onAdapterUnavailable?.({ agentId: f.id, code: "runtime_refused" });
-      }
+      const provenance = f.strict ? ` (provenance mode: ${describeProvenanceMode() ?? "not reached"})` : "";
+      console.error(`[bridge] adapter ${f.id} refused to load${provenance}: ${reason}`);
+      options.onAdapterRefused?.(f.id, reason);
+      options.onAdapterUnavailable?.({ agentId: f.id, code: "runtime_refused" });
     }
   }
   return out;
@@ -415,7 +439,8 @@ export function inventoryFromAdapters(
   };
   const rows: HelloAgentInventory[] = [];
   for (const [id, adapter] of adapters) {
-    let installed = commandExists(bins[id] ?? id);
+    const bin = bins[id] ?? (adapter.harness === "agy" ? bins.agy! : id);
+    let installed = commandExists(bin);
     let version = AGENT_ADAPTER_VERSION;
     try {
       version = adapter.describe().version;

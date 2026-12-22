@@ -36,6 +36,7 @@ export type ConfigEditorAction =
   | "prefix"
   | "attach"
   | "fast"
+  | "busy"
   | "save"
   | "cancel"
   | "scope"
@@ -62,6 +63,7 @@ export const HUB_FIELD_ACTIONS: ReadonlyArray<
   "prefix",
   "attach",
   "fast",
+  "busy",
 ];
 
 export interface InheritedConfig {
@@ -81,6 +83,7 @@ export interface InheritedConfig {
 }
 
 export interface ThreadConfigSnapshot {
+  messagesWhileBusy?: ResolvedSetting<"interrupt" | "queue" | "inbox">;
   fastModeDescriptor?: import("@seam/adapters").FastModeDescriptor;
   location: ResolvedSetting<string>;
   agent: ResolvedSetting<string>;
@@ -119,6 +122,7 @@ export interface ChannelPresetPins {
 
 /** Draft overlay. `null` means inherit (remove the thread overlay / session policy). */
 export interface DraftOverlay {
+  messagesWhileBusy?: "interrupt" | "queue" | null;
   location?: string | null;
   agent?: string | null;
   model?: string | null;
@@ -216,6 +220,7 @@ export function snapshotFromDescribe(
   withoutThread: InheritedConfig
 ): ThreadConfigSnapshot {
   return {
+    messagesWhileBusy: d.messagesWhileBusy,
     location: d.location,
     agent: d.agent,
     model: d.model,
@@ -597,9 +602,16 @@ export function dirtyChannelDisableThreadPrefix(
   return current === next ? undefined : next;
 }
 
+function dirtyMessagesWhileBusy(draft: ThreadConfigDraft): "interrupt" | "queue" | null | undefined {
+  const next = draft.overlay.messagesWhileBusy;
+  const current = draft.snapshot.messagesWhileBusy?.source === "session config" ? draft.snapshot.messagesWhileBusy.value : null;
+  return next !== undefined && next !== current ? next : undefined;
+}
+
 export function isDirty(draft: ThreadConfigDraft): boolean {
   return (
     Object.keys(dirtyThreadPresetChanges(draft)).length > 0 ||
+    dirtyMessagesWhileBusy(draft) !== undefined ||
     dirtyPermission(draft) !== undefined ||
     dirtyStatusCardStyle(draft) !== undefined ||
     dirtyChannelStatusCardStyle(draft) !== undefined ||
@@ -821,6 +833,7 @@ export function renderHub(
     ],
     row2,
     [
+      { customId: makeCustomId(id, "busy"), label: "Messages while busy", style: "secondary", disabled: threadOnlyDisabled },
       { customId: makeCustomId(id, "role"), label: "Role", style: "secondary" },
       { customId: makeCustomId(id, "prefix"), label: "Auto-name", style: "secondary" },
       {
@@ -915,6 +928,9 @@ export function renderHub(
     title: channelScope ? "🧩 Channel preset" : "🧩 Thread config",
     ...(warningBlock ? { description: warningBlock } : {}),
     fields: [
+      ...(!channelScope ? [{ name: "Messages while busy",
+        value: `${s.messagesWhileBusy?.value ?? "interrupt"} (${s.messagesWhileBusy?.source ?? "default"})${o.messagesWhileBusy === undefined ? "" : ` → ${o.messagesWhileBusy ?? "inherit"}`}`,
+        inline: true }] : []),
       {
         name: "Agent",
         value: trunc(agentLine, 1024),
@@ -1202,6 +1218,10 @@ export function applyPickerValue(
       else overlay.disableThreadPrefix = disabled;
       break;
     }
+    case "busy":
+      if (channelScope) return draft;
+      overlay.messagesWhileBusy = inherit ? null : value as "interrupt" | "queue";
+      break;
     case "approve":
       if (channelScope) return draft;
       overlay.permission = inherit ? null : (value as PermissionPolicyMode);
@@ -1263,6 +1283,7 @@ export function applyPickerValue(
 }
 
 export interface ConfigEditorSavePlan {
+  messagesWhileBusy?: "interrupt" | "queue" | null;
   threadPreset: ThreadPresetChanges;
   channelPreset?: ChannelPresetChanges;
   permission?: PermissionPolicyMode | null;
@@ -1274,6 +1295,8 @@ export function buildSavePlan(draft: ThreadConfigDraft): ConfigEditorSavePlan {
   const plan: ConfigEditorSavePlan = {
     threadPreset: dirtyThreadPresetChanges(draft),
   };
+  const busy = dirtyMessagesWhileBusy(draft);
+  if (busy !== undefined) plan.messagesWhileBusy = busy;
   const perm = dirtyPermission(draft);
   if (perm !== undefined) plan.permission = perm;
   const card = dirtyStatusCardStyle(draft);

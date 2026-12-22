@@ -11,7 +11,11 @@ const THREAD = "100000000000000002";
 const close: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const fn of close.splice(0).reverse()) await fn(); vi.restoreAllMocks(); });
 async function fixture(options: Parameters<typeof namingFixture>[0] = {}) {
-  const h = await namingFixture(options); close.push(h.close); await h.create(THREAD);
+  const h = await namingFixture(options); close.push(h.close);
+  const document = JSON.parse(fs.readFileSync(h.config.CHANNEL_PRESETS_FILE!, "utf8"));
+  document.channels[NAMING_PARENT].role = { value: "worker" };
+  fs.writeFileSync(h.config.CHANNEL_PRESETS_FILE!, JSON.stringify(document));
+  await h.create(THREAD);
   Object.assign((h.orchestrator as any).adapter, {
     configParentChannels: async () => [{ id: NAMING_PARENT, name: "Test", guildId: "guild", guildName: "Test" }],
     configurationThread: async ({ id }: { id: string }) => h.names.has(id) ? { name: h.names.get(id), parentId: NAMING_PARENT, guildId: "guild" } : undefined,
@@ -26,6 +30,73 @@ function slash(leaf: string, values: Record<string, string> = {}, user = "admin"
   return i;
 }
 describe("thread reconfiguration contributions through kernel gates", () => {
+  it("registers optional model and effort targets on Discord and MCP", async () => {
+    const h = await fixture();
+    const command = buildSlashRegistrationBody(h.host.slash).find(c => c.name === "seamadmin")!;
+    const group = command.options!.find(o => o.name === "threads") as any;
+    const options = group.options.find((o: any) => o.name === "preview").options;
+    expect(options.find((o: any) => o.name === "target-effort")).toMatchObject({ type: 3, required: false });
+    expect(options.find((o: any) => o.name === "target-model").required).toBe(false);
+    const tool = h.host.mcp.get("preview_thread_reconfiguration", { threadId: THREAD })!;
+    expect(tool.descriptor.inputSchema.properties).toHaveProperty("targetEffort");
+    expect(tool.descriptor.inputSchema.required).toEqual(["scope"]);
+  });
+  it.each([false, true])("previews and applies explicit effort through Discord, combined model change=%s", async combined => {
+    const h = await fixture({ profileCapabilities: { codex: { effort: { mechanism: "meta", levels: ["low", "high"] } } } });
+    const preview = slash("preview", { scope: "channel", "scope-id": NAMING_PARENT, "target-effort": "high",
+      ...(combined ? { "target-model": "new" } : {}) });
+    await h.orchestrator.handleSlashInteraction(preview as never);
+    const content = preview.editReply.mock.calls[0][0].embeds[0].description as string;
+    expect(content).toContain("1 eligible"); expect(content).toContain("Effort (before → requested): auto → high");
+    const id = /Preview ([a-f0-9-]+)/.exec(content)![1];
+    const apply = slash("apply", { id }); await h.orchestrator.handleSlashInteraction(apply as never);
+    expect(JSON.stringify(apply.editReply.mock.calls)).toContain("1 changed");
+    expect(h.router.describeConfig(h.store.getByChannel("discord", THREAD)!)).toMatchObject({
+      agent: { value: "codex" }, model: { value: combined ? "new" : "gpt-6.1-sol" }, effort: { value: "high" } });
+  });
+  it("shows the requested effort and real cause on an unsupported row", async () => {
+    const h = await fixture({ profileCapabilities: { codex: { effort: { mechanism: "meta", levels: ["low"] } } } });
+    const preview = slash("preview", { scope: "all", "target-effort": "high" });
+    await h.orchestrator.handleSlashInteraction(preview as never);
+    const content = preview.editReply.mock.calls[0][0].embeds[0].description as string;
+    expect(content).toContain("1 failed");
+    expect(content).toContain("Effort (before → requested): auto → high");
+    expect(content).toContain('Effort "high" is not supported for codex/gpt-6.1-sol. Valid values: default, low.');
+    expect(h.store.listConfigMutations()).toEqual([]);
+  });
+  it.each(["effort", "combined", "legacy"])("applies a frozen MCP %s preview after plugin restart", async kind => {
+    const profileCapabilities = Object.fromEntries(["codex", "claude"].map(id => [id,
+      { effort: { mechanism: "meta" as const, levels: ["low", "high"] } }]));
+    const h = await fixture({ profileCapabilities });
+    const server = new SeamMcpServer({ logger: pino({ level: "silent" }),
+      resolveSession: token => token === "valid" ? h.store.getByChannel("discord", THREAD)! : undefined,
+      enqueueDispatch: async () => {}, pluginTools: h.host.mcp, currentSpeakerId: () => "admin" });
+    await server.start(); close.push(() => server.stop());
+    const call = async (name: string, args: object) => {
+      const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, { method: "POST",
+        headers: { "content-type": "application/json", "x-seam-session": "valid" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      return response.json() as Promise<any>;
+    };
+    const combined = kind === "combined";
+    const preview = await call("preview_thread_reconfiguration", { scope: "all",
+      ...(kind === "legacy" ? { targetModel: "new" } : { targetEffort: "high" }),
+      ...(combined ? { targetAgent: "claude", targetModel: "claude-sonnet-5.5" } : {}) });
+    expect(JSON.stringify(preview)).toContain("1 eligible");
+    const id = preview.result.structuredContent.id;
+    const name = h.names.get(THREAD)!;
+    const restarted = await fixture({ profileCapabilities, store: h.store, directory: h.directory });
+    restarted.names.set(THREAD, name);
+    const apply = restarted.host.mcp.get("apply_thread_reconfiguration", { threadId: THREAD })!;
+    const result = await apply.handle({ threadId: THREAD, actor: { id: "admin", name: "Admin" }, args: { id } }, {} as never);
+    expect(JSON.stringify(result)).toContain("1 changed");
+    expect(restarted.router.describeConfig(h.store.getByChannel("discord", THREAD)!)).toMatchObject({
+      agent: { value: combined ? "claude" : "codex" },
+      model: { value: combined ? "claude-sonnet-5.5" : kind === "legacy" ? "new" : "gpt-6.1-sol" },
+      effort: { value: kind === "legacy" ? "default" : "high" } });
+    expect(await apply.handle({ threadId: THREAD, actor: { id: "admin", name: "Admin" }, args: { id } }, {} as never)).toEqual(result);
+    expect(h.store.listConfigMutations()).toHaveLength(1);
+  });
   it.each([false, true])("reports started/unconfirmed through MCP and components when restored=$0, without replaying Apply", async restored => {
     const h = await fixture({ admins: new Set(["admin"]) });
     fs.writeFileSync(h.config.CHANNEL_PRESETS_FILE!, JSON.stringify({ channels: { [NAMING_PARENT]: { role: { value: "worker" } } } }));

@@ -17,13 +17,16 @@ export { GoogleChatSessionSpaces, resolveGoogleChatOrgDefaults, prepareGoogleCha
 export interface GoogleChatCommandDeps {
   /** The adapter owns resource-name -> canonical ChannelRef mapping. */
   channelFor(space: string, thread: string | null): ChannelRef;
-  router: Pick<SessionRouter, "ensureSessionRecord" | "describeConfig" | "bindRecordLocation" | "listProfiles">;
+  router: Pick<SessionRouter, "ensureSessionRecord" | "describeConfig" | "bindRecordLocation" | "listProfiles" | "unregisteredAgentMessage">;
   store: Pick<SessionStore, "getByChannel">;
   mutation: Pick<ConfigMutationService, "readThreadPresetEntry" | "applyThreadOverlay">;
   runtimeTransition: Pick<RuntimeTransition, "applyAgentChange" | "applyModelChange" | "configure">;
   configPlan: Pick<ConfigApplyPlan, "applyRepoChange" | "listRepos">;
   modelCatalog: Pick<ModelCatalogService, "models" | "model" | "effortChoices">;
   cancelChannel: Orchestrator["cancelChannel"];
+  submitUserMessage?: Orchestrator["submitUserMessage"];
+  messagesWhileBusy?: Orchestrator["messagesWhileBusy"];
+  setMessagesWhileBusy?: Orchestrator["setMessagesWhileBusy"];
   cwd: string;
   location?: string;
   respond(channel: ChannelRef, text: string): Promise<void>;
@@ -31,11 +34,12 @@ export interface GoogleChatCommandDeps {
 
 type CancelOutcome = Awaited<ReturnType<Orchestrator["cancelChannel"]>>;
 type SwitchOutcome = Awaited<ReturnType<RuntimeTransition["applyModelChange"]>>;
-export type GoogleChatConfigCommand = Exclude<GoogleChatCommand["command"], "new" | "schedules" | "cancel">;
+export type GoogleChatConfigCommand = Exclude<GoogleChatCommand["command"], "new" | "schedules" | "cancel" | "queue" | "interrupt">;
 export type GoogleChatCommandResult =
   | { command: "cancel"; channel: ChannelRef; outcome: CancelOutcome }
   | { command: "picker"; requestedCommand: GoogleChatConfigCommand; channel: ChannelRef }
-  | { command: "usage"; requestedCommand: "agent" | "model" | "repo" | "effort"; channel: ChannelRef; message: string }
+  | { command: "usage"; requestedCommand: GoogleChatCommand["command"]; channel: ChannelRef; message: string }
+  | { command: "queue" | "interrupt" | "queue-mode"; channel: ChannelRef }
   | { command: "agent" | "model"; channel: ChannelRef; outcome: SwitchOutcome }
   | { command: "repo"; channel: ChannelRef; outcome: Awaited<ReturnType<ConfigApplyPlan["applyRepoChange"]>> }
   | { command: "effort"; channel: ChannelRef; outcome: Awaited<ReturnType<RuntimeTransition["configure"]>> };
@@ -46,6 +50,40 @@ export async function executeGoogleChatCommand(
   deps: GoogleChatCommandDeps,
 ): Promise<GoogleChatCommandResult> {
   const channel = deps.channelFor(command.space, command.thread);
+  if (command.command === "queue" || command.command === "interrupt") {
+    if (!command.args.trim()) {
+      const message = `Use /${command.command} <prompt>.`;
+      await deps.respond(channel, message);
+      return { command: "usage", requestedCommand: command.command, channel, message };
+    }
+    if (!deps.submitUserMessage || !command.messageId) throw new Error("Google Chat user-message admission is not installed");
+    const record = deps.store.getByChannel(channel.platform, channel.id);
+    const agent = record && deps.router.describeConfig(record).agent.value;
+    const refusal = agent === "grok" && deps.router.unregisteredAgentMessage(agent, "");
+    if (refusal) {
+      await deps.respond(channel, refusal);
+      return { command: "usage", requestedCommand: command.command, channel, message: refusal };
+    }
+    await deps.submitUserMessage({ channel, messageId: command.messageId, deliveryChannel: command.deliveryChannel,
+      text: command.args, attachments: command.attachments, authorId: command.user.id,
+      authorName: command.user.name, authorIsBot: false, userMessageAction: command.command });
+    await deps.respond(channel, command.command === "queue" ? "Added to the user-message batch."
+      : "Interrupt accepted — replacing the active turn and clearing the pending user-message batch.");
+    return { command: command.command, channel };
+  }
+  if (command.command === "queue-mode") {
+    if (!deps.messagesWhileBusy || !deps.setMessagesWhileBusy) throw new Error("Google Chat queue-mode handlers are not installed");
+    if (!command.args.trim()) return { command: "picker", requestedCommand: "queue-mode", channel };
+    const value = command.args.trim().toLowerCase();
+    if (value !== "on" && value !== "off") {
+      const message = "Use /queue-mode on|off, or /queue-mode for the current mode.";
+      await deps.respond(channel, message);
+      return { command: "usage", requestedCommand: "queue-mode", channel, message };
+    }
+    deps.setMessagesWhileBusy(channel, value === "on" ? "queue" : "interrupt");
+    await deps.respond(channel, `Messages while busy: ${value === "on" ? "Queue" : "Interrupt"}. Applies to new messages; the session and pending batch are preserved.`);
+    return { command: "queue-mode", channel };
+  }
   if (command.command === "cancel") return {
     command: "cancel", channel, outcome: await deps.cancelChannel(channel),
   };

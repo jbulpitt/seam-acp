@@ -807,6 +807,15 @@ export class ConfigUi {
         ],
         authorizedUserIds: owner,
       });
+    } else if (action === "busy") {
+      if (channelScope) return;
+      picked = await this.ports.transport.sendChoicePicker!(channel, {
+        panel: { title: "Messages while busy", color: 0x5865f2,
+          description: "Applies to new user messages. Keeps the ACP session and any pending batch.", fields: [] },
+        choices: [inherit, { value: "interrupt", label: "Interrupt", description: "New messages replace active work" },
+          { value: "queue", label: "Queue", description: "Append messages to one waiting batch" }],
+        authorizedUserIds: owner,
+      });
     } else if (action === "fast") {
       // #37: hard-refuse rather than render a picker whose "on" can never land.
       if (channelScope) return;

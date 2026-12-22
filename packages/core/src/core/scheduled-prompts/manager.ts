@@ -15,6 +15,7 @@ import { scheduledOccurrenceKey, type ScheduledOccurrence, type ScheduledOccurre
 import { legacyAttachmentQuarantine, legacyAttachmentStatus } from "./quarantine.js";
 import type { Logger } from "../../lib/logger.js";
 import { isAwaitingReauth, reauthWaitingStatus } from "../reauth-negotiation.js";
+import { REAUTH_COMPLETED_PREFIX } from "../dispatch/recovery-story.js";
 import { isBridgeWaitTimeout } from "../bridge-resume.js";
 
 export interface ScheduledPromptManagerOpts {
@@ -247,12 +248,14 @@ export class ScheduledPromptManager {
       if (!intent) {
         const attempt = pending && this.store.turnAttempts.get(pending.id);
         if (attempt?.state === "suspended"
-          && (isAwaitingReauth(attempt.stalledReason) || isBridgeWaitTimeout(attempt.stalledReason))) {
+          && (attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX)
+            || isAwaitingReauth(attempt.stalledReason) || isBridgeWaitTimeout(attempt.stalledReason))) {
           if (isAwaitingReauth(attempt.stalledReason)) {
             this.patchRow(id, { lastStatus: reauthWaitingStatus(attempt, current.timezone) });
           }
           onReserved?.();
-          await this.onFire(id, pending!);
+          await this.onFire(id, isAwaitingReauth(attempt.stalledReason) && occurrence.scheduledFor
+            && occurrence.id !== pending!.id ? { ...pending!, reauthTick: occurrence.scheduledFor } : pending!);
         } else this.patchRow(id, { lastStatus: "skipped: still running" });
         return;
       }

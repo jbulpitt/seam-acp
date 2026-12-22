@@ -212,7 +212,6 @@ const Schema = z.object({
    * Empty = nobody is withheld. Example: `copilot@local`.
    */
   AGENT_LOCATION_DENY: z.string().default("").transform((v) => parseAgentLocationDeny(v)),
-  COPILOT_CLI_PATH: z.string().optional(),
   /**
    * Comma-separated list of additional Copilot profiles, each of the form
    * `id:/abs/path/to/config-dir`. Each entry registers a separate agent
@@ -262,16 +261,6 @@ const Schema = z.object({
   // a pinned id here goes stale (this one was claude-sonnet-4.5).
   CLAUDE_DEFAULT_MODEL: z.string().default("default"),
   /**
-   * Optional fixed extended-thinking budget, forwarded as the (deprecated)
-   * `MAX_THINKING_TOKENS` env var. Default 0 = unset, which is what you want:
-   * modern models think on their own — Sonnet 4.6 / Haiku 4.5 stream thinking by
-   * default, and adaptive models (Opus 4.6+) decide their own budget and ignore
-   * this (their visibility is governed by CLAUDE_THINKING_DISPLAY). Set > 0 only
-   * to cap/force a budget on an older model that needs it. (Verified: with this
-   * unset, Sonnet/Haiku still emit thinking and Opus summarized-display works.)
-   */
-  CLAUDE_MAX_THINKING_TOKENS: z.coerce.number().int().min(0).max(64000).default(0),
-  /**
    * How adaptive-thinking models (Opus 4.6+) surface their reasoning. These
    * models default to "omitted" — their thinking never reaches the status panel.
    * "summarized" makes them stream a readable summary instead. Applied via
@@ -316,8 +305,6 @@ const Schema = z.object({
       return out;
     }),
 
-  CLAUDE_MODELS: ModelsListSchema,
-
   /** Native Seam Antigravity adapter (public agy identity). */
   AGY_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   /** Owner-approved one-time local native restoration, applied before work admission. */
@@ -338,7 +325,6 @@ const Schema = z.object({
    * has rows with `rebuild_required` still pending. Nothing else uses it.
    */
   AGY_ACP_STATE_DIR: z.string().optional(),
-  AGY_CONVERSATIONS_DIR: z.string().optional(),
   /** Non-secret semantic auth scope, never an account name, email, token, or path. */
   AGY_CREDENTIAL_SCOPE: z.string().default("antigravity-oauth:default"),
   /**
@@ -384,8 +370,6 @@ const Schema = z.object({
   AGY_DEFAULT_MODEL: z.string().default(""),
   /** Optional native static catalog; the package collector does not consume it. */
   AGY_MODELS: ModelsListSchema,
-  /** Package-backed model used by the tool-mediated image inspector. */
-  AGY_VISION_MODEL: z.string().default("gemini-3.7-flash-high"),
 
   /**
    * Register the OpenAI Codex agent: `@agentclientprotocol/codex-acp` — a
@@ -407,7 +391,8 @@ const Schema = z.object({
    * Register the xAI Grok Build agent.  The `grok` CLI speaks ACP natively
    * via `grok agent stdio` — no separate adapter is needed.
    * When enabled, a "Grok Build" profile appears in `/seam config agent`.
-   * false → not registered.
+   * false hides Grok fleet-wide and refuses new turns. Saved settings and
+   * already-running work are retained; true plus a redeploy restores access.
    */
   GROK_ENABLED: z
     .enum(["true", "false"])
@@ -593,9 +578,6 @@ const Schema = z.object({
     .transform((v) => v === "true"),
   /** Z.ai API key (from the Z.ai developer console). */
   ZAI_API_KEY: z.string().optional(),
-  /** Default model id for the Z.ai profile (e.g. "glm-5.2"). */
-  ZAI_DEFAULT_MODEL: z.string().default("glm-5.2"),
-  ZAI_MODELS: ModelsListSchema,
 
   /**
    * Complete reversible park switch for Ollama Cloud (#220). When false the
@@ -612,18 +594,6 @@ const Schema = z.object({
   OLLAMA_CLOUD_API_KEY: z.string().optional(),
   /** Path to `ollama-usage`. Defaults to `ollama-usage` on PATH. */
   OLLAMA_USAGE_CLI_PATH: z.string().optional(),
-  /**
-   * Base URL codex uses for the Ollama Cloud provider. Defaults to the local
-   * codex-universal-proxy (chat-completion adaptor), which flattens codex's
-   * namespace-wrapped MCP tools into plain function tools so the seam-mcp tools
-   * work: codex 0.117+ wraps MCP tools in a `type:"namespace"` that Ollama's
-   * OpenAI-compat endpoint silently drops (openai/codex#23186). Point straight
-   * at https://ollama.com/v1 only if MCP tools aren't needed for these models.
-   */
-  OLLAMA_CLOUD_CODEX_BASE_URL: z.string().default("http://127.0.0.1:11436/v1"),
-  /** Default model id for Ollama Cloud sessions. */
-  OLLAMA_CLOUD_DEFAULT_MODEL: z.string().default("glm-5.3:cloud"),
-  OLLAMA_CLOUD_MODELS: ModelsListSchema,
 
   // #12: the opencode / LM Studio agent was RETIRED. Its OPENCODE_* keys are
   // gone from this schema. Zod's default object behaviour strips unknown env
@@ -1585,7 +1555,7 @@ export const GROK_STATIC_MODELS = [
   { modelId: "grok-4.5",                       name: "Grok 4.5",                   contextLimit: 500_000 },
 ];
 
-/** Models for Z.ai (Zhipu).  ZAI_MODELS env var overrides this list when set. */
+/** Default Z.ai (Zhipu) catalog rows. */
 export const ZAI_STATIC_MODELS = [
   { modelId: "glm-5.2",           name: "GLM 5.2",             contextLimit: 1_000_000 },
   { modelId: "glm-5",             name: "GLM 5",               contextLimit: 1_000_000 },
@@ -1594,8 +1564,7 @@ export const ZAI_STATIC_MODELS = [
   { modelId: "glm-4.5-air",       name: "GLM 4.5 Air",         contextLimit: 128_000 },
 ];
 
-/** Models for Ollama Cloud.  OLLAMA_CLOUD_MODELS env var overrides this list when set.
- *  These are the primary cloud-hosted open-weight models available on ollama.com. */
+/** Default Ollama Cloud catalog rows. */
 export const OLLAMA_CLOUD_STATIC_MODELS = [
   { modelId: "glm-5.3:cloud",               name: "GLM 5.3",              contextLimit: 1_000_000, visionMode: "tool" as const },
   { modelId: "glm-5.3-flash:cloud",         name: "GLM 5.3 Flash",        contextLimit: 1_000_000, visionMode: "native" as const },

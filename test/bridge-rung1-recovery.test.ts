@@ -5,7 +5,7 @@ import type {
   RemoteRecoverySnapshot,
   RemoteRung1Policy,
 } from "@seam/adapters";
-import { isRemoteRung1Policy, classifyClaudeError, classifyCodexError, PROVIDER_RETRY_WINDOW_MS } from "@seam/adapters";
+import { isRemoteRung1Policy, isRemoteRecoverySnapshot, isRemoteRecoveryResult, classifyClaudeError, classifyCodexError, PROVIDER_RETRY_WINDOW_MS } from "@seam/adapters";
 import { createRung1Recovery } from "../packages/bridge/src/rung1-recovery.js";
 import { DEFAULT_REMOTE_RUNG1_POLICY } from "../packages/core/src/core/remote-spawn.js";
 
@@ -20,7 +20,7 @@ function line(value: unknown): string {
   return `${JSON.stringify(value)}\n`;
 }
 
-function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; codex?: boolean; claude?: boolean; clock?: () => number } = {}) {
+function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; codex?: boolean; claude?: boolean; clock?: () => number; write?: () => boolean } = {}) {
   const writes: string[] = [];
   const snapshots: RemoteRecoverySnapshot[] = [];
   const results: RemoteRecoveryResult[] = [];
@@ -30,7 +30,7 @@ function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; co
     agentId: opts.codex ? "codex" : opts.claude ? "claude" : undefined,
     classify: (_slot, error) => opts.codex ? classifyCodexError(error).errorKind
       : opts.claude ? classifyClaudeError(error).errorKind : opts.kind ?? "timeout",
-    write: (_slot, value) => { writes.push(value); return true; },
+    write: (_slot, value) => { writes.push(value); return opts.write?.() ?? true; },
     publishSnapshot: (_slot, value) => snapshots.push(value),
     publishResult: (_slot, value) => results.push(value),
     publishOutput: (_slot, value) => output.push(value),
@@ -45,6 +45,30 @@ afterEach(() => {
 });
 
 describe("#467 bridge-owned rung 1", () => {
+  it.each([false, true])("reports a failed continuation write instead of an app request (throws=%s)", async throws => {
+    vi.useFakeTimers();
+    const cause = throws ? "write EPIPE: synthetic agent stdin closed" : "agent stdin is not writable";
+    const h = harness({ write: () => {
+      if (throws) throw new Error(cause);
+      return false;
+    } });
+    h.recovery.arm(4, { submissionId: "write-failure", acpSessionId: "same-session", continuation: "continue" });
+    h.recovery.observeInput(4, line({ id: 17, method: "session/prompt", params: {
+      sessionId: "same-session", prompt: [{ type: "text", text: "synthetic brief" }],
+    } }));
+    expect(h.recovery.observeOutput(4, line({ id: 17, error: { code: -32603, message: "provider timeout" } })).forward).toBeNull();
+    await vi.advanceTimersByTimeAsync(25);
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", errorKind: "connection_closed", error: cause })]);
+    expect(h.recovery.snapshot(4)).toMatchObject({ phase: "exhausted", disposition: "none", errorKind: "connection_closed" });
+    expect(h.recovery.snapshot(4)?.terminalReason).toBeUndefined();
+    expect(isRemoteRecoverySnapshot(h.recovery.snapshot(4))).toBe(true);
+    expect(isRemoteRecoveryResult(h.results[0])).toBe(true);
+    expect(JSON.parse(h.output.at(-1)!)).toMatchObject({ id: 17, error: { message: cause } });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.writes).toHaveLength(1);
+    expect(h.results).toHaveLength(1);
+  });
+
   it.each([false, true])("honours the adapter's bound AGY continuation result: bound=%s", async bound => {
     vi.useFakeTimers();
     const h = harness({ kind: "unclassified", policy: { ...policy, retryableErrorKinds: ["unclassified"] } });
@@ -240,23 +264,62 @@ describe("#467 bridge-owned rung 1", () => {
     expect(h.writes).toEqual([]);
   });
 
-  it("hands a Claude Authentication required rejection back without retrying", () => {
+  it.each([
+    { kind: "auth_required", message: "Authentication required" },
+    { kind: "auth_expired", message: "Failed to authenticate: OAuth session expired and could not be refreshed" },
+  ])("hands a Claude $kind rejection back without retrying", ({ kind, message }) => {
     // Production 2026-10-08, claude@plex-server: this shape was retried at 2s/5s/10s, then failed.
     const h = harness({ claude: true, policy: DEFAULT_REMOTE_RUNG1_POLICY });
     sendCodex(h);
-    const decision = h.recovery.observeOutput(4, line({ id: 17, error: { code: -32000, message: "Authentication required" } }));
+    const decision = h.recovery.observeOutput(4, line({ id: 17, error: { code: -32000, message } }));
     expect(decision.forward).not.toBeNull();
     expect(h.writes).toEqual([]);
-    expect(h.recovery.terminalResult(4)).toMatchObject({ status: "failed", errorKind: "auth_required", error: "Authentication required" });
+    expect(h.recovery.terminalResult(4)).toMatchObject({ status: "failed", errorKind: kind, error: message });
+    expect(h.recovery.disarm(4, "wrong-submission")).toBe(false);
     expect(h.recovery.disarm(4, "provider-submission")).toBe(true);
   });
 
-  it.each(["auth_expired", "quota_exhausted", "protocol_error"] as const)("does not disarm another terminal failure: %s", kind => {
+  it.each(["quota_exhausted", "protocol_error"] as const)("does not disarm another terminal failure: %s", kind => {
     const h = harness({ kind });
     sendCodex(h);
     h.recovery.observeOutput(4, line({ id: 17, error: { code: -32000, message: "fixture failure" } }));
     expect(h.recovery.terminalResult(4)).toMatchObject({ status: "failed", errorKind: kind });
     expect(h.recovery.disarm(4, "provider-submission")).toBe(false);
+  });
+
+  it("keeps a live owner when another session or response is observed", () => {
+    const h = harness({ claude: true });
+    h.recovery.arm(4, { submissionId: "live-submission", acpSessionId: "live-session", continuation: "continue" });
+    h.recovery.observeInput(4, line({ id: 17, method: "session/prompt", params: { sessionId: "other-session" } }));
+    h.recovery.observeOutput(4, line({ id: 17, error: { message: "Failed to authenticate: OAuth session expired and could not be refreshed" } }));
+    expect(h.recovery.terminalResult(4)).toBeUndefined();
+    expect(h.recovery.disarm(4, "live-submission")).toBe(false);
+    h.recovery.observeInput(4, line({ id: 18, method: "session/prompt", params: { sessionId: "live-session" } }));
+    expect(h.recovery.reconcile(4, { submissionId: "live-submission", acpSessionId: "other-session" }, false).state).toBe("missing");
+    expect(h.recovery.disarm(4, "other-submission")).toBe(false);
+    expect(h.recovery.disarm(4, "live-submission")).toBe(false);
+    expect(h.recovery.snapshot(4)).toMatchObject({ phase: "executing", acpSessionId: "live-session" });
+    expect(h.writes).toEqual([]);
+  });
+
+  it("distinguishes eight terminal auth bindings sharing a slot without disarming a newer owner", () => {
+    const h = harness({ claude: true });
+    const message = "Failed to authenticate: OAuth session expired and could not be refreshed";
+    for (let i = 0; i < 8; i++) {
+      h.recovery.arm(4, { submissionId: `submission-${i}`, acpSessionId: "shared-session", continuation: "continue" });
+      h.recovery.observeInput(4, line({ id: i, method: "session/prompt", params: { sessionId: "shared-session" } }));
+      h.recovery.observeOutput(4, line({ id: i, error: { message } }));
+    }
+    expect(h.results.map(r => [r.submissionId, r.acpSessionId, r.errorKind])).toEqual(
+      Array.from({ length: 8 }, (_, i) => [`submission-${i}`, "shared-session", "auth_expired"]));
+    for (let i = 0; i < 7; i++) {
+      expect(h.recovery.disarm(4, `submission-${i}`)).toBe(false);
+      expect(h.recovery.reconcile(4, { submissionId: `submission-${i}`, acpSessionId: "shared-session" }, false).state).toBe("missing");
+      expect(h.recovery.snapshot(4)?.submissionId).toBe("submission-7");
+    }
+    expect(h.recovery.disarm(4, "submission-7")).toBe(true);
+    expect(h.recovery.snapshot(4)).toBeUndefined();
+    expect(h.writes).toEqual([]);
   });
 
   it("does not disarm a backoff or a completed submission", () => {

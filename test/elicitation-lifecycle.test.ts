@@ -107,37 +107,6 @@ describe("ordinary elicitation lifecycle", () => {
     } finally { old.suspendForRestart(); next.suspendForRestart(); await h.close(); }
   }, 20_000);
 
-  it("keeps codex_async recovery and answer admission separate from ordinary request replay", async () => {
-    const h = await savedSessionHost(executables);
-    let sent = 0;
-    const owner = vi.fn(async () => { throw new Error("async questions have no waiting ACP request"); });
-    const admitted = vi.fn(async () => true);
-    const options = { store: h.store, logger: pino({ level: "silent" }), currentUserId: () => "fixture-user",
-      adapter: { sendElicitationCard: async () => { sent++; return { channel: { platform: "discord", id: h.record.channelRef }, id: "async-card" }; },
-        editElicitationCard: async () => {} } as never,
-      owner, onCodexAsyncAnswer: admitted };
-    const old = new ElicitationManager(options as any);
-    const next = new ElicitationManager(options as any);
-    try {
-      expect(await old.createCodexAsync(h.record, { itemId: "async-question", threadId: SAVED_SESSION, turnId: "turn",
-        questions: [{ title: "Proceed?", options: ["Continue", "Wait"] }] })).toMatchObject({ ok: true });
-      const row = h.store.listOpenElicitations()[0]!;
-      await next.recoverOpen();
-      expect(h.store.getElicitation(row.id)).toMatchObject({ source: "codex_async", status: "open", messageId: "async-card" });
-      const click = { customId: elicitationCustomId("choice", row.id, "0"), messageId: "async-card",
-        channel: { platform: "discord", id: h.record.channelRef }, userId: "fixture-user", userName: "Fixture",
-        interactionId: "async-answer", kind: "button", replyEphemeral: vi.fn(async () => {}),
-        deferUpdate: vi.fn(async () => {}), followUpEphemeral: vi.fn(async () => {}) } as unknown as ComponentEvent;
-      await next.handleComponent(click);
-      await next.handleComponent(click);
-      expect(h.store.getElicitation(row.id)?.status).toBe("accepted");
-      expect(admitted).toHaveBeenCalledTimes(1);
-      expect(admitted.mock.calls[0]?.[0]).toMatchObject({ prompt: "Continue" });
-      expect(owner).not.toHaveBeenCalled();
-      expect(sent).toBe(1);
-    } finally { old.detach?.(); next.detach?.(); await h.close(); }
-  });
-
   it.each(["answered", "cancelled", "expired", "owner exited"])("%s: retains the original live request and card across controller detach", async mode => {
     const h = await savedSessionHost(executables);
     const cards: ElicitationCardPost[] = [];

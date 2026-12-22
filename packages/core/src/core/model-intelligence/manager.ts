@@ -10,6 +10,7 @@ import { buildModelValueSnapshot } from "../model-value/ranking.js";
 import { COPILOT_PRICING_URL } from "../model-value/sources.js";
 import type { CopilotPricing, ModelValueScenario, ModelValueSnapshotRow } from "../model-value/types.js";
 import { ModelIntelligenceStore, type IntelligenceSourceName, type IntelligenceSourceSnapshot } from "./store.js";
+import { prepareMatchingSources } from "./matching.js";
 
 export const MODEL_INTELLIGENCE_REFRESH_CRON = "0 */12 * * *";
 export const MODEL_INTELLIGENCE_PARSER_VERSION = "249.2";
@@ -296,8 +297,9 @@ function buildGeneration(
       availability.push(toAvailability(binding, model));
     }
   }
+  const prepared = prepareMatchingSources(aa?.records ?? [], pricing?.records ?? []);
   const metadataResult = buildModelMetadataSnapshot({ catalog: availability, sourceModels: aa?.records ?? [],
-    source: "artificial-analysis", fetchedAt: aa?.fetchedAt ?? fetchedAt });
+    source: "artificial-analysis", fetchedAt: aa?.fetchedAt ?? fetchedAt }, prepared);
   if (aa) diagnostics.push(...metadataResult.unmatchedModels.map((id) => `${id}: no Artificial Analysis match`));
   const baseMetadata = metadataResult.rows.map((row) => ({ ...row,
     source_snapshots: { "artificial-analysis": aa ? String(aa.id) : null, "github-copilot-pricing": pricing ? String(pricing.id) : null },
@@ -314,7 +316,7 @@ function buildGeneration(
     cachedInputTokens: scenario.cached_input_tokens, cacheWriteTokens: scenario.cache_write_tokens,
     outputTokens: scenario.output_tokens, longContextThresholdTokens: scenario.long_context_threshold_tokens,
     fetchedAt,
-  });
+  }, prepared);
   if (aa) diagnostics.push(...valuesResult.unmatchedAaModels.map((id) => `${id}: benchmark unresolved`));
   if (pricing) diagnostics.push(...valuesResult.unmatchedPricingModels.map((id) => `${id}: pricing unresolved`));
   const catalogSignature = stableHash(fleet.map((entry) => ({ binding: entry.binding, state: entry.state,

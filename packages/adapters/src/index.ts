@@ -16,6 +16,7 @@ export * from "./error-classifier.js";
 export * from "./session-failure.js";
 export * from "./provider-retry.js";
 export * from "./error-resolver.js";
+export * from "./source-error-rules.js";
 export * from "./remote-recovery.js";
 export * from "./catalog-evidence.js";
 export * from "./model-catalog.js";
@@ -47,3 +48,5 @@ export * from "./profiles/grok.js";
 export * from "./profiles/ollama-cloud.js";
 
 export * from "./session-client-policy.js";
+
+export type { AgyAdcConfig } from "./agy-adc.js";

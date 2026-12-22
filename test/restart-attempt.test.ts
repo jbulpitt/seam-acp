@@ -29,6 +29,23 @@ const identity = executionIdentity({ agent: "synthetic-provider", location: "loc
   model: "synthetic-model", effort: "", cwd: "/synthetic", config: {} });
 
 describe("#250 durable attempt winner", () => {
+  it("suspends only the selected generation while retaining current cancellation", () => {
+    const attempts = database().open().turnAttempts;
+    attempts.registerOwner("boot-A");
+    const first = attempts.claim(spec, identity, "boot-A");
+    expect(attempts.suspend(first.id, first.ownerBoot, first.generation)).toBe(true);
+    const current = attempts.claim(spec, identity, "boot-A");
+    expect(current.generation).toBe(first.generation + 1);
+    expect(attempts.suspend(first.id, first.ownerBoot, first.generation)).toBe(false);
+    expect(attempts.isCurrent(current)).toBe(true);
+    expect(attempts.suspend(current.id, current.ownerBoot, current.generation)).toBe(true);
+    expect(attempts.get(current.id)?.state).toBe("suspended");
+    const cancelled = attempts.claim(spec, identity, "boot-A");
+    expect(attempts.cancel(cancelled.id, "synthetic cancellation")).toBe(true);
+    expect(attempts.suspend(cancelled.id, cancelled.ownerBoot, cancelled.generation)).toBe(false);
+    expect(attempts.get(cancelled.id)?.state).toBe("cancelled");
+  });
+
   it("#545 does not reinterpret malformed legacy runtime ownership as absent", () => {
     const db = database(), attempts = db.open().turnAttempts;
     attempts.claim(spec, identity, "boot-A");

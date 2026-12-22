@@ -270,7 +270,7 @@ export function splitForFlush(
   // Mid-stream the model emits punctuation as separate chunks, so anything
   // less safe than a paragraph break risks landing mid-sentence.
   if (!force) {
-    const split = findCleanSplit(buffer, softMin, buffer.length, true);
+    const split = findCleanSplit(buffer, softMin, maxLen, true);
     if (!split) return null;
     // Refuse soft cut that lands inside an open link/image construct.
     if (unsafeIdx !== -1 && split.idx > unsafeIdx) return null;
@@ -309,10 +309,10 @@ export function splitForFlush(
       keep: buffer.slice(split.idx + split.skip),
     };
   }
-  // No safe clean split. If we have an open link with a meaningful safe
-  // prefix, send that. Otherwise we MUST drain (Discord rejects >2000),
+  // No safe clean split. If a meaningful safe prefix fits, send that.
+  // Otherwise we MUST drain (Discord rejects >2000),
   // so fall back to an unsafe hard cut.
-  if (unsafeIdx !== -1 && unsafeIdx >= minSplit) {
+  if (unsafeIdx !== -1 && unsafeIdx >= minSplit && unsafeIdx <= maxLen) {
     return {
       send: buffer.slice(0, unsafeIdx).replace(/\s+$/, ""),
       keep: buffer.slice(unsafeIdx),

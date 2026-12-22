@@ -3404,10 +3404,9 @@ export class Orchestrator {
    * Catch up after the adapter is ready, starting after the newest durable
    * inbound message to cover shutdown refusals and gateway downtime.
    */
-  async catchUpAfterRestart(): Promise<void> {
+  async catchUpAfterRestart(after: string | null = this.store.newestInboundMessageId(this.adapter.platform) ?? null): Promise<void> {
     if (!this.adapter.catchUpMessagesAfter) return;
     const platform = this.adapter.platform;
-    const after = this.store.newestInboundMessageId(platform);
     if (!after) return;
     const found = await this.adapter.catchUpMessagesAfter(after);
     this.logger.info({ platform, after, found }, "caught up on platform messages sent during the restart");

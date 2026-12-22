@@ -689,6 +689,7 @@ async function main(): Promise<void> {
   // exist. Router calls this when a session's policy is "ask".
   router.setAskUser((record, req, context) => orchestrator.requestPermission(record, req, context.requestId));
 
+  const restartAfter = chatAdapter.catchUpMessagesAfter ? store.newestInboundMessageId(chatAdapter.platform) ?? null : null;
   await chatAdapter.start();
   if (config.SEAM_TEST_DRIVER_KEY && config.SEAM_TEST_DRIVER_ACTOR_ID) {
     testInteractionHandle = makeTestInteractionHandler({
@@ -795,7 +796,7 @@ async function main(): Promise<void> {
   await orchestrator.recoverElicitations().catch((err) => {
     logger.warn({ err }, "elicitation recovery failed");
   });
-  void orchestrator.catchUpAfterRestart().catch((err) => {
+  void orchestrator.catchUpAfterRestart(restartAfter).catch((err) => {
     logger.warn({ err }, "restart message catch-up failed");
   });
   // Reads were available from SQLite before Discord connected. Provider/CLI

@@ -1015,10 +1015,14 @@ export class SessionRouter {
       }
     }).catch(async err => {
       this.logger.warn({ err, sessionId }, "failed to apply saved runtime selection");
-      await this.invalidate(sessionId, { clearAcpSession: false });
+      const current = this.runtimes.get(sessionId);
+      if (runtime && current === runtime) await this.invalidate(sessionId, { clearAcpSession: false });
+      else if (current && this.pendingRuntimeTransitions.get(sessionId) === pending) {
+        this.queueRuntimeTransition(sessionId, pending.apply, { replacePending: true, reload: pending.reload });
+      }
       throw err;
     }).finally(() => {
-      this.pendingRuntimeTransitions.delete(sessionId);
+      if (this.pendingRuntimeTransitions.get(sessionId) === pending) this.pendingRuntimeTransitions.delete(sessionId);
     });
     await pending.applying;
   }

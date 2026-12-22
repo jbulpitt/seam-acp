@@ -14,7 +14,7 @@ import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { snapshotFromDescribe, type DraftOverlay, type ThreadConfigDraft } from "../packages/core/src/platforms/discord/config-editor.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
-import { localBridgeWiring } from "./local-bridge-fixture.js";
+import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
 
 // Only the provider boundary is synthetic; Save, overlays, audits and runtime
 // acquisition use their production implementations.
@@ -32,6 +32,10 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     rejectPrompt?: (err: Error) => void;
     constructor(readonly options: { profile: AgentAdapter }) {}
     async start() {}
+    async detach() {}
+    releaseRecovery() {}
+    attachRecovery(_child: unknown, sessionId: string) { this.sessionId = sessionId; }
+    getSlot() { return undefined; }
     getPromptCapabilities() { return undefined; }
     markActivity() { this.lastActivityAtMs = Date.now(); }
     async loadSession(input: { sessionId: string }) { this.sessionId = input.sessionId; }
@@ -121,7 +125,7 @@ async function fixture(agent = "claude", realHosts = false) {
   const record = store.get(row.id)!;
   const warm = await router.getOrStartRuntime(record);
   const mutation = new ConfigMutationService({
-    store, logger, modelCatalog, describeConfig: row => router.describeConfig(row), presetsFile,
+    store, logger, modelCatalog, describeConfig: row => router.describeConfig(row), presetsFile, tierCEnabled: true,
     isAgentAvailable: id => Boolean(router.getProfile(id)), ollamaCloudEnabled: true,
     reloadPresets: () => {
       const doc = PresetsFileSchema.parse(JSON.parse(fs.readFileSync(presetsFile, "utf8")));
@@ -131,7 +135,7 @@ async function fixture(agent = "claude", realHosts = false) {
     },
   });
   const { plan, runtime } = createConfigFacades({
-    store, router, mutation, modelCatalog, logger, ...(hub ? { bridgeHub: hub } : {}),
+    store, router, mutation, modelCatalog, logger, bridgeHub: hub ?? localBridgeHub(profiles, dir, wiring),
     config: { REPOS_ROOT: dir, channelPresets: new Map(), threadPresets } as Config,
     identityCommitted: async () => {}, persistConfig: (record, cfg) => { record.configJson = store.writeConfig(cfg); store.upsert(record); }, repoDisplay: repo => repo ?? "",
     unregisteredAgentMessage: (_id, fallback) => fallback, parkedSelectMessage: () => null,
@@ -234,6 +238,42 @@ describe("saved settings during an active reply", () => {
       const following = next.prompt("next request"); (next as any).finishPrompt();
       expect(await following).toMatchObject({ model: field === "model" ? "new" : "old", effort: field === "effort" ? "high" : "low" });
     } finally { setter.mockRestore(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it("keeps a re-adopted runtime and its pending selection after the old setter rejects", async () => {
+    const h = await fixture("copilot"), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    let reject!: (cause: Error) => void, entered!: () => void;
+    const held = new Promise<void>((_resolve, fail) => { reject = fail; });
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(h.warm, "setModel").mockImplementation(async () => { entered(); await held; });
+    let applying: Promise<unknown> | undefined, replacementTurn: Promise<unknown> | undefined;
+    let replacement: typeof h.warm | undefined;
+    try {
+      expect((await applySet(h, setRequest({ model: "new" }))).ok).toBe(true);
+      (h.warm as any).finishPrompt(); await running;
+      applying = h.next(); void applying.catch(() => {}); await reached;
+      await h.warm.detach();
+      expect(h.router.releaseRecoveryRuntime(h.record.id, h.warm)).toBe(true);
+      replacement = h.router.adoptRecoveryRuntime(store.get(h.record.id)!, {} as never, "existing-context");
+      replacementTurn = replacement.prompt("re-adopted reply"); void replacementTurn.catch(() => {});
+      const setter = vi.spyOn(replacement, "setModel");
+      const cause = new Error("old transport closed during setter"); reject(cause);
+      await expect(applying).rejects.toBe(cause);
+      expect(h.router.getRuntime(h.record.id)).toBe(replacement);
+      expect((replacement as any).disposeCalls).toBe(0);
+      expect(replacement.busy).toBe(true);
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+      expect(setter).not.toHaveBeenCalled();
+      (replacement as any).finishPrompt(); await replacementTurn;
+      expect(await h.next()).toBe(replacement);
+      expect(setter).toHaveBeenCalledExactlyOnceWith("new", { effort: "low" });
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+    } finally {
+      reject(new Error("fixture cleanup"));
+      (h.warm as any).finishPrompt?.(); (replacement as any)?.finishPrompt?.();
+      await Promise.allSettled([running, applying, replacementTurn]); await h.close(); vi.restoreAllMocks();
+    }
   });
 
   it.each(["agy", "native-agy"].flatMap(agent => ["fields", "preset"].map(entry => ({ agent, entry }))))(

@@ -6,6 +6,7 @@ import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
+import { localBridgeWiring } from "./local-bridge-fixture.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { visualConfig } from "./plugin-card-visuals-fixture.js";
 import * as watchdog from "../packages/core/src/core/turn-watchdog.js";
@@ -28,7 +29,7 @@ function fixture(platform = "discord", style: "full" | "simple" = "full") {
     spawn() { throw new Error("no provider may run"); } } as any;
   const catalog = fixtureModelCatalog([profile]);
   const router = new SessionRouter({ store, logger, profiles: [profile], modelCatalog: catalog,
-    defaultAgentId: "codex", defaultModel: "fixture-model", defaultCwd: root });
+    defaultAgentId: "codex", defaultModel: "fixture-model", defaultCwd: root, seamMcp: localBridgeWiring([profile]) });
   const channel = { platform, id: "worker", parentId: "parent" };
   const adapter = { isAllowedUser: () => true, getBotUserId: () => "seam",
     sendMessage: vi.fn(async (_channel: unknown, _text: string) => ({ id: "notice" })),

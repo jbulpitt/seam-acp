@@ -320,7 +320,7 @@ export class RuntimeTransition {
   }
 
   private get store() { return this.settings!.store; }
-  private get router() { return this.settings!.router; }
+  private get router() { return this.deps.router; }
   private get config() { return this.settings!.config; }
   private get configMutation() { return this.settings!.mutation; }
   private get modelCatalog() { return this.settings!.modelCatalog; }

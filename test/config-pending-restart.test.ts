@@ -68,7 +68,7 @@ it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, b
 
       const presetsFile = path.join(h.root, "presets.json");
       await fs.writeFile(presetsFile, JSON.stringify({ channels: {}, threads: { [h.record.channelRef]: { location: "fixture" } } }));
-      const mutation = new ConfigMutationService({ store: h.store, logger, modelCatalog: catalog, presetsFile,
+      const mutation = new ConfigMutationService({ store: h.store, logger, modelCatalog: catalog, presetsFile, tierCEnabled: true,
         describeConfig: record => previous.describeConfig(record), isAgentAvailable: () => true,
         reloadPresets: () => {
           const parsed = PresetsFileSchema.parse(JSON.parse(readFileSync(presetsFile, "utf8")));

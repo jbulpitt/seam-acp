@@ -16,6 +16,11 @@ import { visualConfig } from "./plugin-card-visuals-fixture.js";
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 const attemptId = "parked-rebuild";
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 function fixture(platform: string, existing?: string) {
   const root = existing ?? mkdtempSync(path.join(tmpdir(), "seam-parked-rebuild-"));
@@ -76,7 +81,7 @@ function fixture(platform: string, existing?: string) {
     await (orch as any).postParkedTurnNotice("worker", store.turnAttempts.get(attemptId), "session/load was refused");
     return store.listOpenChoiceCards(platform, "worker")[0]!;
   };
-  return { root, store, orch, watcher, dispatch, adapter, seed, attach, prompt, post, close,
+  return { root, store, router, orch, watcher, dispatch, adapter, seed, attach, prompt, post, close,
     record: () => store.get(`${platform}:worker`)! };
 }
 
@@ -103,6 +108,65 @@ describe.each(["discord", "google-chat"])("%s parked-card Rebuild", platform => 
     expect(h.prompt).not.toHaveBeenCalled();
     await (h.orch as any).handleChoiceCardInteraction(click(card, "rebuild"));
     expect(h.seed).toHaveBeenCalledOnce();
+  });
+
+  it("waits for a running peer, preserves its runtime, and reads the binding after that peer finishes", async () => {
+    const h = fixture(platform), card = await h.post();
+    const entered = deferred(), release = deferred();
+    const events: string[] = [];
+    const runtime = { busy: true, lastActivityAtMs: Date.now(),
+      getSessionInfo: () => ({ sessionId: h.record().acpSessionId }),
+      dispose: vi.fn(async () => { events.push("dispose"); }), detach: vi.fn(async () => {}) };
+    (h.router as any).runtimes.set(h.record().id, runtime);
+    const peer = (h.orch as any).queueOnChannel((h.orch as any).queueChannelRef("worker", platform), async () => {
+      events.push("peer started"); entered.resolve(); await release.promise;
+      runtime.busy = false;
+      h.store.compareAndSwapAcpSession(h.record().id, "old-conversation", "peer-conversation",
+        { source: "test", cause: "earlier queued peer finished in a new conversation" });
+      events.push("peer finished");
+    });
+    await entered.promise;
+    h.seed.mockImplementationOnce(async () => { events.push("seed"); return "rebuilt-conversation"; });
+    const evt = click(card, "rebuild");
+    const action = (h.orch as any).handleChoiceCardInteraction(evt);
+    cleanup.push(async () => { release.resolve(); await Promise.allSettled([peer, action]); });
+    await vi.waitFor(() => expect(evt.followUpEphemeral).toHaveBeenCalled());
+    expect(h.store.turnAttempts.get(attemptId)?.state).toBe("cancelled");
+    expect(h.seed).not.toHaveBeenCalled(); expect(h.attach).not.toHaveBeenCalled();
+    expect(runtime.dispose).not.toHaveBeenCalled();
+    expect(evt.followUpEphemeral).toHaveBeenCalledWith("The rebuild will start when the current reply finishes.");
+    release.resolve(); await Promise.all([peer, action]);
+    expect(events).toEqual(["peer started", "peer finished", "seed", "dispose"]);
+    expect(h.attach).toHaveBeenCalledWith(expect.objectContaining({ sourceId: "peer-conversation",
+      observedAtStart: "peer-conversation" }));
+    expect(h.record().acpSessionId).toBe("rebuilt-conversation");
+    expect(h.prompt).not.toHaveBeenCalled();
+  });
+
+  it("holds a later inbound prompt until reconstruction attaches the new conversation", async () => {
+    const h = fixture(platform), card = await h.post();
+    const entered = deferred(), release = deferred();
+    const events: string[] = [];
+    h.seed.mockImplementationOnce(async () => {
+      events.push("seed started"); entered.resolve(); await release.promise;
+      events.push("seed finished"); return "rebuilt-conversation";
+    });
+    // Keep actual inbound admission/FIFO and attachment; replace only agent execution.
+    const execute = vi.spyOn(h.orch as any, "handleIncomingMessageInner").mockImplementation(async () => {
+      events.push(`prompt on ${h.record().acpSessionId}`);
+    });
+    const action = (h.orch as any).handleChoiceCardInteraction(click(card, "rebuild"));
+    await entered.promise;
+    const later = (h.orch as any).handleIncomingMessage({ messageId: "later-prompt", channel: {
+      platform, id: "worker", parentId: "parent" }, authorId: "owner", authorIsBot: false, text: "SYNTHETIC NEXT PROMPT" });
+    cleanup.push(async () => { release.resolve(); await Promise.allSettled([action, later]); });
+    await vi.waitFor(() => expect(h.store.getInbound("later-prompt")).not.toBeNull());
+    await new Promise(resolve => setImmediate(resolve));
+    expect(execute).not.toHaveBeenCalled(); expect(h.attach).not.toHaveBeenCalled();
+    release.resolve(); await Promise.all([action, later]);
+    expect(events).toEqual(["seed started", "seed finished", "prompt on rebuilt-conversation"]);
+    expect(h.attach).toHaveBeenCalledOnce(); expect(execute).toHaveBeenCalledOnce();
+    expect(h.store.turnAttempts.get(attemptId)?.state).toBe("cancelled");
   });
 
   it("does not reconstruct when the existing cancellation path refuses", async () => {

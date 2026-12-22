@@ -567,9 +567,10 @@ export class DispatchWatcher {
 
   /** Authorize an existing SQL attempt after boot/operator preconditions. */
   async requeueStale(id: string, operatorResume = false,
-    atAdmission?: DispatchWatcherOpts["onDispatch"]): Promise<boolean> {
+    atAdmission?: DispatchWatcherOpts["onDispatch"], assertCurrent?: () => void): Promise<boolean> {
     const admitted = await this.withArtifact(id, async (): Promise<boolean | ClaimOwnership> => {
       if (this.beforeRecoveryPublish) await this.beforeRecoveryPublish(id);
+      assertCurrent?.();
       const a = this.attempts.get(id);
       if (!a || a.source !== "dispatch" || a.state !== "suspended") return false;
       if (atAdmission) {

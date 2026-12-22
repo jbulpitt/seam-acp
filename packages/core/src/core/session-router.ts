@@ -1470,11 +1470,15 @@ export class SessionRouter {
     const identity = parseExecutionIdentity(attempt.identity);
     if (identity?.location !== location) return null;
     // The attempt is recorded before its process starts, and migrate_self switches after that.
-    // The slot's agent wins; a stale record's model and effort give way to the saved ones.
+    // The slot's agent wins; a stale record's model and effort give way to the migration target,
+    // or to the saved ones without it.
     if (attempt.spec.kind !== "migrate_self" && (slotAgentId ?? identity.agent) === identity.agent) return identity;
     const saved = this.describeConfig(record);
-    return { ...identity, agent: slotAgentId ?? saved.agent.value,
-      model: saved.model.value, effort: saved.effort.value ?? "" };
+    const target = attempt.spec.migration;
+    const savedEffort = saved.effort.value ?? "";
+    return { ...identity, agent: slotAgentId ?? saved.agent.value, model: target?.model ?? saved.model.value,
+      // An inherited selection saves no effort, so an unset one still matches the process.
+      effort: target?.inheritSelection && !savedEffort ? "" : target?.effort ?? savedEffort };
   }
 
   /** Undefined means an older child has not supplied its session identity. */

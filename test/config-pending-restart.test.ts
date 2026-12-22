@@ -7,6 +7,7 @@ import { PresetsFileSchema, type Config, type ThreadPreset } from "../packages/c
 import { ConfigMutationService } from "../packages/core/src/core/config-mutation.js";
 import { createConfigFacades } from "../packages/core/src/core/config-apply-plan.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
+import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
@@ -345,17 +346,19 @@ async function restartFixture() {
     routers.push(router);
     return router;
   };
-  const save = (agentId: string, selected: string, acpSessionId: string) => h.store.upsert({ ...h.store.get(h.record.id)!,
-    agentId, acpSessionId, configJson: JSON.stringify({ model: selected, reasoningEffort: "low" }) });
+  const save = (agentId: string, selected: string, acpSessionId: string, effort: string | null = "low") =>
+    h.store.upsert({ ...h.store.get(h.record.id)!, agentId, acpSessionId,
+      configJson: JSON.stringify({ model: selected, ...(effort ? { reasoningEffort: effort } : {}) }) });
   let original: Promise<unknown> | undefined;
 
   /** Claim the attempt, then `switchBeforeStart`, then prompt: the order dispatch uses. */
   const interrupt = async (recorded: { agent: string; model: string }, kind: "parked" | "migrate_self",
-    switchBeforeStart?: () => void) => {
+    switchBeforeStart?: () => void, migration?: DispatchSpec["migration"]) => {
     const previous = makeRouter();
     h.store.turnAttempts.registerOwner("original-controller");
     const attempt = h.store.turnAttempts.claim({ id: "interrupted-original", target: h.record.channelRef,
-      targetPlatform: "discord", prompt: "held synthetic reply", session: "live", kind },
+      targetPlatform: "discord", prompt: "held synthetic reply", session: "live", kind,
+      ...(migration ? { migration } : {}) },
     executionIdentity({ agent: recorded.agent, location: "fixture", model: recorded.model, effort: "low", cwd: h.root,
       config: h.store.get(h.record.id)!.configJson }), "original-controller");
     switchBeforeStart?.();
@@ -408,14 +411,20 @@ async function restartFixture() {
 }
 
 it.each([
-  { name: "migrate_self to another agent", kind: "migrate_self", from: { agent: "other", model: "old" }, model: "old" },
-  { name: "migrate_self to another model", kind: "migrate_self", from: { agent: "codex", model: "old" }, model: "new" },
-  { name: "an agent switch before the start", kind: "parked", from: { agent: "other", model: "old" }, model: "old" },
-] as const)("keeps the running conversation when the attempt predates $name", async ({ kind, from, model }) => {
+  // An agent-only migration saves no effort, while its target names the catalog default.
+  { name: "migrate_self to another agent", kind: "migrate_self", from: { agent: "other", model: "old" },
+    model: "old", effort: null, target: { effort: "high", inheritSelection: true } },
+  { name: "migrate_self to another model", kind: "migrate_self", from: { agent: "codex", model: "old" },
+    model: "new", effort: "low", target: { effort: "low" } },
+  { name: "an agent switch before the start", kind: "parked", from: { agent: "other", model: "old" },
+    model: "old", effort: "low", target: undefined },
+] as const)("keeps the running conversation when the attempt predates $name", async ({ kind, from, model, effort, target }) => {
   const f = await restartFixture();
   try {
     f.save(from.agent, from.model, SAVED_SESSION);
-    const turn = await f.interrupt(from, kind, () => f.save("codex", model, ""));
+    const turn = await f.interrupt(from, kind, () => f.save("codex", model, "", effort),
+      target && { agent: "codex", model, ...target, previousAgent: from.agent, previousModel: from.model,
+        previousSessionId: SAVED_SESSION });
     expect(turn.session).toBe("replacement-conversation");
     const cold = f.makeRouter();
     // The idle sweep must own this slot too.
@@ -426,6 +435,43 @@ it.each([
     expect(cold.hasPendingRuntimeTransition(f.h.record.id)).toBe(false);
     await f.finish(cold, retained, turn);
     expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe(turn.session);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("applies a model and effort saved while a migrate_self turn was running", async () => {
+  const f = await restartFixture();
+  try {
+    f.save("codex", "old", SAVED_SESSION);
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "migrate_self", () => f.save("codex", "new", ""),
+      { agent: "codex", model: "new", effort: "low", previousAgent: "codex", previousModel: "old",
+        previousSessionId: SAVED_SESSION });
+    f.save("codex", "old", turn.session, "high");
+    const cold = f.makeRouter();
+    const retained = f.attach(cold, turn);
+    expect(retained.modelOverride).toBe("new");
+    expect(retained.effortOverride).toBe("low");
+    expect(cold.hasPendingRuntimeTransition(f.h.record.id)).toBe(true);
+    await f.finish(cold, retained, turn);
+    // The fixture's models switch with a fresh session, as they would without the restart.
+    expect(cold.hasRuntime(f.h.record.id)).toBe(false);
+    expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe("");
+  } finally { await f.close(); }
+}, 35_000);
+
+it("boot adoption names the re-attached process by the agent its slot reports", async () => {
+  const f = await restartFixture();
+  try {
+    f.save("other", "old", SAVED_SESSION);
+    const turn = await f.interrupt({ agent: "other", model: "old" }, "parked", () => f.save("codex", "old", ""));
+    const cold = f.makeRouter();
+    const orch = f.h.makeOrchestrator(cold);
+    await orch.loadPlugins();
+    const adoption = (orch as any).adoptRemoteRecoveryOwned(f.h.store.turnAttempts.get(turn.attempt.id));
+    await vi.waitFor(() => expect(cold.getRuntime(f.h.record.id)?.getSlot()).toBe(turn.slot));
+    expect((cold.getRuntime(f.h.record.id) as any).profile.id).toBe("codex");
+    expect(cold.hasPendingRuntimeTransition(f.h.record.id)).toBe(false);
+    f.h.store.turnAttempts.cancel(turn.attempt.id);
+    await expect(adoption).resolves.toBe(true);
   } finally { await f.close(); }
 }, 35_000);
 

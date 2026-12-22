@@ -210,6 +210,8 @@ describe("#232 direct Claude publishes the live list plus verified overlays", ()
         model.evidence?.every((record) => record.kind === "verified-record") === true)
       .map((model) => model.id);
     expect(overlayIds).toEqual([
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
       "claude-fable-5-2",
       "claude-opus-5-5",
       "claude-opus-5",
@@ -234,7 +236,7 @@ describe("#232 direct Claude publishes the live list plus verified overlays", ()
     expect(record.note).toContain("credential scope default");
     // Existing verified models keep their proven native window.
     expect(opus5.context).toEqual({ native: 1_000_000, maximum: 1_000_000, effective: 1_000_000 });
-    expect(candidate.sourceVersion).toBe("overlay-v5");
+    expect(candidate.sourceVersion).toBe("overlay-v6");
   });
 
   it("merges by canonical identity without duplicating the [1m] variant", async () => {
@@ -419,6 +421,8 @@ describe("#232 scope, determinism, and failure handling", () => {
     ]);
     expect(base.models.map((m) => m.id)).toEqual([
       "default", "opus[1m]", "claude-fable-5-1", "sonnet", "haiku",
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
       "claude-fable-5-2",
       "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-fable-5", "claude-sonnet-5",
       "claude-sonnet-5-5", "claude-haiku-5-5",

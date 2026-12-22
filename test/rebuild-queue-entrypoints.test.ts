@@ -95,6 +95,45 @@ describe.each([
   ["admin", "discord"], ["tool", "discord"], ["tool", "google-chat"],
   ["config", "discord"], ["config", "google-chat"], ["browser", "discord"],
 ] as const)("%s Rebuild on %s", (entry, platform) => {
+  if (entry === "config" || entry === "tool") it("applies the saved selection before rebuilding and preserves the rebuilt session on reuse", async () => {
+    const h = fixture(platform), entered = deferred(), release = deferred();
+    const runtime = { busy: true, lastActivityAtMs: Date.now(),
+      getSessionInfo: () => ({ sessionId: "old-conversation" }),
+      dispose: vi.fn(async () => {}), detach: vi.fn(async () => {}) };
+    (h.router as any).runtimes.set(h.record().id, runtime);
+    const peer = h.queue(async () => { entered.resolve(); await release.promise; runtime.busy = false; });
+    await entered.promise;
+    const before = h.router.describeConfig(h.record());
+    const cwd = path.join(h.root, "selected-folder");
+    h.store.upsert({ ...h.record(), repoPath: cwd,
+      configJson: h.store.writeConfig({ ...h.store.readConfig(h.record()), sessionCwdExplicit: true }) });
+    await h.orch.getRuntimeTransition().applySavedSelection(h.record(), before);
+    expect(h.router.hasPendingRuntimeTransition(h.record().id)).toBe(true);
+    const acquire = vi.spyOn(h.router, "getOrStartRuntime");
+    h.seed.mockImplementationOnce(async () => {
+      expect(h.router.hasPendingRuntimeTransition(h.record().id)).toBe(false);
+      expect(runtime.dispose).toHaveBeenCalledOnce();
+      expect(acquire).not.toHaveBeenCalled();
+      return "rebuilt-conversation";
+    });
+    const action = h.invoke(entry);
+    cleanup.push(async () => { release.resolve(); await Promise.allSettled([peer, action]); });
+    await vi.waitFor(() => expect(h.adapter.sendMessage).toHaveBeenCalled());
+    expect(runtime.dispose).not.toHaveBeenCalled();
+    expect(h.record().acpSessionId).toBe("old-conversation");
+    release.resolve(); await Promise.all([peer, action]);
+    await vi.waitFor(() => expect(h.orch.pendingContinuationCount).toBe(0));
+    expect(h.seed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd }));
+    expect(h.attach).toHaveBeenCalledOnce();
+    expect(h.record().acpSessionId).toBe("rebuilt-conversation");
+    const rebuilt = { ...runtime, busy: false, markActivity() {},
+      getSessionInfo: () => ({ sessionId: "rebuilt-conversation" }), dispose: vi.fn(async () => {}) };
+    (h.router as any).runtimes.set(h.record().id, rebuilt);
+    expect(await h.router.getOrStartRuntime(h.record())).toBe(rebuilt);
+    expect(rebuilt.dispose).not.toHaveBeenCalled();
+    expect(h.record().acpSessionId).toBe("rebuilt-conversation");
+  });
+
   it("waits for the active reply before seeding and attaching", async () => {
     const h = fixture(platform), entered = deferred(), release = deferred();
     const runtime = { busy: true, lastActivityAtMs: Date.now(), getSessionInfo: () => ({ sessionId: h.record().acpSessionId }),

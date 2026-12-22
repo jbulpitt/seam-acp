@@ -7310,7 +7310,7 @@ export class Orchestrator {
         ? `\`${field.after}\`\nChanged from \`${field.before}\``
         : `\`${field.after}\` *(no change)*`;
     const runtime = outcome.resetPending
-      ? "Session reset pending; current turn finishes unchanged, next turn starts a fresh session"
+      ? "Settings saved; applies when the current reply finishes; runtime unchanged for now"
       : outcome.sessionReset
       ? `Fresh ACP session${outcome.resetReason ? ` — ${outcome.resetReason}` : ""}`
       : outcome.runtimeReloaded
@@ -18071,12 +18071,18 @@ export class Orchestrator {
     const busy = this.channelQueues.has(queueRef);
     let queueHeld = true;
     const queued = this.queueOnChannel(queueRef, async fence => {
-      const record = this.recordForChannel(channel.id, channel.platform);
-      if (!record) throw new Error("No session record is bound to this thread.");
-      return work(record, () => {
+      const beforeAttach = (): void => {
         this.assertQueueFence(fence);
         if (!queueHeld) throw new Error("The rebuild was dropped after its queue position was released.");
-      });
+      };
+      beforeAttach();
+      const bound = this.recordForChannel(channel.id, channel.platform);
+      if (!bound) throw new Error("No session record is bound to this thread.");
+      await this.router.applyPendingRuntimeTransition(bound.id);
+      beforeAttach();
+      const record = this.store.get(bound.id);
+      if (!record) throw new Error("No session record is bound to this thread.");
+      return work(record, beforeAttach);
     }).catch(error => { queueHeld = false; throw error; });
     if (busy && notifyWaiting) this.trackContinuation(Promise.resolve()
       .then(async () => { await notifyWaiting("The rebuild will start when the current reply finishes."); })
@@ -18618,7 +18624,7 @@ export class Orchestrator {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending: boolean }
     | { ok: false; message: string; rollbackError: string }
   > {
     return this.getConfigApplyPlan().applyPreparedConfigSet(record, channel, request, prepared, actor, opts);

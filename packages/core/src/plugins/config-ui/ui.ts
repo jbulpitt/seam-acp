@@ -1005,13 +1005,16 @@ export class ConfigUi {
       ? await this.ports.rebuild(channel)
       : "";
     if (validated.prepared.kind === "json") {
-      await i.reply("Config replaced; next turn starts a fresh runtime." + rebuildNote);
+      await i.reply((applied.pending && !request.rebuild
+        ? "Config saved; applies when the current reply finishes."
+        : "Config replaced; next turn starts a fresh runtime.") + rebuildNote);
       return;
     }
     const changed = request.supplied.map((name) => `\`${name}\``).join(", ");
     await i.reply(
       `Updated ${changed}. Effective: ${configSetSummary(applied.effective, this.ports.repoDisplay)}.` +
-        (applied.restartRequested ? " Next turn uses the new runtime configuration." : "") +
+        (applied.pending && !request.rebuild ? " Saved; applies when the current reply finishes."
+          : applied.restartRequested ? " Next turn uses the new runtime configuration." : "") +
         rebuildNote
     );
   }

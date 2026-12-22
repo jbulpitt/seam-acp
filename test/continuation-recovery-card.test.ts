@@ -254,6 +254,20 @@ describe("refused automatic continuation controls", () => {
     expect(next.adapter.editChoiceCard).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ hideButtons: true }));
   });
 
+  it("a consumed Resume card updates when its continuation completes", async () => {
+    const orch = controller(), attempt = parked(), card = await refusal(orch, attempt);
+    await orch.handleChoiceCardInteraction(click(card, 0));
+    const resumed = store.turnAttempts.claim(attempt.spec, attempt.identity, attempt.ownerBoot);
+    store.turnAttempts.complete(resumed, { id, target: "worker", status: "completed", output: "synthetic result" });
+    await orch.retireParkedTurnCards(id);
+    expect(store.getChoiceCard(card.id)?.body).toContain("Recovery settled: Completed");
+    expect(orch.adapter.editChoiceCard.mock.calls.at(-1)?.[1]).toMatchObject({ disabled: true,
+      hideButtons: true, panel: { footer: "Completed" } });
+    const edits = orch.adapter.editChoiceCard.mock.calls.length;
+    await orch.refreshContinuationRecoveryCards();
+    expect(orch.adapter.editChoiceCard.mock.calls).toHaveLength(edits);
+  });
+
   it("keeps Rebuild's existing admin authority", async () => {
     const orch = controller(), card = await refusal(orch, parked());
     orch.config.SEAM_CONFIG_ADMIN_USER_IDS = new Set(["another-admin"]);

@@ -95,11 +95,12 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-async function fixture(agent = "claude", realHosts = false) {
+async function fixture(agent = "claude", realHosts = false, initialCwd?: string) {
   const modelCatalog = fixtureModelCatalog(profiles);
-  const threadPresets = new Map<string, ThreadPreset>();
+  const initialPresets = { channels: {}, threads: initialCwd ? { [threadId]: { cwd: { value: initialCwd } } } : {} };
+  const threadPresets = new Map<string, ThreadPreset>(Object.entries(PresetsFileSchema.parse(initialPresets).threads ?? {}));
   const presetsFile = path.join(dir, "presets.json");
-  fs.writeFileSync(presetsFile, JSON.stringify({ channels: {}, threads: {} }));
+  fs.writeFileSync(presetsFile, JSON.stringify(initialPresets));
   const wiring = localBridgeWiring(profiles);
   const http = realHosts ? createServer() : undefined;
   const hub = http ? new BridgeHub({ logger, config: { REPOS_ROOT: dir, bridgePresets: new Map() } as Config,
@@ -539,6 +540,75 @@ describe("saved settings during an active reply", () => {
       (h.warm as any).finishPrompt(); await running;
       expect(await h.next()).toBe(h.warm);
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
+  });
+});
+
+describe("typed repo overlay conversation policy", () => {
+  async function change(h: Awaited<ReturnType<typeof fixture>>, request: ConfigSetRequest, cwd: string,
+    busy: boolean, expectedSession = "existing-context") {
+    const running = busy ? h.warm.prompt("original request") : undefined;
+    void running?.catch(() => {});
+    try {
+      const result = await applySet(h, request);
+      expect(result.ok, result.ok ? undefined : result.message).toBe(true);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(cwd);
+      if (busy) {
+        expect((h.warm as any).disposed).toBe(false);
+        expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+        (h.warm as any).finishPrompt();
+        expect(await running).toMatchObject({ stopReason: "end_turn", cancelled: false });
+      }
+      const next = await h.next();
+      expect(next.getSessionInfo()?.sessionId).toBe(expectedSession);
+      const following = next.prompt("following request"); (next as any).finishPrompt();
+      expect(await following).toMatchObject({ stopReason: "end_turn", cancelled: false });
+      expect(store.get(h.record.id)?.acpSessionId).toBe(expectedSession);
+    } finally { (h.warm as any).finishPrompt?.(); await running?.catch(() => {}); await h.close(); }
+  }
+
+  it.each([false, true])("repo plus role:auto keeps the conversation (busy=%s)", async busy => {
+    const repo = path.join(dir, "overlay-repo"); fs.mkdirSync(repo);
+    const h = await fixture();
+    expect(h.record.repoPath).toBeNull();
+    expect(store.readConfig(h.record).sessionCwdExplicit).toBeUndefined();
+    await change(h, setRequest({ repo, role: "auto" }), repo, busy);
+  });
+
+  it.each([false, true])("repo:inherit keeps the conversation (busy=%s)", async busy => {
+    const repo = path.join(dir, "preset-repo"); fs.mkdirSync(repo);
+    const h = await fixture("claude", false, repo);
+    expect(h.record.repoPath).toBeNull();
+    expect(h.router.describeConfig(h.record).cwd.value).toBe(repo);
+    await change(h, setRequest({ repo: "inherit" }), process.cwd(), busy);
+  });
+
+  it("plain repo then repo:inherit role:auto coalesces without asking for a fresh conversation", async () => {
+    const repo = path.join(dir, "typed-repo"); fs.mkdirSync(repo);
+    const originalRepo = path.join(dir, "preset-repo"); fs.mkdirSync(originalRepo);
+    const h = await fixture("claude", false, originalRepo), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    try {
+      expect(h.record.repoPath).toBeNull();
+      expect(h.router.describeConfig(h.record).cwd.value).toBe(originalRepo);
+      expect((await applySet(h, setRequest({ repo }))).ok).toBe(true);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(repo);
+      expect((await applySet(h, setRequest({ repo: "inherit", role: "auto" }))).ok).toBe(true);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(process.cwd());
+      expect((h.warm as any).disposed).toBe(false);
+      (h.warm as any).finishPrompt();
+      expect(await running).toMatchObject({ stopReason: "end_turn", cancelled: false });
+      const next = await h.next();
+      expect(next.getSessionInfo()?.sessionId).toBe("existing-context");
+      const following = next.prompt("following request"); (next as any).finishPrompt();
+      expect(await following).toMatchObject({ stopReason: "end_turn", cancelled: false });
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it.each([false, true])("repo plus role:auto and an agent change still starts fresh (busy=%s)", async busy => {
+    const repo = path.join(dir, "agent-repo"); fs.mkdirSync(repo);
+    const h = await fixture();
+    expect(h.record.repoPath).toBeNull();
+    await change(h, setRequest({ repo, role: "auto", agent: "codex" }), repo, busy, "fresh-codex");
   });
 });
 

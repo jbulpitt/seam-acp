@@ -230,6 +230,33 @@ describe("thread reconfiguration contributions through kernel gates", () => {
     expect(JSON.stringify(view.mock.calls)).toContain("Result");
 
   });
+  it("returns the rows in structuredContent from all three tools and publishes targetEffort", async () => {
+    const h = await fixture({ admins: new Set(["admin"]) });
+    const server = new SeamMcpServer({ logger: pino({ level: "silent" }),
+      resolveSession: token => token === "valid" ? h.store.getByChannel("discord", THREAD)! : undefined,
+      enqueueDispatch: async () => {}, pluginTools: h.host.mcp, currentSpeakerId: () => "admin",
+      configAdminUserIds: new Set(["admin"]) });
+    await server.start(); close.push(() => server.stop());
+    const rpc = async (method: string, params: object) => {
+      const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, { method: "POST",
+        headers: { "content-type": "application/json", "x-seam-session": "valid" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+      return (await response.json() as any).result;
+    };
+    const listed = (await rpc("tools/list", {})).tools.find((t: any) => t.name === "preview_thread_reconfiguration");
+    expect(listed.inputSchema.properties.targetEffort).toMatchObject({ type: "string", description: expect.stringContaining("Omitted") });
+    const call = async (name: string, args: object) => {
+      const result = await rpc("tools/call", { name, arguments: args });
+      // A client may show only structuredContent, so it must carry everything the text does.
+      expect(result.structuredContent.text).toBe(result.content[0].text);
+      expect(result.structuredContent.text).toContain(`${THREAD} · `);
+      return result.structuredContent;
+    };
+    const preview = await call("preview_thread_reconfiguration", { scope: "all", targetModel: "new" });
+    expect(preview.text).toContain("Preview");
+    await call("thread_reconfiguration_page", { id: preview.id });
+    expect((await call("apply_thread_reconfiguration", { id: preview.id })).text).toContain("Result");
+  });
   it("authenticates MCP, supplies the actual speaker (not args), and leaves configure_thread scope intact", async () => {
     const h = await fixture({ admins: new Set(["admin"]) }); let speaker = "admin";
     const server = new SeamMcpServer({ logger: pino({ level: "silent" }), resolveSession: token => token === "valid" ? h.store.getByChannel("discord", THREAD)! : undefined,

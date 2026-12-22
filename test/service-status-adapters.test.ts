@@ -823,6 +823,21 @@ describe("Google Cloud adapter", () => {
     expect(missing.components).toEqual([]);
   });
 
+  it("keeps an outage for a configured product missing from products.json", () => {
+    const products = JSON.parse(fixture("google-cloud/products.json"));
+    products.products = products.products.filter((p: { id: string }) => p.id !== "deUeOEPYanfJ9w8cpyBJ");
+    const result = normalizeGoogleCloud(config, {
+      products: JSON.stringify(products), incidents: fixture("google-cloud/case-active-gemini.json"),
+    }, NOW);
+    validateAdapterResult(result);
+    expect(result.components.map(c => c.id)).not.toContain("deUeOEPYanfJ9w8cpyBJ");
+    expect(result.incidents).toHaveLength(1);
+    expect(result.incidents[0]!.impact).toBe("major_outage");
+    expect(computeEffectiveStatus({ baseline: result.baseline, components: result.components,
+      activeIncidents: result.incidents.filter(i => i.stage === "active") })).toBe("major_outage");
+    expect(result.notes.join(" ")).toMatch(/deUeOEPYanfJ9w8cpyBJ.*absent from products.json/);
+  });
+
   it("keeps relevant incidents when an affected product is absent from the catalogue", () => {
     const raw = JSON.parse(fixture("google-cloud/case-active-gemini.json"));
     raw[0].affected_products.push({ id: "missing-product" });

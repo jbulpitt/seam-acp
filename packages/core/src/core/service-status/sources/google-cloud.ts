@@ -78,7 +78,7 @@ export function normalizeGoogleCloud(
   if (missingProductIds.length) {
     notes.push(`configured product ids absent from products.json: ${missingProductIds.join(", ")}; watching the remaining configured products`);
   }
-  const relevant = new Set(presentProductIds);
+  const relevant = new Set(config.relevantProductIds);
 
   const rawIncidents = requireArray(label, parseJson(label, feeds.incidents), "incidents");
   if (rawIncidents.length > LARGE_INCIDENT_FEED) {

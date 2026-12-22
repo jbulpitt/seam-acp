@@ -227,7 +227,7 @@ Session history recovery (four distinct operations):
 - `/seam config reset` — blank ACP session, no history loaded.
 - **Rebuild** (`/seamadmin rebuild` or the sessions-card Rebuild button) — deterministic Discord reconstruction. No summarizer/model calls except the one destination seed turn. The seed can use up to 60% of the destination model's context window.
 - **Compact from Thread** (`/seamadmin compact-thread` or the sessions-card Compact from Thread button) — the former Rebuild: Discord history summarized by a model, then seeded.
-- **Premium Compact (Discord)** — multi-stage AGY analysis, then a destination seed.
+- **Premium Compact (Discord)** — multi-stage AGY analysis, selecting `gemini-helium-high` or `gemini-3.8-flash-high` in that order from the executor’s own catalog, then a destination seed.
 
 Interactive pickers use buttons for ≤15 choices (laid out across up to 3 rows of 5) and a select menu for 16–25.
 

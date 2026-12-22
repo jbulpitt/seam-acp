@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  selectDiscordCompactionModel,
   DISCORD_COMPACTION_EXECUTOR_ID,
   DISCORD_COMPACTION_EXECUTOR_LABEL,
   DISCORD_COMPACTION_MODEL,
@@ -17,14 +18,28 @@ const dest = { id: "codex" as const, displayName: "Codex", sessionManager: { nam
 describe("Discord premium compaction executor policy", () => {
   it("pins the exact AGY model and label", () => {
     expect(DISCORD_COMPACTION_EXECUTOR_ID).toBe("agy");
-    expect(DISCORD_COMPACTION_MODEL).toBe("gemini-3.8-flash-high");
+    expect(DISCORD_COMPACTION_MODEL).toBe("gemini-helium-high");
     expect(DISCORD_COMPACTION_MODEL).not.toBe("default");
-    expect(DISCORD_COMPACTION_EXECUTOR_LABEL).toBe("AGY · gemini-3.8-flash-high");
+    expect(DISCORD_COMPACTION_EXECUTOR_LABEL).toBe("AGY · gemini-helium-high");
     expect(discordCompactionExecutor()).toEqual({
       id: "agy",
       displayName: "AGY",
-      model: "gemini-3.8-flash-high",
+      model: "gemini-helium-high",
     });
+  });
+
+  it.each([
+    { ids: ["gemini-helium-high"], expected: "gemini-helium-high" },
+    { ids: ["gemini-3.8-flash-high"], expected: "gemini-3.8-flash-high" },
+    { ids: ["gemini-3.8-flash-high", "gemini-helium-high"], expected: "gemini-helium-high" },
+  ])("selects the ordered model from the given catalogue: $expected", ({ ids, expected }) => {
+    expect(selectDiscordCompactionModel(ids.map(modelId => ({ modelId })))).toBe(expected);
+  });
+
+  it("refuses with both model names when neither is present", () => {
+    expect(() => selectDiscordCompactionModel([{ modelId: "default" }])).toThrow(
+      /gemini-helium-high, gemini-3.8-flash-high.*neither is available/
+    );
   });
 
   it("resolves the AGY profile independently of the destination profile", () => {
@@ -61,7 +76,7 @@ describe("Discord premium compaction executor policy", () => {
       requireExactCatalogModel([{ modelId: "default" }, { modelId: dest.id }])
     ).toThrow(DiscordCompactionUnavailableError);
     expect(() =>
-      requireExactCatalogModel([{ modelId: "gemini-3.8-flash-high" }])
+      requireExactCatalogModel([{ modelId: "gemini-helium-high" }])
     ).not.toThrow();
     expect(() => requireExactCatalogModel([])).toThrow(/live catalog/);
   });

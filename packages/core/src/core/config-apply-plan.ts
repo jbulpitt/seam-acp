@@ -3,7 +3,7 @@ import type { Config } from "../config.js";
 import type { ChannelRef } from "../platforms/chat-adapter.js";
 import type { Logger } from "../lib/logger.js";
 import type { SessionStore } from "./session-store.js";
-import type { SessionRouter } from "./session-router.js";
+import { normalizeRole, type SessionRouter } from "./session-router.js";
 import type { BridgeHub } from "./bridge-hub.js";
 import type { ModelCatalogService } from "./model-catalog/service.js";
 import type { ThreadSessionControlDeps } from "./runtime-transition.js";
@@ -322,14 +322,35 @@ export class ConfigApplyPlan {
     const next = { ...record };
     for (const [field, value] of Object.entries(changes)) {
       if (field === "agent") next.agentId = value as string ?? this.router.describeConfig(record, { inherit: true }).agent.value;
-      else if (value === null) {
-        if (field === "cwd") { next.repoPath = null; delete cfg.sessionCwdExplicit; }
-        else delete (cfg as Record<string, unknown>)[field === "effort" ? "reasoningEffort" : field];
+      else if (field === "cwd") { next.repoPath = null; delete cfg.sessionCwdExplicit; }
+      else if (value === null || field === "role" || field === "disableThreadPrefix") {
+        delete (cfg as Record<string, unknown>)[field === "effort" ? "reasoningEffort" : field];
       }
     }
     next.configJson = this.store.writeConfig(cfg);
     this.store.upsert(next);
     return next;
+  }
+
+  private editorSelectionError(record: SessionRecord, changes: ThreadPresetChanges,
+    effective = this.router.describeConfig(record)): string | undefined {
+    const inherited = this.router.describeConfig(record, {
+      inherit: true, location: effective.location.value,
+      ...(changes.agent !== null ? { agent: effective.agent.value } : {}),
+      ...(changes.model !== null ? { model: effective.model.value } : {}),
+    });
+    const labels = { agent: "agent", model: "model", effort: "effort", cwd: "repo", location: "host", role: "role",
+      disableThreadPrefix: "thread prefix" } as const;
+    for (const field of Object.keys(labels) as Array<keyof typeof labels>) {
+      const value = changes[field];
+      if (value === undefined) continue;
+      const selected = field === "role" ? normalizeRole(value) : value;
+      const expected = field === "disableThreadPrefix" && selected === false ? inherited.disableThreadPrefix.value
+        : selected ?? (field === "location" ? "local" : inherited[field].value);
+      const actual = effective[field].value;
+      if (actual !== expected) return `Could not apply the selected ${labels[field]}: selected \`${expected ?? "default"}\`, effective \`${actual ?? "default"}\`.`;
+    }
+    return undefined;
   }
 
   async followChannel(channelId: string, fields: readonly ConfigDefaultField[], actor: MutationActor) {
@@ -1078,6 +1099,8 @@ export class ConfigApplyPlan {
     } } : draft);
     const hasPreset = Object.keys(plan.threadPreset).length > 0;
     if (hasPreset) {
+      const original = bound ? { ...bound } : undefined;
+      const overlayBefore = this.readThreadPresetEntry(draft.threadId);
       const written = this.configMutation.applyThreadOverlay({
         threadId: draft.threadId,
         ...(draft.parentRef ? { parentRef: draft.parentRef } : {}),
@@ -1087,7 +1110,19 @@ export class ConfigApplyPlan {
       if (!written.ok && !written.error.includes("No effective change")) {
         return { ok: false as const, error: `Could not save: ${written.error}` };
       }
-      if (bound) this.clearLegacyOverrides(bound, plan.threadPreset);
+      try {
+        if (bound) {
+          const current = this.clearLegacyOverrides(bound, plan.threadPreset);
+          const error = this.editorSelectionError(current, plan.threadPreset);
+          if (error) throw new Error(error);
+        }
+      } catch (error) {
+        const restored = this.restoreThreadPresetEntry(draft.threadId, overlayBefore);
+        if (original) this.store.upsert(original);
+        return { ok: false as const, error: `Could not save: ${error instanceof Error ? error.message : String(error)}${
+          restored.ok ? "" : ` Overlay rollback failed: ${restored.error}`
+        }` };
+      }
     }
     if (plan.channelPreset && Object.keys(plan.channelPreset).length > 0) {
       if (!draft.parentRef) {
@@ -1241,7 +1276,12 @@ export class ConfigApplyPlan {
     }
 
     await this.identityEffects.flush(`discord:${draft.threadId}`);
-    return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal, fastRetireFailed,
+    const snapshot = this.snapshot(channel);
+    if (bound) {
+      const error = this.editorSelectionError(this.store.get(bound.id) ?? bound, plan.threadPreset, snapshot.desc);
+      if (error) return { ok: false as const, error };
+    }
+    return { ok: true as const, draft, snapshot, fastRefusal, fastRetireFailed,
       selectionPending: bound && before ? this.selectionPending(this.store.get(bound.id) ?? bound, before) : false };
   }
 }

@@ -340,6 +340,17 @@ describe("repo picks across typed settings and the settings card", () => {
     } finally { choices.mockRestore(); await h.close(); }
   });
 
+  it("keeps auto effort as a neutralizer rather than inheriting a channel effort pin", async () => {
+    const h = await fixture();
+    try {
+      expect(h.mutation.applyChannelOverlay({ channelId: parentRef, changes: { effort: "high" }, actor }).ok).toBe(true);
+      const card = await saveCard(h, { effort: "auto" });
+      expect(card.result.ok).toBe(true);
+      expect(card.followUp).not.toHaveBeenCalled();
+      expect(h.router.describeConfig(store.get(h.record.id)!).effort.value).toBeNull();
+    } finally { await h.close(); }
+  });
+
   it("checks the final snapshot before Saved without overwriting a later selection", async () => {
     const h = await fixture();
     const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");

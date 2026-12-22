@@ -345,7 +345,8 @@ export class ConfigApplyPlan {
       const value = changes[field];
       if (value === undefined) continue;
       const selected = field === "role" ? normalizeRole(value) : value;
-      const expected = field === "disableThreadPrefix" && selected === false ? inherited.disableThreadPrefix.value
+      const expected = field === "effort" && selected === "auto" ? null
+        : field === "disableThreadPrefix" && selected === false ? inherited.disableThreadPrefix.value
         : selected ?? (field === "location" ? "local" : inherited[field].value);
       const actual = effective[field].value;
       if (actual !== expected) return `Could not apply the selected ${labels[field]}: selected \`${expected ?? "default"}\`, effective \`${actual ?? "default"}\`.`;

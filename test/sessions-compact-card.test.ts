@@ -249,6 +249,8 @@ interface HarnessOpts {
   killTokenAfterOpen?: boolean;
   /** Inject Discord follow-up latency/failure at the delivery boundary. */
   followUp?: (payload: any) => Promise<void>;
+  /** Inject failure at the originating card's edit boundary. */
+  edit?: (payload: any) => Promise<void>;
   onCasRead?: (cell: { value: string }) => void;
   /** Destination agent id. Default claude (has a compaction model in this harness). */
   agentId?: string;
@@ -354,6 +356,7 @@ function makeHarness(opts: HarnessOpts = {}) {
     // window in which the operator can still press Attach.
     if (opts.holdUntil && rendersSeen === (opts.holdRenderNo ?? 2)) await opts.holdUntil;
     if (tokenDead.value) throw new Error("Unknown Webhook");
+    await opts.edit?.(payload);
     renders.push(payload);
   };
 
@@ -1367,6 +1370,26 @@ describe("#179 the 'before' is sampled at click admission", () => {
 // ---------------------------------------------------------------------------
 
 describe("#179 dead-token recovery", () => {
+  it("keeps compaction success and shows the cause when its report cannot be attached", async () => {
+    const edit = vi.fn(async (payload: any) => {
+      if (payload.files?.length) throw new Error("Discord rejected the report upload: request entity too large");
+    });
+    const h = makeHarness({ edit });
+    await h.open();
+    await h.collector.click("sessions:premium");
+    await h.started;
+    await finishCompaction(h, "sessions:premium");
+
+    expect(h.compactCalls).toHaveLength(1);
+    expect(edit.mock.calls.filter(([payload]) => payload.files?.length)).toHaveLength(1);
+    expect(h.bound.value).toBe("acp-new");
+    expect(text(h.last())).toContain("✨ Premium Compaction Complete");
+    expect(text(h.last())).toContain("Original `acp-source` is **preserved**");
+    expect(text(h.last())).toContain("⚠️ File was not attached: Discord rejected the report upload: request entity too large");
+    expect(h.last().files).toEqual([]);
+    expect(h.threadMessages).toEqual([]);
+  });
+
   it("falls back to the thread with a fixed notice", async () => {
     const h = makeHarness({ killTokenAfterOpen: true });
     await h.open();

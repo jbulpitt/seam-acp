@@ -1340,6 +1340,7 @@ export class Orchestrator {
       ? this.modelCatalog.knownBindings()
       : [];
     for (const { agentId, location } of knownBindings) {
+      if (isGrokDisabled(agentId, this.config.GROK_ENABLED)) continue;
       if (this.bridgeHub?.get(location)) continue;
       const ids = out.get(location) ?? new Set<string>();
       ids.add(agentId);

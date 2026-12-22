@@ -17,6 +17,7 @@ import { installAgentLocationDeny } from "../packages/core/src/core/location.js"
 import { SeamTokenRegistry } from "../packages/core/src/core/mcp/token-registry.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
+import { agentLocationPickerChoices } from "../packages/core/src/platforms/discord/location.js";
 import { bridgeHello } from "../packages/bridge/src/hello.js";
 import { PROTOCOL_VERSION } from "@seam/adapters";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
@@ -68,6 +69,7 @@ function fixture(enabled = false, location = "local", online = true) {
       bridgePresets: new Map([[location, { id: location }]]) } as any });
   const onBridgeReady = vi.fn(() => () => {});
   orch.setBridgeHub({ isBridgeReady: () => online, get: () => online ? { mux } : undefined, markSessionBridge() {},
+    installedAgentsByHost: () => new Map(),
     onBridgeReady, defaultCwdForLocation: () => dir, mcpServersForBridgeSpawn: () => undefined } as any);
   return { dir, store, router, makeRouter, record, preset, row, spawn, mux, adapter, orch, profiles, catalog, onBridgeReady };
 }
@@ -154,7 +156,7 @@ describe("controller Grok off switch", () => {
   });
 
   it("keeps cached offline catalog metadata for adoption and re-enabling, without refreshing disabled Grok", async () => {
-    const h = fixture();
+    const h = fixture(false, "offline-host", false);
     const store = new ModelCatalogStore(path.join(h.dir, "catalog.db"));
     cleanups.push(() => store.close());
     const source = manifestCatalogSource({ provider: "synthetic", backend: "fixture", credentialProfile: "test",
@@ -186,6 +188,11 @@ describe("controller Grok off switch", () => {
     expect(cold.listProfiles("offline-host").map(profile => profile.id)).toEqual(["copilot"]);
     expect(cold.getProfile("grok", "offline-host")).toBeUndefined();
     expect(cold.getProfile("grok", "offline-host", true)?.id).toBe("grok");
+    Object.assign(h.orch, { modelCatalog: catalog });
+    const choices = agentLocationPickerChoices(cold.listProfiles("offline-host"), {
+      bridges: [{ id: "offline-host", shortName: "offline", emoji: "🌐" }] as any,
+      connected: new Set(), agentsByHost: (h.orch as any).catalogAgentsByHost() });
+    expect(choices.map(choice => choice.value)).toEqual(["copilot@offline-host"]);
     enabled = true; online = true;
     expect((await catalog.refresh(all[0]!)).ok).toBe(true);
     expect(fetch).toHaveBeenCalledTimes(1);

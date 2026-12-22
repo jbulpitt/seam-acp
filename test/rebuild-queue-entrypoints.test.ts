@@ -10,6 +10,7 @@ import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { visualConfig } from "./plugin-card-visuals-fixture.js";
 import * as watchdog from "../packages/core/src/core/turn-watchdog.js";
 import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
+import type { StructuredPanel } from "../packages/core/src/core/types.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -19,7 +20,7 @@ function deferred() {
   return { promise, resolve };
 }
 type Entry = "admin" | "tool" | "config" | "browser";
-function fixture(platform = "discord") {
+function fixture(platform = "discord", style: "full" | "simple" = "full") {
   const root = mkdtempSync(path.join(tmpdir(), "seam-rebuild-entry-"));
   const store = new SessionStore(path.join(root, "sessions.db")), logger = pino({ level: "silent" });
   const profile = { id: "codex", displayName: "Fixture", defaultModel: "fixture-model",
@@ -31,7 +32,7 @@ function fixture(platform = "discord") {
   const channel = { platform, id: "worker", parentId: "parent" };
   const adapter = { isAllowedUser: () => true, getBotUserId: () => "seam",
     sendMessage: vi.fn(async (_channel: unknown, _text: string) => ({ id: "notice" })),
-    sendPanel: vi.fn(async () => ({ id: "panel", channel })), editPanel: vi.fn(async () => {}),
+    sendPanel: vi.fn(async () => ({ id: "panel", channel })), editPanel: vi.fn(async (_ref: unknown, _panel: StructuredPanel) => {}),
     fetchMessagePage: vi.fn(async () => ({ messages: [{ messageId: "1", timestampMs: 1_700_000_000_000,
       authorId: "owner", authorType: "human", content: "SYNTHETIC HISTORY", attachmentNames: [],
       hasEmbeds: false, hasComponents: false }], rawCount: 1, oldestRawId: "1", oldestRawTimestampMs: 1_700_000_000_000 })) };
@@ -41,7 +42,7 @@ function fixture(platform = "discord") {
       channelPresets: new Map(), threadPresets: new Map() } as any });
   const now = new Date().toISOString();
   store.upsert({ id: `${platform}:worker`, platform, channelRef: "worker", parentRef: "parent", agentId: "codex",
-    acpSessionId: "old-conversation", repoPath: root, configJson: "{}", createdUtc: now, updatedUtc: now });
+    acpSessionId: "old-conversation", repoPath: root, configJson: JSON.stringify({ statusCardStyle: style }), createdUtc: now, updatedUtc: now });
   const record = () => store.get(`${platform}:worker`)!;
   const seed = vi.spyOn(orch as any, "seedNewSession").mockResolvedValue("rebuilt-conversation");
   const attach = vi.spyOn(orch as any, "attachCompactedSession");
@@ -129,8 +130,8 @@ describe.each([
 });
 
 describe("queued Rebuild lifecycle", () => {
-  it("keeps a Detach made while the admin rebuild waits behind a reply", async () => {
-    const h = fixture(), entered = deferred(), release = deferred();
+  it.each(["full", "simple"] as const)("keeps a Detach made while the admin rebuild waits, with an explicit %s result", async style => {
+    const h = fixture("discord", style), entered = deferred(), release = deferred();
     const peer = h.queue(async () => { entered.resolve(); await release.promise; });
     await entered.promise;
     const action = h.invoke("admin");
@@ -143,6 +144,31 @@ describe("queued Rebuild lifecycle", () => {
     expect(h.attach).toHaveBeenCalledWith(expect.objectContaining({ observedAtStart: "old-conversation" }));
     expect(await h.attach.mock.results[0]!.value).toMatchObject({ attached: false, reason: "rebound-elsewhere" });
     expect(h.record().acpSessionId).toBe("");
+    const panel = h.adapter.editPanel.mock.calls.at(-1)![1];
+    if (style === "simple") {
+      expect(panel.title).toBe("Kept your current conversation");
+      expect(panel.description).toBe("It changed while the rebuild was waiting or running, so the rebuilt copy wasn't used. To rebuild it as it is now, run /seamadmin rebuild again.");
+    } else {
+      expect(panel.title).toBe("Rebuild complete");
+      expect(panel.fields.find(field => field.name === "Attach")?.value).toContain("Left unattached");
+    }
+    expect(h.seed).toHaveBeenCalledOnce();
+  });
+
+  it("the config-set note identifies an unattached copy and its reason", async () => {
+    const h = fixture();
+    h.seed.mockImplementationOnce(async () => {
+      h.store.compareAndSwapAcpSession(h.record().id, "old-conversation", "newer-conversation",
+        { source: "test", cause: "a later binding choice while configuration rebuild seeds" });
+      return "unused-copy";
+    });
+    const note = await h.invoke("config");
+    expect(note).toContain("left unattached");
+    expect(note).toContain("rebound-elsewhere");
+    expect(note).toContain("unused-copy");
+    expect(note).not.toContain("🏗️ Rebuilt from Discord.");
+    expect(h.record().acpSessionId).toBe("newer-conversation");
+    expect(h.seed).toHaveBeenCalledOnce();
   });
 
   it.each(["admin", "tool", "config", "browser"] as const)("%s starts idle without changing the prompt or conversation early", async entry => {

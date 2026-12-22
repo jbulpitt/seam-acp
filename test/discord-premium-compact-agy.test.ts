@@ -235,6 +235,14 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
     expect(result.reportMarkdown).toContain(`AGY · ${model}`);
   });
 
+  it("does not borrow Helium from the destination catalogue", async () => {
+    const t = makePolicyOrch({ destId: "codex", destModel: "gemini-helium-high", destEffort: "medium",
+      agy: { models: ["gemini-3.8-flash-high"] } });
+    const result = await t.orch.compactThread(t.record, { source: "discord" });
+    expect(result.analysisExecutor.model).toBe("gemini-3.8-flash-high");
+    expect(t.injectCalls.every(call => call.profileId === "agy" && call.model === "gemini-3.8-flash-high")).toBe(true);
+  });
+
   it("fails closed when AGY is missing and never calls the destination", async () => {
     const t = makePolicyOrch({
       destId: "codex",
@@ -272,7 +280,7 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       agy: { models: ["gemini-3.7-flash-high", "default"] },
     });
     await expect(t.orch.compactThread(t.record, { source: "discord" })).rejects.toThrow(
-      /gemini-3\.8-flash-high/
+      /gemini-helium-high, gemini-3\.8-flash-high/
     );
     expect(t.injectCalls).toHaveLength(0);
     expect(t.seedCalls).toHaveLength(0);
@@ -306,7 +314,7 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       agyError: "agy rejected gemini-helium-high",
     });
     await expect(t.orch.compactThread(t.record, { source: "discord" })).rejects.toThrow(
-      /agy\/gemini-3\.8-flash-high/
+      /agy\/gemini-helium-high, gemini-3\.8-flash-high/
     );
     expect(t.injectCalls.length).toBeGreaterThan(0);
     expect(t.injectCalls.every((c) => c.profileId === "agy")).toBe(true);

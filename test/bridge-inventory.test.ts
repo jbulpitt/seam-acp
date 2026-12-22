@@ -18,6 +18,24 @@ import { dispatchBridgeRpc } from "../packages/bridge/src/rpc.js";
 import { PROTOCOL_VERSION } from "@seam/adapters";
 
 describe("loadHostAdapters", () => {
+  it("reports an installed optional adapter's factory failure and keeps other agents ready", () => {
+    const onAdapterRefused = vi.fn();
+    const onAdapterUnavailable = vi.fn();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const adapters = loadHostAdapters("copilot", {
+        env: { PATH: process.env.PATH, AGY_ENABLED: "false", GROK_CLI_PATH: "grok", GROK_CATALOG_MODE: "invalid" },
+        exists: bin => bin === "copilot" || bin === "grok",
+        onAdapterRefused, onAdapterUnavailable,
+      });
+      const cause = "GROK_CATALOG_MODE must be subscription or api-key";
+      expect([...adapters.keys()]).toEqual(["copilot"]);
+      expect(onAdapterRefused).toHaveBeenCalledExactlyOnceWith("grok", cause);
+      expect(onAdapterUnavailable).toHaveBeenCalledExactlyOnceWith({ agentId: "grok", code: "runtime_refused" });
+      expect(log).toHaveBeenCalledWith(`[bridge] adapter grok refused to load: ${cause}`);
+    } finally { log.mockRestore(); }
+  });
+
   it("keeps the host and its other agents ready when Grok's subscription scope throws", async () => {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "seam-inventory-scope-"));
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -140,12 +158,15 @@ describe("loadHostAdapters", () => {
   it("skips adapters whose CLI is not on PATH (agy must not spawn ENOENT)", () => {
     // Pin the env: this asserts copilot loads, so it must not inherit a host
     // config where the operator has disabled it (COPILOT_ENABLED=false).
+    const onAdapterRefused = vi.fn();
     const adapters = loadHostAdapters("copilot", {
       env: { PATH: process.env.PATH, AGY_ENABLED: "false" },
       exists: (bin) => bin === "copilot",
+      onAdapterRefused,
     });
     expect([...adapters.keys()]).toEqual(["copilot"]);
     expect(adapters.has("agy")).toBe(false);
+    expect(onAdapterRefused).not.toHaveBeenCalled();
   });
 
   it("does not replace Copilot's stored sign-in with an ambient gh token", () => {

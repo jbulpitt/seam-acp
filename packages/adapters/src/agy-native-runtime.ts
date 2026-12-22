@@ -11,6 +11,7 @@ import type { AdapterRuntimeDescriptor } from "./agent-profile.js";
 import { AGY_MANAGED_EXECUTABLE_LABEL } from "./agy-pin-mode.js";
 import { registerOwnedProcessGroup } from "./process-group.js";
 import { agyAdcEnvironment, type AgyAdcConfig } from "./agy-adc.js";
+import { redactProbeText } from "./probe-process.js";
 import { THREAD_ENV_KEYS } from "./thread-environment.js";
 
 const SAFE_ENV_KEYS = [
@@ -394,6 +395,28 @@ export function buildApprovedEnvironment(
   return env;
 }
 
+function probePinnedVersion(snapshot: VerifiedSnapshot, cwd: string, env: NodeJS.ProcessEnv, expectedVersion: string): string {
+  const result = spawnSync(snapshot.executable, ["--version"], {
+    cwd, env, encoding: "utf8", timeout: VERSION_TIMEOUT_MS, killSignal: "SIGKILL",
+    maxBuffer: VERSION_OUTPUT_LIMIT, stdio: ["ignore", "pipe", "pipe", snapshot.fd],
+  });
+  if (result.error || result.status !== 0 || result.signal) {
+    const details = [
+      result.error?.message,
+      result.status !== null ? `exit=${result.status}` : undefined,
+      result.signal ? `signal=${result.signal}` : undefined,
+      result.stderr?.trim(),
+    ].filter(Boolean).join("; ");
+    throw new Error(`AGY executable version verification failed (expected AGY_VERSION ${JSON.stringify(expectedVersion)}): ${redactProbeText(details, env)}`,
+      { cause: result.error });
+  }
+  const observed = result.stdout.trim().split(/\r?\n/, 1)[0]?.slice(0, 256) ?? "";
+  if (observed !== expectedVersion) {
+    throw new Error(`AGY executable version does not match AGY_VERSION: expected ${JSON.stringify(expectedVersion)}; observed ${JSON.stringify(observed)}`);
+  }
+  return observed;
+}
+
 export function verifyAgyManagedRuntimeIdentity(options: {
   executable: string;
   runtimeRoot: string;
@@ -412,22 +435,7 @@ export function verifyAgyManagedRuntimeIdentity(options: {
     if (cached?.digest === snapshot.digest && cached.version === options.version) {
       return { ...snapshot, version: options.version };
     }
-    const result = spawnSync(snapshot.executable, ["--version"], {
-      cwd: options.cwd,
-      env: options.env,
-      encoding: "utf8",
-      timeout: VERSION_TIMEOUT_MS,
-      killSignal: "SIGKILL",
-      maxBuffer: VERSION_OUTPUT_LIMIT,
-      stdio: ["ignore", "pipe", "ignore", snapshot.fd],
-    });
-    if (result.error || result.status !== 0 || result.signal) {
-      throw new Error("AGY executable version verification failed within the bounded probe");
-    }
-    const observed = result.stdout.trim().split(/\r?\n/, 1)[0]?.slice(0, 256) ?? "";
-    if (observed !== options.version) {
-      throw new Error("AGY executable version does not match AGY_VERSION");
-    }
+    const observed = probePinnedVersion(snapshot, options.cwd, options.env, options.version);
     const current = verificationCache.get(options.executable);
     if (current?.digest === snapshot.digest) current.version = observed;
     return { ...snapshot, version: observed };
@@ -541,22 +549,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
     try {
       const cached = verificationCache.get(this.executable);
       if (cached?.digest !== snapshot.digest || cached.version !== this.expectedVersion) {
-        const result = spawnSync(snapshot.executable, ["--version"], {
-          cwd: normalizedCwd,
-          env,
-          encoding: "utf8",
-          timeout: VERSION_TIMEOUT_MS,
-          killSignal: "SIGKILL",
-          maxBuffer: VERSION_OUTPUT_LIMIT,
-          stdio: ["ignore", "pipe", "ignore", snapshot.fd],
-        });
-        if (result.error || result.status !== 0 || result.signal) {
-          throw new Error("AGY executable version verification failed within the bounded probe");
-        }
-        const observed = result.stdout.trim().split(/\r?\n/, 1)[0]?.slice(0, 256) ?? "";
-        if (observed !== this.expectedVersion) {
-          throw new Error("AGY executable version does not match AGY_VERSION");
-        }
+        const observed = probePinnedVersion(snapshot, normalizedCwd, env, this.expectedVersion);
         const current = verificationCache.get(this.executable);
         if (current?.digest === snapshot.digest) current.version = observed;
       }

@@ -5,7 +5,7 @@ import type {
   RemoteRecoverySnapshot,
   RemoteRung1Policy,
 } from "@seam/adapters";
-import { isRemoteRung1Policy, classifyClaudeError, classifyCodexError, PROVIDER_RETRY_WINDOW_MS } from "@seam/adapters";
+import { isRemoteRung1Policy, isRemoteRecoverySnapshot, isRemoteRecoveryResult, classifyClaudeError, classifyCodexError, PROVIDER_RETRY_WINDOW_MS } from "@seam/adapters";
 import { createRung1Recovery } from "../packages/bridge/src/rung1-recovery.js";
 import { DEFAULT_REMOTE_RUNG1_POLICY } from "../packages/core/src/core/remote-spawn.js";
 
@@ -20,7 +20,7 @@ function line(value: unknown): string {
   return `${JSON.stringify(value)}\n`;
 }
 
-function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; codex?: boolean; claude?: boolean; clock?: () => number } = {}) {
+function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; codex?: boolean; claude?: boolean; clock?: () => number; write?: () => boolean } = {}) {
   const writes: string[] = [];
   const snapshots: RemoteRecoverySnapshot[] = [];
   const results: RemoteRecoveryResult[] = [];
@@ -30,7 +30,7 @@ function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; co
     agentId: opts.codex ? "codex" : opts.claude ? "claude" : undefined,
     classify: (_slot, error) => opts.codex ? classifyCodexError(error).errorKind
       : opts.claude ? classifyClaudeError(error).errorKind : opts.kind ?? "timeout",
-    write: (_slot, value) => { writes.push(value); return true; },
+    write: (_slot, value) => { writes.push(value); return opts.write?.() ?? true; },
     publishSnapshot: (_slot, value) => snapshots.push(value),
     publishResult: (_slot, value) => results.push(value),
     publishOutput: (_slot, value) => output.push(value),
@@ -45,6 +45,30 @@ afterEach(() => {
 });
 
 describe("#467 bridge-owned rung 1", () => {
+  it.each([false, true])("reports a failed continuation write instead of an app request (throws=%s)", async throws => {
+    vi.useFakeTimers();
+    const cause = throws ? "write EPIPE: synthetic agent stdin closed" : "agent stdin is not writable";
+    const h = harness({ write: () => {
+      if (throws) throw new Error(cause);
+      return false;
+    } });
+    h.recovery.arm(4, { submissionId: "write-failure", acpSessionId: "same-session", continuation: "continue" });
+    h.recovery.observeInput(4, line({ id: 17, method: "session/prompt", params: {
+      sessionId: "same-session", prompt: [{ type: "text", text: "synthetic brief" }],
+    } }));
+    expect(h.recovery.observeOutput(4, line({ id: 17, error: { code: -32603, message: "provider timeout" } })).forward).toBeNull();
+    await vi.advanceTimersByTimeAsync(25);
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", errorKind: "connection_closed", error: cause })]);
+    expect(h.recovery.snapshot(4)).toMatchObject({ phase: "exhausted", disposition: "none", errorKind: "connection_closed" });
+    expect(h.recovery.snapshot(4)?.terminalReason).toBeUndefined();
+    expect(isRemoteRecoverySnapshot(h.recovery.snapshot(4))).toBe(true);
+    expect(isRemoteRecoveryResult(h.results[0])).toBe(true);
+    expect(JSON.parse(h.output.at(-1)!)).toMatchObject({ id: 17, error: { message: cause } });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.writes).toHaveLength(1);
+    expect(h.results).toHaveLength(1);
+  });
+
   it.each([false, true])("honours the adapter's bound AGY continuation result: bound=%s", async bound => {
     vi.useFakeTimers();
     const h = harness({ kind: "unclassified", policy: { ...policy, retryableErrorKinds: ["unclassified"] } });

@@ -241,12 +241,18 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
           prompt: [{ type: "text", text: state.continuation }],
         },
       })}\n`;
-      if (!hooks.write(slot, line)) {
+      try {
+        if (hooks.write(slot, line)) return;
+        throw new Error("agent stdin is not writable");
+      } catch (writeError) {
+        const cause = writeError instanceof Error ? writeError.message : String(writeError);
         finish(slot, state, "failed", {
-          phase: "awaiting_app",
-          terminalReason: "client_request_requires_app",
+          phase: "exhausted",
           errorKind: "connection_closed",
-        });
+        }, undefined, cause);
+        hooks.publishOutput?.(slot, `${JSON.stringify({ jsonrpc: "2.0", id: state.originalRequestId,
+          error: { code: -32603, message: cause, data: { errorKind: "connection_closed" } },
+        })}\n`);
       }
     }, delay);
     state.timer.unref?.();

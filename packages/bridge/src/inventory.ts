@@ -48,7 +48,7 @@ export interface HostAdapterRuntimeOptions {
   env?: NodeJS.ProcessEnv;
   exists?: (bin: string) => boolean;
   copilotCatalogProbe?: (launch: CopilotCatalogLaunch) => Promise<CopilotCatalogProbe>;
-  /** #330: observe a strict adapter refusing to load instead of it killing the bridge. */
+  /** Observe an installed adapter refusing to load while the bridge keeps serving. */
   onAdapterRefused?: (agentId: string, reason: string) => void;
   /**
    * #329: structured, secret-free evidence that an installed/configured
@@ -355,23 +355,12 @@ export function loadHostAdapters(
         console.error(`[bridge] adapter ${f.id} loaded; provenance mode: ${provenance}`);
       }
     } catch (error) {
-      // Factory threw (missing optional deps) — skip.
-      //
-      // #330: a strict adapter must NOT be able to take the bridge down with
-      // it. Rethrowing here escaped loadHostAdapters and killed the process,
-      // so one agent failing verification became a HOST outage — and on a
-      // single-agent host those are the same event with very different blast
-      // radii. An agy provenance failure on macOS took an entire host
-      // offline this way. Refuse the agent loudly and keep serving the rest.
+      // Report installed adapters that failed construction without failing the host.
       const reason = error instanceof Error ? error.message : String(error);
-      if (f.strict) {
-        // Refusal is the case you most want the mode for, so report it here too.
-        console.error(
-          `[bridge] adapter ${f.id} refused to load (provenance mode: ${describeProvenanceMode() ?? "not reached"}): ${reason}`
-        );
-        options.onAdapterRefused?.(f.id, reason);
-        options.onAdapterUnavailable?.({ agentId: f.id, code: "runtime_refused" });
-      }
+      const provenance = f.strict ? ` (provenance mode: ${describeProvenanceMode() ?? "not reached"})` : "";
+      console.error(`[bridge] adapter ${f.id} refused to load${provenance}: ${reason}`);
+      options.onAdapterRefused?.(f.id, reason);
+      options.onAdapterUnavailable?.({ agentId: f.id, code: "runtime_refused" });
     }
   }
   return out;

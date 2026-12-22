@@ -6489,7 +6489,7 @@ export class Orchestrator {
       location,
       model: analysisModel,
       strictModel: true,
-      effort: this.compactionEffortFor(analysisProfile, analysisModel, "premium"),
+      effort: this.compactionEffortFor(analysisProfile, analysisModel, "premium", location),
       ...(args.restrictionChannelId ? { restrictionChannelId: args.restrictionChannelId } : {}),
     });
     return runPremiumCompaction({
@@ -17974,15 +17974,14 @@ export class Orchestrator {
       throw new Error("Agent completed but returned an empty summary.");
     }
 
-    const rbCfg = this.store.readConfig(record);
     const newSessionId = await this.seedNewSession({
       profile,
       restrictionChannelId: record.parentRef ?? record.channelRef,
       cwd,
       location: compactLocation,
       sessionId: record.id,
-      ...(rbCfg.model ? { model: rbCfg.model } : {}),
-      ...(rbCfg.reasoningEffort ? { effort: rbCfg.reasoningEffort } : {}),
+      model: compactBinding.model.value,
+      ...(compactBinding.effort.value ? { effort: compactBinding.effort.value } : {}),
       summary: summaryText,
     });
     await this.router.invalidate(record.id);

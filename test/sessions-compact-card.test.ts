@@ -311,6 +311,7 @@ function makeHarness(opts: HarnessOpts = {}) {
       agent: { value: record.agentId },
       location: { value: opts.location ?? "local" },
       model: { value: "default" },
+      effort: { value: null },
       cwd: { value: "/repo" },
     }),
     getProfile: (id?: string) => {

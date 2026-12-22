@@ -81,6 +81,7 @@ function fixture(location = "local") {
     router: {
       invalidate, getProfile: (id: string) => id === "source" ? source : id === "target" ? target : undefined,
       listProfiles: () => [source, target], assertAgentAllowedForRecord: vi.fn(), permissionOptions: () => ({}),
+      describeConfig: () => ({ model: { value: "chosen-model" }, effort: { value: "medium" } }),
     },
     services: {
       modelCatalog: { resolve, model: () => null }, reposRoot: "/srv/repos", compactionModel: () => "summarizer",

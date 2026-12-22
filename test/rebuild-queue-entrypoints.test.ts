@@ -9,6 +9,7 @@ import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { visualConfig } from "./plugin-card-visuals-fixture.js";
 import * as watchdog from "../packages/core/src/core/turn-watchdog.js";
+import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -29,7 +30,7 @@ function fixture(platform = "discord") {
     defaultAgentId: "codex", defaultModel: "fixture-model", defaultCwd: root });
   const channel = { platform, id: "worker", parentId: "parent" };
   const adapter = { isAllowedUser: () => true, getBotUserId: () => "seam",
-    sendMessage: vi.fn(async () => ({ id: "notice" })),
+    sendMessage: vi.fn(async (_channel: unknown, _text: string) => ({ id: "notice" })),
     sendPanel: vi.fn(async () => ({ id: "panel", channel })), editPanel: vi.fn(async () => {}),
     fetchMessagePage: vi.fn(async () => ({ messages: [{ messageId: "1", timestampMs: 1_700_000_000_000,
       authorId: "owner", authorType: "human", content: "SYNTHETIC HISTORY", attachmentNames: [],
@@ -50,16 +51,43 @@ function fixture(platform = "discord") {
     reply: vi.fn(async (_options: unknown) => { interaction.replied = true; }),
     followUp: vi.fn(async (_options: unknown) => {}), editReply: vi.fn(async (_options: unknown) => {}) };
   vi.spyOn(orch as any, "channelRefFromInteraction").mockReturnValue(channel);
+  let server: SeamMcpServer | undefined, listening: Promise<void> | undefined, requestId = 0;
+  const addRecord = (ref: string) => {
+    if (!store.getByChannel(platform, ref)) store.upsert({ ...record(), id: `${platform}:${ref}`,
+      channelRef: ref, acpSessionId: `${ref}-conversation` });
+    return store.getByChannel(platform, ref)!;
+  };
+  const callMcp = async (caller: string, target: string, extra: Record<string, unknown> = {}) => {
+    addRecord(caller);
+    if (!server) {
+      server = new SeamMcpServer({ logger, resolveSession: token => token ? store.getByChannel(platform, token) ?? undefined : undefined,
+        resolveThread: ref => store.getByChannel(platform, ref), enqueueDispatch: async () => {},
+        configureThread: async () => { throw new Error("this fixture does not change settings"); },
+        rebuildThread: targetRecord => orch.rebuildThreadFromDiscord(targetRecord),
+        getThreadLiveState: async () => ({ locked: false, archived: false }) });
+      listening = server.start();
+      cleanup.push(async () => { await server!.stop(); });
+    }
+    await listening;
+    const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, { method: "POST",
+      headers: { "content-type": "application/json", "x-seam-session": caller },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++requestId, method: "tools/call",
+        params: { name: "configure_thread", arguments: { thread: target, rebuild: true, ...extra } } }) });
+    const body = await response.json() as any;
+    return body.result;
+  };
   const invoke = (entry: Entry) => {
     if (entry === "admin") return (orch as any).cmdRebuild(interaction) as Promise<unknown>;
-    if (entry === "tool") return orch.rebuildThreadFromDiscord(record());
+    if (entry === "tool") return callMcp("caller", "worker");
     if (entry === "config") return (orch as any).configSetRebuildNote(record(), channel) as Promise<unknown>;
     return (orch as any).makeSessionActions(record(), profile, {}, { agentId: "codex", location: "local" }, root)
       .rebuild(channel, record().acpSessionId) as Promise<unknown>;
   };
   cleanup.unshift(async () => { rmSync(root, { recursive: true, force: true }); });
-  cleanup.push(async () => { orch.suspendForRestart(); await router.disposeAll(); store.close(); });
-  return { root, store, router, orch, record, adapter, interaction, seed, attach, queue, queueRef, invoke, channel };
+  cleanup.push(async () => { await (orch as any).settleTrackedContinuations(); orch.suspendForRestart(); await router.disposeAll(); store.close(); });
+  const queueOn = (ref: string, work: () => Promise<unknown>) =>
+    (orch as any).queueOnChannel((orch as any).queueChannelRef(ref, platform), work) as Promise<unknown>;
+  return { root, store, router, orch, record, adapter, interaction, seed, attach, queue, queueOn, queueRef, invoke, channel, callMcp, addRecord };
 }
 
 describe.each([
@@ -84,7 +112,14 @@ describe.each([
       expect(notice).toContain("current reply finishes");
     });
     expect(h.seed).not.toHaveBeenCalled(); expect(runtime.dispose).not.toHaveBeenCalled();
+    if (entry === "tool") {
+      const result = await action as any;
+      expect(result.isError).toBeFalsy(); expect(result.content[0].text).toContain("queued");
+      expect(result.content[0].text).not.toMatch(/rebuilt|rebuilt-conversation/i);
+      expect(runtime.busy).toBe(true);
+    }
     release.resolve(); await Promise.all([peer, action]);
+    if (entry === "tool") await vi.waitFor(() => expect(h.orch.pendingContinuationCount).toBe(0));
     expect(h.attach).toHaveBeenCalledWith(expect.objectContaining({
       observedAtStart: entry === "browser" ? "old-conversation" : "peer-conversation" }));
     expect(h.record().acpSessionId).toBe("rebuilt-conversation"); expect(runtime.dispose).toHaveBeenCalledOnce();
@@ -93,7 +128,11 @@ describe.each([
 
 describe("queued Rebuild lifecycle", () => {
   it.each(["admin", "tool", "config", "browser"] as const)("%s starts idle without changing the prompt or conversation early", async entry => {
-    const h = fixture(); await h.invoke(entry);
+    const h = fixture(); const result = await h.invoke(entry) as any;
+    if (entry === "tool") {
+      expect(result.content[0].text).toContain("rebuilt from Discord");
+      expect(result.content[0].text).toContain("rebuilt-conversation");
+    }
     expect(h.seed).toHaveBeenCalledOnce(); expect(h.attach).toHaveBeenCalledOnce();
     expect(h.record().acpSessionId).toBe("rebuilt-conversation");
   });
@@ -148,5 +187,94 @@ describe("queued Rebuild lifecycle", () => {
     await h.queue(async () => { await (h.orch as any).ensureOwnSession(h.record(), h.channel); });
     expect(h.seed).toHaveBeenCalledOnce();
     expect(h.record().acpSessionId).toBe("rebuilt-conversation");
+  });
+});
+
+describe.each(["discord", "google-chat"])("%s real MCP Rebuild admission", platform => {
+  it("reciprocal callers finish their turns before their queued rebuilds run", async () => {
+    const h = fixture(platform), bothEntered = deferred(), releaseFixture = deferred();
+    h.addRecord("other");
+    const events: string[] = [], responses: any[] = [], requests: Promise<unknown>[] = [];
+    let entered = 0;
+    h.seed.mockImplementation(async (args: any) => { events.push(`seed ${args.sessionId}`); return `new-${args.sessionId}`; });
+    const turn = (caller: string, target: string) => h.queueOn(caller, async () => {
+      if (++entered === 2) bothEntered.resolve();
+      await bothEntered.promise;
+      try {
+        const request = h.callMcp(caller, target); requests.push(request);
+        const response = await Promise.race([request, releaseFixture.promise.then(() => undefined)]);
+        if (response) responses.push(response);
+      } finally { events.push(`finished ${caller}`); }
+    });
+    const a = turn("worker", "other"), b = turn("other", "worker");
+    cleanup.push(async () => {
+      releaseFixture.resolve(); await Promise.allSettled([a, b]); await Promise.allSettled(requests);
+    });
+    await vi.waitFor(() => expect(responses).toHaveLength(2));
+    await Promise.all([a, b]);
+    await vi.waitFor(() => expect(h.orch.pendingContinuationCount).toBe(0));
+    for (const response of responses) {
+      expect(response.isError).toBeFalsy(); expect(response.content[0].text).toContain("queued");
+      expect(response.content[0].text).not.toMatch(/rebuilt|new-session|new-discord|new-google-chat/i);
+    }
+    expect(h.seed).toHaveBeenCalledTimes(2);
+    for (const ref of ["worker", "other"]) {
+      expect(events.indexOf(`finished ${ref}`)).toBeLessThan(events.indexOf(`seed ${platform}:${ref}`));
+      expect(h.store.getByChannel(platform, ref)?.acpSessionId).toBe(`new-${platform}:${ref}`);
+    }
+  });
+});
+
+describe("queued tool outcomes and expiring commands", () => {
+  it.each(["epoch", "before-card-timeout"] as const)("real MCP reports a queued target failure after %s once without a card", async mode => {
+    const h = fixture(), peerEntered = deferred(), releasePeer = deferred(), postEntered = deferred(), releasePost = deferred();
+    const peer = h.queue(async () => { peerEntered.resolve(); await releasePeer.promise; });
+    void peer.catch(() => {});
+    await peerEntered.promise;
+    if (mode === "before-card-timeout") {
+      const original = watchdog.turnWatchdogTimeoutMs;
+      const timeout = vi.spyOn(watchdog, "turnWatchdogTimeoutMs").mockImplementation(original).mockReturnValueOnce(250);
+      cleanup.push(async () => { timeout.mockRestore(); });
+      h.adapter.sendPanel.mockImplementationOnce(async () => {
+        postEntered.resolve(); await releasePost.promise; throw new Error("synthetic card POST unavailable");
+      });
+      h.adapter.fetchMessagePage.mockRejectedValueOnce(new Error("synthetic history unavailable after dropped start"));
+    }
+    const reconstruction = vi.spyOn(h.orch as any, "reconstructSessionFromDiscord");
+    let response: any, late: Promise<unknown> | undefined;
+    const request = h.callMcp("caller", "worker").then(result => { response = result; });
+    cleanup.push(async () => {
+      releasePeer.resolve(); releasePost.resolve(); await Promise.allSettled([peer, request, late]);
+    });
+    await vi.waitFor(() => expect(response).toBeDefined());
+    expect(response.content[0].text).toContain("queued"); expect(response.content[0].text).not.toMatch(/rebuilt/i);
+    if (mode === "epoch") (h.orch as any).advanceChannelQueueEpoch(h.queueRef());
+    releasePeer.resolve(); await peer.catch(() => {});
+    if (mode === "before-card-timeout") {
+      await postEntered.promise; late = reconstruction.mock.results[0]!.value;
+      void late?.catch(() => {});
+    }
+    const failures = () => h.adapter.sendMessage.mock.calls.filter(call => String(call[1]).startsWith("Queued rebuild failed:"));
+    await vi.waitFor(() => expect(failures()).toHaveLength(1));
+    expect(h.attach).not.toHaveBeenCalled();
+    if (mode === "epoch") expect(h.adapter.sendPanel).not.toHaveBeenCalled();
+    releasePost.resolve(); await late?.catch(() => {});
+    await vi.waitFor(() => expect(h.orch.pendingContinuationCount).toBe(0));
+    expect(failures()).toHaveLength(1); expect(h.record().acpSessionId).toBe("old-conversation");
+  });
+
+  it("an expired Discord follow-up after a long queued wait does not escape the command", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] }); cleanup.push(async () => { vi.useRealTimers(); });
+    const h = fixture(), entered = deferred(), release = deferred();
+    const peer = h.queue(async () => { entered.resolve(); await release.promise; });
+    await entered.promise;
+    h.seed.mockRejectedValueOnce(new Error("synthetic reconstruction failure after wait"));
+    h.interaction.followUp.mockRejectedValueOnce(new Error("Unknown Webhook: interaction expired"));
+    const command = h.invoke("admin");
+    cleanup.push(async () => { release.resolve(); await Promise.allSettled([peer, command]); });
+    await vi.waitFor(() => expect(h.interaction.reply).toHaveBeenCalled());
+    vi.setSystemTime(new Date(Date.now() + 16 * 60_000));
+    release.resolve(); await peer;
+    await expect(command).resolves.toBeUndefined(); expect(h.interaction.followUp).toHaveBeenCalledOnce();
   });
 });

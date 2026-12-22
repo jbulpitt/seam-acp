@@ -10094,8 +10094,13 @@ export class Orchestrator {
               return;
             }
             if (attempt && effectiveSession === "live") {
-              await this.sendStreamAttemptText(attempt, target, text, streamIndex);
-              streamIndex += 1;
+              try {
+                await this.sendStreamAttemptText(attempt, target, text, streamIndex);
+                streamIndex += 1;
+              } catch (err) {
+                if (err instanceof DispatchSuspendedError && err.suspension === "superseded") msgRenderer!.stop();
+                throw err;
+              }
             } else await this.adapter.sendMessage(target, text);
             deliveredOutput += text;
           },
@@ -15540,6 +15545,7 @@ export class Orchestrator {
     }
     for (const attempt of pending) {
       if (!attempt.remoteRecovery || !attempt.deliveryNonce
+        || [...this.dispatchAcquisitions].some(phase => phase.dispatchId === attempt.id)
         || this.adoptingRemoteResults.has(attempt.id) || this.remoteAdoptionFinishers.has(attempt.id)
         || this.liveTurnByChannel.get(attempt.spec.target) === attempt.id
         || this.activeLiveDispatch.get(attempt.spec.target) === attempt.id) continue;
@@ -16255,8 +16261,7 @@ export class Orchestrator {
       }
     }
     await this.deliverReplyAudio(attempt.id, channel, file, propagateError ? undefined : sinceMs);
-    this.store.turnAttempts.markDeliveryDone(attempt.id);
-    return "delivered";
+    return this.store.turnAttempts.markDeliveryDone(attempt.id, attempt) ? "delivered" : "deferred";
   }
 
   /** Release terminal occurrences before timers start; delivery remains recoverable. */

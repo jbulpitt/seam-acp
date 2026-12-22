@@ -110,6 +110,7 @@ function makeOrch(opts: {
   voiceConsole?: any;
   tts?: boolean;
   logger?: Logger;
+  store?: ReturnType<typeof testSessionStore>;
 }): Orchestrator {
   const router = testSessionRouter({
     listProfiles: () => [],
@@ -125,7 +126,7 @@ function makeOrch(opts: {
     getProfile: () => undefined,
     getOrStartRuntime: async () => opts.rt,
   });
-  const store = testSessionStore({
+  const store = opts.store ?? testSessionStore({
     getByChannel: () => null,
     getPresetByName: () => null,
     recordDelegation: () => {},
@@ -875,4 +876,141 @@ describe('dispatchInjectTurn: plain "messages" style (default)', () => {
     expect(spec.kind).toBe("report_back");
     expect(spec.prompt).toContain("Full answer here");
   });
+});
+
+
+describe("dispatch stream delivery ownership", () => {
+  function gate() {
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    return { waiting, release };
+  }
+
+  function heldStream(remote = true, holdProvider = false) {
+    const logs: any[] = [], log: string[] = [];
+    const logger = pino({ level: "warn" }, { write: line => { logs.push(JSON.parse(line)); } });
+    const rt = fakeRuntime([], log);
+    const { adapter } = spyAdapter(log);
+    const started = gate(), ack = gate(), fed = gate(), provider = gate();
+    const prefix = "PREFIX " + "p".repeat(900);
+    const tail = "DISTINCT TAIL " + "t".repeat(900);
+    const chunks = [prefix + "\n\n", ...Array.from({ length: 80 }, (_, i) => `queued ${i} ` + "q".repeat(90)), tail];
+    const visible: string[] = [], receipts = new Set<string>();
+    const send = vi.spyOn(adapter, "sendMessage").mockImplementation(async (channel, text, delivery?: any) => {
+      if (delivery?.nonce) {
+        if (!receipts.has(delivery.nonce)) { visible.push(text); receipts.add(delivery.nonce); }
+        if (text === prefix) { started.release(); await ack.waiting; }
+      }
+      return { channel, id: `visible-${visible.length}` };
+    });
+    const find = vi.fn(async (channel: ChannelRef, nonce: string) => receipts.has(nonce)
+      ? { status: "found", message: { channel, id: "found" } } : { status: "absent" });
+    Object.assign(adapter, { findMessageByNonce: find });
+    let handler: any;
+    rt.onEvent = h => { handler = h; };
+    Object.assign(rt, { prompt: vi.fn(async (_text: string, _attachments: unknown, opts: any) => {
+      if (remote) await opts.onRemoteRecovery({ version: 1, slot: 8, submissionId: "synthetic-submission",
+        acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
+      await handler({ kind: "agent-text", text: chunks[0] });
+      await started.waiting;
+      for (const text of chunks.slice(1)) await handler({ kind: "agent-text", text });
+      fed.release();
+      if (holdProvider) await provider.waiting;
+      return { stopReason: "end_turn" };
+    }) });
+    const orch = makeOrch({ dataDir, rt, adapter, logger });
+    const store = (orch as any).store;
+    const terminalWriters: string[] = [];
+    const mark = store.turnAttempts.markDeliveryDone.bind(store.turnAttempts);
+    vi.spyOn(store.turnAttempts, "markDeliveryDone").mockImplementation((id: string, ...args: any[]) => {
+      terminalWriters.push(new Error().stack ?? ""); return mark(id, ...args);
+    });
+    return { orch, store, rt, adapter, visible, receipts, chunks, prefix, tail, send, find, logs,
+      terminalWriters, started, ack, fed, provider };
+  }
+
+  it.each([true, false])("keeps queued output owned through normal reconciliation (remoteRecovery=%s)", async remote => {
+    const h = heldStream(remote);
+    const turn = h.orch.dispatchInjectTurn(baseSpec({ returnTo: "thread-caller" }));
+    try {
+      await h.started.waiting;
+      await vi.waitFor(() => expect(h.store.turnAttempts.get("disp-1")?.state).toBe("completed"));
+      // The provider ended; independent onward work and the next queue task must not wait for Discord.
+      await vi.waitFor(async () => expect((await readdir(dispatchDirs(dataDir).pending)).filter(f => f.endsWith(".json"))).toHaveLength(1));
+      let next = false;
+      await (h.orch as any).queueOnChannel("thread-w", async () => { next = true; });
+      expect(next).toBe(true);
+      await h.orch.reconcileRemoteRecoveries();
+      expect(h.store.turnAttempts.get("disp-1")?.deliveryDone, h.terminalWriters.join("\n")).toBe(false);
+    } finally { h.ack.release(); await turn; }
+    expect(h.visible.join("")).toBe(h.chunks.join("").replaceAll("\n\n", ""));
+    expect(h.visible.filter(text => text === h.prefix)).toHaveLength(1);
+    expect(h.send.mock.calls.filter(call => (call[2] as any)?.nonce)).toHaveLength(h.visible.length);
+    expect(h.visible.join("")).toContain(h.tail);
+    expect(h.logs.filter(row => row.msg === "assistant text send failed")).toEqual([]);
+    expect(h.rt.prompt).toHaveBeenCalledOnce();
+    expect((await readdir(dispatchDirs(dataDir).pending)).filter(f => f.endsWith(".json"))).toHaveLength(1);
+    await h.orch.reconcileRemoteRecoveries();
+    if (remote) expect(h.store.turnAttempts.get("disp-1")?.deliveryDone).toBe(true);
+  });
+
+  it.each(["cancel", "supersede"])("retires queued renderer work once after genuine %s", async action => {
+    const h = heldStream(true, true);
+    const turn = h.orch.dispatchInjectTurn(baseSpec()).catch(error => error);
+    await h.fed.waiting;
+    const original = h.store.turnAttempts.get("disp-1");
+    let replacement: any;
+    if (action === "cancel") expect(h.store.turnAttempts.cancel(original.id)).toBe(true);
+    else {
+      expect(h.store.turnAttempts.suspend(original.id, original.ownerBoot)).toBe(true);
+      replacement = h.store.turnAttempts.claim(original.spec, original.identity, original.ownerBoot, "dispatch", true);
+      expect(replacement.generation).toBe(original.generation + 1);
+    }
+    h.provider.release();
+    const error = await turn;
+    expect(error).toBeInstanceOf(Error);
+    h.ack.release();
+    // Every already-queued renderer callback runs in microtasks before this boundary.
+    await new Promise(resolve => setImmediate(resolve));
+    expect(h.visible).toEqual([h.prefix]);
+    expect(h.logs.filter(row => row.msg === "assistant text send failed")).toHaveLength(1);
+    expect(h.rt.prompt).toHaveBeenCalledOnce();
+    expect(h.store.turnAttempts.get(original.id)).toMatchObject(action === "cancel"
+      ? { state: "cancelled", deliveryDone: false }
+      : { state: "active", generation: replacement.generation, outcome: null, deliveryDone: false });
+  });
+
+  it.each(["append", "ack"])("reconciles %s advancement against the captured receipt and recovers after interruption", async advance => {
+    const h = heldStream();
+    const spec = baseSpec({ id: "interrupted-stream" });
+    h.store.turnAttempts.registerOwner("fixture-owner");
+    const attempt = h.store.turnAttempts.claim(spec, "synthetic-identity", "fixture-owner", "dispatch");
+    h.store.turnAttempts.bind(attempt, "acp-1");
+    h.store.turnAttempts.startPrompt(attempt);
+    h.store.turnAttempts.recordRemoteRecovery(attempt, { version: 1, slot: 8, submissionId: "interrupted-submission",
+      acpSessionId: "acp-1", delegatedUtc: new Date().toISOString(), location: "local" });
+    const channel = { platform: "discord", id: "thread-w" };
+    const prefix = h.store.turnAttempts.prepareStreamDelivery(attempt, channel.id, "retained prefix");
+    await h.adapter.sendMessage(channel, "retained prefix", { nonce: prefix.nonce } as any);
+    h.store.turnAttempts.complete(attempt, { id: spec.id, target: spec.target, status: "completed",
+      output: advance === "append" ? "retained prefixnew tail" : "retained prefix", finishedUtc: new Date().toISOString() });
+    const querying = gate(), lookup = gate();
+    h.find.mockImplementationOnce(async () => { querying.release(); await lookup.waiting;
+      return { status: "found", message: { channel, id: "found" } }; });
+    const recovering = h.orch.reconcileRemoteRecoveries();
+    try {
+      await querying.waiting;
+      if (advance === "append") h.store.turnAttempts.prepareStreamDelivery(attempt, channel.id, "new tail", 1);
+      else h.store.turnAttempts.acknowledgeStreamDelivery(attempt, 0);
+    } finally { lookup.release(); await recovering; }
+    expect(h.store.turnAttempts.get(attempt.id)?.deliveryDone).toBe(advance === "ack");
+    // A replacement controller has no local renderer; its ordinary reconciliation owns the receipt.
+    const next = makeOrch({ dataDir, rt: h.rt, adapter: h.adapter, store: h.store });
+    await next.reconcileRemoteRecoveries();
+    expect(h.visible).toEqual(advance === "append" ? ["retained prefix", "new tail"] : ["retained prefix"]);
+    expect(h.store.turnAttempts.get(attempt.id)).toMatchObject({ generation: attempt.generation,
+      deliveryDone: true, outcome: { status: "completed", output: advance === "append" ? "retained prefixnew tail" : "retained prefix" } });
+    expect(h.rt.prompt).not.toHaveBeenCalled();
+  });
+
 });

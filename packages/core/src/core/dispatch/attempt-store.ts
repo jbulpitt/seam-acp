@@ -862,12 +862,16 @@ export class TurnAttemptStore {
     return { nonce, startedUtc };
   }
 
-  /** Acknowledges captured output after Discord evidence or enforced replay. */
-  markDeliveryDone(id: string): void {
-    this.db.prepare(`UPDATE turn_attempts SET delivery_done=1,
+  /** Acknowledges only the captured payload; concurrent prefix ACKs may advance. */
+  markDeliveryDone(id: string, expected?: Pick<TurnAttempt, "generation" | "ownerBoot" | "deliveryNonce" | "deliveryPayload">): boolean {
+    return this.db.prepare(`UPDATE turn_attempts SET delivery_done=1,
       delivery_abandoned_reason=NULL, delivery_uncertain_reason=NULL,
-      updated_utc=? WHERE id=? AND state='completed'`)
-      .run(new Date().toISOString(), id);
+      updated_utc=? WHERE id=? AND state='completed'
+        AND (? IS NULL OR (generation=? AND owner_boot=? AND delivery_nonce=?
+          AND json_remove(delivery_payload_json, '$.stream.delivered')=json_remove(?, '$.stream.delivered')))`)
+      .run(new Date().toISOString(), id, expected?.generation ?? null, expected?.generation ?? null,
+        expected?.ownerBoot ?? null, expected?.deliveryNonce ?? null,
+        expected ? JSON.stringify(expected.deliveryPayload) : null).changes === 1;
   }
 
   /** Terminal refusal for a completed payload whose delivery cannot be proven safely. */

@@ -309,7 +309,7 @@ it("catches an offline completion at boot once and rechecks its proof by primary
 it.each([
   ["locked", 0], ["unreachable", 0], ["requeue error", 0], ["locked", 1],
 ] as const)("keeps the original sign-in card usable after automatic refusal %s; action=%s", async (refusal, action) => {
-  const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+  const h = await savedSessionHost({ authFailure: true, authExpired: true, authToolFirst: true });
   let target: "ready" | "locked" | "unreachable" = "ready";
   const replies: string[] = [];
   const orch = h.makeOrchestrator(h.makeRouter(), {
@@ -365,13 +365,13 @@ it.each([
     if (action === 0) {
       expect(prompts[1].params.sessionId).toBe(prompts[0].params.sessionId);
       expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
-      expect(prompts[1].params.prompt[0].text).not.toContain("ONE-ORIGINAL-TASK");
+      expect(prompts[1].params.prompt[0].text).toContain("> ONE-ORIGINAL-TASK");
     }
   } finally { watcher.stop(); await watcher.drain(); orch.suspendForRestart(); requeue.mockRestore(); await h.close(); }
 }, 30_000);
 
 it("retries an unavailable target after spending proof, then parks a second sign-in failure without another automatic try", async () => {
-  const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+  const h = await savedSessionHost({ authFailure: true, authExpired: true, authToolFirst: true });
   let reachable = true;
   const orch = h.makeOrchestrator(h.makeRouter(), {
     getThreadLiveState: async () => {
@@ -415,7 +415,7 @@ it("retries an unavailable target after spending proof, then parks a second sign
     expect(prompts).toHaveLength(2);
     expect(prompts[1].params.sessionId).toBe(prompts[0].params.sessionId);
     expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
-    expect(prompts[1].params.prompt[0].text).not.toContain("ORIGINAL-BEFORE-TARGET-OUTAGE");
+    expect(prompts[1].params.prompt[0].text).toContain("> ORIGINAL-BEFORE-TARGET-OUTAGE");
 
     successfulTurn(h.store, "later-proof-after-second-auth-failure", held.identity,
       new Date(start + 60_001).toISOString());
@@ -432,7 +432,7 @@ it("retries an unavailable target after spending proof, then parks a second sign
 }, 30_000);
 
 it.each([false, true])("uses the existing native continuation once; auth fails again=%s", async failsAgain => {
-  const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+  const h = await savedSessionHost({ authFailure: true, authExpired: true, authToolFirst: true });
   const orch = h.makeOrchestrator(h.makeRouter());
   const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
     dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
@@ -460,7 +460,7 @@ it.each([false, true])("uses the existing native continuation once; auth fails a
     expect(prompts).toHaveLength(2);
     expect(prompts[1].params.sessionId).toBe(prompts[0].params.sessionId);
     expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
-    expect(prompts[1].params.prompt[0].text).not.toContain("ORIGINAL-REQUEST-ONLY-ONCE");
+    expect(prompts[1].params.prompt[0].text).toContain("> ORIGINAL-REQUEST-ONLY-ONCE");
     expect(h.store.turnAttempts.get(id)?.automaticReauthProof).toBe(proof.id);
     if (failsAgain) successfulTurn(h.store, "second-proof", held.identity, new Date(Date.now() + 1).toISOString());
     for (let tick = 0; tick < 4; tick++) {

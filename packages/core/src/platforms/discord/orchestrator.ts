@@ -212,6 +212,7 @@ import {
   isAwaitingReauth,
   parkReauthAttempt,
   ReauthParked,
+  continueFailedOnSignIn,
   reauthWaitNotice,
   reauthStalledReason,
   reauthWaitingSince,
@@ -3679,7 +3680,7 @@ export class Orchestrator {
       if (humanResume && priorHuman) {
         const staged = this.stagedRecovery.get(channel.id);
         this.stagedRecovery.delete(channel.id);
-        const render = staged ?? await this.processRestartRender(priorHuman);
+        const render = staged ?? await this.processRestartRender({ ...priorHuman, attachments: admission?.attachments });
         if (!staged && !priorHuman.stalledReason?.startsWith(REAUTH_CHECKING_TEXT)) {
           await this.postResumeNotice(channel.id, render.note, admission?.deliveryChannel);
         }
@@ -6947,9 +6948,12 @@ export class Orchestrator {
 
   private async notifyBridgeOutputGap(gap: BridgeOutputGap): Promise<void> {
     const { bridgeId, slot, afterSeq, firstAvailableSeq, droppedFrames } = gap;
-    const attempt = (["active", "suspended"] as const).flatMap(state =>
-      this.store.turnAttempts.list(state)).find(row =>
+    const owners = (["active", "suspended"] as const).flatMap(state =>
+      this.store.turnAttempts.list(state)).filter(row =>
       row.remoteRecovery?.slot === slot && normalizeLocation(row.remoteRecovery.location) === bridgeId);
+    // Before any await: the frames after the gap have not been processed yet.
+    for (const owner of owners) this.store.turnAttempts.markOutputGap(owner.id);
+    const attempt = owners[0];
     // Live runtimes can receive replay before prompt ownership is delegated.
     const channel = attempt?.spec.target ?? this.store.listSessionsUncapped().find(record =>
       this.bridgeHub?.sessionBridgeId(record.id) === bridgeId
@@ -9910,7 +9914,7 @@ export class Orchestrator {
           : this.router.describeConfig(record).agent.value);
       await this.waitForTurnHost(spec.id, workerLocation, phase, undefined, undefined, readinessAgent);
       if (effectiveSession === "live") {
-        if (spec.interrupt?.fresh && !isResume) {
+        if (spec.interrupt?.fresh && !isResume && !previousAttempt?.acpSessionId) {
           await this.router.invalidate(record.id, {
             clearAcpSession: true,
             bindingChange: { source: "Orchestrator.interruptRedirect", cause: "operator requested fresh interrupt" },
@@ -11217,7 +11221,7 @@ export class Orchestrator {
         cwd,
         ...isolatedSpawn,
         strictModel: true,
-        ...(isResume && resumeSessionId ? { resumeSessionId } : {}),
+        ...(resumeSessionId ? { resumeSessionId } : {}),
         lifecycle,
         ...(outputTo ? { outputTo } : {}),
         ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),
@@ -12762,7 +12766,8 @@ export class Orchestrator {
     if (saved?.settled) return;
     if (saved && prior?.state === "cancelled") { await this.settleScheduleCancellation(saved); return; }
     if (prior?.state === "suspended" && isAwaitingReauth(prior.stalledReason)) {
-      if (!key.reauthTick || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
+      if (!key.reauthTick || continueFailedOnSignIn(prior)
+        || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
         this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
         return;
       }
@@ -20677,7 +20682,7 @@ export class Orchestrator {
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,
-        scheduled: attempt?.source === "schedule",
+        scheduled: attempt?.source === "schedule" && !continueFailedOnSignIn(attempt),
         sharedSession: attempt ? !this.store.turnAttempts.canConfirmReauth(attempt.id) : false,
       };
       if (existing) {

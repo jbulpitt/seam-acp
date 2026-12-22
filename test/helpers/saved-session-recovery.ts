@@ -38,6 +38,8 @@ export async function savedSessionHost(options: {
   authExpired?: boolean;
   /** Emit one session/update before the auth rejection. */
   authOutputFirst?: boolean;
+  /** Run one tool before the auth rejection. */
+  authToolFirst?: boolean;
   connectionFailure?: boolean;
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
@@ -129,6 +131,7 @@ export async function savedSessionHost(options: {
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",
         data: classifyClaudeError(new Error("Failed to authenticate: OAuth session expired and could not be refreshed"), "codex") }) } : {}),
       ...(options.authOutputFirst ? { FAKE_AGENT_AUTH_OUTPUT_FIRST: "1" } : {}),
+      ...(options.authToolFirst ? { FAKE_AGENT_AUTH_TOOL_FIRST: "1" } : {}),
       ...(options.connectionFailure ? { FAKE_AGENT_CONNECTION_FAILURE: connectionFailure } : {}),
       ...(options.writerLock ? { FAKE_AGENT_WRITER_LOCK: path.join(root, "session.writer") } : {}),
       ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}) },

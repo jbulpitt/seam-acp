@@ -24,7 +24,7 @@ const checking = `${REAUTH_CHECKING_TEXT} since=2026-12-18T00:00:00.000Z`;
 
 describe("auth confirmation survives runtime lifecycle", () => {
   it.each([false, true])("keeps eight historical checking tasks held after idle loss (retained=%s)", async retained => {
-    const h = await savedSessionHost({ authExpired: true, authOutputFirst: true,
+    const h = await savedSessionHost({ authExpired: true, authToolFirst: true,
       oldAuthDisarm: retained, runtimeIdleTtlMs: ttl });
     const router = h.makeRouter();
     let cardOrdinal = 0;
@@ -135,14 +135,14 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect(prompts).toHaveLength(9);
       expect(prompts[8].params.sessionId).toBe(SAVED_SESSION);
       expect(prompts[8].params.prompt[0].text).toMatch(/^continue\n/);
-      expect(prompts[8].params.prompt[0].text).not.toContain("DISTINCT-ORIGINAL-");
+      expect(prompts[8].params.prompt[0].text).toContain("> DISTINCT-ORIGINAL-7");
       expect(h.store.turnAttempts.canConfirmReauth(ids[0]!)).toBe(false);
     } finally { watcher.stop(); requeue.mockRestore(); await h.close(); }
   }, 60_000);
 
   it.each([false, true])("does not probe sign-in with native prompts across timer, reconnect and boot (old checking=%s)", async oldChecking => {
     simulateRetiredOwnerProcess();
-    const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+    const h = await savedSessionHost({ authFailure: true, authExpired: true, authToolFirst: true });
     const router = h.makeRouter();
     let orch = h.makeOrchestrator(router);
     let watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
@@ -193,13 +193,13 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect(prompts.map(r => r.params.sessionId)).toEqual([SAVED_SESSION, SAVED_SESSION]);
       expect(prompts[0].params.prompt[0].text).toContain("ORIGINAL-CONTEXT-ONLY-ONCE");
       expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
-      expect(prompts[1].params.prompt[0].text).not.toContain("ORIGINAL-CONTEXT-ONLY-ONCE");
+      expect(prompts[1].params.prompt[0].text).toContain("> ORIGINAL-CONTEXT-ONLY-ONCE");
       expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 2, acpSessionId: SAVED_SESSION });
     } finally { watcher.stop(); await watcher.drain(); orch.suspendForRestart(); await h.close(); }
   }, 30_000);
 
   it("coalesces explicit confirmation for a single exact auth-required owner", async () => {
-    const h = await savedSessionHost({ authFailure: true, authOutputFirst: true });
+    const h = await savedSessionHost({ authFailure: true, authToolFirst: true });
     const orch = h.makeOrchestrator(h.makeRouter());
     const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
       dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
@@ -225,7 +225,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
       expect(prompts).toHaveLength(2);
       expect(prompts[0].params.prompt[0].text).toContain("ORIGINAL-EXACT-OWNER");
       expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
-      expect(prompts[1].params.prompt[0].text).not.toContain("ORIGINAL-EXACT-OWNER");
+      expect(prompts[1].params.prompt[0].text).toContain("> ORIGINAL-EXACT-OWNER");
       await orch.reconcileRemoteRecoveries();
       await watcher.tick();
       expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(2);
@@ -233,7 +233,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
   }, 30_000);
 
   it("does not transfer a confirmed task from a controller whose registered process is still alive", async () => {
-    const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+    const h = await savedSessionHost({ authFailure: true, authExpired: true, authToolFirst: true });
     const router = h.makeRouter();
     let orch = h.makeOrchestrator(router);
     let watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
@@ -263,7 +263,7 @@ describe("auth confirmation survives runtime lifecycle", () => {
   }, 30_000);
 
   it("does not let a stale loss callback release a same-generation auth hold", async () => {
-    const h = await savedSessionHost({ authExpired: true, authFailure: true, authOutputFirst: true });
+    const h = await savedSessionHost({ authExpired: true, authFailure: true, authToolFirst: true });
     const orch = h.makeOrchestrator(h.makeRouter());
     const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
       dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });

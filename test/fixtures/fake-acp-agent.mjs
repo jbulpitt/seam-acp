@@ -104,6 +104,9 @@ process.stdin.on("data", (chunk) => {
       if (process.env.FAKE_AGENT_AUTH_FAILURE && fs.existsSync(process.env.FAKE_AGENT_AUTH_FAILURE)) {
         fs.unlinkSync(process.env.FAKE_AGENT_AUTH_FAILURE);
         if (process.env.FAKE_AGENT_AUTH_OUTPUT_FIRST) update("partial work before the auth failure");
+        if (process.env.FAKE_AGENT_AUTH_TOOL_FIRST) send({ method: "session/update", params: {
+          sessionId: message.params.sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: "fixture-auth-tool", title: "Fixture tool" } } });
         send({ id: message.id, error: process.env.FAKE_AGENT_AUTH_ERROR ? JSON.parse(process.env.FAKE_AGENT_AUTH_ERROR)
           : { code: -32000, message: "Authentication required" } });
         continue;

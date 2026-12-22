@@ -42,6 +42,8 @@ export interface SubmissionEvidence {
     lastState?: "queued" | "started" | "completed" | "cancelled" | "discarded" | "refused";
   };
   failure?: { kind: AdapterErrorKind };
+  /** The bridge lost output from this send, so its update types are incomplete. */
+  outputGap?: true;
   retry?: { number: number; delayMs: number; mode: "continue" | "resend"; previousSubmissionId: string };
   outcome: "unknown" | "completed" | "cancelled" | "failed" | "not_sent";
   finishedUtc?: string;

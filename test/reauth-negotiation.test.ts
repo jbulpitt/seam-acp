@@ -13,7 +13,9 @@ import { executionIdentity } from "../packages/core/src/core/dispatch/execution-
 import { recoveryFactsFromAttempt } from "../packages/core/src/core/dispatch/recovery-story.js";
 import {
   acceptReauthWait,
+  continueFailedOnSignIn,
   isAwaitingReauth,
+  parkReauthAttempt,
   negotiateReauth,
   parseReauthWait,
   reauthStalledReason,
@@ -160,7 +162,7 @@ describe("acceptReauthWait", () => {
       intendedUtc, rpcInvokedUtc: intendedUtc, phase: "rpc_invoked" })).toBe(true);
   }
 
-  it("returns a continue story and does not keep the device code or the original brief", () => {
+  it("returns a continue story that quotes the brief to the model and keeps out the device code", () => {
     started("parked");
     const decision = negotiateReauth({
       errorKind: "auth_expired",
@@ -173,9 +175,10 @@ describe("acceptReauthWait", () => {
     expect(story).not.toBeNull();
     expect(story!.prompt.startsWith("continue\n")).toBe(true);
     expect(story!.prompt).toContain("Authentication was completed outside this turn.");
-    expect(story!.prompt).toContain("Do not repeat it.");
+    expect(story!.prompt).toContain("don't repeat it, and finish the rest.");
     expect(story!.prompt).toContain("The attempt was last recorded 2h ago.");
-    expect(story!.prompt).not.toContain("ORIGINAL-BRIEF-DO-NOT-REPLAY");
+    expect(story!.prompt).toContain("> ORIGINAL-BRIEF-DO-NOT-REPLAY");
+    expect(story!.note).not.toContain("ORIGINAL-BRIEF-DO-NOT-REPLAY");
     expect(story!.prompt).not.toContain("ABCD-EFGH");
     expect(story!.prompt).not.toContain("retries it as-is");
     expect(story!.prompt).not.toContain("reauth-waiting");
@@ -369,5 +372,43 @@ describe("acceptReauthWait", () => {
     attempts.markStalled("parked", REAUTH_WAITING_TEXT);
     expect(attempts.canConfirmReauth("parked")).toBe(true);
     expect(acceptReauthWait(attempts, "parked")).not.toBeNull();
+  });
+});
+
+describe("#1213 a parked request is still pending only when no tool ran", () => {
+  const failed = (generation: number, extra: object = {}) => ({ generation, outcome: "failed",
+    failure: { kind: "auth_expired" }, observedUpdateTypes: ["agent_message_chunk"], ...extra });
+  function park(attempt: object, previouslySubmitted = false): boolean {
+    let unstarted = false;
+    parkReauthAttempt({ get: () => attempt as never, markStalled: () => true,
+      unstartPrompt: () => (unstarted = true) }, "a", { errorKind: "auth_expired" }, previouslySubmitted);
+    return unstarted;
+  }
+
+  it("unstarts when every send failed on sign-in without a tool", () => {
+    expect(park({ generation: 1, submissions: [failed(1)] })).toBe(true);
+    expect(park({ generation: 2, submissions: [failed(1), failed(2)] }, true)).toBe(true);
+    expect(park({ generation: 1, submissions: [{ ...failed(1), outcome: "not_sent" }, failed(1)] })).toBe(true);
+  });
+
+  it.each([
+    ["no records", { generation: 1 }, false],
+    ["tool updates unavailable", { generation: 1, stdoutFallback: { count: 1 }, submissions: [failed(1)] }, false],
+    ["a tool ran", { generation: 1, submissions: [failed(1, { observedUpdateTypes: ["tool_call"] })] }, false],
+    ["a tool ran before a restart", { generation: 2,
+      submissions: [failed(1, { observedUpdateTypes: ["tool_call_update"] }), failed(2)] }, true],
+    ["an unfinished send", { generation: 2, submissions: [failed(1, { outcome: "unknown" }), failed(2)] }, true],
+    ["another failure", { generation: 1, submissions: [failed(1, { failure: { kind: "connection_closed" } })] }, false],
+    ["an earlier send with no record", { generation: 2, submissions: [failed(2)] }, true],
+  ])("keeps it started with %s", (_name, attempt, previouslySubmitted) => {
+    expect(park(attempt, previouslySubmitted)).toBe(false);
+  });
+
+  it("stops ticks only after a continuation failed on sign-in", () => {
+    const sends = (...submissions: object[]) => ({ promptStarted: true, submissions: submissions as never });
+    expect(continueFailedOnSignIn(sends(failed(1)))).toBe(false);
+    expect(continueFailedOnSignIn(sends(failed(1), failed(2)))).toBe(true);
+    expect(continueFailedOnSignIn(sends(failed(1), failed(2), { ...failed(3), outcome: "not_sent" }))).toBe(true);
+    expect(continueFailedOnSignIn({ ...sends(failed(1), failed(2)), promptStarted: false })).toBe(false);
   });
 });

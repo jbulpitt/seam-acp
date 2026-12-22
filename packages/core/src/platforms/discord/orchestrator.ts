@@ -9613,7 +9613,7 @@ export class Orchestrator {
         ? spec.preset
         : undefined);
     if (spec.preset && !preset && !agentOverride) {
-      throw new Error(`dispatch: unknown preset "${spec.preset}"`);
+      throw new Error(this.router.unregisteredAgentMessage(spec.preset, `dispatch: unknown preset "${spec.preset}"`));
     }
     const effectiveSession = preset || agentOverride ? "isolated" : spec.session;
     const workerLocation = effectiveSession === "live" ? threadLocation : spec.location ?? threadLocation;

@@ -221,12 +221,13 @@ describe("controller Grok off switch", () => {
     expect(h.store.getScheduled(h.row.id)?.enabled).toBe(true);
   });
 
-  it.each(["thread", "agent", "preset"] as const)("settles a saved %s handoff with the off message and no replacement submission", async selection => {
+  it.each(["thread", "agent", "bare agent", "preset"] as const)("settles a saved %s handoff with the off message and no replacement submission", async selection => {
     const h = fixture();
     const id = `disabled-${selection}`;
     const spec = { id, target: "worker", prompt: "synthetic input", kind: "handoff" as const,
       session: selection === "thread" ? "live" as const : "isolated" as const, reportBack: false,
       ...(selection === "agent" ? { agentId: "grok" } : {}),
+      ...(selection === "bare agent" ? { preset: "grok" } : {}),
       ...(selection === "preset" ? { preset: h.preset.name } : {}), createdUtc: new Date().toISOString() };
     h.store.turnAttempts.admit(spec);
     await expect(h.orch.dispatchInjectTurn(spec))

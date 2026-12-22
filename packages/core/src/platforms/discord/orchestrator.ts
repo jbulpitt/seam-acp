@@ -6245,11 +6245,19 @@ export class Orchestrator {
     const LARGE_PROMPT_THRESHOLD = 100 * 1024; // 100 KB
     return async (prompt: string, label: string, runOpts?: { jsonSchema?: Record<string, unknown> }): Promise<string> => {
       let tempFile: string | undefined;
+      const location = opts?.location ?? "local";
+      const hub = this.bridgeHub;
+      const stageContext = { compaction: label, analysisAgent: profile.id, analysisModel: model,
+        analysisHost: location, promptChars: prompt.length, structured: Boolean(runOpts?.jsonSchema) };
+      this.logger.info(stageContext, "compaction analysis stage started");
       try {
         let actualPrompt = prompt;
         if (prompt.length > LARGE_PROMPT_THRESHOLD) {
-          tempFile = path.join(os.tmpdir(), `compaction-prompt-${label}-${Date.now()}.txt`);
-          await fsp.writeFile(tempFile, prompt, "utf8");
+          if (!hub) throw new Error("bridge hub is not ready");
+          await this.waitForTurnHost(`compaction-${randomUUID()}`, location);
+          const staged = await hub.writeAttachment(location, cwd, `compaction-prompt-${randomUUID()}.txt`,
+            Buffer.from(prompt, "utf8"), { temporary: true });
+          tempFile = staged.path;
           actualPrompt =
             `Your full instructions and content have been saved to the file: ${tempFile}\n` +
             `Read that file NOW and follow all instructions in it. ` +
@@ -6274,20 +6282,18 @@ export class Orchestrator {
           ...(effort ? { effort } : {}),
           ...(runOpts?.jsonSchema ? { jsonSchema: runOpts.jsonSchema } : {}),
           awaitIdle: true,
-          logContext: {
-            compaction: label,
-            analysisAgent: profile.id,
-            analysisModel: model,
-            structured: Boolean(runOpts?.jsonSchema),
-          },
+          logContext: stageContext,
         });
         // The pipeline treats a rejected stage as a recoverable per-chunk
         // failure, so propagate the ORIGINAL error, not a re-wrapped one.
         if (result.error) throw result.cause ?? new Error(result.error);
         return result.text;
       } finally {
-        if (tempFile) {
-          await fsp.unlink(tempFile).catch(() => {});
+        if (tempFile && hub) {
+          try { await hub.removeTemporaryAttachment(location, tempFile); }
+          catch (error) {
+            this.logger.warn({ err: error, compaction: label, location, stagedPath: tempFile }, "compaction input cleanup failed");
+          }
         }
       }
     };

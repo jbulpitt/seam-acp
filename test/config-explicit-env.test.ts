@@ -23,19 +23,18 @@ describe("#495 explicit config inputs", () => {
     expect(Object.keys(fixture)).toHaveLength(3);
   });
 
-  it("keeps speech defaults and independent provider model overrides", () => {
+  it("keeps existing speech defaults while allowing the explicit unary opt-in", () => {
     const defaults = loadConfig({ env: fixture });
     expect(defaults.SEAM_GEMINI_STT_MODEL).toBe("gemini-3.5-transcribe");
-    expect(defaults.SEAM_GEMINI_LIVE_STT_MODEL).toBe("gemini-3.5-transcribe-live");
+    expect(defaults.SEAM_GEMINI_SPEECH_PROVIDER).toBe("developer");
     expect(defaults.SEAM_GEMINI_VERTEX_STT_MODEL).toBe("gemini-3.5-transcribe-preview");
     expect(defaults.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL).toBe("gemini-3.5-transcribe-live-preview");
     expect(defaults.SEAM_GEMINI_VERTEX_LOCATION).toBe("global");
     const configured = loadConfig({ env: { ...fixture,
-      SEAM_GEMINI_STT_MODEL: "gemini-transcribe-1", SEAM_GEMINI_LIVE_STT_MODEL: "developer-custom-live",
+      SEAM_GEMINI_STT_MODEL: "gemini-transcribe-1",
       SEAM_GEMINI_VERTEX_LIVE_STT_MODEL: "vertex-custom-live", SEAM_GEMINI_VERTEX_LOCATION: "eu",
     } });
     expect(configured.SEAM_GEMINI_STT_MODEL).toBe("gemini-transcribe-1");
-    expect(configured.SEAM_GEMINI_LIVE_STT_MODEL).toBe("developer-custom-live");
     expect(configured.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL).toBe("vertex-custom-live");
     expect(configured.SEAM_GEMINI_VERTEX_LOCATION).toBe("eu");
   });
@@ -70,12 +69,11 @@ describe("#495 explicit config inputs", () => {
     expect(config.CODEX_DEFAULT_MODEL).toBe("codex-override");
   });
 
-  it("preserves a legacy streaming override when the new Developer setting is absent", () => {
+  it("preserves the existing streaming override without mutating explicit inputs", () => {
     const env = Object.freeze({ ...fixture, SEAM_GEMINI_VERTEX_LIVE_STT_MODEL: "legacy-custom-live" });
     const config = loadConfig({ env });
-    expect(config.SEAM_GEMINI_LIVE_STT_MODEL).toBe("legacy-custom-live");
     expect(config.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL).toBe("legacy-custom-live");
-    expect(Object.hasOwn(env, "SEAM_GEMINI_LIVE_STT_MODEL")).toBe(false);
+    expect(Object.keys(env)).toHaveLength(4);
   });
 
   it.each(["DISCORD_BOT_TOKEN", "DISCORD_ALLOWED_USER_IDS", "REPOS_ROOT"] as const)(

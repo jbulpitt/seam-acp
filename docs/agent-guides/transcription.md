@@ -19,15 +19,9 @@ generic models retain their paths. Transient dedicated failures still report
 fallback to `gemini-3.7-flash`; that generic request does not carry dedicated
 vocabulary settings. Original audio and visible transcription failures are preserved.
 
-Thread Voice and Voice Console select streaming models independently:
-
-- Developer: `SEAM_GEMINI_LIVE_STT_MODEL`, default `gemini-3.5-transcribe-live`.
-- Vertex: `SEAM_GEMINI_VERTEX_LIVE_STT_MODEL`, unchanged preview default.
-
-If only `SEAM_GEMINI_VERTEX_LIVE_STT_MODEL` is explicitly set, Developer streaming
-keeps that legacy override. An explicit `SEAM_GEMINI_LIVE_STT_MODEL` takes
-precedence for Developer streaming; it does not change Vertex selection.
-
+Thread Voice and Voice Console keep their existing streaming selection through
+`SEAM_GEMINI_VERTEX_LIVE_STT_MODEL`, including its default and explicit overrides,
+for both providers. This opt-in adds no streaming setting or default change.
 `SEAM_GEMINI_STT_MODEL` also selects Developer unary fallback for streaming.
 Vertex retains its separate unary model, project, location and ADC configuration;
 this opt-in does not migrate endpoints or regions.

@@ -666,14 +666,12 @@ const Schema = z.object({
   SEAM_GEMINI_VERTEX_LOCATION: z.string().min(1).default("global"),
   /** Gemini model id used for inbound voice-note transcription. */
   SEAM_GEMINI_STT_MODEL: z.string().min(1).default("gemini-3.5-transcribe"),
-  /** Developer API model id for Thread Voice and Voice Console transcription. */
-  SEAM_GEMINI_LIVE_STT_MODEL: z.string().min(1).default("gemini-3.5-transcribe-live"),
   /** Vertex model id for unary/voice-note transcription. */
   SEAM_GEMINI_VERTEX_STT_MODEL: z.string().min(1).default("gemini-3.5-transcribe-preview"),
   /** Vertex model id for the Thread Voice bidirectional session. */
   SEAM_GEMINI_VERTEX_LIVE_STT_MODEL: z.string().min(1).default("gemini-3.5-transcribe-live-preview"),
   /**
-   * Comma-separated terms that bias Gemini Transcribe toward project,
+   * Comma-separated terms that bias Gemini 3.5 Transcribe toward project,
    * product, and proper names. Google supports up to 1,000 entries and
    * recommends keeping the useful set near 100, so normalize and cap here.
    */
@@ -1316,10 +1314,6 @@ export function loadConfig({ env = process.env, warn = (message) => logger.warn(
     warn(`${feature} disabled: ${cause}`);
   };
   const input = { ...env };
-  // Older Developer streaming callers used the Vertex-named override too.
-  if (input.SEAM_GEMINI_LIVE_STT_MODEL === undefined && input.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL !== undefined) {
-    input.SEAM_GEMINI_LIVE_STT_MODEL = input.SEAM_GEMINI_VERTEX_LIVE_STT_MODEL;
-  }
   // Extra credentials are independent profiles; keep the valid siblings.
   for (const key of ["CLAUDE_PROFILES", "COPILOT_PROFILES"] as const) {
     const valid: string[] = [];

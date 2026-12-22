@@ -163,10 +163,11 @@ describe("controller Grok off switch", () => {
     const fetch = vi.fn(() => source.fetch());
     const all = ["grok", "copilot"].map(agentId => ({ agentId, location: "offline-host" }));
     let enabled = true;
+    let online = true;
     const catalog = new ModelCatalogService({ store, logger,
       bindings: () => all.filter(({ agentId }) => !isGrokDisabled(agentId, enabled)),
       withheld: ({ agentId }) => isGrokDisabled(agentId, enabled) ? GROK_DISABLED_MESSAGE : null,
-      fetch, isOnline: () => false });
+      fetch, isOnline: () => online });
     cleanups.push(() => catalog.stop());
     await catalog.refreshAll();
     const saved = catalog.lookup(all[0]!).snapshot;
@@ -178,13 +179,14 @@ describe("controller Grok off switch", () => {
     expect(await catalog.refresh(all[0]!)).toMatchObject({ result: "unavailable", error: expect.stringContaining(GROK_DISABLED_MESSAGE) });
     expect(fetch).not.toHaveBeenCalled();
     expect(catalog.lookup(all[0]!).snapshot).toEqual(saved);
+    online = false;
     const cold = new SessionRouter({ logger, store: h.store, profiles: [], modelCatalog: catalog,
       profileIds: () => catalog.knownBindings().map(binding => binding.agentId), grokEnabled: false,
       defaultAgentId: "copilot", defaultModel: "default" });
     expect(cold.listProfiles("offline-host").map(profile => profile.id)).toEqual(["copilot"]);
     expect(cold.getProfile("grok", "offline-host")).toBeUndefined();
     expect(cold.getProfile("grok", "offline-host", true)?.id).toBe("grok");
-    enabled = true;
+    enabled = true; online = true;
     expect((await catalog.refresh(all[0]!)).ok).toBe(true);
     expect(fetch).toHaveBeenCalledTimes(1);
   });

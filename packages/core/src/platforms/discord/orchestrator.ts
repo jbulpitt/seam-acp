@@ -15871,9 +15871,9 @@ export class Orchestrator {
     const notice = setTimeout(() => {
       if (!target) return;
       told = true;
-      void this.postContinuationRecoveryCard(attempt,
+      void this.publishContinuationRecoveryCard(attempt,
         `Still reconnecting to session on \`${binding.location}\` (slot ${binding.slot}) after 15 minutes. `
-          + "The bridge is unavailable. Recovery continues while you choose what to do.")
+          + "The bridge is unavailable. Recovery continues while you choose what to do.", target)
         .catch(err => this.logger.warn({ err, attemptId: attempt.id }, "recovery card was not posted"));
     }, 15 * 60_000);
     notice.unref?.();
@@ -20037,8 +20037,8 @@ export class Orchestrator {
         return action?.attemptId === current.id && action.generation === current.generation;
       })).at(-1);
     if (existing) {
-      if (existing.status === "open" && !existing.body?.startsWith(body)) {
-        this.store.setChoiceBody(existing.id, body);
+      if (existing.status === "open") {
+        if (!existing.body?.startsWith(body)) this.store.setChoiceBody(existing.id, body);
         await this.refreshChoiceCard(this.store.getChoiceCard(existing.id)!);
       }
       return existing.messageId ? { messageId: existing.messageId,
@@ -20096,7 +20096,7 @@ export class Orchestrator {
         if (refusal && continuationRecoveryObsolete(request, attempt)
           && this.store.completeChoiceCard(card.id, card.channelRef, refusal)) {
           await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
-        }
+        } else await this.refreshChoiceCard(card);
       }
     }
   }

@@ -99,6 +99,7 @@ import {
 import { parseSessionCoverage, detectGaps, type TimeRange, type GapReport } from "../../core/compaction/gap-detector.js";
 import { runPremiumCompaction, type PremiumCompactionResult, type RunAgent } from "../../core/compaction/pipeline.js";
 import {
+  DISCORD_COMPACTION_MODEL,
   discordCompactionExecutor,
   selectDiscordCompactionModel,
   resolveDiscordCompactionProfile,

@@ -1,4 +1,4 @@
-import { failSchema, fetchBoundedText, parseJson } from "../http.js";
+import { describeError, failSchema, fetchBoundedText, parseJson } from "../http.js";
 import { worstStatus } from "../severity.js";
 import { maxTimestamp, orderUpdates, stableHash, withUniqueIds, type RawIncidentUpdate } from "./shared.js";
 import {
@@ -31,26 +31,16 @@ import type {
  * severity is the top-level `status_impact`, while `updates[].status` is the
  * lifecycle, whose `AVAILABLE` value is the recovery marker.
  *
- * The adapter never reports partial success. Losing product identity — a
- * configured id that has left the catalogue, or an incident naming a product
- * the catalogue does not list — fails the whole refresh, because the alternative
- * is quietly dropping the one incident that mattered and publishing a false
- * green while the last-known-good snapshot would have been more honest. An
- * over-length incident feed is rejected for the same reason rather than
- * truncated.
+ * Missing configured products and malformed incidents are named in notes;
+ * usable entries still report their status. Invalid top-level feeds still fail.
  */
 
 export const GOOGLE_CLOUD_PRODUCTS_URL = "https://status.cloud.google.com/products.json";
 export const GOOGLE_CLOUD_INCIDENTS_URL = "https://status.cloud.google.com/incidents.json";
 const GOOGLE_CLOUD_BASE_URL = "https://status.cloud.google.com/";
 
-/**
- * Work bound, set well above what the live feed returns (six entries at
- * recording time). Exceeding it is treated as schema drift, not as a signal to
- * read a prefix: a truncated read could drop the one active incident that
- * mattered and report success anyway.
- */
-const MAX_INCIDENTS = 500;
+/** Larger feeds are processed in full and called out in notes. */
+const LARGE_INCIDENT_FEED = 500;
 const RECOVERED = "AVAILABLE";
 
 const STATUS_IMPACTS: Readonly<Record<string, ServiceStatusLevel>> = {
@@ -83,32 +73,30 @@ export function normalizeGoogleCloud(
   const notes: string[] = [];
 
   const catalogue = parseCatalogue(label, feeds.products);
-  for (const productId of config.relevantProductIds) {
-    if (!catalogue.has(productId)) {
-      // A configured id vanishing from the catalogue means we can no longer
-      // prove which product we are watching, so the refresh fails closed and
-      // the previous last-known-good snapshot is retained.
-      failSchema(label, `configured product id ${JSON.stringify(productId)} is absent from products.json`);
-    }
+  const presentProductIds = config.relevantProductIds.filter(id => catalogue.has(id));
+  const missingProductIds = config.relevantProductIds.filter(id => !catalogue.has(id));
+  if (missingProductIds.length) {
+    notes.push(`configured product ids absent from products.json: ${missingProductIds.join(", ")}; watching the remaining configured products`);
   }
-  const relevant = new Set(config.relevantProductIds);
+  const relevant = new Set(presentProductIds);
 
   const rawIncidents = requireArray(label, parseJson(label, feeds.incidents), "incidents");
-  if (rawIncidents.length > MAX_INCIDENTS) {
-    failSchema(
-      label,
-      `incidents feed returned ${String(rawIncidents.length)} entries, above the ${String(MAX_INCIDENTS)} cap`
-    );
+  if (rawIncidents.length > LARGE_INCIDENT_FEED) {
+    notes.push(`incidents feed returned ${rawIncidents.length} entries; processed the complete feed`);
   }
 
   const incidents: NormalizedIncident[] = [];
-  for (const raw of rawIncidents) {
-    const parsed = parseIncident(label, raw, catalogue, notes);
-    if (parsed.affectedProductIds.some((id) => relevant.has(id))) {
-      incidents.push({
-        ...parsed.incident,
-        componentIds: parsed.affectedProductIds.filter((id) => relevant.has(id)).sort(),
-      });
+  for (const [index, raw] of rawIncidents.entries()) {
+    try {
+      const parsed = parseIncident(label, raw, catalogue, notes);
+      if (parsed.affectedProductIds.some((id) => relevant.has(id))) {
+        incidents.push({
+          ...parsed.incident,
+          componentIds: parsed.affectedProductIds.filter((id) => relevant.has(id)).sort(),
+        });
+      }
+    } catch (error) {
+      notes.push(`skipped malformed incident entry ${index + 1}: ${describeError(error)}`);
     }
   }
 
@@ -116,14 +104,13 @@ export function normalizeGoogleCloud(
     sourceId: config.sourceId,
     fetchedAt: fetchedAt.toISOString(),
     baseline: {
-      // Google publishes no single global indicator in these feeds, so the
-      // baseline is derived from "both feeds parsed" and stays operational;
-      // configured components and active incidents carry the severity.
-      status: "operational",
-      description: "Google Cloud incident feed parsed",
+      // Google has no global indicator; selected products and incidents carry
+      // severity. An empty watched set cannot establish operational status.
+      status: presentProductIds.length ? "operational" : "unknown",
+      description: presentProductIds.length ? "Google Cloud incident feed parsed" : "No configured products remain in products.json",
       derived: true,
     },
-    components: buildComponents(config.relevantProductIds, catalogue, incidents),
+    components: buildComponents(presentProductIds, catalogue, incidents),
     incidents: incidents.sort(
       (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.externalId.localeCompare(b.externalId)
     ),
@@ -207,13 +194,7 @@ function parseIncident(
     const product = requireRecord(label, entry, "affected product");
     const id = requireString(label, product.id, "affected product id");
     if (!catalogue.has(id)) {
-      // We can no longer tell whether this product is one Seam depends on.
-      // Ignoring it could publish a green snapshot over a real outage, so the
-      // refresh fails and the previous snapshot stands.
-      failSchema(
-        label,
-        `incident ${externalId} names product id ${JSON.stringify(id)}, which is absent from products.json`
-      );
+      notes.push(`incident ${externalId} names product id ${JSON.stringify(id)}, which is absent from products.json`);
     }
     affectedProductIds.push(id);
   }

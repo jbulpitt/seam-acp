@@ -809,63 +809,56 @@ describe("Google Cloud adapter", () => {
     ).toBe("major_outage");
   });
 
-  it("fails closed when a configured product id has left the catalogue", () => {
-    expect(() =>
-      normalizeGoogleCloud(
-        { ...config, relevantProductIds: ["deUeOEPYanfJ9w8cpyBJ", "aProductIdThatVanished"] },
-        {
-          products: fixture("google-cloud/products.json"),
-          incidents: fixture("google-cloud/incidents.json"),
-        },
-        NOW
-      )
-    ).toThrow(/configured product id "aProductIdThatVanished" is absent from products\.json/i);
+  it("keeps known configured products and names the missing ones", () => {
+    const result = normalizeGoogleCloud(
+      { ...config, relevantProductIds: ["deUeOEPYanfJ9w8cpyBJ", "vanished"] },
+      { products: fixture("google-cloud/products.json"), incidents: fixture("google-cloud/incidents.json") }, NOW
+    );
+    validateAdapterResult(result);
+    expect(result.components.map(c => c.id)).toEqual(["deUeOEPYanfJ9w8cpyBJ"]);
+    expect(result.notes.join(" ")).toContain("vanished");
+    const missing = normalizeGoogleCloud({ ...config, relevantProductIds: ["vanished"] },
+      { products: fixture("google-cloud/products.json"), incidents: "[]" }, NOW);
+    expect(missing.baseline.status).toBe("unknown");
+    expect(missing.components).toEqual([]);
   });
 
-  it("fails closed when an incident names a product the catalogue does not list", () => {
-    // Ignoring the unresolvable id would drop the incident and publish a green
-    // snapshot; the previous last-known-good snapshot is the safer answer.
-    expect(() =>
-      normalizeGoogleCloud(
-        config,
-        {
-          products: fixture("google-cloud/products.json"),
-          incidents: fixture("google-cloud/case-unknown-product-id.json"),
-        },
-        NOW
-      )
-    ).toThrow(/names product id "aProductIdMissingFromCatalogue", which is absent from products\.json/i);
+  it("keeps relevant incidents when an affected product is absent from the catalogue", () => {
+    const raw = JSON.parse(fixture("google-cloud/case-active-gemini.json"));
+    raw[0].affected_products.push({ id: "missing-product" });
+    const result = normalizeGoogleCloud(config,
+      { products: fixture("google-cloud/products.json"), incidents: JSON.stringify(raw) }, NOW);
+    validateAdapterResult(result);
+    expect(result.incidents).toHaveLength(1);
+    expect(result.notes.join(" ")).toMatch(/missing-product.*absent from products.json/);
   });
 
-  it("rejects an over-length incident feed instead of reading a prefix", () => {
-    const template = (JSON.parse(fixture("google-cloud/case-active-gemini.json")) as unknown[])[0] as {
-      id: string;
-    };
-    const oversized = Array.from({ length: 501 }, (_entry, index) => ({
-      ...template,
-      id: `${template.id}-${String(index)}`,
-    }));
-    expect(() =>
-      normalizeGoogleCloud(
-        config,
-        { products: fixture("google-cloud/products.json"), incidents: JSON.stringify(oversized) },
-        NOW
-      )
-    ).toThrow(/above the 500 cap/i);
+  it("processes an over-500 feed in full, including the final relevant outage", () => {
+    const template = JSON.parse(fixture("google-cloud/case-active-gemini.json"))[0];
+    const entries = Array.from({ length: 500 }, (_, i) => ({ ...template, id: `unrelated-${i}`,
+      affected_products: [{ id: "unrelated-product" }] }));
+    entries.push({ ...template, id: "last-relevant-outage" });
+    const result = normalizeGoogleCloud(config,
+      { products: fixture("google-cloud/products.json"), incidents: JSON.stringify(entries) }, NOW);
+    validateAdapterResult(result);
+    expect(result.incidents.map(i => i.externalId)).toEqual(["last-relevant-outage"]);
+    expect(result.components.some(c => c.status === "partial_outage" || c.status === "major_outage")).toBe(true);
+    expect(result.notes.join(" ")).toContain("501 entries; processed the complete feed");
   });
 
-  it("rejects an affected product entry without an id", () => {
-    const incidents = JSON.parse(fixture("google-cloud/case-active-gemini.json")) as {
-      affected_products: { id?: string }[];
-    }[];
-    delete incidents[0]!.affected_products[0]!.id;
-    expect(() =>
-      normalizeGoogleCloud(
-        config,
-        { products: fixture("google-cloud/products.json"), incidents: JSON.stringify(incidents) },
-        NOW
-      )
-    ).toThrow(/affected product id/i);
+  it("skips malformed incidents without dropping valid outages or hiding the cause", () => {
+    const valid = JSON.parse(fixture("google-cloud/case-active-gemini.json"));
+    const malformed = structuredClone(valid[0]);
+    delete malformed.affected_products[0].id;
+    const result = normalizeGoogleCloud(config, {
+      products: fixture("google-cloud/products.json"),
+      incidents: JSON.stringify([null, malformed, ...valid]),
+    }, NOW);
+    validateAdapterResult(result);
+    expect(result.incidents).toHaveLength(1);
+    expect(result.notes.join(" ")).toMatch(/skipped malformed incident entry 1/);
+    expect(result.notes.join(" ")).toMatch(/skipped malformed incident entry 2:.*affected product id/);
+    expect(result.components.some(c => c.status === "partial_outage" || c.status === "major_outage")).toBe(true);
   });
 
   it("rejects an empty product catalogue", () => {

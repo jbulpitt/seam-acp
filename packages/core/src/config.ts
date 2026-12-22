@@ -405,7 +405,8 @@ const Schema = z.object({
    * Register the xAI Grok Build agent.  The `grok` CLI speaks ACP natively
    * via `grok agent stdio` — no separate adapter is needed.
    * When enabled, a "Grok Build" profile appears in `/seam config agent`.
-   * false → not registered.
+   * false hides Grok fleet-wide and refuses new turns. Saved settings and
+   * already-running work are retained; true plus a redeploy restores access.
    */
   GROK_ENABLED: z
     .enum(["true", "false"])

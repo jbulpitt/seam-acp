@@ -345,6 +345,7 @@ import {
 } from "../../core/elicitation/manager.js";
 import type { InboundAdmission } from "../../core/inbound-admission/types.js";
 import { CANCEL_SIGNAL_TIMEOUT_MS, DefaultAgentUnavailableError, SessionRouter, simpleCardGifForRender, statusCardStyleForRender } from "../../core/session-router.js";
+import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "../../core/parked-agents.js";
 import {
   describeFastModeOutcome,
 } from "../../core/fast-mode.js";
@@ -1340,6 +1341,7 @@ export class Orchestrator {
       ? this.modelCatalog.knownBindings()
       : [];
     for (const { agentId, location } of knownBindings) {
+      if (isGrokDisabled(agentId, this.config.GROK_ENABLED)) continue;
       if (this.bridgeHub?.get(location)) continue;
       const ids = out.get(location) ?? new Set<string>();
       ids.add(agentId);
@@ -2477,6 +2479,45 @@ export class Orchestrator {
     throw error;
   }
 
+  /** A refused input cannot supersede the thread's executing turn. */
+  private async refuseDisabledGrokInput(msg: IncomingMessage): Promise<boolean> {
+    if (this.config.GROK_ENABLED !== false) return false;
+    const record = this.store.getByChannel(msg.channel.platform, msg.channel.id)
+      ?? this.router.previewSessionRecord({ platform: msg.channel.platform, channelRef: msg.channel.id,
+        ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
+    const described = this.router.describeConfig(record);
+    if (!isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)) return false;
+    if (!msg.messageId) {
+      await this.adapter.sendMessage(msg.channel, GROK_DISABLED_MESSAGE);
+      return true;
+    }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(msg.messageId)) throw new Error(`invalid ${msg.channel.platform} message id`);
+    const now = new Date().toISOString();
+    if (!this.store.get(record.id)) this.store.upsert(record);
+    // Admission must not cancel earlier inbound work for a refused prompt.
+    const admitted = this.store.admitInbound({ messageId: msg.messageId, platform: msg.channel.platform,
+      channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, sessionRecordId: record.id,
+      authorId: msg.authorId, authorName: msg.authorName ?? null, text: msg.text, attachments: msg.attachments ?? [],
+      preemptive: false, deliveryChannel: msg.deliveryChannel, createdUtc: now });
+    msg.onAdmitted?.();
+    if (!admitted) return true;
+    const epoch = this.queueEpoch(this.queueChannelRef(msg.channel.id, msg.channel.platform));
+    if (!this.store.claimInbound(msg.messageId, epoch, now)) return true;
+    const { lastContextUsage: _usage, ...config } = this.store.readConfig(record);
+    const identity = executionIdentity({ agent: described.agent.value, location: described.location.value,
+      model: described.model.value, effort: described.effort.value, cwd: described.cwd.value, config });
+    this.store.turnAttempts.registerOwner(this.attemptBoot);
+    const attempt = this.store.turnAttempts.claim({ id: inboundAttemptId(msg.messageId), target: msg.channel.id,
+      targetPlatform: msg.channel.platform, prompt: msg.text, session: "live", kind: "parked", createdUtc: now },
+      identity, this.attemptBoot, "inbound");
+    if (!this.store.turnAttempts.complete(attempt, { id: attempt.id, target: msg.channel.id,
+      status: "failed", error: GROK_DISABLED_MESSAGE, output: "", finishedUtc: now })) return true;
+    await this.sendTerminalAttemptDelivery(attempt.id, msg.channel, { kind: "message", text: GROK_DISABLED_MESSAGE });
+    this.store.turnAttempts.markDeliveryDone(attempt.id);
+    this.store.completeInbound(msg.messageId, epoch, new Date().toISOString());
+    return true;
+  }
+
   private readonly userAdmissionTails = new Map<string, Promise<void>>();
 
   messagesWhileBusy(channel: ChannelRef): "interrupt" | "queue" | "inbox" {
@@ -2529,6 +2570,15 @@ export class Orchestrator {
 
   private async handleAdmittedUserMessage(msg: IncomingMessage, recovered?: InboundAdmission,
     releaseInterruptAdmission?: () => void, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
+    // Refuse before interrupt/queue admission can change existing work.
+    if (!msg.userMessageAction && await this.tryConsumeConfigEditorRiderUpload(msg)) return;
+    if (!recovered) {
+      try {
+        if (await this.refuseDisabledGrokInput(msg)) return;
+      } catch (error) {
+        return this.reportDefaultAgentRefusal(msg, error);
+      }
+    }
     const channelId = msg.channel.id;
     const preemptive = msg.preemptive !== false;
     let admissionId = recovered?.messageId;
@@ -2550,10 +2600,6 @@ export class Orchestrator {
         await this.cleanupParkedAttachments(accepted.parked);
       }
     }
-
-    // Config editor: next file from the editor owner becomes the draft rider.
-    // Must run before abort / park so the upload is not treated as a new turn.
-    if (!msg.userMessageAction && await this.tryConsumeConfigEditorRiderUpload(msg)) return;
 
     const waiting = this.isChannelBusy(msg.channel) || !!this.store.getParkedByChannel(msg.channel.platform, channelId);
     const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
@@ -4135,7 +4181,7 @@ export class Orchestrator {
         status.setState("Waiting");
         status.setAction("Reconnecting to session…");
         await refresh(true);
-      });
+      }, undefined, described.agent.value);
       this.assertQueueFence(queueFence);
       const refusal = humanRefusal();
       if (refusal) throw refusal;
@@ -5024,7 +5070,8 @@ export class Orchestrator {
       status.setState("Failed");
       status.setAction(this.renderer.trimShort(isSessionGoneError(err) ? "Session lost — please resend your message." : errMsg, 120));
       if (humanAttempt && humanOutcomeOwned && !humanDelivered) {
-        await this.adapter.sendMessage(channel, `The turn failed before its response was delivered.${
+        await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
+          ? GROK_DISABLED_MESSAGE : `The turn failed before its response was delivered.${
           readErrorClassification(err)?.errorKind === "output_overflow" ? ` ${errMsg}` : ""
         }`);
         // A captured successful output must remain deliverable even if a
@@ -5787,12 +5834,13 @@ export class Orchestrator {
     };
     const acquire = <T>(operation: () => Promise<T>): Promise<T> =>
       opts.lifecycle?.acquire ? opts.lifecycle.acquire(operation) : operation();
-    const waitForHost = (location: string): Promise<void> => this.waitForTurnHost(
+    const waitForHost = (location: string, agentId = activityBinding?.agentId): Promise<void> => this.waitForTurnHost(
       typeof opts.logContext?.dispatch === "string" ? opts.logContext.dispatch
         : opts.correlationId ?? (target && isSessionRecord(target) ? target.id : activityTurnId),
       location, undefined, outputTo
         ? async () => { await this.adapter.sendMessage(outputTo, "Reconnecting to session…"); }
         : undefined,
+      undefined, agentId,
     );
     const runPrompt = async (rt: AgentRuntime): Promise<PromptOutcome | "timeout"> => {
       if (activityBinding) await waitForHost(activityBinding.location);
@@ -6036,7 +6084,8 @@ export class Orchestrator {
           cwd: opts.cwd ?? this.config.REPOS_ROOT,
         });
     try {
-      await waitForHost(this.router.describeConfig(record).location.value);
+      const binding = this.router.describeConfig(record);
+      await waitForHost(binding.location.value, binding.agent.value);
       if (!opts.resumeSessionId) await this.ensureOwnSession(record, target);
       const liveConfig = this.router.describeConfig(record);
       const resumeSessionId = opts.resumeSessionId || record.acpSessionId;
@@ -7001,7 +7050,8 @@ export class Orchestrator {
   }
 
   private async waitForTurnHost(attemptId: string, location: string, acquisition?: DispatchAcquisitionPhase,
-    onWaiting?: () => Promise<void>, transportReady?: () => boolean): Promise<void> {
+    onWaiting?: () => Promise<void>, transportReady?: () => boolean, agentId?: string): Promise<void> {
+    assertGrokEnabled(agentId, this.config.GROK_ENABLED);
     const hub = this.bridgeHub;
     if (!hub) return;
     const readiness = transportReady ? {
@@ -9857,7 +9907,8 @@ export class Orchestrator {
         await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
           (next, resume) => this.dispatchInjectTurn(next, resume, queueFence));
       }
-      await this.waitForTurnHost(spec.id, workerLocation, phase);
+      await this.waitForTurnHost(spec.id, workerLocation, phase, undefined, undefined,
+        spec.agentId ?? spec.preset ?? this.router.describeConfig(record).agent.value);
       if (effectiveSession === "live") {
         if (spec.interrupt?.fresh && !isResume) {
           await this.router.invalidate(record.id, {
@@ -9898,7 +9949,7 @@ export class Orchestrator {
       } else if (retained?.state === "suspended") {
         throw DispatchSuspendedError.defect(spec.id, `dispatch: unknown preset "${spec.preset}"`);
       }
-      throw new Error(`dispatch: unknown preset "${spec.preset}"`);
+      throw new Error(this.router.unregisteredAgentMessage(spec.preset, `dispatch: unknown preset "${spec.preset}"`));
     }
     const requestedAgentId = preset?.agentId ?? agentOverride;
     const presetProfile = requestedAgentId
@@ -9907,7 +9958,8 @@ export class Orchestrator {
         ? this.router.getProfile(this.router.describeConfig(record).agent.value, workerLocation)
         : undefined;
     if (requestedAgentId && !presetProfile) {
-      throw new Error(`dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`);
+      throw new Error(this.router.unregisteredAgentMessage(requestedAgentId,
+        `dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`));
     }
     const isolatedWorkerCwd = effectiveSession === "isolated"
       ? this.isolatedDispatchCwd({ spec, preset, record, workerLocation })
@@ -13091,6 +13143,15 @@ export class Orchestrator {
     });
     if (!identity.ok) {
       this.patchScheduledStatus(id, `error: ${identity.error}`);
+      if (isGrokDisabled(identity.agentId, this.config.GROK_ENABLED)) {
+        if (owned && !this.store.turnAttempts.complete(owned.attempt, { id: owned.attempt.id,
+          target: row.channelRef, status: "failed", error: identity.error, finishedUtc: new Date().toISOString() })) {
+          throw DispatchSuspendedError.superseded(owned.attempt.id, "another generation owns this occurrence");
+        }
+        await this.sendResultCard(target, `⏰ ${row.name} — failed`, identity.error, 0xe74c3c, [], owned?.attempt.id);
+        if (owned) this.store.turnAttempts.markDeliveryDone(owned.attempt.id);
+        return;
+      }
       skip(identity.error);
       return;
     }
@@ -15434,7 +15495,7 @@ export class Orchestrator {
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;
-        const profile = this.router.getProfile(identity.agent, binding.location)!;
+        const profile = this.router.getProfile(identity.agent, binding.location, true)!;
         const platform = this.platformForAttempt(attempt);
         const source = this.recordForChannel(attempt.spec.target, platform);
         const record: SessionRecord = {

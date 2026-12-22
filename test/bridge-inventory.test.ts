@@ -44,6 +44,7 @@ describe("loadHostAdapters", () => {
         })),
       };
       const hub = Object.assign(Object.create(BridgeHub.prototype), {
+        config: { GROK_ENABLED: true },
         connections: new Map(), readyEvents: new EventEmitter(), logger: pino({ level: "silent" }),
       });
       await hub.onHello("local", mux, bridgeHello({

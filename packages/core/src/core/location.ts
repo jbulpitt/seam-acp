@@ -354,8 +354,8 @@ export function getAgentLocationDeny(): readonly AgentLocationDeny[] {
  */
 export function installAgentLocationDeny<R>(
   router: {
-    getProfile: (id: string, location?: string) => unknown;
-    planRuntimeSpawn: (record: R) => { agentId: string; location: string };
+    getProfile: (id: string, location?: string, retained?: boolean) => unknown;
+    planRuntimeSpawn: (record: R, retained?: boolean) => { agentId: string; location: string };
     unregisteredAgentMessage: (agentId: string, fallback: string) => string;
     unregisteredAgentSessionMessage: (agentId: string, fallback: string) => string;
   },
@@ -363,13 +363,13 @@ export function installAgentLocationDeny<R>(
 ): void {
   if (deny.length === 0) return;
   const origGet = router.getProfile.bind(router);
-  router.getProfile = (id, location = LOCAL_LOCATION) => {
+  router.getProfile = (id, location = LOCAL_LOCATION, retained) => {
     if (isAgentLocationDenied(id, location, deny)) return undefined;
-    return origGet(id, location);
+    return origGet(id, location, retained);
   };
   const origPlan = router.planRuntimeSpawn.bind(router);
-  router.planRuntimeSpawn = (record) => {
-    const plan = origPlan(record);
+  router.planRuntimeSpawn = (record, retained) => {
+    const plan = origPlan(record, retained);
     assertAgentLocationAllowed(plan.agentId, plan.location, deny);
     return plan;
   };

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -208,6 +208,88 @@ async function until(check: () => boolean) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 }
+
+it("does not scan completed history on idle ticks or completion of another agent/host", async () => {
+  const h = await savedSessionHost();
+  const a = h.store.turnAttempts;
+  a.registerOwner("park-owner");
+  for (let i = 0; i < 40; i++) successfulTurn(h.store, `history-${i}`, identity("other", "other-host"),
+    "2026-12-21T00:00:00.000Z", true, false);
+  const held = ["claude", "codex", "agy", "copilot"].map(agent => {
+    const task = a.claim(spec(`parked-${agent}`), identity(agent, "fixture"), "park-owner");
+    a.markStalled(task.id, REAUTH_WAITING_TEXT, "2026-01-01T00:00:00.000Z");
+    return a.get(task.id)!;
+  });
+  const orch = h.makeOrchestrator(h.makeRouter());
+  const prepare = vi.spyOn((h.store as any).db, "prepare");
+  const proofQueries = () => prepare.mock.calls.map(([sql]) => String(sql))
+    .filter(sql => sql.startsWith("SELECT * FROM turn_attempts")
+      && sql.includes("json_extract(outcome_json, '$.finishedUtc') > ?"));
+  try {
+    await orch.reconcileRemoteRecoveries();
+    prepare.mockClear();
+    for (let tick = 0; tick < 8; tick++) await orch.reconcileRemoteRecoveries();
+    expect(proofQueries()).toHaveLength(0);
+
+    successfulTurn(h.store, "unrelated", identity("other", "other-host"), "2026-12-22T00:00:01.000Z");
+    await (orch as any).settleTrackedContinuations();
+    expect(proofQueries()).toHaveLength(0);
+
+    successfulTurn(h.store, "wrapper-only", held[0]!.identity, "2026-12-22T00:00:01.000Z", true, false);
+    await (orch as any).settleTrackedContinuations();
+    expect(proofQueries()).toHaveLength(1);
+    expect(proofQueries().every(sql => sql.includes("AND id=?"))).toBe(true);
+    const plan = (h.store as any).db.prepare(`EXPLAIN QUERY PLAN ${proofQueries()[0]}`)
+      .all(held[0]!.stalledUtc, "wrapper-only") as Array<{ detail: string }>;
+    expect(plan.some(row => row.detail.startsWith("SEARCH turn_attempts") && row.detail.includes("(id=?)"))).toBe(true);
+    expect(a.get(held[0]!.id)?.automaticReauthProof).toBeNull();
+
+    prepare.mockClear();
+    const proof = successfulTurn(h.store, "genuine", held[0]!.identity, "2026-12-22T00:00:02.000Z");
+    await (orch as any).settleTrackedContinuations();
+    expect(a.get(held[0]!.id)?.automaticReauthProof).toBe(proof.id);
+    expect(proofQueries()).toHaveLength(2); // discovery and transactional recheck
+    expect(proofQueries().every(sql => sql.includes("AND id=?"))).toBe(true);
+    for (const task of held.slice(1)) expect(a.get(task.id)?.automaticReauthProof).toBeNull();
+
+    prepare.mockClear();
+    for (let tick = 0; tick < 8; tick++) await orch.reconcileRemoteRecoveries();
+    expect(proofQueries()).toHaveLength(0);
+  } finally {
+    orch.suspendForRestart();
+    await (orch as any).settleTrackedContinuations();
+    prepare.mockRestore();
+    await h.close();
+  }
+}, 30_000);
+
+it("catches an offline completion at boot once and rechecks its proof by primary key", async () => {
+  const h = await savedSessionHost();
+  const a = h.store.turnAttempts;
+  a.registerOwner("park-owner");
+  const held = a.claim(spec("parked-at-boot"), identity("claude", "fixture"), "park-owner");
+  a.markStalled(held.id, REAUTH_WAITING_TEXT, "2026-12-22T00:00:00.000Z");
+  const proof = successfulTurn(h.store, "offline-proof", held.identity, "2026-12-22T00:00:01.000Z");
+  const orch = h.makeOrchestrator(h.makeRouter());
+  const prepare = vi.spyOn((h.store as any).db, "prepare");
+  const historyQueries = () => prepare.mock.calls.map(([sql]) => String(sql))
+    .filter(sql => sql.startsWith("SELECT * FROM turn_attempts")
+      && sql.includes("json_extract(outcome_json, '$.finishedUtc') > ?") && !sql.includes("AND id=?"));
+  try {
+    await orch.reconcileRemoteRecoveries();
+    await (orch as any).settleTrackedContinuations();
+    expect(a.get(held.id)?.automaticReauthProof).toBe(proof.id);
+    expect(historyQueries()).toHaveLength(1);
+    prepare.mockClear();
+    for (let tick = 0; tick < 8; tick++) await orch.reconcileRemoteRecoveries();
+    expect(historyQueries()).toHaveLength(0);
+  } finally {
+    orch.suspendForRestart();
+    await (orch as any).settleTrackedContinuations();
+    prepare.mockRestore();
+    await h.close();
+  }
+}, 30_000);
 
 it.each([false, true])("uses the existing native continuation once; auth fails again=%s", async failsAgain => {
   const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });

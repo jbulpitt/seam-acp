@@ -149,7 +149,8 @@ async function applySet(h: Awaited<ReturnType<typeof fixture>>, request: ConfigS
 }
 
 describe("saved settings during an active reply", () => {
-  it.each(["fields-model", "fields-effort", "fields-agent", "json", "model", "effort", "agent", "configure"] as const)(
+  it.each(["fields-model", "fields-effort", "fields-agent", "fields-host", "json", "model", "effort", "agent", "host", "preset",
+    "configure", "configure-agent", "configure-effort", "configure-host"] as const)(
     "%s saves immediately and leaves the original prompt and binding intact", async entry => {
       const h = await fixture();
       const running = h.warm.prompt("original request");
@@ -158,20 +159,37 @@ describe("saved settings during an active reply", () => {
         if (entry === "fields-model") expect((await applySet(h, setRequest({ model: "new" }))).ok).toBe(true);
         if (entry === "fields-effort") expect((await applySet(h, setRequest({ effort: "high" }))).ok).toBe(true);
         if (entry === "fields-agent") expect((await applySet(h, setRequest({ agent: "codex" }))).ok).toBe(true);
+        if (entry === "fields-host") expect((await applySet(h, setRequest({ agent: "claude@other" }))).ok).toBe(true);
         if (entry === "json") expect((await applySet(h, setRequest({}, '{"model":"new","reasoningEffort":"low"}'))).ok).toBe(true);
         if (entry === "model") expect((await h.runtime.applyModelChange(
           { platform: "discord", id: threadId, parentId: parentRef }, store.get(h.record.id)!, "new", actor, async () => {})).ok).toBe(true);
         if (entry === "effort") await h.runtime.applyEffortChange(store.get(h.record.id)!, "high");
         if (entry === "agent") expect((await h.runtime.applyAgentChange(
           { platform: "discord", id: threadId, parentId: parentRef }, store.get(h.record.id)!, "codex", actor, async () => {})).ok).toBe(true);
+        if (entry === "host") expect((await h.runtime.applyAgentChange(
+          { platform: "discord", id: threadId, parentId: parentRef }, store.get(h.record.id)!, "claude@other", actor, async () => {})).ok).toBe(true);
+        if (entry === "preset") await h.plan.applyPresetToSession(
+          { platform: "discord", id: threadId, parentId: parentRef }, store.get(h.record.id)!, {
+            id: "fixture-preset", name: "Fixture", description: null, agentId: "codex", model: "new", effort: "high",
+            repoPath: null, role: null, disableThreadPrefix: null, permission: null, toolsAllow: null, toolsExclude: null,
+            instructions: null, statusCardStyle: null, createdBy: actor.id,
+            createdUtc: new Date().toISOString(), updatedUtc: new Date().toISOString(),
+          });
         if (entry === "configure") expect(await h.runtime.configure(h.record, store.get(h.record.id)!, { model: "new" }, actor))
+          .toMatchObject({ ok: true, resetPending: true, sessionReset: false, runtimeReloaded: false });
+        if (entry === "configure-agent") expect(await h.runtime.configure(h.record, store.get(h.record.id)!, { agent: "codex" }, actor))
+          .toMatchObject({ ok: true, resetPending: true, sessionReset: false, runtimeReloaded: false });
+        if (entry === "configure-effort") expect(await h.runtime.configure(h.record, store.get(h.record.id)!, { effort: "high" }, actor))
+          .toMatchObject({ ok: true, resetPending: true, sessionReset: false, runtimeReloaded: false });
+        if (entry === "configure-host") expect(await h.runtime.configure(h.record, store.get(h.record.id)!, { agent: "claude@other" }, actor))
           .toMatchObject({ ok: true, resetPending: true, sessionReset: false, runtimeReloaded: false });
         expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(true);
         expect(h.warm.busy).toBe(true);
         expect((h.warm as any).disposed).toBe(false);
         expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
         const saved = h.router.describeConfig(store.get(h.record.id)!);
-        if (entry.includes("agent")) expect(saved.agent.value).toBe("codex");
+        if (entry.includes("host")) expect(saved.location.value).toBe("other");
+        else if (entry.includes("agent")) expect(saved.agent.value).toBe("codex");
         else if (entry.includes("effort")) expect(saved.effort.value).toBe("high");
         else expect(saved.model.value).toBe("new");
         (h.warm as any).finishPrompt();
@@ -231,6 +249,23 @@ describe("saved settings during an active reply", () => {
         expect((h.warm as any).disposed).toBe(false);
       } finally { profile.mockRestore(); }
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
+  });
+
+  it("defers the config card's fresh Fast session without starting a provider during the current reply", async () => {
+    const h = await fixture(), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    const acquire = vi.spyOn(h.router, "getOrStartRuntime");
+    try {
+      expect(await h.save({ fastMode: true })).toMatchObject({ ok: true, selectionPending: true });
+      expect(acquire).not.toHaveBeenCalled();
+      expect((h.warm as any).disposed).toBe(false);
+      expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+      (h.warm as any).finishPrompt(); await running;
+      await h.router.applyPendingRuntimeTransition(h.record.id);
+      expect(acquire).not.toHaveBeenCalled();
+      expect((h.warm as any).disposeCalls).toBe(1);
+      expect(store.get(h.record.id)?.acpSessionId).toBe("");
+    } finally { acquire.mockRestore(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
   });
 });
 

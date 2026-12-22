@@ -14828,9 +14828,12 @@ export class Orchestrator {
         return { ok: false, error };
       }
       const applied = nextLevel === INHERIT_VALUE ? this.router.describeConfig(this.store.get(record.id) ?? record).effort : null;
+      const timing = this.router.hasPendingRuntimeTransition(record.id)
+        ? "saved; applies when the current reply finishes."
+        : "applies on your next message.";
       await replyToInteraction(i, applied
-        ? `Reasoning effort: \`${applied.value ?? "default"}\` (from ${applied.source}) — applies on your next message.`
-        : `Reasoning effort set to \`${nextLevel}\` — applies on your next message.`);
+        ? `Reasoning effort: \`${applied.value ?? "default"}\` (from ${applied.source}) — ${timing}`
+        : `Reasoning effort set to \`${nextLevel}\` — ${timing}`);
       return { ok: true };
     };
 
@@ -18624,7 +18627,7 @@ export class Orchestrator {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean }
     | { ok: false; message: string; rollbackError: string }
   > {
     return this.getConfigApplyPlan().applyPreparedConfigSet(record, channel, request, prepared, actor, opts);

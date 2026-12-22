@@ -709,7 +709,7 @@ export class ConfigApplyPlan {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean }
     | { ok: false; message: string; rollbackError: string }
   > {
     if (prepared.kind === "overlay") {
@@ -1055,7 +1055,11 @@ export class ConfigApplyPlan {
     else if (mode !== undefined) cfg.messagesWhileBusy = mode;
   }
 
-  async saveEditor(draft: ThreadConfigDraft, actor: MutationActor, canEditChannelPreset: (parent: string) => boolean) {
+  async saveEditor(draft: ThreadConfigDraft, actor: MutationActor, canEditChannelPreset: (parent: string) => boolean): Promise<
+    | { ok: false; error: string }
+    | { ok: true; draft: ThreadConfigDraft; snapshot: ReturnType<ConfigApplyPlan["snapshot"]>;
+        fastRefusal?: string; fastRetireFailed: boolean; selectionPending?: boolean }
+  > {
     const channel: ChannelRef = { platform: "discord", id: draft.threadId,
       ...(!draft.channelOnly && draft.parentRef ? { parentId: draft.parentRef } : {}) };
     const bound = draft.channelOnly ? null : this.settings!.store.getByChannel("discord", draft.threadId);

@@ -37,7 +37,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
 });
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const f of cleanups.splice(0).reverse()) f(); vi.clearAllMocks(); vi.restoreAllMocks(); });
-function setup(mode: "live" | "isolated" = "isolated", agentId = "codex") {
+function setup(mode: "live" | "isolated" = "isolated", agentId = "codex", platform = "discord") {
   transport.prompt.mockReset();
   transport.delete.mockResolvedValue(undefined);
   transport.dispose.mockResolvedValue(undefined);
@@ -45,10 +45,10 @@ function setup(mode: "live" | "isolated" = "isolated", agentId = "codex") {
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const store = new SessionStore(path.join(dir, "test.db")); cleanups.push(() => store.close());
   const now = new Date().toISOString();
-  const record = { id: "discord:worker", platform: "discord", channelRef: "worker", parentRef: "parent",
+  const record = { id: `${platform}:worker`, platform, channelRef: "worker", parentRef: "parent",
     agentId, acpSessionId: "live-session", repoPath: "/synthetic", configJson: "{}", createdUtc: now, updatedUtc: now };
   store.upsert(record);
-  const row: ScheduledPrompt = { id: "schedule-1", platform: "discord", channelRef: "worker", parentRef: "parent",
+  const row: ScheduledPrompt = { id: "schedule-1", platform, channelRef: "worker", parentRef: "parent",
     name: "Disposable schedule", promptText: "ORIGINAL DISPOSABLE SCHEDULE", cron: "* * * * *", timezone: "UTC",
     model: null, cwd: null, targetChannel: null, outputType: "messages", sessionMode: mode,
     catchupSeconds: 0, enabled: true, legacyAttachmentCount: 0, createdBy: "user", createdUtc: now, updatedUtc: now,
@@ -273,6 +273,145 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(transport.prompt).toHaveBeenCalledTimes(1);
     await h.make().runScheduledPrompt(h.row.id, key);
     expect(transport.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  describe.each(["discord", "google-chat"])("lookup retries through the real %s scheduled executor", platform => {
+    function retained(overrides: Partial<ScheduledPrompt> = {}) {
+      const h = setup("isolated", "codex", platform);
+      Object.assign(h.row, { model: "saved-job-model", cwd: "/synthetic/saved-job-folder" }, overrides);
+      h.store.upsertScheduled(h.row);
+      const orch = h.make();
+      const key = scheduledOccurrenceKey(h.row.id);
+      const execution = orch.scheduleExecution(h.row);
+      h.store.scheduledOccurrences.prepare(key, h.row, () => execution);
+      h.store.turnAttempts.registerOwner(orch["attemptBoot"]);
+      const a = h.store.turnAttempts.claim({ id: key.id, target: h.row.channelRef,
+        targetPlatform: platform, kind: "scheduled", session: "isolated", prompt: h.row.promptText,
+        createdUtc: new Date().toISOString(), agentId: execution.agentId, location: execution.location,
+        model: execution.model, cwd: execution.cwd }, execution.fingerprint, orch["attemptBoot"], "schedule");
+      h.store.turnAttempts.bind(a, "retained-schedule-acp"); h.store.turnAttempts.startPrompt(a);
+      h.store.turnAttempts.markStalled(a.id, "interrupted while submitted");
+      transport.prompt.mockResolvedValue({ stopReason: "end_turn" });
+      return { ...h, orch, key };
+    }
+
+    it("ignores an unreachable binding thread when the actual output target is healthy", async () => {
+      const h = retained({ targetChannel: "healthy-output" });
+      const lookup = vi.fn(async (target: { id: string }) => {
+        if (target.id === "worker") throw new Error("binding lookup must not be required");
+        return { locked: false, archived: false };
+      });
+      Object.assign(h.adapter, { getThreadLiveState: lookup });
+      await h.orch.runScheduledPrompt(h.row.id, h.key);
+      expect(lookup).toHaveBeenCalledExactlyOnceWith({ platform, id: "healthy-output" });
+      expect(transport.load).toHaveBeenCalledExactlyOnceWith("retained-schedule-acp");
+      expect(transport.fresh).not.toHaveBeenCalled(); expect(transport.prompt).toHaveBeenCalledOnce();
+      expect(transport.prompt.mock.calls[0]![0]).not.toContain(h.row.promptText);
+      expect(h.store.turnAttempts.get(h.key.id)).toMatchObject({ state: "completed", deliveryDone: true });
+      expect(h.store.scheduledOccurrences.get(h.key.id)?.settled).toBe(true);
+      expect(h.store.turnAttempts.get(h.key.id)?.resumeLookupFailure).toBeUndefined();
+    });
+
+    it("recovers a failed lookup as archived/unlocked with its saved model/folder and one continuation", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+        const h = retained({ targetChannel: "output" });
+        const lookup = vi.fn(async (): Promise<{ locked: boolean; archived: boolean }> => { throw new Error("synthetic output outage"); });
+        Object.assign(h.adapter, { getThreadLiveState: lookup });
+        const inner = vi.spyOn(h.orch as any, "runScheduledPromptInner");
+        const run = vi.spyOn(h.orch as any, "runIsolatedScheduledJob");
+        await h.orch.runScheduledPrompt(h.row.id, h.key);
+        const first = h.store.turnAttempts.get(h.key.id)!;
+        expect(first).toMatchObject({ state: "suspended", generation: 2, promptStarted: true,
+          resumeLookupFailure: { firstFailedUtc: new Date(start).toISOString(), waiting: true } });
+        expect(transport.prompt).not.toHaveBeenCalled();
+        const listed = await h.orch["collectInterruptedRows"]("worker");
+        expect(listed.find(row => row.id === h.key.id)?.actions).toContain("resume");
+        const firstDeadline = first.resumeLookupFailure!.firstFailedUtc;
+        vi.setSystemTime(start + 60_000); await h.orch.reconcileRemoteRecoveries();
+        await h.orch["settleTrackedContinuations"]();
+        expect(h.store.turnAttempts.get(h.key.id)).toMatchObject({ generation: 3,
+          resumeLookupFailure: { firstFailedUtc: firstDeadline, waiting: true } });
+        lookup.mockResolvedValue({ locked: false, archived: true });
+        vi.setSystemTime(start + 120_000); await h.orch.reconcileRemoteRecoveries();
+        await h.orch["settleTrackedContinuations"]();
+        expect(inner).toHaveBeenCalledTimes(3); expect(lookup).toHaveBeenCalledTimes(3);
+        expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: h.row.model, cwd: h.row.cwd,
+          channel: { platform, id: "output" }, owned: expect.objectContaining({ operatorResume: false }) }));
+        expect(transport.load).toHaveBeenCalledExactlyOnceWith("retained-schedule-acp");
+        expect(transport.fresh).not.toHaveBeenCalled(); expect(transport.prompt).toHaveBeenCalledOnce();
+        expect(transport.prompt.mock.calls[0]![0]).toContain("continue");
+        expect(transport.prompt.mock.calls[0]![0]).not.toContain(h.row.promptText);
+        expect(h.store.turnAttempts.get(h.key.id)).toMatchObject({ generation: 4, state: "completed", deliveryDone: true,
+          spec: { model: h.row.model, cwd: h.row.cwd }, resumeLookupFailure: { firstFailedUtc: firstDeadline, waiting: false } });
+        expect(h.store.scheduledOccurrences.get(h.key.id)?.settled).toBe(true);
+        expect(h.adapter.sendMessage.mock.calls.some(([, text]) => text.includes("Cancelled"))).toBe(false);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("keeps the first deadline over repeated claims, then leaves manual Resume available", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+        const h = retained();
+        const lookup = vi.fn(async (): Promise<{ locked: boolean; archived: boolean }> => { throw new Error("persistent lookup outage"); });
+        Object.assign(h.adapter, { getThreadLiveState: lookup });
+        await h.orch.runScheduledPrompt(h.row.id, h.key);
+        for (let minute = 1; minute <= 16; minute++) {
+          vi.setSystemTime(start + minute * 60_000); await h.orch.reconcileRemoteRecoveries();
+          await h.orch["settleTrackedContinuations"]();
+        }
+        expect(lookup).toHaveBeenCalledTimes(15);
+        expect(transport.prompt).not.toHaveBeenCalled();
+        expect(h.store.turnAttempts.get(h.key.id)).toMatchObject({ state: "suspended", generation: 16,
+          resumeLookupFailure: { firstFailedUtc: new Date(start).toISOString(), waiting: true } });
+        expect((await h.orch["collectInterruptedRows"]("worker")).find(row => row.id === h.key.id)?.actions).toContain("resume");
+        lookup.mockResolvedValue({ locked: false, archived: true });
+        const manualRun = vi.spyOn(h.orch, "runScheduledPrompt");
+        await h.orch.resumeTurnManually(h.key.id);
+        await manualRun.mock.results.at(-1)!.value;
+        await h.orch["settleTrackedContinuations"]();
+        expect(transport.prompt).toHaveBeenCalledOnce();
+        expect(h.store.turnAttempts.get(h.key.id)?.state).toBe("completed");
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("expires a hung scheduled lookup without letting its late answer continue or alter the retained cause", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      let release!: (state: { locked: boolean; archived: boolean }) => void;
+      try {
+        const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+        const h = retained();
+        const lookup = vi.fn(async (): Promise<{ locked: boolean; archived: boolean }> => { throw new Error("original lookup outage"); });
+        Object.assign(h.adapter, { getThreadLiveState: lookup });
+        await h.orch.runScheduledPrompt(h.row.id, h.key);
+        let entered!: () => void;
+        const started = new Promise<void>(resolve => { entered = resolve; });
+        const blocked = new Promise<{ locked: boolean; archived: boolean }>(resolve => { release = resolve; });
+        lookup.mockImplementation(() => { entered(); return blocked; });
+        vi.setSystemTime(start + 60_000); await h.orch.reconcileRemoteRecoveries(); await started;
+        vi.setSystemTime(start + 15 * 60_000); await h.orch.reconcileRemoteRecoveries();
+        const expired = h.store.turnAttempts.get(h.key.id)!;
+        expect(expired).toMatchObject({ state: "suspended", generation: 3,
+          stalledReason: expect.stringContaining("original lookup outage") });
+        release({ locked: false, archived: false }); await h.orch["settleTrackedContinuations"]();
+        expect(h.store.turnAttempts.get(h.key.id)).toEqual(expired);
+        expect(transport.prompt).not.toHaveBeenCalled(); expect(transport.load).not.toHaveBeenCalled();
+        expect(h.orch["resumeLookupRetries"]?.size).toBe(0);
+      } finally { release?.({ locked: false, archived: false }); vi.useRealTimers(); }
+    });
+
+    it("a never-started occurrence keeps skipped: target unreachable without enrolment", async () => {
+      const h = setup("isolated", "codex", platform), orch = h.make();
+      Object.assign(h.adapter, { getThreadLiveState: vi.fn(async () => { throw new Error("new target outage"); }) });
+      const key = scheduledOccurrenceKey(h.row.id);
+      await orch.runScheduledPrompt(h.row.id, key);
+      expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe("skipped: target unreachable");
+      expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: "completed", promptStarted: false });
+      expect(h.store.turnAttempts.get(key.id)?.resumeLookupFailure).toBeUndefined();
+      expect(transport.prompt).not.toHaveBeenCalled(); expect(transport.fresh).not.toHaveBeenCalled();
+    });
   });
 
   it("a later schedule tick resumes its parked isolated ACP session, preserving the frozen cwd and original prompt", async () => {
@@ -788,25 +927,31 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       expect(transport.prompt).toHaveBeenCalledTimes(1);
     });
 
-  it.each(['live', 'isolated'] as const)("cancels submitted %s work when target preconditions leave only Cancel", async mode => {
+  it.each(['live', 'isolated'] as const)("retains submitted %s work on lookup failure until the operator cancels", async mode => {
     const h = setup(mode); simulateRetiredOwnerProcess();
     const first = h.make(); const key = scheduledOccurrenceKey(h.row.id);
     transport.prompt.mockImplementationOnce(async () => { first.suspendForRestart(); throw new Error('cutoff'); });
     await first.runScheduledPrompt(h.row.id, key);
-    Object.assign(h.adapter, { getThreadLiveState: async () => { throw new Error('synthetic precondition outage'); } });
-    await h.make().runScheduledPrompt(h.row.id, key);
+    const lookup = vi.fn(async () => { throw new Error('synthetic precondition outage'); });
+    Object.assign(h.adapter, { getThreadLiveState: lookup });
+    const recovery = h.make();
+    await recovery.runScheduledPrompt(h.row.id, key);
+    expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: 'suspended', promptStarted: true,
+      stalledReason: expect.stringContaining('synthetic precondition outage') });
+    expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(false);
+    expect(transport.prompt).toHaveBeenCalledTimes(1);
+    expect(h.adapter.sendMessage.mock.calls.some(call => call[1].includes('Cancelled turn'))).toBe(false);
+    lookup.mockClear();
+    expect(await recovery['performWorkflowAction']('cancel', key.id, h.row.channelRef)).toContain('Cancelled');
+    expect(lookup).not.toHaveBeenCalled();
     expect(h.store.turnAttempts.get(key.id)).toMatchObject({ state: 'cancelled', promptStarted: true });
     expect(h.store.scheduledOccurrences.get(key.id)?.settled).toBe(true);
     expect(transport.prompt).toHaveBeenCalledTimes(1);
-    const causes = h.adapter.sendMessage.mock.calls.filter(call => call[1].includes('Cancelled turn'));
-    expect(causes).toHaveLength(1);
-    expect(causes[0]?.[1]).toContain('synthetic precondition outage');
-    expect(causes[0]?.[1]).not.toContain('prompt was never sent');
+    expect(h.store.turnAttempts.get(key.id)?.stalledReason).toContain('synthetic precondition outage');
     Object.assign(h.adapter, { getThreadLiveState: async () => ({ locked: false, archived: false }) });
     transport.prompt.mockResolvedValue({ stopReason: 'end_turn' });
     await h.make().runScheduledPrompt(h.row.id, key);
     expect(transport.prompt).toHaveBeenCalledTimes(1);
-    expect(h.adapter.sendMessage.mock.calls.filter(call => call[1].includes('Cancelled turn'))).toHaveLength(1);
   });
 
   it("freezes identity before publication even if the later runner setup fails", async () => {

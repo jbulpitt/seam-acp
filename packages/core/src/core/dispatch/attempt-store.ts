@@ -114,6 +114,7 @@ export interface TurnAttempt {
    * this evidence. Unresolved safety failures remain quarantined. */
   stalledUtc: string | null;
   stalledReason: string | null;
+  resumeLookupFailure?: { firstFailedUtc: string; cause: string; reason: string | null; waiting: boolean };
   stallNoticeUtc: string | null;
   /** Reason paired with the last delivered notice. Unlike the active stall
    * reason, this survives a reclaim so an identical boot refusal deduplicates. */
@@ -218,6 +219,7 @@ interface TurnAttemptRow {
   stall_notice_utc: string | null; stall_notice_reason: string | null;
   status_card_channel: string | null; status_card_message: string | null; status_card_state_json: string | null;
   reply_audio_json: string | null; automatic_reauth_proof: string | null;
+  resume_lookup_json: string | null;
 }
 
 export class TurnAttemptStore {
@@ -261,6 +263,7 @@ export class TurnAttemptStore {
       "ALTER TABLE turn_attempts ADD COLUMN status_card_state_json TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN reply_audio_json TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN automatic_reauth_proof TEXT",
+      "ALTER TABLE turn_attempts ADD COLUMN resume_lookup_json TEXT",
     ]) {
       try { db.exec(ddl); } catch (err) {
         if (!(err instanceof Error) || !err.message.includes("duplicate column name")) throw err;
@@ -367,6 +370,7 @@ export class TurnAttemptStore {
       updatedUtc: row.updated_utc,
       stalledUtc: row.stalled_utc,
       stalledReason: row.stalled_reason,
+      resumeLookupFailure: row.resume_lookup_json ? JSON.parse(row.resume_lookup_json) : undefined,
       stallNoticeUtc: row.stall_notice_utc,
       stallNoticeReason: row.stall_notice_reason,
     };
@@ -380,11 +384,12 @@ export class TurnAttemptStore {
       }
       if (old && old.generation === 0 && (old.state === "pending" || old.state === "suspended") && old.source === source) {
         this.db.prepare(`UPDATE turn_attempts SET generation=1, owner_boot=?, state='active',
-          identity=?, stalled_reason=NULL,
+          identity=?, stalled_reason=NULL, resume_lookup_json=?,
           stall_notice_reason=CASE WHEN stall_notice_utc IS NOT NULL
             THEN COALESCE(stall_notice_reason, stalled_reason) ELSE stall_notice_reason END,
           updated_utc=? WHERE id=? AND generation=0 AND state IN ('pending','suspended')`)
-          .run(ownerBoot, identity, new Date().toISOString(), spec.id);
+          .run(ownerBoot, identity, source === "schedule" && !operatorResume && old.resumeLookupFailure?.waiting
+            ? JSON.stringify(old.resumeLookupFailure) : null, new Date().toISOString(), spec.id);
       } else if (old) {
         // Two different events wore one throw: a live attempt somebody else is
         // still running, and an id whose recorded origin disagrees with the
@@ -435,12 +440,14 @@ export class TurnAttemptStore {
             "the previous provider process for this attempt is still running");
         }
         this.db.prepare(`UPDATE turn_attempts SET generation=generation+1,
-          owner_boot=?, identity=?, spec_json=?, state='active', stalled_reason=NULL,
+          owner_boot=?, identity=?, spec_json=?, state='active', stalled_reason=NULL, resume_lookup_json=?,
           stall_notice_reason=CASE WHEN stall_notice_utc IS NOT NULL
             THEN COALESCE(stall_notice_reason, stalled_reason) ELSE stall_notice_reason END,
           updated_utc=? WHERE id=? AND state='suspended'`)
           .run(ownerBoot, operatorResume ? identity : old.identity,
-            JSON.stringify(operatorResume ? spec : old.spec), new Date().toISOString(), spec.id);
+            JSON.stringify(operatorResume ? spec : old.spec),
+            source === "schedule" && !operatorResume && old.resumeLookupFailure?.waiting
+              ? JSON.stringify(old.resumeLookupFailure) : null, new Date().toISOString(), spec.id);
       } else {
         this.db.prepare(`INSERT INTO turn_attempts
           (id,generation,owner_boot,state,identity,spec_json,updated_utc,source,delivery_protocol)
@@ -1008,10 +1015,37 @@ export class TurnAttemptStore {
       SET state='suspended',
           stalled_utc=COALESCE(stalled_utc,?),
           stall_notice_utc=CASE WHEN COALESCE(stall_notice_reason, stalled_reason) IS ? THEN stall_notice_utc ELSE NULL END,
-          stalled_reason=?, updated_utc=?
+          stalled_reason=?,
+          resume_lookup_json=CASE WHEN ? IS NOT json_extract(resume_lookup_json, '$.cause')
+            THEN json_set(resume_lookup_json, '$.waiting', json('false')) ELSE resume_lookup_json END,
+          updated_utc=?
       WHERE id=? AND state IN ('pending','active','suspended')
         AND (state != 'suspended' OR stalled_utc IS NULL OR stalled_reason IS NOT ?)`)
-      .run(now, reason, reason, now, id, reason).changes === 1;
+      .run(now, reason, reason, reason, now, id, reason).changes === 1;
+  }
+
+  recordResumeLookupFailure(a: TurnAttempt, cause: string, now = new Date().toISOString()): TurnAttempt["resumeLookupFailure"] {
+    const current = this.get(a.id);
+    if (!current || current.state !== "suspended" || current.generation !== a.generation
+      || current.ownerBoot !== a.ownerBoot || current.stalledReason !== a.stalledReason) return;
+    const failure = { firstFailedUtc: current.resumeLookupFailure?.firstFailedUtc ?? now,
+      cause, reason: current.stalledReason, waiting: true };
+    const changed = this.db.prepare(`UPDATE turn_attempts SET resume_lookup_json=?
+      WHERE id=? AND generation=? AND owner_boot=? AND state='suspended'`)
+      .run(JSON.stringify(failure), a.id, a.generation, a.ownerBoot).changes;
+    return changed ? failure : undefined;
+  }
+
+  resolveResumeLookupFailure(a: TurnAttempt): void {
+    this.db.prepare(`UPDATE turn_attempts SET resume_lookup_json=json_set(resume_lookup_json, '$.waiting', json('false'))
+      WHERE id=? AND generation=? AND owner_boot=? AND state IN ('active','suspended') AND resume_lookup_json IS NOT NULL`)
+      .run(a.id, a.generation, a.ownerBoot);
+  }
+
+  /** Boot hydration only; the reconciliation tick uses its in-memory index. */
+  listResumeLookupFailures(): TurnAttempt[] {
+    return (this.db.prepare(`SELECT * FROM turn_attempts WHERE state='suspended'
+      AND json_extract(resume_lookup_json, '$.waiting')=1`).all() as TurnAttemptRow[]).map(row => this.decode(row));
   }
 
   /** A parked prompt the agent refused before any output was never delivered. */

@@ -99,6 +99,7 @@ export function localBridgeWiring(
     mcpServersForBridgeSpawn: sessionId => buildSeamMcpServerEntry(port, registry.peek(sessionId) ?? registry.mint(sessionId)),
     isBridgeSession: () => true,
     muxForSession: () => mux,
+    muxForLocation: () => mux,
     bindSessionLocation: () => {},
   };
 }

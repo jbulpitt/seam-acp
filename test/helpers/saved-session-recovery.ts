@@ -154,7 +154,7 @@ export async function savedSessionHost(options: {
       defaultAgentId: "codex", defaultModel: "default",
       threadPresets: new Map([record.channelRef, ...additionalThreads].map(thread => [thread, { location: "fixture" }])),
       seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
-        bindSessionLocation: () => {}, muxForSession: () => mux } });
+        bindSessionLocation: () => {}, muxForLocation: () => mux } });
     routers.push(router);
     return router;
   }

@@ -867,7 +867,7 @@ export class ConfigApplyPlan {
           .some(field => before[field].value !== effective[field].value);
       }
       if (opts.retireRuntime && restartRequested) await this.runtime.applySavedSelection(committed, before,
-        { reload: prepared.kind === "json" });
+        { reload: prepared.kind === "json", keepSessionOnCwdChange: true });
       mutationStarted = false;
       if (opts.applyName) await this.identityEffects.flush(committed.id);
       return { ok: true, record: committed, effective, restartRequested,
@@ -1045,7 +1045,7 @@ export class ConfigApplyPlan {
       );
     }
 
-    await this.runtime.applySavedSelection(this.store.get(record.id) ?? record, before, { reload: true });
+    await this.runtime.applySavedSelection(this.store.get(record.id) ?? record, before, { reload: true, keepSessionOnCwdChange: true });
     if (this.router.hasPendingRuntimeTransition(record.id)) notes.push("Settings saved; applies when the current reply finishes.");
 
     this.settings!.store.presets.recordApplication(record.id, preset);

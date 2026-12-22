@@ -75,6 +75,8 @@ export interface SeamMcpWiring {
   mcpServersForBridgeSpawn?: (sessionId: string) => McpServer | undefined;
   /** Mux of the connected bridge this session is bound to, if any. */
   muxForSession?: (sessionId: string) => (MuxHandle & Partial<BridgeHealthSource>) | undefined;
+  /** Connection selected by execution location, independent of a live session's map. */
+  muxForLocation?: (location: string) => (MuxHandle & Partial<BridgeHealthSource>) | undefined;
   /**
    * Bind `sessionId` to its execution bridge. Local is a real bridge (#575).
    */
@@ -82,7 +84,7 @@ export interface SeamMcpWiring {
 }
 
 /** Execution transport is required even when the optional MCP tools are off. */
-export type ExecutionBridgeWiring = Required<Pick<SeamMcpWiring, "isBridgeSession" | "muxForSession">>;
+export type ExecutionBridgeWiring = Required<Pick<SeamMcpWiring, "isBridgeSession" | "muxForLocation">> & Pick<SeamMcpWiring, "muxForSession">;
 
 /** Inputs `startRuntime` uses to construct and spawn an AgentRuntime. */
 export interface RuntimeSpawnPlan {
@@ -366,6 +368,7 @@ export class SessionRouter {
   private cancelElicitations?: CancelElicitationsFn;
 
   private readonly runtimes = new Map<string, AgentRuntime>();
+  private readonly runtimeLocations = new WeakMap<AgentRuntime, string>();
   private readonly creationLocks = new Map<string, Promise<AgentRuntime>>();
   private readonly lastStartFailure = new Map<string, { at: number; cause: string }>();
   private readonly startFailureCooldownMs = 30_000;
@@ -373,9 +376,10 @@ export class SessionRouter {
    * turns wait on this barrier before respawning the same durable session. */
   private readonly retirements = new Map<string, Promise<void>>();
   private readonly pendingRuntimeTransitions = new Map<string, {
-    apply: () => Promise<void>;
+    apply: (keepSessionOnCwdChange?: boolean) => Promise<void>;
     applying?: Promise<void>;
     reload?: boolean;
+    keepSessionOnCwdChange?: boolean;
   }>();
   private readonly runtimeIdleTtlMs: number;
   private readonly turnStalenessBoundMs: number;
@@ -444,8 +448,8 @@ export class SessionRouter {
     this.defaultPermissionModes = opts.defaultPermissionModes ?? new Map();
     this.mcpServers = opts.mcpServers ?? [];
     this.seamMcp = opts.seamMcp;
-    this.executionBridge = opts.executionBridge ?? (opts.seamMcp?.isBridgeSession && opts.seamMcp.muxForSession
-      ? { isBridgeSession: opts.seamMcp.isBridgeSession, muxForSession: opts.seamMcp.muxForSession } : undefined);
+    this.executionBridge = opts.executionBridge ?? (opts.seamMcp?.isBridgeSession && opts.seamMcp.muxForLocation
+      ? { isBridgeSession: opts.seamMcp.isBridgeSession, muxForLocation: opts.seamMcp.muxForLocation } : undefined);
     this.bindSessionLocationFn = opts.bindSessionLocation ?? opts.seamMcp?.bindSessionLocation;
     this.channelPresets = opts.channelPresets ?? new Map();
     this.threadPresets = opts.threadPresets ?? new Map();
@@ -986,7 +990,7 @@ export class SessionRouter {
   hasPendingRuntimeTransition(sessionId: string): boolean { return this.pendingRuntimeTransitions.has(sessionId); }
 
   /** Keep a busy runtime's selection until its prompt ends; apply before reuse. */
-  async transitionWhenIdle(sessionId: string, apply: () => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean }): Promise<void> {
+  async transitionWhenIdle(sessionId: string, apply: (keepSessionOnCwdChange?: boolean) => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean; cwdChanged?: boolean; keepSessionOnCwdChange?: boolean }): Promise<void> {
     const applying = this.pendingRuntimeTransitions.get(sessionId)?.applying;
     if (applying) await applying;
     this.queueRuntimeTransition(sessionId, apply, opts);
@@ -994,12 +998,15 @@ export class SessionRouter {
   }
 
   /** Register a committed selection without touching its current execution. */
-  queueRuntimeTransition(sessionId: string, apply: () => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean }): void {
+  queueRuntimeTransition(sessionId: string, apply: (keepSessionOnCwdChange?: boolean) => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean; cwdChanged?: boolean; keepSessionOnCwdChange?: boolean }): void {
     // Coalesce saves; a seeded attachment supersedes an earlier reset.
     if (opts?.replacePending || !this.pendingRuntimeTransitions.has(sessionId)) {
-      this.pendingRuntimeTransitions.set(sessionId, { apply, ...(opts?.reload ? { reload: true } : {}) });
-    } else if (opts?.reload) {
-      this.pendingRuntimeTransitions.get(sessionId)!.reload = true;
+      this.pendingRuntimeTransitions.set(sessionId, { apply, ...(opts?.reload ? { reload: true } : {}),
+        ...(opts?.cwdChanged ? { keepSessionOnCwdChange: opts.keepSessionOnCwdChange === true } : {}) });
+    } else {
+      const pending = this.pendingRuntimeTransitions.get(sessionId)!;
+      if (opts?.reload) pending.reload = true;
+      if (opts?.cwdChanged) pending.keepSessionOnCwdChange = pending.keepSessionOnCwdChange !== false && opts.keepSessionOnCwdChange === true;
     }
   }
 
@@ -1009,7 +1016,7 @@ export class SessionRouter {
     if (!pending) return;
     const runtime = this.runtimes.get(sessionId);
     pending.applying ??= Promise.resolve().then(async () => {
-      await pending.apply();
+      await pending.apply(pending.keepSessionOnCwdChange);
       if (pending.reload && runtime && this.runtimes.get(sessionId) === runtime) {
         await this.invalidate(sessionId, { clearAcpSession: false });
       }
@@ -1018,7 +1025,8 @@ export class SessionRouter {
       const current = this.runtimes.get(sessionId);
       if (runtime && current === runtime) await this.invalidate(sessionId, { clearAcpSession: false });
       else if (current && this.pendingRuntimeTransitions.get(sessionId) === pending) {
-        this.queueRuntimeTransition(sessionId, pending.apply, { replacePending: true, reload: pending.reload });
+        this.queueRuntimeTransition(sessionId, pending.apply, { replacePending: true, reload: pending.reload,
+          cwdChanged: pending.keepSessionOnCwdChange !== undefined, keepSessionOnCwdChange: pending.keepSessionOnCwdChange });
       }
       throw err;
     }).finally(() => {
@@ -1028,7 +1036,7 @@ export class SessionRouter {
   }
 
   /** The shared idle transition for a saved selection, including retained adoption. */
-  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription): Promise<void> {
+  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false): Promise<void> {
     const after = this.describeConfig(record);
     const cwdChanged = before.cwd?.value !== after.cwd?.value;
     const agentChanged = before.agent.value !== after.agent.value;
@@ -1064,9 +1072,9 @@ export class SessionRouter {
     }
 
     if (cwdChanged) {
-      await this.invalidate(record.id, { clearAcpSession: true, clearStartFailure: true,
+      await this.invalidate(record.id, { clearAcpSession: !keepSessionOnCwdChange, clearStartFailure: true,
         bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
-        operatorIntent: "replace-session" });
+        ...(keepSessionOnCwdChange ? {} : { operatorIntent: "replace-session" as const }) });
       return;
     }
 
@@ -1473,7 +1481,7 @@ export class SessionRouter {
     const cached = this.runtimes.get(record.id);
     if (cached || this.creationLocks.has(record.id) || this.retirements.has(record.id)) return cached;
     const plan = this.planRuntimeSpawn(record, true);
-    const mux = this.executionBridge?.muxForSession(record.id);
+    const mux = this.executionBridge?.muxForLocation(plan.location);
     if (!mux?.adopt || mux.isBound?.(slot.slot)) return undefined;
     const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
     const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
@@ -1612,7 +1620,7 @@ export class SessionRouter {
     if (!this.executionBridge?.isBridgeSession(record.id)) {
       throw new Error(`Session ${record.id} has no execution bridge binding`);
     }
-    const mux = this.executionBridge.muxForSession(record.id);
+    const mux = this.executionBridge.muxForLocation(location);
     if (!mux) {
       // Refuse this host-bound session only. Other bridge locations and all
       // non-agent control-plane surfaces remain available (#575 blast radius).
@@ -1657,8 +1665,9 @@ export class SessionRouter {
     const location =
       locationOverride ??
       resolveThreadLocation({ threadPresets: this.threadPresets }, record.channelRef);
-    // Saved selections do not reroute a reply still owned by the cached runtime.
-    if (!this.runtimes.has(record.id)) this.bindSessionLocationFn?.(record.id, location);
+    const runtime = this.runtimes.get(record.id);
+    const executionLocation = runtime ? this.runtimeLocations.get(runtime) : location;
+    if (executionLocation !== undefined) this.bindSessionLocationFn?.(record.id, executionLocation);
     return location;
   }
 
@@ -1743,7 +1752,7 @@ export class SessionRouter {
 
   private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }): Promise<AgentRuntime> {
     const plan = this.planRuntimeSpawn(record);
-    const mux = this.executionBridge?.muxForSession(record.id);
+    const mux = this.executionBridge?.muxForLocation(plan.location);
     if (record.acpSessionId && mux?.adopt && plan.bridgeHealth?.sendCmd) {
       const reply = await plan.bridgeHealth.sendCmd("listSlots", {}) as { health?: BridgeSlotHealth[] };
       const slot = reply.health?.find(row => row.alive && this.retainedSlotSession(plan.location, row)?.id === record.id);
@@ -1875,6 +1884,7 @@ export class SessionRouter {
         ? { loadSessionTimeoutMs: this.sessionLoadTimeoutMs }
         : {}),
     });
+    this.runtimeLocations.set(runtime, location);
     runtime.modelOverride = model;
     runtime.effortOverride = effort;
     return runtime;

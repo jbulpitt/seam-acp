@@ -115,6 +115,7 @@ async function fixture(agent = "claude", realHosts = false) {
     }
     wiring.bindSessionLocation = (id, host) => hub.markSessionBridge(id, host);
     wiring.muxForSession = id => hub.get(hub.sessionBridgeId(id)!)?.mux;
+    wiring.muxForLocation = location => hub.get(location)?.mux;
   }
   const router = new SessionRouter({
     store, logger, profiles, modelCatalog, threadPresets, defaultAgentId: agent,
@@ -137,6 +138,7 @@ async function fixture(agent = "claude", realHosts = false) {
   const { plan, runtime } = createConfigFacades({
     store, router, mutation, modelCatalog, logger, bridgeHub: hub ?? localBridgeHub(profiles, dir, wiring),
     config: { REPOS_ROOT: dir, channelPresets: new Map(), threadPresets } as Config,
+    resolveRequestedRepoPath: async (_channel, requested) => requested,
     identityCommitted: async () => {}, persistConfig: (record, cfg) => { record.configJson = store.writeConfig(cfg); store.upsert(record); }, repoDisplay: repo => repo ?? "",
     unregisteredAgentMessage: (_id, fallback) => fallback, parkedSelectMessage: () => null,
   });
@@ -185,7 +187,8 @@ describe("saved settings during an active reply", () => {
       if (entry === "configure") expect((await h.runtime.configure(h.record, store.get(h.record.id)!, { agent: "claude@other" }, actor)).ok).toBe(true);
       if (entry === "card") expect((await h.save({ location: "other" })).ok).toBe(true);
       expect(h.router.describeConfig(store.get(h.record.id)!).location.value).toBe("other");
-      // Verification plans must not move attachment/implicit host operations either.
+      // A direct isolated writer can overwrite the map; planning repairs it from the cached owner.
+      h.hub!.markSessionBridge(h.record.id, "other");
       h.router.planRuntimeSpawn(store.get(h.record.id)!);
       expect(h.hub!.sessionBridgeId(h.record.id)).toBe("local");
       expect((await h.hub!.readAttachmentForSession(h.record.id, dir, "proof.txt"))?.bytes.toString()).toBe("attachment from local");
@@ -221,13 +224,37 @@ describe("saved settings during an active reply", () => {
     } finally { vi.restoreAllMocks(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
   });
 
+  it.each(["keep-keep", "keep-fresh", "fresh-keep", "keep-agent"])("coalesces repo policies with fresh winning: %s", async order => {
+    const h = await fixture(), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    const first = path.join(dir, "first-repo"), second = path.join(dir, "second-repo");
+    fs.mkdirSync(first); fs.mkdirSync(second);
+    const keep = async (repo: string) => expect((await applySet(h, setRequest({ repo }))).ok).toBe(true);
+    const fresh = async (cwd: string) => expect((await h.save({ cwd })).ok).toBe(true);
+    try {
+      if (order === "fresh-keep") { await fresh(first); await keep(second); }
+      else {
+        await keep(first);
+        if (order === "keep-fresh") await fresh(second);
+        else if (order === "keep-agent") expect((await applySet(h, setRequest({ agent: "codex" }))).ok).toBe(true);
+        else await keep(second);
+      }
+      expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+      expect((h.warm as any).disposed).toBe(false);
+      (h.warm as any).finishPrompt(); await running;
+      expect((await h.next()).getSessionInfo()?.sessionId).toBe(order === "keep-keep" ? "existing-context"
+        : order === "keep-agent" ? "fresh-codex" : "fresh-claude");
+      expect((h.warm as any).disposeCalls).toBe(1);
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
   it.each(["model", "effort"] as const)("retires a failed deferred %s setter instead of reusing the old selection", async field => {
     const h = await fixture("copilot"), running = h.warm.prompt("original request");
     void running.catch(() => {});
     const cause = new Error(`provider rejected ${field} once`);
     const setter = vi.spyOn(h.warm, field === "model" ? "setModel" : "setConfigOption").mockRejectedValueOnce(cause);
     try {
-      expect((await applySet(h, setRequest({ [field]: field === "model" ? "new" : "high" }))).ok).toBe(true);
+      expect((await applySet(h, setRequest({ [field]: field === "model" ? "new" : "high", ...(field === "model" ? { effort: "low" } : {}) }))).ok).toBe(true);
       (h.warm as any).finishPrompt(); await running;
       await expect(h.next()).rejects.toBe(cause);
       expect(h.router.getRuntime(h.record.id)).toBeUndefined();
@@ -237,6 +264,29 @@ describe("saved settings during an active reply", () => {
       expect(next).not.toBe(h.warm);
       const following = next.prompt("next request"); (next as any).finishPrompt();
       expect(await following).toMatchObject({ model: field === "model" ? "new" : "old", effort: field === "effort" ? "high" : "low" });
+    } finally { setter.mockRestore(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it.each(["model", "effort"] as const)("an always-rejecting %s selection reports its cause without requeueing forever", async field => {
+    const h = await fixture("copilot"), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    const cause = new Error(`provider always rejects ${field}`);
+    const rejectSelection = vi.fn(async () => { throw cause; });
+    const setter = vi.spyOn(h.warm, field === "model" ? "setModel" : "setConfigOption").mockImplementation(rejectSelection);
+    try {
+      expect((await applySet(h, setRequest(field === "model" ? { model: "new", effort: "low" } : { effort: "high" }))).ok).toBe(true);
+      (h.warm as any).finishPrompt(); await running;
+      await expect(h.next()).rejects.toBe(cause);
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+      const load = vi.spyOn((h.warm as any).constructor.prototype, "loadSession").mockImplementation(rejectSelection);
+      try {
+        await expect(h.next()).rejects.toBe(cause);
+        await expect(h.next()).rejects.toThrow(cause.message);
+        expect(rejectSelection).toHaveBeenCalledTimes(2);
+        expect(h.router.getRuntime(h.record.id)).toBeUndefined();
+        expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+        expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+      } finally { load.mockRestore(); }
     } finally { setter.mockRestore(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
   });
 
@@ -250,7 +300,7 @@ describe("saved settings during an active reply", () => {
     let applying: Promise<unknown> | undefined, replacementTurn: Promise<unknown> | undefined;
     let replacement: typeof h.warm | undefined;
     try {
-      expect((await applySet(h, setRequest({ model: "new" }))).ok).toBe(true);
+      expect(await applySet(h, setRequest({ model: "new", effort: "low" }))).toMatchObject({ ok: true });
       (h.warm as any).finishPrompt(); await running;
       applying = h.next(); void applying.catch(() => {}); await reached;
       await h.warm.detach();
@@ -295,7 +345,7 @@ describe("saved settings during an active reply", () => {
         const next = await h.next();
         expect(load).not.toHaveBeenCalled();
         expect(next.getSessionInfo()?.sessionId).toBe(`fresh-${agent}`);
-        expect(store.get(h.record.id)?.repoPath).toBe(repo);
+        expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(repo);
       } finally { load.mockRestore(); }
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
   });

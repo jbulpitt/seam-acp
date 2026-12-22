@@ -40,7 +40,7 @@ it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, b
       const router = new SessionRouter({ store: h.store, logger, profiles: [profile], modelCatalog: catalog,
         defaultAgentId: "codex", defaultModel: "old", defaultCwd: h.root, threadPresets,
         seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
-          bindSessionLocation: () => {}, muxForSession: () => h.mux } });
+          bindSessionLocation: () => {}, muxForLocation: () => h.mux } });
       routers.push(router);
       return router;
     };

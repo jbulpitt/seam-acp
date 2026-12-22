@@ -13947,12 +13947,14 @@ export class Orchestrator {
     }
 
     const settled = opts.lifecycle.settled;
+    let renderFailure: string | undefined;
+    const noteRenderError = (err: unknown) => { renderFailure = err instanceof Error ? err.message : String(err); };
     const paint = async (view: CardView): Promise<boolean> => {
       const shaped = completionView(view, { settled, expiredNote: LONG_JOB_CARD_EXPIRED_NOTE });
       if (!settled) {
         // `refresh` is a no-op once the card has settled, so this cannot
         // resurrect controls even if expiry lands between the check and here.
-        return opts.lifecycle.refresh(shaped);
+        return opts.lifecycle.refresh(shaped, noteRenderError);
       }
       try {
         // Bypasses the settle guard on purpose — `refresh` paints CONTROLS and
@@ -13961,6 +13963,7 @@ export class Orchestrator {
         await opts.lifecycle.renderSettledResult(shaped);
         return true;
       } catch (err) {
+        noteRenderError(err);
         this.logger.debug({ err }, "long job: settled-card render failed");
         return false;
       }
@@ -13973,6 +13976,9 @@ export class Orchestrator {
         ? [opts.view, { ...opts.view, files: [] }]
         : [opts.view];
     for (const attempt of attempts) {
+      if (attempt !== opts.view && renderFailure !== undefined) {
+        attempt.content = [attempt.content, `⚠️ File was not attached: ${renderFailure}`].filter(Boolean).join("\n");
+      }
       if (await paint(attempt)) return settled ? "inert" : "live";
     }
 

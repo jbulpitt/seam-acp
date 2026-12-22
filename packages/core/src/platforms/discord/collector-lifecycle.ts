@@ -209,12 +209,13 @@ export class CardLifecycle {
    * after the card has settled is ignored: a spent card must never regain
    * controls.
    */
-  async refresh(view: CardView): Promise<boolean> {
+  async refresh(view: CardView, onRenderError?: (err: unknown) => void): Promise<boolean> {
     if (this.settledState) return false;
     try {
       await this.host.render(view);
     } catch (err) {
       this.host.onError?.(err, "repeatable", "refresh");
+      onRenderError?.(err);
       return false;
     }
     return true;

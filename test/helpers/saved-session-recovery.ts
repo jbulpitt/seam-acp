@@ -39,6 +39,7 @@ export async function savedSessionHost(options: {
   connectionFailure?: boolean;
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
+  runtimeIdleTtlMs?: number;
 } & Partial<SessionExecutables> = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-797-"));
   const failure = path.join(root, "load.failure");
@@ -147,6 +148,7 @@ export async function savedSessionHost(options: {
   const notices: Array<{ channel: unknown; text: string }> = [];
   function makeRouter(additionalThreads: readonly string[] = []) {
     const router = new SessionRouter({ logger, store, profiles: [profile], modelCatalog: catalog,
+      runtimeIdleTtlMs: options.runtimeIdleTtlMs,
       defaultAgentId: "codex", defaultModel: "default",
       threadPresets: new Map([record.channelRef, ...additionalThreads].map(thread => [thread, { location: "fixture" }])),
       seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,

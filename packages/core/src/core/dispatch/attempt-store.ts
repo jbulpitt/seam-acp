@@ -6,6 +6,7 @@ import type { TurnStatusSnapshot } from "../status-panel.js";
 import { compareExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
+import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX } from "./recovery-story.js";
 
 export interface ReplyAudio {
   requestKey: string;
@@ -371,6 +372,9 @@ export class TurnAttemptStore {
   claim(spec: DispatchSpec, identity: string, ownerBoot: string, source: TurnAttempt["source"] = "dispatch", operatorResume = false): TurnAttempt {
     return this.db.transaction(() => {
       const old = this.get(spec.id);
+      if (old?.state === "suspended" && isAwaitingReauth(old.stalledReason)) {
+        throw DispatchSuspendedError.defect(spec.id, old.stalledReason);
+      }
       if (old && old.generation === 0 && (old.state === "pending" || old.state === "suspended") && old.source === source) {
         this.db.prepare(`UPDATE turn_attempts SET generation=1, owner_boot=?, state='active',
           identity=?, stalled_reason=NULL,
@@ -598,12 +602,33 @@ export class TurnAttemptStore {
 
   /** Release a suspended owner after disarm or loss, preserving continuation facts. */
   releaseLostRemoteRecovery(a: TurnAttempt, binding: RemoteRecoveryBinding): boolean {
-    return this.db.prepare(`UPDATE turn_attempts
+    return this.db.transaction(() => {
+      const current = this.get(a.id);
+      if (current?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) && !this.canConfirmReauth(a.id)) return false;
+      return this.db.prepare(`UPDATE turn_attempts
       SET runtime_json=NULLIF(json_remove(runtime_json, '$.remoteRecovery'), '{}'), updated_utc=?
       WHERE id=? AND generation=? AND state='suspended'
+        AND COALESCE(stalled_reason, '') NOT LIKE ?
+        AND COALESCE(stalled_reason, '') NOT LIKE ?
         AND json_extract(runtime_json, '$.remoteRecovery.submissionId')=?
         AND json_extract(runtime_json, '$.remoteRecovery.slot')=?`)
-      .run(new Date().toISOString(), a.id, a.generation, binding.submissionId, binding.slot).changes === 1;
+      .run(new Date().toISOString(), a.id, a.generation, `${REAUTH_WAITING_PREFIX}%`,
+        `${REAUTH_CHECKING_TEXT}%`, binding.submissionId, binding.slot).changes === 1;
+    }).immediate();
+  }
+
+  /** Sign-in cannot select an older submitted task from a shared session. */
+  canConfirmReauth(id: string): boolean {
+    const current = this.get(id);
+    const binding = current?.remoteRecovery;
+    if (!current?.promptStarted || !binding) return true;
+    // Terminal peers still changed the session head; settling them is not task evidence.
+    return !this.db.prepare(`SELECT 1 FROM turn_attempts
+      WHERE acp_session_id=? AND id<>? AND prompt_started=1
+        AND json_extract(runtime_json, '$.remoteRecovery.location')=?
+        AND json_extract(runtime_json, '$.remoteRecovery.slot')=?
+        AND json_extract(runtime_json, '$.remoteRecovery.acpSessionId')=? LIMIT 1`)
+      .get(binding.acpSessionId, id, binding.location, binding.slot, binding.acpSessionId);
   }
 
   /** Adopt a bridge-completed result without claiming or prompting again. */

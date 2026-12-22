@@ -7,13 +7,14 @@
  * prefix. Resume text is the existing recovery story, so the original prompt
  * is not sent again.
  *
- * The card and automatic checks both call `acceptReauthWait`. Checks use the
- * existing reconciliation tick; this module owns neither timers nor prompts.
+ * The sign-in confirmation card calls `acceptReauthWait`; a timer or bridge
+ * hello does not establish that provider authentication changed.
  */
 import { DispatchSuspendedError } from "./dispatch/attempt-store.js";
 import {
   REAUTH_COMPLETED_PREFIX,
   REAUTH_WAITING_PREFIX,
+  isAwaitingReauth,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -28,7 +29,9 @@ const REASON_MAX = 500;
 export const REAUTH_WAITING_TEXT = `${REAUTH_WAITING_PREFIX} provider authentication expired`;
 export const REAUTH_COMPLETED_TEXT =
   `${REAUTH_COMPLETED_PREFIX} provider authentication was completed outside this turn`;
-export const REAUTH_CHECKING_TEXT = `${REAUTH_COMPLETED_PREFIX} rechecking provider sign-in`;
+export const SHARED_REAUTH_TASK_REFUSAL =
+  "This shared session has multiple recorded tasks. Sign-in confirmation cannot identify which submitted task to continue; the work and receipts remain parked.";
+export { isAwaitingReauth, REAUTH_CHECKING_TEXT } from "./dispatch/recovery-story.js";
 
 export type ReauthDecision =
   | { action: "retry"; reason: string }
@@ -121,10 +124,6 @@ export class ReauthParked extends Error {
   }
 }
 
-export function isAwaitingReauth(reason: string | null | undefined): reason is string {
-  return typeof reason === "string" && reason.startsWith(REAUTH_WAITING_PREFIX);
-}
-
 export function reauthWaitingSince(attempt: { stalledReason?: string | null; stalledUtc?: string | null; updatedUtc: string }): string {
   return attempt.stalledReason?.match(/(?:^|\s)since=(\S+)/)?.[1] ?? attempt.stalledUtc ?? attempt.updatedUtc;
 }
@@ -184,12 +183,11 @@ export function reauthWaitNotice(park: ReauthPark, context?: ReauthNoticeContext
   if (park.loopbackRejected) {
     lines.push("The failure offered a loopback callback on the wrong host. That address is not the link to open.");
   }
-  lines.push("Seam also rechecks automatically after bridge reconnects and with growing backoff.");
   lines.push(context
     ? `After signing in, use ‘Authentication is done — continue’. ${context.promptStarted === false
       ? "The pending prompt has not been sent; it will be sent once."
       : "The original prompt will not be replayed."}`
-    : "The parked attempt continues after sign-in, automatically or using the button.");
+    : "After signing in, use ‘Authentication is done — continue’. The parked attempt stays recorded.");
   return lines.join("\n");
 }
 
@@ -214,6 +212,7 @@ export function parkReauthAttempt(
 export interface ReauthAttemptStore {
   get(id: string): (RecoveryAttemptSource & { state?: string }) | null;
   markStalled(id: string, reason: string, now?: string): boolean;
+  canConfirmReauth?(id: string): boolean;
 }
 
 /**
@@ -225,13 +224,11 @@ export function acceptReauthWait(
   store: ReauthAttemptStore,
   attemptId: string,
   now: Date = new Date(),
-  automatic = false,
 ): RecoveryRender | null {
   const before = store.get(attemptId);
   if (!before || before.state !== "suspended" || !isAwaitingReauth(before.stalledReason)) return null;
-  store.markStalled(attemptId, automatic
-    ? `${REAUTH_CHECKING_TEXT} since=${reauthWaitingSince({ ...before, updatedUtc: before.updatedUtc ?? now.toISOString() })}`
-    : REAUTH_COMPLETED_TEXT);
+  if (store.canConfirmReauth?.(attemptId) === false) return null;
+  store.markStalled(attemptId, REAUTH_COMPLETED_TEXT);
   const after = store.get(attemptId);
   if (!after?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX)) return null;
   const facts = recoveryFactsFromAttempt(after, now);

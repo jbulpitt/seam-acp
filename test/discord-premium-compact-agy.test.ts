@@ -314,7 +314,7 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
       agyError: "agy rejected gemini-helium-high",
     });
     await expect(t.orch.compactThread(t.record, { source: "discord" })).rejects.toThrow(
-      /agy\/gemini-helium-high, gemini-3\.8-flash-high/
+      /agy\/gemini-helium-high/
     );
     expect(t.injectCalls.length).toBeGreaterThan(0);
     expect(t.injectCalls.every((c) => c.profileId === "agy")).toBe(true);

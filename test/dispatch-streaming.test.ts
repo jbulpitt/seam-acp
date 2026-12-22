@@ -191,6 +191,76 @@ afterEach(() => {
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
+describe("bounded dispatch streaming", () => {
+  it.each([
+    { name: "queued soft callback", body: "A".repeat(9951) + "\n\nTAIL-1211" },
+    { name: "forced long prefix before an open link", body: "B".repeat(8957) + "[open](https://example.test/unfinished" },
+    { name: "ordinary closed link", body: "Normal line\nwith [closed](https://example.test/ok) and terminal text." },
+    { name: "terminal open link", body: "[open](https://example.test/" + "u".repeat(4300) },
+  ])("records and acknowledges the complete intended output once for $name", async ({ body }) => {
+    const gate = () => {
+      let release!: () => void;
+      const waiting = new Promise<void>(resolve => { release = resolve; });
+      return { waiting, release };
+    };
+    const first = gate(), ack = gate(), fed = gate();
+    const lead = "START-1211 " + "s".repeat(900);
+    const log: string[] = [], warnings: any[] = [];
+    const logger = pino({ level: "warn" }, { write: line => { warnings.push(JSON.parse(line)); } }) as unknown as Logger;
+    const rt = fakeRuntime([], log);
+    let handler: any;
+    rt.onEvent = h => { handler = h; };
+    const chunks = [lead + "\n\n", body.slice(0, 1), body.slice(1)];
+    const prompt = vi.spyOn(rt, "prompt").mockImplementation(async (_text: string, _attachments: unknown, opts: any) => {
+      await opts.onRemoteRecovery({ version: 1, slot: 11, submissionId: "synthetic-bounds-1211",
+        acpSessionId: "acp-1", delegatedUtc: new Date().toISOString() });
+      await handler({ kind: "agent-text", text: chunks[0] });
+      await first.waiting;
+      for (const text of chunks.slice(1)) await handler({ kind: "agent-text", text });
+      fed.release();
+      return { stopReason: "end_turn" };
+    });
+    const { adapter } = spyAdapter(log);
+    const attempted: Array<{ text: string; nonce: string }> = [], visible: string[] = [];
+    const receipts = new Map<string, MessageRef>();
+    vi.spyOn(adapter, "sendMessage").mockImplementation(async (channel, text, delivery?: any) => {
+      if (delivery?.nonce) {
+        attempted.push({ text, nonce: delivery.nonce });
+        if (text.length > 2000) throw Object.assign(new Error("synthetic content exceeds 2000"), { code: 50035, status: 400 });
+        if (text === lead) { first.release(); await ack.waiting; }
+        visible.push(text);
+        receipts.set(delivery.nonce, { channel, id: `message-${visible.length}` });
+      }
+      return { channel, id: `message-${visible.length}` };
+    });
+    Object.assign(adapter, { findMessageByNonce: async (_channel: ChannelRef, nonce: string) => receipts.has(nonce)
+      ? { status: "found", message: receipts.get(nonce) } : { status: "absent" } });
+    const orch = makeOrch({ dataDir, rt, adapter, logger });
+    const turn = orch.dispatchInjectTurn(baseSpec({ id: "bounds-1211", returnTo: "thread-caller" }));
+    try { await fed.waiting; }
+    finally { ack.release(); await turn; }
+    const result = await turn;
+    await orch.reconcileRemoteRecoveries();
+    const attempt = (orch as any).store.turnAttempts.get("bounds-1211");
+    const expected = lead + body;
+    expect(Math.max(...attempted.map(part => part.text.length))).toBeLessThanOrEqual(1800);
+    expect(visible.join("")).toBe(expected);
+    expect(attempted.map(part => part.text)).toEqual(visible);
+    expect(new Set(attempted.map(part => part.nonce)).size).toBe(visible.length);
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(result.output).toBe(chunks.join(""));
+    expect(attempt).toMatchObject({ state: "completed", deliveryDone: true, deliveryAbandonedReason: null, deliveryUncertainReason: null });
+    expect(attempt.outcome.output).toBe(chunks.join(""));
+    expect(attempt.deliveryPayload).toMatchObject({ kind: "messages", texts: visible, stream: { delivered: visible.length } });
+    expect(attempt.deliveryPayload.texts.join("")).toBe(expected);
+    expect(warnings.filter(row => row.msg === "assistant text send failed")).toEqual([]);
+    const pending = (await readdir(dispatchDirs(dataDir).pending)).filter(f => f.endsWith(".json"));
+    expect(pending).toHaveLength(1);
+    const onward = JSON.parse(await readFile(path.join(dispatchDirs(dataDir).pending, pending[0]!), "utf8"));
+    expect(onward.prompt).toContain(chunks.join(""));
+  });
+});
+
 describe("completed dispatch voice replies", () => {
   const reply = "The destination thread gets a voice reply.";
   const ogg = Buffer.from("voice fixture");

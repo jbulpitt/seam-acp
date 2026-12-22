@@ -919,15 +919,19 @@ export class TurnAttemptStore {
       SET state='suspended',
           stalled_utc=COALESCE(stalled_utc,?),
           stall_notice_utc=CASE WHEN COALESCE(stall_notice_reason, stalled_reason) IS ? THEN stall_notice_utc ELSE NULL END,
-          stalled_reason=?, updated_utc=?
+          stalled_reason=?,
+          resume_lookup_json=CASE WHEN ? IS NOT json_extract(resume_lookup_json, '$.cause')
+            THEN json_set(resume_lookup_json, '$.waiting', json('false')) ELSE resume_lookup_json END,
+          updated_utc=?
       WHERE id=? AND state IN ('pending','active','suspended')
         AND (state != 'suspended' OR stalled_utc IS NULL OR stalled_reason IS NOT ?)`)
-      .run(now, reason, reason, now, id, reason).changes === 1;
+      .run(now, reason, reason, reason, now, id, reason).changes === 1;
   }
 
   recordResumeLookupFailure(a: TurnAttempt, cause: string, now = new Date().toISOString()): TurnAttempt["resumeLookupFailure"] {
     const current = this.get(a.id);
-    if (!current || current.state !== "suspended" || current.generation !== a.generation || current.ownerBoot !== a.ownerBoot) return;
+    if (!current || current.state !== "suspended" || current.generation !== a.generation
+      || current.ownerBoot !== a.ownerBoot || current.stalledReason !== a.stalledReason) return;
     const failure = { firstFailedUtc: current.resumeLookupFailure?.firstFailedUtc ?? now,
       cause, reason: current.stalledReason, waiting: true };
     const changed = this.db.prepare(`UPDATE turn_attempts SET resume_lookup_json=?

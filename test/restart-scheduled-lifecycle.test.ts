@@ -354,6 +354,80 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
   });
 
+  it.each(["unbound", "immediate", "delayed"] as const)("a sign-in click preserves job model/folder through %s handback", async mode => {
+    const h = setup("isolated", "claude");
+    h.row.cwd = "/synthetic/signin-job-folder";
+    h.row.model = "signin-job-model";
+    h.store.upsertScheduled(h.row);
+    Object.assign(h.adapter, { sendChoiceCard: vi.fn(async (channel: unknown) => ({ channel, id: "signin-card" })),
+      editChoiceCard: vi.fn(async () => {}) });
+    const orch = h.make();
+    (orch as any).config.DISCORD_ALLOWED_USER_IDS = new Set(["user"]);
+    const first = scheduledOccurrenceKey(h.row.id, "2026-12-22T01:30:00.000Z");
+    const binding = { version: 1 as const, location: "local", slot: 23,
+      submissionId: first.id, acpSessionId: "new-disposable-session", delegatedUtc: new Date().toISOString() };
+    transport.prompt.mockImplementationOnce(async () => {
+      if (mode !== "unbound") expect(h.store.turnAttempts.recordRemoteRecovery(h.store.turnAttempts.get(first.id)!, binding)).toBe(true);
+      throw new ReauthParked({ action: "park", reason: "Authentication required",
+        park: { errorKind: "auth_required" } }, new Error("Authentication required"));
+    }).mockResolvedValue({ stopReason: "end_turn" });
+    await orch.runScheduledPrompt(h.row.id, first);
+    expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "suspended", promptStarted: true });
+    let disarm = mode !== "delayed";
+    const hub = orch["bridgeHub"]!;
+    const mux = hub.get("local")!.mux;
+    Object.assign(mux, { sendCmd: async (action: string) => {
+      if (action === "listSlots") return { health: [{ slot: 23, alive: true, attached: true }] };
+      if (action === "disarmRung1Recovery") return { disarmed: disarm };
+      throw new Error(`unexpected retained-binding command: ${action}`);
+    } });
+    Object.assign(hub, { muxFor: () => mux });
+    const card = h.store.listOpenChoiceCards("discord", h.row.channelRef)[0]!;
+    expect(card).toBeDefined();
+    await orch["handleChoiceCardInteraction"]({ kind: "button", channel: { platform: "discord", id: "worker" },
+      customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId!, userId: "user", userName: "Fixture",
+      deferUpdate: async () => {}, replyEphemeral: async () => {}, followUpEphemeral: async () => {}, showModal: async () => {} });
+    await orch["settleTrackedContinuations"]();
+    if (mode === "delayed") {
+      expect(transport.prompt).toHaveBeenCalledTimes(1);
+      expect(h.store.turnAttempts.get(first.id)?.remoteRecovery).toMatchObject(binding);
+      disarm = true;
+      await orch.reconcileRemoteRecoveries();
+      await orch["settleTrackedContinuations"]();
+    }
+    expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
+      acpSessionId: binding.acpSessionId, spec: { cwd: h.row.cwd, model: h.row.model } });
+    expect(transport.loadOptions.mock.calls.at(-1)![0]).toMatchObject({ cwd: h.row.cwd, model: h.row.model });
+    expect(transport.fresh).toHaveBeenCalledOnce();
+    expect(transport.load).toHaveBeenCalledWith(binding.acpSessionId);
+    expect(transport.prompt).toHaveBeenCalledTimes(2);
+    expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
+    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+  });
+
+  it("Workflows Resume still selects the thread model/folder instead of the job overrides", async () => {
+    const h = setup(); simulateRetiredOwnerProcess();
+    h.row.cwd = "/synthetic/workflow-job-folder";
+    h.row.model = "workflow-job-model";
+    h.store.upsertScheduled(h.row);
+    const orch = h.make();
+    const first = scheduledOccurrenceKey(h.row.id);
+    transport.prompt.mockImplementationOnce(async () => { orch.suspendForRestart(); throw new Error("cutoff"); });
+    await orch.runScheduledPrompt(h.row.id, first);
+    expect(h.store.turnAttempts.get(first.id)?.state).toBe("suspended");
+    const fresh = h.make();
+    transport.prompt.mockResolvedValue({ stopReason: "end_turn" });
+    const run = vi.spyOn(fresh, "runScheduledPrompt");
+    expect(await fresh.resumeTurnManually(first.id)).toContain("Continuation requested");
+    expect(run).toHaveBeenCalledWith(h.row.id, expect.objectContaining({ id: first.id }), true, undefined);
+    await run.mock.results[0]!.value;
+    expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
+      spec: { cwd: "/synthetic", model: "test" } });
+    expect(transport.loadOptions.mock.calls.at(-1)![0]).toMatchObject({ cwd: "/synthetic", model: "test" });
+    expect(transport.prompt).toHaveBeenCalledTimes(2);
+    expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
+  });
+
   it.each(["unbound", "immediate", "delayed"] as const)("proven sign-in preserves job model/folder through %s handback", async mode => {
     const h = setup("isolated", "claude");
     h.row.cwd = "/synthetic/proven-job-folder";

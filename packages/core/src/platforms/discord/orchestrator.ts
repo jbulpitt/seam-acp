@@ -202,8 +202,6 @@ import {
 } from "../../core/dispatch/turn-resume.js";
 import {
   REAUTH_COMPLETED_PREFIX,
-  REAUTH_SCHEDULE_RETRY_TEXT,
-  REAUTH_PROVEN_REPLY_TEXT,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -15953,8 +15951,6 @@ export class Orchestrator {
   private async handBackReauthRecovery(attempt: TurnAttempt, resumeAccepted = true): Promise<boolean> {
     const binding = attempt.remoteRecovery;
     const accepted = attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) === true;
-    const automatic = attempt.stalledReason?.startsWith(REAUTH_SCHEDULE_RETRY_TEXT) === true
-      || attempt.stalledReason?.startsWith(REAUTH_PROVEN_REPLY_TEXT) === true;
     if (!binding || attempt.state !== "suspended") return false;
     if (isAwaitingReauth(attempt.stalledReason)) return true;
     if (!accepted) return false;
@@ -15976,7 +15972,7 @@ export class Orchestrator {
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot },
       "parked auth recovery handed back to its recorded session");
     if (accepted && resumeAccepted) {
-      this.trackContinuation(this.continueSuspendedTurn(attempt.id, !automatic)
+      this.trackContinuation(this.continueSuspendedTurn(attempt.id, false)
         .then(() => {}).catch(err => this.logger.warn({ err, attempt: attempt.id }, "reauth continuation deferred")));
     }
     return true;
@@ -20486,7 +20482,7 @@ export class Orchestrator {
       return;
     }
     const promptStarted = this.store.turnAttempts.get(attemptId)?.promptStarted === true;
-    const refusal = await this.continueSuspendedTurn(attemptId, true);
+    const refusal = await this.continueSuspendedTurn(attemptId, false);
     await evt.followUpEphemeral(
       refusal
         ? `Authentication was recorded. The parked turn did not continue: ${refusal}`

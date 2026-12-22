@@ -20518,7 +20518,6 @@ export class Orchestrator {
       if (refusal || admins?.size && !admins.has(evt.userId)) {
         await evt.followUpEphemeral(refusal ?? "🔒 `/seamadmin rebuild` is admin-only."); return;
       }
-      const record = attempt && this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
       const assertCurrent = () => {
         const current = this.store.turnAttempts.get(request.attemptId);
         if (!current || current.state !== "suspended" || current.generation !== request.generation
@@ -20527,8 +20526,8 @@ export class Orchestrator {
         }
       };
       try { assertCurrent(); } catch (err) { await evt.followUpEphemeral((err as Error).message); return; }
-      if (!record) { await evt.followUpEphemeral("No session record is bound to this thread."); return; }
-      const observedAtStart = record.acpSessionId;
+      const queueRef = this.queueChannelRef(attempt!.spec.target, this.platformForAttempt(attempt!));
+      const busy = this.channelQueues.has(queueRef);
       const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: evt.userId, userName: evt.userName, optionIndex });
       if (!claimed.ok) { await evt.followUpEphemeral("This parked-turn card has already been used or closed."); return; }
       let stopped: string;
@@ -20539,17 +20538,24 @@ export class Orchestrator {
       if (!stopped.startsWith("🚫 Cancelled") || cancelled?.state !== "cancelled" || cancelled.generation !== request.generation) {
         await evt.followUpEphemeral(`${stopped} This card is used up; use \`/seam workflows\` to Resume or Cancel the parked work if still available.`); return;
       }
-      try {
-        const result = await this.reconstructSessionFromDiscord({ record,
-          channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
-          observedAtStart, attachIntent: "attach" });
-        if (!result.attachment.attached) throw new Error(result.attachment.reason);
-        await evt.followUpEphemeral("The attempt was stopped and the thread was rebuilt from its history. The original prompt was not sent again.");
-      } catch (err) {
-        const binding = this.store.get(record.id)?.acpSessionId === observedAtStart
-          ? "The thread still has its old conversation." : "The thread's conversation has changed.";
-        await evt.followUpEphemeral(`The attempt was stopped; the rebuild didn't finish because ${err instanceof Error ? err.message : String(err)}. ${binding} /seamadmin rebuild tries again.`);
-      }
+      const rebuild = this.queueOnChannel(queueRef, async () => {
+        const record = this.recordForChannel(attempt!.spec.target, this.platformForAttempt(attempt!));
+        if (!record) { await evt.followUpEphemeral("The attempt was stopped; no session record is bound to this thread. /seamadmin rebuild tries again."); return; }
+        const observedAtStart = record.acpSessionId;
+        try {
+          const result = await this.reconstructSessionFromDiscord({ record,
+            channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
+            observedAtStart, attachIntent: "attach" });
+          if (!result.attachment.attached) throw new Error(result.attachment.reason);
+          await evt.followUpEphemeral("The attempt was stopped and the thread was rebuilt from its history. The original prompt was not sent again.");
+        } catch (err) {
+          const binding = this.store.get(record.id)?.acpSessionId === observedAtStart
+            ? "The thread still has its old conversation." : "The thread's conversation has changed.";
+          await evt.followUpEphemeral(`The attempt was stopped; the rebuild didn't finish because ${err instanceof Error ? err.message : String(err)}. ${binding} /seamadmin rebuild tries again.`);
+        }
+      });
+      if (busy) await evt.followUpEphemeral("The rebuild will start when the current reply finishes.");
+      await rebuild;
       return;
     }
     const unavailable = refusal ?? (!attempt ? "This parked turn is no longer available."

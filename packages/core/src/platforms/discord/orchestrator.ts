@@ -18065,7 +18065,7 @@ export class Orchestrator {
       });
     }).catch(error => { queueHeld = false; throw error; });
     if (busy && notifyWaiting) this.trackContinuation(Promise.resolve()
-      .then(() => notifyWaiting("The rebuild will start when the current reply finishes."))
+      .then(async () => { await notifyWaiting("The rebuild will start when the current reply finishes."); })
       .catch(err => this.logger.warn({ err, channel: channel.id }, "rebuild waiting notice failed")));
     return queued;
   }

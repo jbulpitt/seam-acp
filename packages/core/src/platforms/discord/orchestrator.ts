@@ -6095,11 +6095,14 @@ export class Orchestrator {
       let tempFile: string | undefined;
       const location = opts?.location ?? "local";
       const hub = this.bridgeHub;
-      let failed = false;
+      const stageContext = { compaction: label, analysisAgent: profile.id, analysisModel: model,
+        analysisHost: location, promptChars: prompt.length, structured: Boolean(runOpts?.jsonSchema) };
+      this.logger.info(stageContext, "compaction analysis stage started");
       try {
         let actualPrompt = prompt;
         if (prompt.length > LARGE_PROMPT_THRESHOLD) {
           if (!hub) throw new Error("bridge hub is not ready");
+          await this.waitForTurnHost(`compaction-${randomUUID()}`, location);
           const staged = await hub.writeAttachment(location, cwd, `compaction-prompt-${randomUUID()}.txt`,
             Buffer.from(prompt, "utf8"), { temporary: true });
           tempFile = staged.path;
@@ -6127,25 +6130,16 @@ export class Orchestrator {
           ...(effort ? { effort } : {}),
           ...(runOpts?.jsonSchema ? { jsonSchema: runOpts.jsonSchema } : {}),
           awaitIdle: true,
-          logContext: {
-            compaction: label,
-            analysisAgent: profile.id,
-            analysisModel: model,
-            structured: Boolean(runOpts?.jsonSchema),
-          },
+          logContext: stageContext,
         });
         // The pipeline treats a rejected stage as a recoverable per-chunk
         // failure, so propagate the ORIGINAL error, not a re-wrapped one.
         if (result.error) throw result.cause ?? new Error(result.error);
         return result.text;
-      } catch (error) {
-        failed = true;
-        throw error;
       } finally {
         if (tempFile && hub) {
           try { await hub.removeTemporaryAttachment(location, tempFile); }
           catch (error) {
-            if (!failed) throw error;
             this.logger.warn({ err: error, compaction: label, location, stagedPath: tempFile }, "compaction input cleanup failed");
           }
         }

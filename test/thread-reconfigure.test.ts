@@ -165,6 +165,32 @@ describe("bulk thread configuration production facade", () => {
     expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "changed", saved: true });
     expect(h.router.describeConfig(h.row())).toMatchObject({ agent: { value: "codex" }, effort: { value: "high" } });
   });
+  it.each([undefined, "codex"])("keeps the saved effort across a model change without a target effort, target agent %s", async targetAgent => {
+    const h = await fixture(1);
+    const p = await h.preview({ scope: "all", targetAgent, targetModel: "new" });
+    expect(p.rows[0]).toMatchObject({ status: "eligible", after: { agent: targetAgent ?? "claude", model: "new", effort: "low" } });
+    expect(p.rows[0].warnings?.join(" ") ?? "").not.toContain("will be used instead");
+    expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "changed", saved: true, after: { effort: "low" } });
+    expect(h.router.describeConfig(h.row())).toMatchObject({ model: { value: "new" }, effort: { value: "low" } });
+  });
+  it.each([
+    { target: "new", replacement: "default", why: "the catalog lacks the tier" },
+    { target: "typed-id", replacement: "auto", why: "the model is not in the catalog" },
+  ])("names the replacement effort on the row when $why", async ({ target, replacement }) => {
+    const h = await fixture(1);
+    const model = h.catalog.model.bind(h.catalog);
+    vi.spyOn(h.catalog, "model").mockImplementation((binding, id) => {
+      const found = model(binding, id);
+      return found && id === "new" ? { ...found, effort: { ...found.effort, choices: [{ id: "default" }, { id: "high" }] } } : found;
+    });
+    const p = await h.preview({ scope: "all", targetModel: target });
+    const note = `Effort "low" is not listed for claude/${target}; "${replacement}" will be used instead.`;
+    expect(p.rows[0]).toMatchObject({ status: "eligible", after: { model: target, effort: replacement } });
+    expect(p.rows[0].warnings).toContain(note);
+    const [result] = await h.service.apply(actor, p);
+    expect(result).toMatchObject({ status: "changed", saved: true, after: { effort: replacement } });
+    expect(result.warnings).toContain(note);
+  });
   it("reports mixed model effort support without substituting a supported tier", async () => {
     const h = await fixture(2);
     h.store.upsert({ ...h.row("1001"), configJson: JSON.stringify({ model: "new", reasoningEffort: "low" }) });

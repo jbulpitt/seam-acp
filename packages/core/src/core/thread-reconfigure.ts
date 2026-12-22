@@ -4,7 +4,7 @@ import type { ChatAdapter } from "../platforms/chat-adapter.js";
 import type { SessionStore } from "./session-store.js";
 import type { SessionRouter } from "./session-router.js";
 import type { ConfigApplyPlan } from "./config-apply-plan.js";
-import type { RuntimeTransition } from "./runtime-transition.js";
+import { normalizeStoredEffort, type RuntimeTransition } from "./runtime-transition.js";
 import type { Actor, BulkPlan, BulkRequest, BulkRow, BulkSnapshot, BulkPorts } from "../plugins/thread-reconfigure/ports.js";
 import type { SessionRecord } from "./types.js";
 
@@ -59,14 +59,24 @@ export class ThreadReconfiguration implements BulkPorts {
   private async prepare(record: SessionRecord, before: BulkSnapshot, request: BulkRequest): Promise<BulkRow> {
     const input = { model: request.targetModel, effort: request.targetEffort,
       ...(request.targetAgent ? { agent: request.targetAgent } : {}) };
-    const p = await this.deps.runtime().prepareSelection(record, input);
+    let p = await this.deps.runtime().prepareSelection(record, input);
     if (!p.ok) return { before, status: "failed", reason: p.error };
+    // A model change keeps the thread's effort when the catalog lists it for the new model.
+    const saved = request.targetEffort === undefined && (p.modelChanged || p.agentChanged)
+      ? normalizeStoredEffort(before.identity.effort) : undefined;
+    let replaced: string | undefined;
+    if (saved) {
+      const kept = await this.deps.runtime().prepareSelection(record, { ...input, effort: saved });
+      if (kept.ok && kept.catalogModel) p = kept;
+      else if (p.plannedIdentity.effort !== saved) replaced =
+        `Effort "${saved}" is not listed for ${p.nextAgentId}/${p.nextModel}; "${p.plannedIdentity.effort}" will be used instead.`;
+    }
     const after = { ...p.plannedIdentity, location: before.identity.location };
     const changed = !same(before.identity, after);
     const reload = p.modelChanged && (p.catalogModel?.applicationMode ?? "reload") === "reload"
       || p.plannedChanges.effort.changed && (!p.catalogModel || p.effortMechanism === "meta" || p.effortMechanism === "spawnArgs");
     return { before, after, status: changed ? "eligible" : "unchanged", verification: p.selection.verification,
-      warnings: p.warnings, consequence: !changed ? "none" : p.reset.sessionReset ? "reset" : reload ? "reload" : "live-apply" };
+      warnings: replaced ? [...p.warnings, replaced] : p.warnings, consequence: !changed ? "none" : p.reset.sessionReset ? "reset" : reload ? "reload" : "live-apply" };
   }
   async preview(actor: Actor, request: BulkRequest) {
     if (!["all", "guild", "channel"].includes(request.scope) || request.scope !== "all" && !request.scopeId) {

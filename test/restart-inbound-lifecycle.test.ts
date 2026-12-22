@@ -518,7 +518,8 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
 
     expect(mux.adopt).toHaveBeenCalledWith(6, { allowAppTraffic: true });
     expect(h.router.adoptRecoveryRuntime).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "discord:worker" }), adopted, "recorded-acp"
+      expect.objectContaining({ id: "discord:worker" }), adopted, "recorded-acp",
+      undefined, "submission-6", location
     );
     expect(h.runtime.prompt).not.toHaveBeenCalled();
     expect(h.adapter.sendMessage).toHaveBeenCalledTimes(1);

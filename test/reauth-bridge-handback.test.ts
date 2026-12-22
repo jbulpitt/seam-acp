@@ -115,7 +115,7 @@ describe("terminal auth recovery handback", () => {
     }
   }, 30_000);
 
-  it("parks again when the ordinary automatic sign-in check still returns auth_expired", async () => {
+  it("parks again when explicit sign-in confirmation still returns auth_expired", async () => {
     const h = await savedSessionHost({ authFailure: true, authExpired: true });
     const orch = h.makeOrchestrator(h.makeRouter());
     const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
@@ -132,7 +132,12 @@ describe("terminal auth recovery handback", () => {
       expect(h.store.turnAttempts.get(id)?.remoteRecovery).toBeUndefined();
       await fs.writeFile(path.join(h.root, "auth.failure"), "still expired");
       await orch.recoverWaitingTurns("fixture");
-      await until(() => requeue.mock.results.length > 0, "automatic auth check admission");
+      await orch.reconcileRemoteRecoveries();
+      expect(requeue).not.toHaveBeenCalled();
+      expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1);
+      expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(id)).toBeNull();
+      await until(() => requeue.mock.results.length > 0, "explicit auth confirmation admission");
       await requeue.mock.results[0]!.value;
       await watcher.tick();
       await until(() => h.store.turnAttempts.get(id)?.generation === 2 && h.store.turnAttempts.get(id)?.state === "suspended", "auth check parked again");

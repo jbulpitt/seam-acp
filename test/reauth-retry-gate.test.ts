@@ -103,6 +103,60 @@ describe("auth confirmation survives runtime lifecycle", () => {
     } finally { watcher.stop(); requeue.mockRestore(); await h.close(); }
   }, 60_000);
 
+  it.each([false, true])("does not probe sign-in with native prompts across timer, reconnect and boot (old checking=%s)", async oldChecking => {
+    const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+    const router = h.makeRouter();
+    let orch = h.makeOrchestrator(router);
+    let watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+      dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
+    orch.setDispatchWatcher(watcher);
+    const id = "explicit-auth-after-boot";
+    const authFile = path.join(h.root, "auth.failure");
+    try {
+      await watcher.start();
+      await enqueueDispatchSpec(h.root, { id, target: h.record.channelRef, session: "live",
+        location: "fixture", prompt: "ORIGINAL-CONTEXT-ONLY-ONCE", createdUtc: new Date().toISOString(),
+        kind: "wake", reportBack: false }, h.store.turnAttempts);
+      await watcher.tick();
+      const held = h.store.turnAttempts.get(id)!;
+      expect(held).toMatchObject({ state: "suspended", generation: 1, promptStarted: true, acpSessionId: SAVED_SESSION });
+      const reason = oldChecking ? checking : "reauth-waiting: provider authentication expired since=2000-01-01T00:00:00Z";
+      h.store.turnAttempts.markStalled(id, reason);
+      await fs.writeFile(authFile, "sign-in still fails");
+      await orch.reconcileRemoteRecoveries();
+      await orch.recoverWaitingTurns("fixture");
+      await (orch as any).settleTrackedContinuations();
+      watcher.stop(); await watcher.drain(); orch.suspendForRestart();
+      h.reconnectController();
+      orch = h.makeOrchestrator(router);
+      watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+        dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
+      orch.setDispatchWatcher(watcher);
+      await watcher.start();
+      await orch.recoverWaitingTurns("fixture");
+      await watcher.tick();
+      await (orch as any).settleTrackedContinuations();
+      expect(await fs.readFile(authFile, "utf8")).toBe("sign-in still fails");
+      expect((await h.requests()).filter(r => r.method === "session/prompt")).toHaveLength(1);
+      expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: held.generation,
+        stalledReason: reason, remoteRecovery: held.remoteRecovery, submissions: held.submissions, outcome: null });
+
+      await fs.rm(authFile);
+      expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
+      expect(await (orch as any).continueSuspendedTurn(id)).toBeNull();
+      await (orch as any).settleTrackedContinuations();
+      await watcher.tick();
+      await until(() => h.store.turnAttempts.get(id)?.state === "completed", "explicit post-boot resume did not complete");
+      const prompts = (await h.requests()).filter(r => r.method === "session/prompt");
+      expect(prompts).toHaveLength(2);
+      expect(prompts.map(r => r.params.sessionId)).toEqual([SAVED_SESSION, SAVED_SESSION]);
+      expect(prompts[0].params.prompt[0].text).toContain("ORIGINAL-CONTEXT-ONLY-ONCE");
+      expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
+      expect(prompts[1].params.prompt[0].text).not.toContain("ORIGINAL-CONTEXT-ONLY-ONCE");
+      expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 2, acpSessionId: SAVED_SESSION });
+    } finally { watcher.stop(); await watcher.drain(); orch.suspendForRestart(); await h.close(); }
+  }, 30_000);
+
   it("coalesces explicit confirmation for a single exact auth-required owner", async () => {
     const h = await savedSessionHost({ authFailure: true, authOutputFirst: true });
     const orch = h.makeOrchestrator(h.makeRouter());

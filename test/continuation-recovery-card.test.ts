@@ -86,7 +86,7 @@ describe("refused automatic continuation controls", () => {
     expect(card.options.map(option => option.label)).toEqual(["Resume", "Rebuild", "Stop"]);
     expect(card.body).toContain(reason);
     expect(orch.adapter.sendMessage).not.toHaveBeenCalled();
-    await Promise.all([refusal(orch, attempt), refusal(orch, attempt)]);
+    await Promise.all([orch.postContinuationRecoveryCard(attempt, reason), orch.postContinuationRecoveryCard(attempt, reason)]);
     expect(orch.adapter.sendChoiceCard).toHaveBeenCalledOnce();
     expect(orch.adapter.sendChoiceCard.mock.calls[0][0]).toMatchObject({ platform, id: "worker" });
     expect(orch.choiceNeedsHuman(card)).toBe(true);
@@ -190,5 +190,88 @@ describe("refused automatic continuation controls", () => {
     await refusal(orch, { ...attempt, stalledReason: "reauth-waiting: provider authentication expired" });
     expect(orch.adapter.sendChoiceCard).not.toHaveBeenCalled();
     expect(orch.adapter.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("the existing 15-minute timer posts the same recovery controls only once", async () => {
+    vi.useFakeTimers();
+    const orch = controller(), attempt = parked();
+    const binding = { version: 1 as const, location: "fixture", slot: 1, acpSessionId: "recorded-acp",
+      submissionId: "remote-original", delegatedUtc: attempt.updatedUtc };
+    const active = store.turnAttempts.claim(attempt.spec, attempt.identity, attempt.ownerBoot);
+    store.turnAttempts.recordRemoteRecovery(active, binding);
+    store.turnAttempts.markStalled(id, "bridge disconnected");
+    orch.bridgeHub = { onBridgeReady: () => () => {} };
+    orch.deferRemoteRecoveryAdoption(store.turnAttempts.get(id));
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    const card = store.listOpenChoiceCards("discord", "worker")[0]!;
+    expect(card.options.map(option => option.label)).toEqual(["Resume", "Rebuild", "Stop"]);
+    expect(card.body).toContain("15 minutes");
+    expect(orch.adapter.sendMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(orch.adapter.sendChoiceCard).toHaveBeenCalledOnce();
+    orch.remoteAdoptionWaiters.get(id)?.();
+  });
+
+  it("rechecks the generation inside the dispatch publication lock", async () => {
+    const orch = controller(), attempt = parked(), card = await refusal(orch, attempt);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const enteredGate = new Promise<void>(resolve => { entered = resolve; });
+    orch.dispatchWatcher.beforeRecoveryPublish = async () => { entered(); await gate; };
+    const evt = click(card, 0);
+    const pending = orch.handleChoiceCardInteraction(evt);
+    await enteredGate;
+    store.turnAttempts.claim(attempt.spec, attempt.identity, attempt.ownerBoot);
+    store.turnAttempts.markStalled(id, "a later generation stopped");
+    const newer = store.turnAttempts.get(id);
+    release(); await pending;
+    expect(store.turnAttempts.get(id)).toEqual(newer);
+    expect(orch.dispatchWatcher.recoveryReady.has(id)).toBe(false);
+    expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringMatching(/changed/i));
+  });
+
+  it("Stop cannot cancel a generation that changed during the inventory read", async () => {
+    const orch = controller(), attempt = parked(), card = await refusal(orch, attempt);
+    orch.liveTurnInventory.mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+      store.turnAttempts.claim(attempt.spec, attempt.identity, attempt.ownerBoot);
+      return [];
+    });
+    const evt = click(card, 2);
+    await orch.handleChoiceCardInteraction(evt);
+    expect(store.turnAttempts.get(id)).toMatchObject({ state: "active", generation: 2 });
+    expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringMatching(/changed/i));
+  });
+
+  it("an already settled card is retired on boot without another notice", async () => {
+    const orch = controller(), card = await refusal(orch, parked());
+    store.turnAttempts.cancel(id);
+    store.close(); store = new SessionStore(path.join(dir, "seam.db"));
+    const next = controller();
+    await next.refreshContinuationRecoveryCards();
+    expect(store.getChoiceCard(card.id)?.status).not.toBe("open");
+    expect(next.adapter.sendChoiceCard).not.toHaveBeenCalled();
+    expect(next.adapter.editChoiceCard).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ hideButtons: true }));
+  });
+
+  it("keeps Rebuild's existing admin authority", async () => {
+    const orch = controller(), card = await refusal(orch, parked());
+    orch.config.SEAM_CONFIG_ADMIN_USER_IDS = new Set(["another-admin"]);
+    const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord");
+    const evt = click(card, 1);
+    await orch.handleChoiceCardInteraction(evt);
+    expect(rebuild).not.toHaveBeenCalled();
+    expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringContaining("admin-only"));
+    expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+  });
+
+  it("shows the real rebuild failure without invoking a replacement prompt", async () => {
+    const orch = controller(), card = await refusal(orch, parked());
+    vi.spyOn(orch, "reconstructSessionFromDiscord").mockRejectedValue(new Error("Chat history scope is not approved"));
+    const evt = click(card, 1);
+    await orch.handleChoiceCardInteraction(evt);
+    expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringContaining("Chat history scope is not approved"));
+    expect(store.getChoiceCard(card.id)?.body).toContain("Chat history scope is not approved");
+    expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1 });
   });
 });

@@ -4,6 +4,7 @@ import type { ChoiceSpec } from "./choice/types.js";
 import type { TurnAttempt } from "./dispatch/attempt-store.js";
 
 const PREFIX = "continuation-recovery:";
+export const CONTINUATION_RECOVERY_RESULT_SEPARATOR = "\n\nRecovery action result:\n";
 const binding = z.object({
   attemptId: z.string(), generation: z.number().int(), ownerBoot: z.string(),
   identityHash: z.string(), acpSessionId: z.string().nullable(),

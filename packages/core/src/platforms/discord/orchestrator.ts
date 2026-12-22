@@ -222,7 +222,7 @@ import {
 } from "../../core/reauth-negotiation.js";
 import { reauthAcceptAttemptId, reauthChoiceSpec } from "../../core/reauth-card.js";
 import { parkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext, type ParkedTurnAction } from "../../core/parked-turn-card.js";
-import { continuationRecoveryAction, continuationRecoveryBinding, continuationRecoveryCardId, continuationRecoveryCardPrefix,
+import { CONTINUATION_RECOVERY_RESULT_SEPARATOR, continuationRecoveryAction, continuationRecoveryBinding, continuationRecoveryCardId, continuationRecoveryCardPrefix,
   continuationRecoveryChoice, continuationRecoveryMatches, continuationRecoveryObsolete,
   type ContinuationRecoveryAction } from "../../core/continuation-recovery-card.js";
 import { readDefaultBranchHead } from "../../core/dispatch/default-branch-head.js";
@@ -20503,7 +20503,10 @@ export class Orchestrator {
       })).at(-1);
     if (existing) {
       if (existing.status === "open") {
-        if (!existing.body?.startsWith(body)) this.store.setChoiceBody(existing.id, body);
+        if (!existing.body?.startsWith(body)) {
+          const resultAt = existing.body?.indexOf(CONTINUATION_RECOVERY_RESULT_SEPARATOR) ?? -1;
+          this.store.setChoiceBody(existing.id, body + (resultAt >= 0 ? existing.body!.slice(resultAt) : ""));
+        }
         await this.refreshChoiceCard(this.store.getChoiceCard(existing.id)!);
       }
       return existing.messageId ? { messageId: existing.messageId,
@@ -20649,7 +20652,7 @@ export class Orchestrator {
       result = `Recovery action did not finish: ${err instanceof DispatchSuspendedError ? err.reason : err instanceof Error ? err.message : String(err)}`;
       this.logger.warn({ err, attemptId: attempt.id, action: request.action }, "recovery card action failed");
     }
-    const body = `${this.store.getChoiceCard(card.id)?.body ?? card.body ?? ""}\n\n${result}`;
+    const body = `${this.store.getChoiceCard(card.id)?.body ?? card.body ?? ""}${CONTINUATION_RECOVERY_RESULT_SEPARATOR}${result}`;
     const remaining = this.store.turnAttempts.get(request.attemptId);
     const renewed = retry && continuationRecoveryMatches(request, remaining) && !isAwaitingReauth(remaining!.stalledReason)
       ? this.store.renewChoiceCardControls(card.id, `${continuationRecoveryCardId(attempt)}-${newChoiceId()}`, body) : null;

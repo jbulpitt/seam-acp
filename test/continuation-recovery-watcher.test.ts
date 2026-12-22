@@ -28,6 +28,7 @@ describe("actual continuation refusal presentation", () => {
     h.store.turnAttempts.startPrompt(old);
     h.store.turnAttempts.markStalled(spec.id, "the previous child exited");
     try {
+      expect(await watcher.requeueStale(spec.id)).toBe(true);
       await watcher.start();
       await watcher.tick();
       const held = h.store.turnAttempts.get(spec.id)!;

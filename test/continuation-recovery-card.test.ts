@@ -62,7 +62,13 @@ async function refusal(orch: any, attempt: TurnAttempt) {
     await orch.requestLostRemoteContinuation(attempt, { version: 1, location: "fixture", slot: 1,
       submissionId: "original-submission", acpSessionId: "recorded-acp", delegatedUtc: attempt.updatedUtc });
   } finally { resume.mockRestore(); }
+  orch.stopLingeringSlot.mockClear();
   return store.listOpenChoiceCards(attempt.spec.targetPlatform ?? "discord", "worker")[0]!;
+}
+
+function swapConversation(recordId: string, next: string): void {
+  expect(store.compareAndSwapAcpSession(recordId, store.get(recordId)!.acpSessionId, next,
+    { source: "test", cause: "synthetic conversation change" })).toBe(true);
 }
 
 function click(card: ChoiceCard, optionIndex: number) {
@@ -188,7 +194,7 @@ describe("refused automatic continuation controls", () => {
     const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async (...args: any[]) => {
       args[0].assertCurrent();
       const record = store.get(`${platform}:worker`)!;
-      store.upsert({ ...record, acpSessionId: "rebuilt-acp" });
+      swapConversation(record.id, "rebuilt-acp");
       return { newSessionId: "rebuilt-acp", attachment: { attached: true, reason: "swapped" } };
     });
     const evt = click(card, 1);
@@ -303,7 +309,7 @@ describe("refused automatic continuation controls", () => {
       const resume = vi.spyOn(orch, "continueSuspendedTurn").mockResolvedValue(null);
       const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async (...args: any[]) => {
         args[0].assertCurrent();
-        store.upsert({ ...store.get(`${platform}:worker`)!, acpSessionId: "rebuilt-acp" });
+        swapConversation(`${platform}:worker`, "rebuilt-acp");
         return { newSessionId: "rebuilt-acp", attachment: { attached: true, reason: "swapped" } };
       });
       const busy = click(card, action);
@@ -333,7 +339,7 @@ describe("refused automatic continuation controls", () => {
 
     it("a changed conversation keeps Resume/Rebuild refused but Stop available", async () => {
       const orch = controller(platform), attempt = parked(platform), card = await refusal(orch, attempt);
-      store.upsert({ ...store.get(`${platform}:worker`)!, acpSessionId: "new-conversation" });
+      swapConversation(`${platform}:worker`, "new-conversation");
       const other = otherActive(attempt);
       const resume = vi.spyOn(orch, "continueSuspendedTurn"), rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord");
       for (const action of [0, 1]) {
@@ -586,7 +592,7 @@ describe("refused automatic continuation controls", () => {
   it("restores Stop after a failed action changes the thread conversation", async () => {
     const orch = controller(), card = await refusal(orch, parked());
     vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async () => {
-      store.upsert({ ...store.get("discord:worker")!, acpSessionId: "a-newer-conversation" });
+      swapConversation("discord:worker", "a-newer-conversation");
       throw new Error("synthetic attach failed after another binding won");
     });
     await orch.handleChoiceCardInteraction(click(card, 1));

@@ -223,7 +223,8 @@ import {
 import { reauthAcceptAttemptId, reauthChoiceSpec } from "../../core/reauth-card.js";
 import { parkedTurnAction, parkedTurnChoiceSpec, parkedTurnContext, type ParkedTurnAction } from "../../core/parked-turn-card.js";
 import { continuationRecoveryAction, continuationRecoveryBinding, continuationRecoveryCardId, continuationRecoveryCardPrefix,
-  continuationRecoveryChoice, continuationRecoveryMatches, type ContinuationRecoveryAction } from "../../core/continuation-recovery-card.js";
+  continuationRecoveryChoice, continuationRecoveryMatches, continuationRecoveryObsolete,
+  type ContinuationRecoveryAction } from "../../core/continuation-recovery-card.js";
 import { readDefaultBranchHead } from "../../core/dispatch/default-branch-head.js";
 
 import { summarizeAnomalies } from "../../core/watchdog.js";
@@ -20035,13 +20036,15 @@ export class Orchestrator {
     return posted;
   }
 
-  private continuationRecoveryRefusal(request: ContinuationRecoveryAction, checkRecord = true): string | null {
+  private continuationRecoveryRefusal(request: ContinuationRecoveryAction, checkConversation = true): string | null {
     const attempt = this.store.turnAttempts.get(request.attemptId);
-    if (!continuationRecoveryMatches(request, attempt)) return "This attempt has already recovered, stopped or changed. Nothing was changed.";
+    if (continuationRecoveryObsolete(request, attempt)) return "This attempt has already completed, stopped or changed ownership. Nothing was changed.";
+    if (attempt!.state !== "suspended") return "This attempt is running or awaiting admission. Wait for it to settle; nothing was changed.";
     if (isAwaitingReauth(attempt!.stalledReason)) return "This attempt is now waiting for sign-in. Use its sign-in card.";
+    if (!checkConversation) return null;
     const record = this.store.get(request.recordId);
-    if (checkRecord && (!record || record.acpSessionId !== request.recordAcpSessionId)) {
-      return "The bound conversation has changed. This old card changed nothing.";
+    if (!record || record.acpSessionId !== request.recordAcpSessionId) {
+      return "The bound conversation has changed. Resume and Rebuild are unavailable here; Stop can still stop only this interrupted attempt.";
     }
     const identity = parseExecutionIdentity(attempt!.identity);
     if (this.store.turnAttempts.list("active").some(other => other.id !== attempt!.id
@@ -20049,7 +20052,7 @@ export class Orchestrator {
         || !!attempt!.acpSessionId && other.acpSessionId === attempt!.acpSessionId
           && identity?.agent === parseExecutionIdentity(other.identity)?.agent
           && identity?.location === parseExecutionIdentity(other.identity)?.location))) {
-      return "Another turn has replaced this attempt's ownership. Nothing was changed.";
+      return "Another turn is running in this thread or conversation. Wait for it to finish, then try Resume or Rebuild again. Stop can still stop only this interrupted attempt.";
     }
     return null;
   }
@@ -20074,7 +20077,8 @@ export class Orchestrator {
         await this.settleContinuationRecoveryCard(card, attempt);
       } else if (card.status === "open") {
         const refusal = this.continuationRecoveryRefusal(request);
-        if (refusal && this.store.completeChoiceCard(card.id, card.channelRef, refusal)) {
+        if (refusal && continuationRecoveryObsolete(request, attempt)
+          && this.store.completeChoiceCard(card.id, card.channelRef, refusal)) {
           await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
         }
       }
@@ -20090,10 +20094,13 @@ export class Orchestrator {
       : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access })
         ? "🔒 This channel is locked — its configuration can't be changed." : null;
     if (accessRefusal) { await evt.followUpEphemeral(accessRefusal); return; }
-    const stale = this.continuationRecoveryRefusal(request);
+    const checkConversation = request.action !== "stop";
+    const stale = this.continuationRecoveryRefusal(request, checkConversation);
     if (stale) {
-      this.store.completeChoiceCard(card.id, card.channelRef, stale);
-      await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
+      if (continuationRecoveryObsolete(request, this.store.turnAttempts.get(request.attemptId))) {
+        this.store.completeChoiceCard(card.id, card.channelRef, stale);
+        await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
+      }
       await evt.followUpEphemeral(stale);
       return;
     }
@@ -20117,14 +20124,16 @@ export class Orchestrator {
         await evt.followUpEphemeral(refusal); return;
       }
     }
-    const assertCurrent = (checkRecord = true) => {
+    const assertCurrent = (checkRecord = checkConversation) => {
       const refusal = this.continuationRecoveryRefusal(request, checkRecord);
       if (refusal) throw DispatchSuspendedError.superseded(request.attemptId, refusal);
     };
-    const changed = this.continuationRecoveryRefusal(request);
+    const changed = this.continuationRecoveryRefusal(request, checkConversation);
     if (changed) {
-      this.store.completeChoiceCard(card.id, card.channelRef, changed);
-      await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
+      if (continuationRecoveryObsolete(request, this.store.turnAttempts.get(request.attemptId))) {
+        this.store.completeChoiceCard(card.id, card.channelRef, changed);
+        await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
+      }
       await evt.followUpEphemeral(changed); return;
     }
     const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: evt.userId,
@@ -20160,7 +20169,8 @@ export class Orchestrator {
       this.logger.warn({ err, attemptId: attempt.id, action: request.action }, "recovery card action failed");
     }
     const body = `${this.store.getChoiceCard(card.id)?.body ?? card.body ?? ""}\n\n${result}`;
-    const renewed = retry && !this.continuationRecoveryRefusal(request)
+    const remaining = this.store.turnAttempts.get(request.attemptId);
+    const renewed = retry && continuationRecoveryMatches(request, remaining) && !isAwaitingReauth(remaining!.stalledReason)
       ? this.store.renewChoiceCardControls(card.id, `${continuationRecoveryCardId(attempt)}-${newChoiceId()}`, body) : null;
     if (!renewed) this.store.setChoiceBody(card.id, body);
     await this.refreshChoiceCard(renewed ?? this.store.getChoiceCard(card.id)!);

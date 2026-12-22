@@ -22,11 +22,21 @@ export function continuationRecoveryBinding(attempt: TurnAttempt,
     recordId: record.id, recordAcpSessionId: attempt.acpSessionId ?? record.acpSessionId };
 }
 
-export function continuationRecoveryMatches(expected: ContinuationRecoveryBinding,
-  attempt: TurnAttempt | null): boolean {
-  return attempt?.state === "suspended" && attempt.id === expected.attemptId
+function sameAttemptBinding(expected: ContinuationRecoveryBinding,
+  attempt: TurnAttempt | null): attempt is TurnAttempt {
+  return !!attempt && attempt.id === expected.attemptId
     && attempt.generation === expected.generation && attempt.ownerBoot === expected.ownerBoot
     && identityHash(attempt.identity) === expected.identityHash && attempt.acpSessionId === expected.acpSessionId;
+}
+
+export function continuationRecoveryMatches(expected: ContinuationRecoveryBinding,
+  attempt: TurnAttempt | null): boolean {
+  return sameAttemptBinding(expected, attempt) && attempt.state === "suspended";
+}
+
+export function continuationRecoveryObsolete(expected: ContinuationRecoveryBinding,
+  attempt: TurnAttempt | null): boolean {
+  return !sameAttemptBinding(expected, attempt) || attempt.state === "completed" || attempt.state === "cancelled";
 }
 
 export function continuationRecoveryAction(payload?: string): ContinuationRecoveryAction | null {

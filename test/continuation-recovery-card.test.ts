@@ -74,7 +74,7 @@ function click(card: ChoiceCard, optionIndex: number) {
 function otherActive(attempt: TurnAttempt): TurnAttempt {
   const other = store.turnAttempts.claim({ ...attempt.spec, id: "unrelated-current-work", prompt: "CURRENT_ONLY" },
     attempt.identity, attempt.ownerBoot);
-  store.turnAttempts.bind(other, "recorded-acp");
+  store.turnAttempts.bind(other, store.getByChannel(attempt.spec.targetPlatform ?? "discord", attempt.spec.target)!.acpSessionId);
   store.turnAttempts.startPrompt(other);
   return store.turnAttempts.get(other.id)!;
 }
@@ -267,6 +267,7 @@ describe("refused automatic continuation controls", () => {
   describe.each(["discord", "google-chat"])("%s temporary recovery refusals", platform => {
     it.each([0, 1])("action %s leaves controls unused while busy and works after the other turn finishes", async action => {
       const orch = controller(platform), attempt = parked(platform), card = await refusal(orch, attempt);
+      const before = store.turnAttempts.get(id);
       const other = otherActive(attempt);
       const resume = vi.spyOn(orch, "continueSuspendedTurn").mockResolvedValue(null);
       const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async (...args: any[]) => {
@@ -279,7 +280,7 @@ describe("refused automatic continuation controls", () => {
       expect(busy.followUpEphemeral).toHaveBeenCalledWith(expect.stringMatching(/another turn is running/i));
       expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
       expect(resume).not.toHaveBeenCalled(); expect(rebuild).not.toHaveBeenCalled();
-      expect(store.turnAttempts.get(id)).toEqual(attempt);
+      expect(store.turnAttempts.get(id)).toEqual(before);
       expect(store.turnAttempts.get(other.id)).toEqual(other);
       store.turnAttempts.complete(other, { id: other.id, target: "worker", status: "completed", output: "CURRENT_DONE" });
       await orch.handleChoiceCardInteraction(click(card, action));
@@ -332,6 +333,19 @@ describe("refused automatic continuation controls", () => {
       store.turnAttempts.complete(other, { id: other.id, target: "worker", status: "completed", output: "CURRENT_DONE" });
       await next.handleChoiceCardInteraction(click(card, 0));
       expect(resume).toHaveBeenCalledOnce();
+    });
+
+    it("a later sign-in park keeps pointing to its separate sign-in card", async () => {
+      const orch = controller(platform), card = await refusal(orch, parked(platform));
+      store.turnAttempts.markStalled(id, "reauth-waiting: provider authentication expired");
+      const before = store.turnAttempts.get(id), cancel = vi.spyOn(orch, "cancelTurnManually");
+      await orch.refreshContinuationRecoveryCards();
+      const evt = click(card, 2);
+      await orch.handleChoiceCardInteraction(evt);
+      expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringContaining("Use its sign-in card"));
+      expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+      expect(store.turnAttempts.get(id)).toEqual(before);
+      expect(cancel).not.toHaveBeenCalled();
     });
   });
 

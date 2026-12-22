@@ -203,7 +203,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       .filter(log => log.level >= 50 && log.err?.suspension === "shutdown")).toEqual([]);
   });
 
-  it.each(["inventory", "exit", "error", "connection result"].flatMap(loss =>
+  it.each(["inventory", "exit", "error", "connection result", "connection result without cause"].flatMap(loss =>
     ["before loss", "during retirement"].map(arrival => ({ loss, arrival }))))(
     "lost owner FIFO ($loss) continues before a successor queued $arrival", async ({ loss, arrival }) => {
     const h = setup();
@@ -229,6 +229,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     await restarted.recoverInterruptedTurns();
     await vi.waitFor(() => expect(mux.adopt).toHaveBeenCalledOnce());
     await restarted.reconcileRemoteRecoveries();
+    const lost = vi.spyOn(restarted as any, "continueLostRemoteTurn");
     let retire!: () => void;
     const retiring = new Promise<boolean>(resolve => { retire = () => resolve(true); });
     vi.spyOn(restarted as any, "stopLingeringSlot").mockReturnValue(retiring);
@@ -252,14 +253,27 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       if (loss === "inventory") await restarted.reconcileRemoteRecoveries();
       else if (loss === "exit") adopted.emit("exit", 1, null);
       else if (loss === "error") adopted.emit("error", new Error("bridge replay disconnected"));
-      else adopted.emit("remoteRecoveryResult", { version: 1, submissionId: "submission-6",
-        acpSessionId: "recorded-acp", status: "failed", text: "", errorKind: "connection_closed",
-        error: "agent child exited", finishedUtc: new Date().toISOString() });
+      else {
+        const result = { version: 1, submissionId: "submission-6", acpSessionId: "recorded-acp",
+          status: "failed", text: "", errorKind: "connection_closed", finishedUtc: new Date().toISOString(),
+          ...(loss === "connection result" ? { error: "recovery input unavailable: write EPIPE" } : {}) };
+        adopted.emit("remoteRecoveryResult", result);
+        adopted.emit("remoteRecoveryResult", result);
+      }
       if (arrival === "during retirement") queueSuccessor();
       for (let i = 0; i < 20; i++) await new Promise<void>(resolve => setImmediate(resolve));
       expect(prompts).toEqual([]);
       retire();
       await vi.waitFor(() => expect(prompts).toHaveLength(1));
+      if (loss.startsWith("connection result")) {
+        const cause = loss === "connection result" ? "recovery input unavailable: write EPIPE"
+          : "the agent process exited before the turn finished";
+        expect(lost).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: attempt.id }), cause);
+        expect(adopted.kill).toHaveBeenCalledOnce();
+        const notices = h.adapter.sendMessage.mock.calls.map(([, text]) => text)
+          .filter(text => text.includes(cause));
+        expect(notices).toEqual([`⚠️ ${cause}\nContinuing the interrupted turn in its recorded session.`]);
+      }
       expect(prompts[0]).toMatch(/^continue\n/);
       expect(prompts[0]).not.toContain("ORIGINAL DISPOSABLE WORK");
       expect(h.router.getOrStartRuntime.mock.calls.at(-1)?.[1]).toEqual({ resumeSessionId: "recorded-acp" });

@@ -15755,7 +15755,11 @@ export class Orchestrator {
       if (result.status === "failed" && result.errorKind === "connection_closed") {
         // The agent process died mid-turn. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
-        this.continueLostRemoteTurn(current, "the agent process exited before the turn finished");
+        const cause = result.error || "the agent process exited before the turn finished";
+        if (this.continueLostRemoteTurn(current, cause)) {
+          void this.postResumeNotice(current.spec.target,
+            `⚠️ ${cause}\nContinuing the interrupted turn in its recorded session.`, target);
+        }
         return;
       }
       if (recoveryRuntime) {
@@ -16140,18 +16144,19 @@ export class Orchestrator {
   }
 
   /** Continue the recorded ACP session when its bridge owner cannot return a result. */
-  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string): void {
+  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string): boolean {
     const binding = attempt.remoteRecovery;
-    if (isAwaitingReauth(attempt.stalledReason)) return;
+    if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The SQL release is the single gate: exactly one caller gets past it.
-    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding)) return;
+    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding)) return false;
     this.remoteAdoptionFinishers.get(attempt.id)?.();
     this.remoteAdoptionWaiters.get(attempt.id)?.();
     this.logger.warn({ attempt: attempt.id, location: binding.location, slot: binding.slot, cause },
       "delegated turn lost its bridge owner; continuing it in its recorded session");
-    if (attempt.spec.session === "live" && this.adoptingRemoteResults.has(attempt.id)) return;
+    if (attempt.spec.session === "live" && this.adoptingRemoteResults.has(attempt.id)) return true;
     void this.requestLostRemoteContinuation(attempt, binding).catch((err) =>
       this.logger.error({ err, attempt: attempt.id }, "lost remote turn continuation failed"));
+    return true;
   }
 
   private async requestLostRemoteContinuation(attempt: TurnAttempt,

@@ -129,6 +129,13 @@ export class ConfigApplyPlan {
   private persistConfig(record: SessionRecord, cfg: SessionConfigState) { this.settings!.persistConfig(record, cfg); }
   private repoDisplay(repo: string | null) { return this.settings!.repoDisplay(repo); }
   private refuseUnregisteredAgent(id: string, fallback: string) { return this.settings!.unregisteredAgentMessage(id, fallback); }
+  private selectionPending(record: SessionRecord, before: ReturnType<SessionRouter["describeConfig"]>): boolean {
+    const after = this.router.describeConfig(record);
+    return this.router.hasPendingRuntimeTransition(record.id) && (
+      (["agent", "model", "effort", "cwd", "location"] as const).some(field => before[field].value !== after[field].value) ||
+      (before.fastMode.value !== after.fastMode.value && after.fastModeDescriptor?.applicationMode !== "live")
+    );
+  }
 
   prepare(record: SessionRecord, input: ConfigMutationInput, actor: MutationActor, intent: { rebuild?: boolean } = {}): { ok: true; plan: ValidatedConfigPlan } | { ok: false; error: string } {
     const built = this.configMutation.buildProposal(record, input);
@@ -744,7 +751,7 @@ export class ConfigApplyPlan {
         if (opts.applyName) await this.identityEffects.flush(record.id);
         const committed = this.store.get(record.id) ?? current;
         return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false,
-          pending: this.router.hasPendingRuntimeTransition(committed.id) };
+          pending: this.selectionPending(committed, before) };
       } catch (err) {
         const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
         this.store.upsert(source, { source: "ConfigApplyPlan.applyPreparedConfigSet",
@@ -865,7 +872,7 @@ export class ConfigApplyPlan {
       mutationStarted = false;
       if (opts.applyName) await this.identityEffects.flush(committed.id);
       return { ok: true, record: committed, effective, restartRequested,
-        pending: this.router.hasPendingRuntimeTransition(committed.id) };
+        pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id) };
     } catch (err) {
       let rollbackError = "";
       try {
@@ -1236,7 +1243,7 @@ export class ConfigApplyPlan {
 
     await this.identityEffects.flush(`discord:${draft.threadId}`);
     return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal, fastRetireFailed,
-      selectionPending: bound ? this.router.hasPendingRuntimeTransition(bound.id) : false };
+      selectionPending: bound && before ? this.selectionPending(this.store.get(bound.id) ?? bound, before) : false };
   }
 }
 

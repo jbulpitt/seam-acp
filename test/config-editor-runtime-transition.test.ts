@@ -287,6 +287,18 @@ describe("saved settings during an active reply", () => {
       expect((h.warm as any).disposed).toBe(false);
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
   });
+
+  it("keeps queue-mode-only saves immediate rather than reporting a pending runtime change", async () => {
+    const h = await fixture(), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    try {
+      expect(await applySet(h, setRequest({ "queue-mode": "on" }))).toMatchObject({ ok: true, pending: false, restartRequested: false });
+      expect(store.readConfig(store.get(h.record.id)!).messagesWhileBusy).toBe("queue");
+      expect((h.warm as any).disposed).toBe(false);
+      (h.warm as any).finishPrompt(); await running;
+      expect(await h.next()).toBe(h.warm);
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
+  });
 });
 
 describe("warm config editor Save", () => {

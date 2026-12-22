@@ -13,6 +13,9 @@ describe("Google Chat non-add-on commands", () => {
       { name: "/agent", id: 3, type: "SLASH_COMMAND" }, { name: "/model", id: 4, type: "SLASH_COMMAND" },
       { name: "/repo", id: 5, type: "SLASH_COMMAND" }, { name: "/effort", id: 6, type: "SLASH_COMMAND" },
       { name: "/schedules", id: 7, type: "SLASH_COMMAND" },
+      { name: "/queue-mode", id: 8, type: "SLASH_COMMAND" },
+      { name: "/queue", id: 9, type: "SLASH_COMMAND" },
+      { name: "/interrupt", id: 10, type: "SLASH_COMMAND" },
     ]);
     for (const entry of GOOGLE_CHAT_COMMANDS) expect(entry.description.length).toBeLessThanOrEqual(50);
   });
@@ -22,6 +25,10 @@ describe("Google Chat non-add-on commands", () => {
     [6, "/effort high", "effort", "high"],
     [5, "/repo", "repo", ""],
     [6, "/effort", "effort", ""],
+    [8, "/queue-mode on", "queue-mode", "on"],
+    [8, "/queue-mode", "queue-mode", ""],
+    [9, "/queue keep all words", "queue", "keep all words"],
+    [10, "/interrupt new task", "interrupt", "new task"],
   ])("parses command %s without splitting its argument", (id, text, command, args) => {
     expect(parseGoogleChatCommand({ ...event, message: { slashCommand: { commandId: id }, argumentText: text } }))
       .toMatchObject({ command, args });

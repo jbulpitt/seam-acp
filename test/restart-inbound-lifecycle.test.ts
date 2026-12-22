@@ -721,8 +721,17 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       .mockReturnValueOnce(record).mockImplementationOnce(() => { throw new Error("synthetic pre-attempt failure"); });
     if (stage === "config") vi.spyOn(h.router, "describeConfig")
       .mockImplementationOnce(() => { throw new Error("synthetic pre-attempt failure"); });
-    if (stage === "read-config") vi.spyOn(h.store, "readConfig")
-      .mockImplementationOnce(() => { throw new Error("synthetic pre-attempt failure"); });
+    if (stage === "read-config") {
+      const readConfig = h.store.readConfig.bind(h.store);
+      let failed = false;
+      vi.spyOn(h.store, "readConfig").mockImplementation(record => {
+        if (!failed && h.store.getInbound("2")) {
+          failed = true;
+          throw new Error("synthetic pre-attempt failure");
+        }
+        return readConfig(record);
+      });
+    }
     const msg = { messageId: "2", channel: { platform: "discord", id: "worker" },
       authorId: "user", authorIsBot: false, text: "NEW NEVER-SUBMITTED DISPOSABLE WORK" };
     await (h.orch as any).handleIncomingMessage(msg);

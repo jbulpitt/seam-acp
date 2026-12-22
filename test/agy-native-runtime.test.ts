@@ -313,7 +313,7 @@ if (fs.existsSync(${JSON.stringify(flag)})) {
 
   it.each([
     { name: "plain", prefix: "agy changed ", secret: "synthetic-mismatch-secret-1222" },
-    { name: "crosses character 256", prefix: "agy changed " + "x".repeat(228), secret: "synthetic-mismatch-secret-1222" },
+    { name: "crosses character 256", prefix: "agy changed " + "x ".repeat(114), secret: "synthetic-mismatch-secret-1222" },
     { name: "quote and backslash", prefix: "agy changed ", secret: 'synthetic-"quoted"\\secret-1222' },
   ])("redacts raw successful version-probe output before shortening or escaping: $name", ({ name, prefix, secret }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "seam-agy-version-mismatch-"));

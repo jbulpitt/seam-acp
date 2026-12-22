@@ -290,6 +290,8 @@ describe("reconstructSessionFromDiscord", () => {
       },
       observedAtStart: "acp-after-config",
       attachIntent: "attach",
+      beforeAttach: expect.any(Function),
+      onCard: expect.any(Function),
     });
     expect(result).toEqual({
       newSessionId: "sess-rebuilt",

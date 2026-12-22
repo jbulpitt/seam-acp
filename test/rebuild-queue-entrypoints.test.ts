@@ -192,7 +192,7 @@ describe("queued Rebuild lifecycle", () => {
 
 describe.each(["discord", "google-chat"])("%s real MCP Rebuild admission", platform => {
   it("reciprocal callers finish their turns before their queued rebuilds run", async () => {
-    const h = fixture(platform), bothEntered = deferred(), releaseFixture = deferred();
+    const h = fixture(platform), bothEntered = deferred(), bothAnswered = deferred(), releaseFixture = deferred();
     h.addRecord("other");
     const events: string[] = [], responses: any[] = [], requests: Promise<unknown>[] = [];
     let entered = 0;
@@ -203,7 +203,11 @@ describe.each(["discord", "google-chat"])("%s real MCP Rebuild admission", platf
       try {
         const request = h.callMcp(caller, target); requests.push(request);
         const response = await Promise.race([request, releaseFixture.promise.then(() => undefined)]);
-        if (response) responses.push(response);
+        if (response) {
+          responses.push(response);
+          if (responses.length === 2) bothAnswered.resolve();
+          await Promise.race([bothAnswered.promise, releaseFixture.promise]);
+        }
       } finally { events.push(`finished ${caller}`); }
     });
     const a = turn("worker", "other"), b = turn("other", "worker");

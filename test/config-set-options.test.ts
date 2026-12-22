@@ -491,6 +491,7 @@ describe("/seam config set named parameters", () => {
       expect(args.record.repoPath).toBe(path.join(reposRoot, "alpha"));
       return {
         newSessionId: "acp-rebuilt",
+        attachment: { attached: true, reason: "swapped" },
         seed: { text: "discord-history" },
         destination: { agentId: "claude", model: "gpt-5.4", contextWindow: 200_000 },
       };
@@ -516,6 +517,7 @@ describe("/seam config set named parameters", () => {
     const { orch, store } = makeHarness();
     const rebuild = vi.fn(async () => ({
       newSessionId: "acp-rebuilt",
+      attachment: { attached: true, reason: "swapped" },
       seed: { text: "discord-history" },
       destination: { agentId: "claude", model: "claude-opus-5", contextWindow: 1_000_000 },
     }));

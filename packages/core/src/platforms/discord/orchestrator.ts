@@ -18070,7 +18070,7 @@ export class Orchestrator {
     return queued;
   }
 
-  /** External thread tools queue here; repair paths already inside the FIFO use the inline primitive. */
+  /** External tools acknowledge busy targets; repair paths already inside the FIFO stay inline. */
   async rebuildThreadFromDiscord(record: SessionRecord): Promise<RebuildThreadOutcome> {
     const channel = { platform: record.platform, id: record.channelRef };
     const busy = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));

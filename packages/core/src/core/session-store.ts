@@ -2904,8 +2904,22 @@ export class SessionStore {
 
   listChoiceCardsByIdPrefix(prefix: string): ChoiceCard[] {
     return this.db.prepare<[string, string], ChoiceRow>(
-      "SELECT * FROM choice_cards WHERE id >= ? AND id < ? ORDER BY created_utc")
+      "SELECT * FROM choice_cards WHERE id >= ? AND id < ? ORDER BY created_utc, rowid")
       .all(prefix, prefix + "\uffff").map(mapChoice);
+  }
+
+  /** Replace failed single-use controls on the same message; old clicks stay consumed. */
+  renewChoiceCardControls(id: string, nextId: string, body: string): ChoiceCard | null {
+    return this.db.transaction(() => {
+      const card = this.getChoiceCard(id);
+      if (!card || card.status !== "exhausted" || card.maxClicks !== 1) return null;
+      this.db.prepare("UPDATE choice_cards SET status='cancelled', body=? WHERE id=?").run(body, id);
+      const next: ChoiceCard = { ...card, id: nextId, body, status: "open", clickCount: 0,
+        lastClickerId: null, lastClickerName: null, lastOptionIndex: null, lastOptionIndices: null,
+        createdUtc: new Date().toISOString() };
+      this.insertChoiceCard(next);
+      return next;
+    }).immediate();
   }
 
   /**

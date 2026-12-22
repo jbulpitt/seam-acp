@@ -16619,7 +16619,7 @@ export class Orchestrator {
     }
     const ledger = this.store.getDelegation(id);
     if (ledger && (ledger.status === "interrupted" || ledger.status === "running")) {
-      if (notifyOnward) await this.abandonDispatchSpec({ id, target: ledger.targetRef }, reason, true);
+      if (notifyOnward && completed) await this.abandonDispatchSpec(completed.spec, reason, true);
       else {
         this.store.updateDelegationStatus(id, "abandoned");
         await this.dispatchWatcher?.abandonRunning(id, reason);
@@ -20012,9 +20012,13 @@ export class Orchestrator {
     const choiceId = continuationRecoveryCardId(current);
     const expected = continuationRecoveryBinding(current, record);
     if (!continuationRecoveryMatches(expected, this.store.turnAttempts.get(current.id))) return;
-    const existing = this.store.getChoiceCard(choiceId);
+    const existing = this.store.listChoiceCardsByIdPrefix(continuationRecoveryCardPrefix(current.id))
+      .filter(card => card.options.some(option => {
+        const action = continuationRecoveryAction(option.payload);
+        return action?.attemptId === current.id && action.generation === current.generation;
+      })).at(-1);
     if (existing) {
-      if (existing.status === "open" && existing.body !== body) {
+      if (existing.status === "open" && !existing.body?.startsWith(body)) {
         this.store.setChoiceBody(existing.id, body);
         await this.refreshChoiceCard(this.store.getChoiceCard(existing.id)!);
       }
@@ -20105,7 +20109,11 @@ export class Orchestrator {
     } else {
       const refusal = await this.workflowActionRefusal(request.action === "stop" ? "cancel" : "resume",
         attempt.id, attempt.spec.target);
-      if (refusal) { await evt.followUpEphemeral(refusal); return; }
+      if (refusal) {
+        this.store.setChoiceBody(card.id, `${this.store.getChoiceCard(card.id)?.body ?? card.body ?? ""}\n\n${refusal}`);
+        await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
+        await evt.followUpEphemeral(refusal); return;
+      }
     }
     const assertCurrent = (checkRecord = true) => {
       const refusal = this.continuationRecoveryRefusal(request, checkRecord);
@@ -20120,14 +20128,16 @@ export class Orchestrator {
     const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: evt.userId,
       userName: evt.userName, optionIndex });
     if (!claimed.ok) { await evt.followUpEphemeral("This recovery card has already been used or closed."); return; }
-    let result: string;
+    let result: string, retry = false;
     try {
       if (request.action === "resume") {
         const refusal = await this.continueSuspendedTurn(attempt.id, true, assertCurrent);
+        retry = !!refusal;
         result = refusal ? `The attempt could not continue: ${refusal}` : "Continuation requested for this attempt. "
           + (attempt.promptStarted ? "The original prompt is not replayed." : "Its unstarted prompt can be sent once.");
       } else if (request.action === "stop") {
         result = await this.cancelTurnManually(attempt.id, assertCurrent, true);
+        retry = !result.startsWith("🚫 Cancelled");
       } else {
         const record = this.store.get(request.recordId)!;
         const rebuilt = await this.reconstructSessionFromDiscord({ record,
@@ -20137,14 +20147,21 @@ export class Orchestrator {
         if (rebuilt.attachment.attached) {
           await this.cancelTurnManually(attempt.id, () => assertCurrent(false), true);
           result = "Thread rebuilt from its history; the interrupted attempt was stopped. The original prompt was not replayed.";
-        } else result = `Rebuilt history was not attached: ${rebuilt.attachment.reason}. The thread's newer binding was preserved.`;
+        } else {
+          retry = true;
+          result = `Rebuilt history was not attached: ${rebuilt.attachment.reason}. The thread's newer binding was preserved.`;
+        }
       }
     } catch (err) {
+      retry = true;
       result = `Recovery action did not finish: ${err instanceof DispatchSuspendedError ? err.reason : err instanceof Error ? err.message : String(err)}`;
       this.logger.warn({ err, attemptId: attempt.id, action: request.action }, "recovery card action failed");
     }
-    this.store.setChoiceBody(card.id, `${card.body ?? ""}\n\n${result}`);
-    await this.refreshChoiceCard(this.store.getChoiceCard(card.id)!);
+    const body = `${this.store.getChoiceCard(card.id)?.body ?? card.body ?? ""}\n\n${result}`;
+    const renewed = retry && !this.continuationRecoveryRefusal(request)
+      ? this.store.renewChoiceCardControls(card.id, `${continuationRecoveryCardId(attempt)}-${newChoiceId()}`, body) : null;
+    if (!renewed) this.store.setChoiceBody(card.id, body);
+    await this.refreshChoiceCard(renewed ?? this.store.getChoiceCard(card.id)!);
     await evt.followUpEphemeral(result);
   }
 

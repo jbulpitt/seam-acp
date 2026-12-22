@@ -271,6 +271,7 @@ describe("refused automatic continuation controls", () => {
     await orch.handleChoiceCardInteraction(evt);
     expect(evt.followUpEphemeral).toHaveBeenCalledWith(expect.stringContaining("locked"));
     expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+    expect(store.getChoiceCard(card.id)?.body).toContain("locked");
   });
 
   it("does not replace provider sign-in cards", async () => {

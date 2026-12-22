@@ -86,12 +86,21 @@ describe("central slash acknowledgement", () => {
       return plan;
     });
     const orchestrator = Object.assign(Object.create(Orchestrator.prototype), {
-      config: {}, plugins: { slash: new SlashRegistry(logger) },
-      store: testSessionStore({ getByChannel: () => ({ acpSessionId: binding }) }),
+      config: {}, logger, plugins: { slash: new SlashRegistry(logger) },
+      channelQueues: new Map(), activeTurnSettles: new Set(), pendingContinuations: new Set(),
+      dispatchAcquisitions: new Set(), restartCutoff: true,
+      router: { getRuntime: () => undefined }, tryFireParked: async () => {},
+      store: testSessionStore({
+        get: () => ({ id: "discord:thread", platform: "discord", channelRef: "thread", acpSessionId: binding }),
+        getByChannel: () => ({ id: "discord:thread", platform: "discord", channelRef: "thread", acpSessionId: binding }),
+      }),
       channelRefFromInteraction: () => ({ platform: "discord", id: "thread" }),
       runInbound: async (_kind: string, run: () => Promise<void>) => run(),
       loadPlugins: async () => {}, slashAccessRefusal: () => undefined,
-      reconstructSessionFromDiscord: reconstruct,
+      reconstructSessionFromDiscord: async (args: { observedAtStart: string }) => ({
+        attachment: await reconstruct(args), newSessionId: "rebuilt",
+        destination: { agentId: "fixture", model: "fixture", contextWindow: 32_000 },
+      }),
     });
     const dispatched = orchestrator.handleSlashInteraction(i.typed);
     for (let n = 0; n < 10; n++) await Promise.resolve();

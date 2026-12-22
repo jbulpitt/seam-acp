@@ -62,7 +62,7 @@ function host(forkResult: string | undefined, rebuildAttaches = true) {
     if (rebuildAttaches) store.upsert({ ...store.get(record.id)!, acpSessionId: "acp-rebuilt" }, { source: "fixture", cause: "set provider binding for test" });
     return { attached: rebuildAttaches, attachmentReason: rebuildAttaches ? "attached" : "thread moved on" };
   });
-  Object.assign(orchestrator as never, { rebuildThreadFromDiscord: rebuild });
+  Object.assign(orchestrator as never, { rebuildThreadInQueue: rebuild });
   const ensure = (record: { channelRef: string }) =>
     (orchestrator as unknown as { ensureOwnSession(r: unknown, c: unknown): Promise<void> })
       .ensureOwnSession(record, { platform: "discord", id: record.channelRef });

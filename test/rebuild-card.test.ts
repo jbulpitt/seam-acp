@@ -16,6 +16,7 @@ import {
   type RebuildWorkingDetails,
   type RebuildWorkingStage,
 } from "../packages/core/src/core/rebuild-card.js";
+import { describeAttachOutcome } from "../packages/core/src/core/session-attach.js";
 
 const DETAILS: RebuildWorkingDetails = {
   agentId: "claude",
@@ -41,6 +42,7 @@ const STATS: RebuildSuccessStats = {
   budgetTokens: 120_000,
   transformSavedTokens: 40,
   newSessionId: "acp-rebuilt-1",
+  attachment: { attached: true, reason: "swapped" },
   attachLine: "🟢 This thread is now bound to `acp-rebuilt-1`.",
 };
 
@@ -93,6 +95,19 @@ describe("firstErrorLine", () => {
 });
 
 describe("renderRebuildCard — simple", () => {
+  it.each(["rebound-elsewhere", "record-gone"] as const)("explains an unattached result (%s) without success copy", reason => {
+    const attachment = { attached: false as const, reason };
+    const attachLine = describeAttachOutcome(attachment, { newId: STATS.newSessionId, sourceId: "old" });
+    const stats = { ...STATS, attachment, attachLine };
+    const panel = renderRebuildCard("simple", { kind: "success", startedAt: T0, now: later(5000), stats });
+    expect(panel.title).toBe("Rebuilt copy wasn't used");
+    expect(panel.description).toBe(reason === "record-gone" ? attachLine
+      : "This conversation changed while the rebuild was waiting or running, so it was kept as it is. To try again, start another rebuild or ask an admin to.");
+    expect(panelTextBlob(panel)).not.toContain(SIMPLE_SUCCESS_LINE);
+    expect(panel.fields).toEqual([]);
+    expect(panel.actions).toEqual([]);
+  });
+
   it("working stages use the locked purpose-agnostic copy, one stage at a time", () => {
     const fetching = renderRebuildCard("simple", working("fetching"));
     expect(fetching.title).toBe(SIMPLE_WORKING_TITLE);
@@ -144,6 +159,16 @@ describe("renderRebuildCard — simple", () => {
 });
 
 describe("renderRebuildCard — full", () => {
+  it.each(["rebound-elsewhere", "record-gone"] as const)("retains the session id and attachment explanation (%s)", reason => {
+    const attachment = { attached: false as const, reason };
+    const attachLine = describeAttachOutcome(attachment, { newId: STATS.newSessionId, sourceId: "old" });
+    const stats = { ...STATS, attachment, attachLine };
+    const panel = renderRebuildCard("full", { kind: "success", startedAt: T0, now: later(5000), stats });
+    expect(panel.title).toBe("Rebuild complete");
+    expect(panel.fields).toContainEqual({ name: "Attach", value: attachLine, inline: false });
+    expect(panelTextBlob(panel)).toContain(STATS.newSessionId);
+  });
+
   it("working stages carry destination, fetch, projection, and seed/attach labels", () => {
     const start = renderRebuildCard("full", working("starting", T0));
     expect(start.title).toBe("Rebuild");

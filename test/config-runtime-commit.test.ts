@@ -111,7 +111,7 @@ async function fixture(threadPreset?: unknown) {
 const location = (runtime: any) => runtime.options.modelFallbacks("old", null).location;
 const namedRequest = (values: Partial<ConfigSetRequest["values"]>): ConfigSetRequest => ({
   json: null, rebuild: false, supplied: Object.keys(values) as ConfigSetRequest["supplied"],
-  values: { agent: null, model: null, effort: null, repo: null, role: null, permissions: null, card: null, gif: null, ...values },
+  values: { agent: null, model: null, effort: null, repo: null, role: null, permissions: null, card: null, gif: null, "queue-mode": null, ...values },
 });
 const pinned = { agent: { value: "claude" }, model: { value: "old" }, effort: { value: "low" }, location: "remote" };
 

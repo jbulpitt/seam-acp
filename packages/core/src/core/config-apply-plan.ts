@@ -69,6 +69,7 @@ export const CONFIG_SET_FIELD_NAMES = [
   "permissions",
   "card",
   "gif",
+  "queue-mode",
 ] as const;
 export type ConfigSetFieldName = (typeof CONFIG_SET_FIELD_NAMES)[number];
 export type ConfigSetRequest = {
@@ -78,7 +79,7 @@ export type ConfigSetRequest = {
   values: Record<ConfigSetFieldName, string | null>;
   supplied: ConfigSetFieldName[];
 };
-export type PreparedConfigSet =
+export type PreparedConfigSet = (
   | { kind: "overlay"; changes: ThreadPresetChanges; permission?: PermissionPolicyMode }
   | { kind: "json"; cfg: SessionConfigState }
   | {
@@ -94,7 +95,7 @@ export type PreparedConfigSet =
       gif?: string;
       resolvedRepo?: string;
       inheritSelection: boolean;
-    };
+    }) & { messagesWhileBusy?: "interrupt" | "queue" | null };
 
 
 export function configSetRequestError(request: ConfigSetRequest): string | null {
@@ -356,8 +357,8 @@ export class ConfigApplyPlan {
   async prepareChannelSet(channel: ChannelRef, request: ConfigSetRequest) {
     const requestError = configSetRequestError(request);
     if (requestError) return { ok: false as const, message: requestError };
-    if (request.json !== null || request.rebuild || request.values.permissions !== null) {
-      return { ok: false as const, message: "Session JSON, permissions and rebuild belong to a thread, not channel defaults." };
+    if (request.json !== null || request.rebuild || request.values.permissions !== null || request.values["queue-mode"] != null) {
+      return { ok: false as const, message: "Session JSON, permissions, queue-mode and rebuild belong to a thread, not channel defaults." };
     }
     const changes: ChannelPresetChanges = {};
     for (const field of request.supplied) {
@@ -511,13 +512,19 @@ export class ConfigApplyPlan {
     const requestError = configSetRequestError(request);
     if (requestError) return { ok: false, message: requestError };
 
-    if (json === null && supplied.some(field => values[field] === "inherit" || values[field] === "__inherit__" ||
-      (["effort", "card", "gif"].includes(field) && values[field] === "default") || (field === "role" && values[field] === "auto"))) {
+    const queueMode = values["queue-mode"]?.trim().toLowerCase();
+    if (supplied.includes("queue-mode") && !["on", "off", "default"].includes(queueMode ?? "")) {
+      return { ok: false, message: "`queue-mode` must be `on`, `off`, or `default`." };
+    }
+    const messagesWhileBusy = queueMode === "on" ? "queue" : queueMode === "off" ? "interrupt" : queueMode === "default" ? null : undefined;
+    if (json === null && (supplied.every(field => field === "queue-mode") || supplied.some(field => values[field] === "inherit" || values[field] === "__inherit__" ||
+      (["effort", "card", "gif"].includes(field) && values[field] === "default") || (field === "role" && values[field] === "auto")))) {
       const changes: ThreadPresetChanges = {};
       const requestedAgent = parseAgentAtLocation(values.agent ?? "");
       const location = requestedAgent.explicit ? requestedAgent.location : resolveThreadLocation(this.config, channel.id);
       let permission: PermissionPolicyMode | undefined;
       for (const field of supplied) {
+        if (field === "queue-mode") continue;
         const value = values[field]!.trim();
         const clear = value === "inherit" || value === "__inherit__" || (["effort", "card", "gif"].includes(field) && value === "default") || (field === "role" && value === "auto");
         if (field === "agent") {
@@ -545,7 +552,7 @@ export class ConfigApplyPlan {
           permission = value as PermissionPolicyMode;
         } else Object.assign(changes, { [field]: clear ? null : value });
       }
-      return { ok: true, prepared: { kind: "overlay", changes, permission } };
+      return { ok: true, prepared: { kind: "overlay", changes, permission, messagesWhileBusy } };
     }
 
     if (json !== null) {
@@ -689,6 +696,7 @@ export class ConfigApplyPlan {
         ...(card !== undefined ? { card } : {}),
         ...(gif !== undefined ? { gif } : {}),
         ...(resolvedRepo !== undefined ? { resolvedRepo } : {}),
+        messagesWhileBusy,
       },
     };
   }
@@ -707,15 +715,20 @@ export class ConfigApplyPlan {
     if (prepared.kind === "overlay") {
       const before = this.router.describeConfig(record);
       const source = { ...(this.store.get(record.id) ?? record) };
-      const overlay = this.readThreadPresetEntry(threadPresetKey(channel.platform, channel.id));
+      const hasPreset = Object.keys(prepared.changes).length > 0;
+      const overlay = hasPreset ? this.readThreadPresetEntry(threadPresetKey(channel.platform, channel.id)) : undefined;
       try {
-        const result = this.applyThreadOverlay({ threadId: channel.id, parentRef: channel.parentId, changes: prepared.changes, actor,
-          ...(channel.platform !== "discord" ? { platform: channel.platform } : {}) });
-        if (!result.ok && !result.error.includes("No effective change")) throw new Error(result.error);
-        let current = this.clearLegacyOverrides(source, prepared.changes);
+        let current = source;
+        if (hasPreset) {
+          const result = this.applyThreadOverlay({ threadId: channel.id, parentRef: channel.parentId, changes: prepared.changes, actor,
+            ...(channel.platform !== "discord" ? { platform: channel.platform } : {}) });
+          if (!result.ok && !result.error.includes("No effective change")) throw new Error(result.error);
+          current = this.clearLegacyOverrides(source, prepared.changes);
+        }
         const changes = prepared.changes;
-        if (prepared.permission || changes.role != null || changes.statusCardStyle != null || changes.simpleCardGif != null) {
+        if (prepared.messagesWhileBusy !== undefined || prepared.permission || changes.role != null || changes.statusCardStyle != null || changes.simpleCardGif != null) {
           const cfg = this.store.readConfig(current);
+          this.applyMessagesWhileBusy(cfg, prepared.messagesWhileBusy);
           if (changes.role != null) cfg.role = changes.role;
           if (changes.statusCardStyle != null) cfg.statusCardStyle = changes.statusCardStyle;
           if (changes.simpleCardGif != null) cfg.simpleCardGif = changes.simpleCardGif;
@@ -732,7 +745,7 @@ export class ConfigApplyPlan {
         const committed = this.store.get(record.id) ?? current;
         return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false };
       } catch (err) {
-        const restored = this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay);
+        const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
         this.store.upsert(source, { source: "ConfigApplyPlan.applyPreparedConfigSet",
           cause: `config rollback: ${err instanceof Error ? err.message : String(err)}` });
         return { ok: false, message: err instanceof Error ? err.message : String(err), rollbackError: restored.ok ? "" : ` Overlay rollback failed: ${restored.error}` };
@@ -790,6 +803,7 @@ export class ConfigApplyPlan {
           else cfg.simpleCardGif = parseSimpleCardGif(prepared.gif);
         }
         if (prepared.resolvedRepo !== undefined) cfg.sessionCwdExplicit = true;
+        this.applyMessagesWhileBusy(cfg, prepared.messagesWhileBusy);
         const updated: SessionRecord = {
           ...live,
           agentId: storedAgentId,
@@ -1040,6 +1054,11 @@ export class ConfigApplyPlan {
         : "_(no overrides — all fields use defaults)_";
     return notes.length > 0 ? `${body}\n${notes.join("\n")}` : body;
   }
+  private applyMessagesWhileBusy(cfg: SessionConfigState, mode: "interrupt" | "queue" | null | undefined): void {
+    if (mode === null) delete cfg.messagesWhileBusy;
+    else if (mode !== undefined) cfg.messagesWhileBusy = mode;
+  }
+
   async saveEditor(draft: ThreadConfigDraft, actor: MutationActor, canEditChannelPreset: (parent: string) => boolean) {
     const channel: ChannelRef = { platform: "discord", id: draft.threadId,
       ...(!draft.channelOnly && draft.parentRef ? { parentId: draft.parentRef } : {}) };
@@ -1116,10 +1135,7 @@ export class ConfigApplyPlan {
           cfg.simpleCardGif = plan.simpleCardGif;
         }
       }
-      if (plan.messagesWhileBusy !== undefined) {
-        if (plan.messagesWhileBusy === null) delete cfg.messagesWhileBusy;
-        else cfg.messagesWhileBusy = plan.messagesWhileBusy;
-      }
+      this.applyMessagesWhileBusy(cfg, plan.messagesWhileBusy);
       this.persistConfig(record, cfg);
       if (plan.permission !== undefined) await this.runtime.applyPermissionMode(record);
     }

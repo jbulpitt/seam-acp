@@ -143,7 +143,7 @@ describe("one channel configuration resolution", () => {
     h.maps.threadPresets.set(channel.id, { location });
     const prepare = (repo: string) => h.plan.prepareConfigSet(h.record, channel, {
       json: null, rebuild: false, supplied: ["repo"],
-      values: { agent: null, model: null, effort: null, repo, role: null, permissions: null, card: null, gif: null },
+      values: { agent: null, model: null, effort: null, repo, role: null, permissions: null, card: null, gif: null, "queue-mode": null },
     });
     const withinHost = path.join(dir, "host-root", "project");
     expect(await prepare(withinHost)).toMatchObject({ ok: true, prepared: { resolvedRepo: withinHost } });
@@ -250,7 +250,7 @@ describe("one channel configuration resolution", () => {
   it("config set agent prepares inheritance through the same router", async () => {
     const h = fixture();
     h.plan.applyTargetIdentity(h.record, { agent: "claude", model: "claude-explicit", effort: "low" }, actor);
-    const values = { agent: "codex", model: null, effort: null, repo: null, role: null, permissions: null, card: null, gif: null };
+    const values = { agent: "codex", model: null, effort: null, repo: null, role: null, permissions: null, card: null, gif: null, "queue-mode": null };
     const request = { json: null, rebuild: false, values, supplied: ["agent"] as const };
     const row = store.get(h.record.id)!;
     const prepared = await h.plan.prepareConfigSet(row, channel, { ...request, supplied: ["agent"] });

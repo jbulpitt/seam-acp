@@ -727,7 +727,7 @@ describe("SeamMcpServer", () => {
   it.each([
     { platform: "discord", label: "Discord" },
     { platform: "google-chat", label: "Google Chat" },
-  ])("configure_thread applies configuration first, then labels the $platform rebuild", async ({ platform, label }) => {
+  ].flatMap(row => [ { ...row, queued: false }, { ...row, queued: true }]))("configure_thread applies configuration first, then labels the $platform rebuild (queued=$queued)", async ({ platform, label, queued }) => {
     const target = makeRecord({
       id: `${platform}:thread-target`, platform,
       channelRef: "thread-target",
@@ -756,7 +756,7 @@ describe("SeamMcpServer", () => {
       runtimeReloaded: false,
       warnings: [],
     }));
-    const rebuildThread = vi.fn(async () => ({
+    const rebuildThread = vi.fn(async () => queued ? { queued: true as const } : ({
       newSessionId: "rebuilt-1",
       agent: "codex",
       model: "gpt-5.6-sol",
@@ -793,10 +793,16 @@ describe("SeamMcpServer", () => {
       { agent: "codex", model: "gpt-5.6-sol", effort: "high" }
     );
     expect(rebuildThread).toHaveBeenCalledWith(target);
+    expect(configureThread.mock.invocationCallOrder[0]).toBeLessThan(rebuildThread.mock.invocationCallOrder[0]!);
     expect(body.result.content[0].text).toContain("configuration confirmed");
-    expect(body.result.content[0].text).toContain(`deterministic ${label} reconstruction complete`);
-    expect(body.result.content[0].text).toContain("rebuilt-1");
-    expect(body.result.content[0].text).toContain("attached (swapped)");
+    if (queued) {
+      expect(body.result.content[0].text).toContain("Rebuild queued");
+      expect(body.result.content[0].text).not.toMatch(/rebuilt|rebuilt-1/i);
+    } else {
+      expect(body.result.content[0].text).toContain(`deterministic ${label} reconstruction complete`);
+      expect(body.result.content[0].text).toContain("rebuilt-1");
+      expect(body.result.content[0].text).toContain("attached (swapped)");
+    }
   });
 
   it.each([

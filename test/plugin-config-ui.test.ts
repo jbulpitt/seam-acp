@@ -109,7 +109,7 @@ describe("config UI built-in", () => {
       expect(h.host.components.classify("seam-cfg-edit:old:save", kind)).toBe("persistent");
       expect(classifyDiscordInteraction({ customId: "seam-cfg-edit:old:save", isChatInputCommand: () => false, isButton: () => kind === "button", isStringSelectMenu: () => kind === "select", isModalSubmit: () => kind === "modal" }, h.host.components)).toBe("plugin-component");
     }
-    expect(h.host.slash.get("seam", "config", "set")!.autocomplete!.map(choice => choice.option)).toEqual(["agent", "model", "effort", "repo", "role", "permissions", "card", "gif"]);
+    expect(h.host.slash.get("seam", "config", "set")!.autocomplete!.map(choice => choice.option)).toEqual(["agent", "model", "effort", "repo", "role", "permissions", "card", "gif", "queue-mode"]);
   });
 
   it("saves the real modal draft once through the authenticated component path", async () => {
@@ -152,7 +152,7 @@ describe("config UI built-in", () => {
     const i = configShowInteraction();
     await h.orchestrator.handleSlashInteraction(i.native as never);
     expectEphemeralConfigReply(i);
-    expect(i.native.transcript[1]!.content).toBe(`\`\`\`json\n${JSON.stringify(config, null, 2)}\n\`\`\``);
+    expect(i.native.transcript[1]!.content).toBe(`Messages while busy: \`interrupt\` (default).\n\`\`\`json\n${JSON.stringify(config, null, 2)}\n\`\`\``);
     expect(i.payloads[0]!.files).toBeUndefined();
     expect(h.store.getByChannel("discord", THREAD)!.configJson).toBe(before);
     expect(h.store.listConfigMutations()).toEqual([]);
@@ -190,10 +190,11 @@ describe("config UI built-in", () => {
 
   it.each([1800, 1801])("budgets the complete fenced config at %i characters", async length => {
     const h = await fixture();
-    const empty = `\`\`\`json\n${JSON.stringify({ mode: "" }, null, 2)}\n\`\`\``;
+    const summary = "Messages while busy: `interrupt` (default).\n";
+    const empty = summary + `\`\`\`json\n${JSON.stringify({ mode: "" }, null, 2)}\n\`\`\``;
     const config = { mode: "x".repeat(length - empty.length) };
     const json = JSON.stringify(config, null, 2);
-    const fenced = `\`\`\`json\n${json}\n\`\`\``;
+    const fenced = summary + `\`\`\`json\n${json}\n\`\`\``;
     expect(fenced).toHaveLength(length);
     expect(json.length).toBeLessThan(1800);
     const before = saveConfig(h, config);

@@ -51,6 +51,7 @@ import { DelegationReconciler } from "./core/delegation-reconciler.js";
 import type { SessionRecord } from "./core/types.js";
 import { DELEGATION_TERMINAL_STATUSES } from "./core/types.js";
 import { SessionRouter } from "./core/session-router.js";
+import { catalogPinImpact, catalogPinReferences } from "./core/model-catalog/pin-impact.js";
 import { turnStalenessBoundMs } from "./core/turn-watchdog.js";
 import {
   sweepAgyMcpHomes,
@@ -466,8 +467,10 @@ async function main(): Promise<void> {
   // 12-hour clock. Each manager coalesces a publication behind any active
   // source fetch so a cold startup cannot finish with the pre-publication
   // empty catalog and remain stale until the next cron tick.
-  stopCatalogEnrichmentRefresh = modelCatalog.onPublication(() => {
+  stopCatalogEnrichmentRefresh = modelCatalog.onPublication(event => {
     modelIntelligenceManager.refreshForCatalogGeneration();
+    const impact = catalogPinImpact(event, () => catalogPinReferences({ store, router, config }));
+    if (impact) logger.warn(impact, "model catalog change affects configured selections; review pins explicitly");
   });
 
 

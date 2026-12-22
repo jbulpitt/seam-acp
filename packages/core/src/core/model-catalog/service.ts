@@ -161,6 +161,8 @@ export interface ResolvedCatalogSelection {
 export interface CatalogPublication {
   binding: CatalogBinding;
   snapshot: StoredCatalogSnapshot;
+  previous?: StoredCatalogSnapshot | null;
+  affectedBindings?: ReadonlyArray<CatalogBinding>;
 }
 
 export interface AvailableCatalogModel {
@@ -737,7 +739,10 @@ export class ModelCatalogService {
       this.observations.set(key, observation);
       for (const listener of this.publicationListeners) {
         try {
-          listener({ binding, snapshot: this.snapshots.get(scopeKey)! });
+          listener({ binding, snapshot: this.snapshots.get(scopeKey)!, previous: priorForScope,
+            affectedBindings: [...this.observations.values()]
+              .filter(row => row.scopeKey === scopeKey && row.retiredAt == null)
+              .map(row => ({ agentId: row.agentId, location: row.location })) });
         } catch (err) {
           this.options.logger.warn({ err, binding: key }, "model catalog publication listener failed");
         }

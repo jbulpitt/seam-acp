@@ -58,7 +58,7 @@ describe("component acknowledgement declarations", () => {
     const components = registry();
     expect(components.contributions().map(route => route.namespace).sort()).toEqual([
       "preset:", "pr:", "sched:", "seam-cfg:", "seam-cfg-edit:", "seam-elicit:", "seam-namer:",
-      "seam-perm:", "seam-quota:", "seam-service-status:", "seam-tts:", "sessions:", "sl:", "tvc:",
+      "seam-perm:", "seam-queue:", "seam-quota:", "seam-service-status:", "seam-tts:", "sessions:", "sl:", "tvc:",
     ].sort());
     for (const route of components.contributions()) for (const kind of route.types) {
       expect(["ephemeral", "public", "modal", "update"]).toContain(components.acknowledgement({ customId: `${route.namespace}test`, kind }));
@@ -72,6 +72,7 @@ describe("component acknowledgement declarations", () => {
     ["seam-elicit:answer:request", "button", "modal"], ["seam-elicit:answer:request", "modal", "update"],
     ["tvc:tvc_abc:3:edit-alias:tvb_a", "button", "modal"], ["tvc:tvc_abc:3:alias-save:tvb_a", "modal", "update"],
     ["sessions:import_to_cwd:state", "button", "modal"], ["sessions:import_cwd_modal:state", "modal", "update"],
+    ["seam-queue:interrupt:batch:1", "button", "update"], ["seam-queue:cancel:batch:1", "button", "update"],
     ["seam-service-status:refresh", "button", "ephemeral"], ["seam-quota:refresh", "button", "update"],
   ] as const)("classifies %s (%s) as %s", (customId, kind, expected) => {
     expect(registry().acknowledgement({ customId, kind })).toBe(expected);
@@ -100,6 +101,7 @@ describe("component acknowledgement declarations", () => {
     const orchestrator = Object.assign(Object.create(Orchestrator.prototype), {
       adapter: { onMessage() {}, onComponent() {}, onChoiceInteraction(_handle: unknown, mode: ComponentAcknowledgement) { declaration = mode; } },
       store: testSessionStore({ getChoiceCard: () => ({ options: [{ kind: "prompt" }, { kind: "custom" }], select }) }),
+      pendingContinuations: new Set<Promise<void>>(),
       watchSentinel() {}, watchQueueWedges() {},
     });
     orchestrator.install();

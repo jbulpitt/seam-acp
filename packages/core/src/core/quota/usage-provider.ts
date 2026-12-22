@@ -23,12 +23,12 @@ export interface UsageProviderPort {
 }
 
 export type QuotaProfile = Pick<AgentAdapter, "id" | "displayName"> &
-  Pick<Partial<AgentAdapter>, "configDir" | "runtime" | "accountUsage" | "brand" | "harness">;
+  Pick<Partial<AgentAdapter>, "configDir" | "runtime" | "accountUsage" | "brand" | "harness"> & { account?: string };
 
 /** Internal tier: account readers and live quota connections, never turn launchers. */
 export function createUsageProviderPort(options: {
   profiles: readonly QuotaProfile[];
-  agyRuntime?: AgyLaunchRuntime;
+  agyRuntime?: AgyLaunchRuntime | (() => AgyLaunchRuntime);
   grokCliPath?: string;
   ollamaUsageCliPath?: string;
   ollamaCloudEnabled?: boolean;
@@ -42,7 +42,7 @@ export function createUsageProviderPort(options: {
       : isOllamaCloudAgentId(agentId) ? "ollama-cloud"
       : (["claude", "codex", "copilot", "grok"] as const).find(id => agentId === id || agentId.startsWith(`${id}-`)) ?? null;
     return Object.freeze({ agentId, displayName: profile?.displayName ?? agentId, location,
-      account: profile?.runtime?.credentialScope ?? agentId, ...(sessionId ? { sessionId } : {}), provider,
+      account: profile?.account ?? profile?.runtime?.credentialScope ?? agentId, ...(sessionId ? { sessionId } : {}), provider,
       quotaAvailable: provider !== null && !(provider === "claude" && profile?.brand),
     });
   };
@@ -55,7 +55,8 @@ export function createUsageProviderPort(options: {
       switch (selected.provider) {
         case "agy":
           if (!options.agyRuntime) throw new Error("native agy quota requires the configured verified runtime");
-          return { provider: "agy", data: await fetchAgyUserStatus(options.agyRuntime, signal) };
+          return { provider: "agy", data: await fetchAgyUserStatus(
+            typeof options.agyRuntime === "function" ? options.agyRuntime() : options.agyRuntime, signal) };
         case "ollama-cloud":
           return { provider: "ollama-cloud", data: await fetchOllamaCloudUsage(options.ollamaUsageCliPath, signal) };
         case "claude": return { provider: "claude", data: await fetchClaudeUsage(profile?.configDir, signal) };

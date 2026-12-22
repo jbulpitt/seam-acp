@@ -641,7 +641,7 @@ describe("queued-prompt card (#154)", () => {
 
     expect(rows).toHaveLength(1);
     const panel = calls.sendPanel[0]!.panel;
-    expect(panel.title).toBe("📥 Parked");
+    expect(panel.title).toBe("📥 Queued");
     expect(panel.description).toContain("Queued");
     expect(field(panel, "Prompt")?.value).toBe(
       "rerun the ledger audit once the bridge is back"

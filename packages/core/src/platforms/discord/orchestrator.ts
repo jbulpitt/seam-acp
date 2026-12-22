@@ -2559,6 +2559,9 @@ export class Orchestrator {
     await previous;
     try {
       if (!recovered && this.store.getInbound(msg.messageId)) { msg.onAdmitted?.(); return; }
+      if (/^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, msg.channel.id, msg.messageId)) {
+        msg = { ...msg, preemptive: false };
+      }
       const interrupt = msg.userMessageAction === "interrupt";
       await this.handleAdmittedUserMessage({ ...msg, onAdmitted: () => {
         msg.onAdmitted?.();
@@ -3406,10 +3409,8 @@ export class Orchestrator {
    */
   async catchUpAfterRestart(after: string | null = this.store.newestInboundMessageId(this.adapter.platform) ?? null): Promise<void> {
     if (!this.adapter.catchUpMessagesAfter) return;
-    const platform = this.adapter.platform;
     if (!after) return;
-    const found = await this.adapter.catchUpMessagesAfter(after);
-    this.logger.info({ platform, after, found }, "caught up on platform messages sent during the restart");
+    await this.adapter.catchUpMessagesAfter(after);
   }
 
   /**

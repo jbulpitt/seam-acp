@@ -2757,6 +2757,13 @@ export class SessionStore {
     return row ? mapInboundAdmission(row) : null;
   }
 
+  hasNewerInboundMessage(platform: string, channelRef: string, messageId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM inbound_admissions
+      WHERE platform=? AND channel_ref=? AND message_id NOT GLOB '*[^0-9]*'
+        AND (length(message_id)>length(?) OR (length(message_id)=length(?) AND message_id>?))
+      LIMIT 1`).get(platform, channelRef, messageId, messageId, messageId);
+  }
+
   continueInboundDelivery(messageId: string, channel: ChannelRef): void {
     this.db.prepare("UPDATE inbound_admissions SET delivery_channel_json=?, updated_utc=? WHERE message_id=?")
       .run(JSON.stringify(channel), new Date().toISOString(), messageId);

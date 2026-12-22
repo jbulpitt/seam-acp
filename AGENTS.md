@@ -251,42 +251,29 @@ After changing `.env`, run `npm run redeploy` to rebuild and restart.
 
 ## ⚠️ CRITICAL: Claude model & effort selection requires verification
 
-Older `claude-agent-acp` releases resolved some aliases and full IDs
-inconsistently, and months of work once ran on the wrong model. The current
-picker avoids those historical variants, but **do not trust model aliases,
-labels, or a model's self-report.** Before changing anything about Claude models
-or effort:
+Verify Claude model and effort changes against assistant JSONL. Read
+[`docs/model-management-runbook.md`](docs/model-management-runbook.md) first.
 
-**READ `docs/model-management-runbook.md` first.** It is the authoritative,
-empirical process. Key non-negotiables from it:
+- **Served model:** use `entry.message.model`, never the model's self-report.
+- **Picker:** the selected host's catalog supplies choices. Direct Anthropic
+  uses `/v1/models` with a catalog credential, otherwise live ACP discovery
+  plus scoped verified rows in `packages/adapters/src/profiles/claude-catalog.ts`.
+  Advertised rows are not automatically JSONL-verified or native 1M.
+- **Wrapper:** the stack inspected on 2026-12-22 is claude-agent-acp **0.119.0**
+  with ACP SDK **2.15.0**. No local patch is required. The Seam profile forwards
+  canonical model IDs through `ANTHROPIC_MODEL`; verify the selected host's
+  installed wrapper and delegated Claude Code when updating either.
+- **Evidence:** preserve the runbook's dated JSONL records and each overlay row's
+  scope, versions and `verifiedOn`. Verify new or changed selections with §4.
+- **Window:** no `[1m]` suffix. Record verified capacity in the scoped catalog;
+  matching ACP usage takes precedence, otherwise capacity is unknown. Native
+  Claude Code owns compaction.
+- **Effort:** `_meta.claudeCode.options.effort` is verified from the assistant
+  JSONL entry's top-level `effort`. Consult the host's catalog and bundled SDK
+  for supported levels (§11).
+- The status card shows resolved model and effort. Investigate any mismatch.
 
-- **Verify against JSONL ground truth** (`entry.message.model`), never by asking
-  the model what it is — self-reports are unreliable.
-- **No local patch on claude-agent-acp 0.73.0** (ACP SDK 1.4.0): model
-  selection moved to `setSessionConfigOption`, which exact-matches full canonical
-  `claude-*` IDs against the agent's advertised list *before* the fuzzy resolver,
-  so full IDs resolve to themselves. `scripts/patch-claude-agent-acp.mjs` is
-  retired (its anchor `unstable_setSessionModel` no longer exists). **Deployment caveat**: a raw wrapper session can reject an un-advertised full ID, so
-  the Seam Claude profile forwards canonical IDs through `ANTHROPIC_MODEL`.
-  Every picker entry was JSONL-verified on 2026-09-02; `default` resolves to
-  Claude Opus 5 with a 1M window.
-- **The `CLAUDE_MODELS` picker in `.env`** contains only JSONL-verified,
-  native-1M entries. Don't add a model without running the §4 probe in the
-  runbook.
-- **No `[1m]` suffix** — verify and record the native window in one scoped
-  catalog row (runbook §6/§13). A matching ACP `UsageUpdate.size` takes precedence
-  over that catalog estimate; otherwise capacity is explicitly unknown. Native
-  Claude Code manages compaction; Seam does not set its threshold.
-- **Effort** is injected via `_meta.claudeCode.options.effort` (runbook §11).
-  Verify the applied value in the assistant JSONL entry's top-level `effort`
-  field. Valid levels are bounded by the bundled SDK's `EffortLevel` type
-  (`ultra` is not available).
-- The status card shows the **resolved** model + effort every turn — that is the
-  standing regression alarm. If it ever shows the wrong model, stop and consult
-  the runbook.
-
-When updating `claude-agent-acp` or `@anthropic-ai/claude-code`, follow the
-runbook end to end (§1 pull → §2 changelogs → §3 update → §3a patch → §4 verify).
+After wrapper/CLI updates, follow §1–§4, then verify fresh and resumed sessions.
 
 ## Troubleshooting: 500 / server errors from the Claude API
 

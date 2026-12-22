@@ -7,32 +7,17 @@ JSONL ground truth.** Every claim about "what model is running" or "what context
 window is active" must be proven by reading the API's own output, not by asking
 the model or trusting the string we passed in.
 
-This exists because the `claude-agent-acp` wrapper historically reimplemented
-model-alias resolution in a way that was **inconsistent and silently wrong** for
-some inputs (e.g. `opus` has resolved to a different family; a full ID could fuzzy-
-match to the wrong model). **As of claude-agent-acp 0.54.1 that resolver was fixed
-structurally** (see below) and the local patch we used to carry has been
-**retired and deleted**. We still verify every entry against JSONL ground truth —
-the discipline is unchanged even though the workaround is gone.
+Model choices come from the selected agent@host catalog. Direct Anthropic
+uses `/v1/models` with a catalog credential; otherwise it merges live ACP
+discovery with scoped `CLAUDE_VERIFIED_OVERLAY` rows. Saved thread/preset
+selections and the host profile default determine the requested model.
+Seam forwards canonical IDs through `ANTHROPIC_MODEL`; model changes use the
+wrapper's advertised model configuration option. No local wrapper patch is needed.
 
-The current validated stack is **claude-agent-acp 0.73.0 + ACP SDK 1.4.0**. On
-this stack, the wrapper's `default` resolves to **Claude Opus 5 with a 1M
-window**. Full canonical IDs remain forwarded through `ANTHROPIC_MODEL` by the
-Seam Claude profile so account-specific advertised-model gaps cannot silently
-redirect them.
-
-**Model selection is now an ACP session config option.** Since ACP schema v1.16.0
-(shipped in SDK 1.x) the dedicated `models` field was removed from session
-responses; model selection is exposed as a `SessionConfigSelect` whose
-`id`/`category` is `"model"`, and switching models uses
-`setSessionConfigOption({ sessionId, configId: "model", value })`. The old
-`unstable_setSessionModel` RPC is gone. In 0.54.1, `setSessionConfigOption` for
-the model option **exact-matches the requested value against the agent's
-advertised model list BEFORE calling `resolveModelPreference`** — so a full
-canonical ID (e.g. `claude-opus-4-8`) that is advertised resolves to itself, and
-the fuzzy resolver is only a fallback for aliases. This is the structural fix (on
-top of v0.42.0's "prevent cross-family matching") that made the local patch
-unnecessary.
+Installed metadata inspected on **2026-12-22**: **claude-agent-acp 0.119.0,
+ACP SDK 2.15.0, Claude Agent SDK 0.3.353**. This metadata check is not new
+served-model evidence. Keep the dated JSONL records below and re-run §4 when
+versions, model selection or credential scope change.
 
 ---
 
@@ -48,8 +33,9 @@ before running any procedure in this runbook:
    strings travel and where they can break. This is the conceptual foundation for
    every other section.
 3. **Current state** — skim these files to understand what's deployed right now:
-   - `.env` — `CLAUDE_DEFAULT_MODEL` and `CLAUDE_MODELS` (the picker values, now
-     bare full IDs plus the `default` alias — no `[1m]` suffix)
+   - Selected agent@host catalog — published generation, source, versions and
+     credential scope; inspect `/seam config model` and scoped refresh output
+   - Saved thread/preset model selection and host bridge `CLAUDE_DEFAULT_MODEL`
    - `packages/adapters/src/profiles/claude.ts` — `newSessionMeta()` (effort and
      thinking metadata) and JSONL model/token reads; no capacity guess
    - `packages/adapters/src/profiles/claude-catalog.ts` — scoped verified overlay
@@ -57,11 +43,10 @@ before running any procedure in this runbook:
    - `packages/core/src/config.ts` — environment-variable validation
    - **No patch script.** The former `scripts/patch-claude-agent-acp.mjs` and the
      `npm run patch-acp` script were retired at 0.54.1 and no longer exist.
-4. **The "Current verified picture" table** above — the last-known-good mapping
-   of picker values → API models → context windows. Treat it as stale if any
-   version has changed since the date shown.
+4. **Dated verification records** below — model/window evidence for the listed
+   versions and scopes, not a static inventory of today's picker.
 
-## Current verified picture (baseline 2026-09-30; Haiku 5.5 added 2026-10-08)
+## Dated verification (baseline 2026-09-30; Haiku 5.5 added 2026-10-08)
 
 **Fable 5.2 verification (2026-12-05):** canonical `claude-fable-5-2` served
 through unchanged claude-agent-acp 0.88.0 with standalone Claude Code 2.1.325,
@@ -78,10 +63,9 @@ does not update the binary bundled inside `claude-agent-acp`: 0.88.0 normally
 delegates to Code 2.1.293. Its supported `CLAUDE_CODE_EXECUTABLE` setting can
 point at a compatible standalone installation, preserving the existing wrapper
 and ACP protocol. Verify the actually delegated binary, not just `claude --version`.
-ACP 0.102.0 bundles Code 2.1.321; do not blindly upgrade a v1 deployment to
-0.103.0 or newer, which removed the wrapper's v1 bridge. Neither a new CLI nor
-a catalog refresh alone adds a missing canonical overlay row: the verified
-5.2 row is required when live discovery still advertises only `fable`.
+Check protocol compatibility and the delegated CLI after wrapper updates.
+When using ACP discovery, a catalog refresh alone cannot add a missing canonical
+row: the verified 5.2 overlay is needed if discovery only advertises `fable`.
 
 This table is the *output* of the §4 process, kept here as a quick reference.
 **It is not a substitute for re-running §4 after any update** — treat it as stale
@@ -146,32 +130,25 @@ Two non-obvious truths this table encodes:
    native window is recorded in the scoped catalog row. Capacity comes from a
    matching ACP budget, then the binding's catalog, and is otherwise unknown.
    Picker labels and unscoped legacy manifests do not supply a guessed window.
-2. **Every model admitted to this picker has a native 1M window.** Legacy 200K
-   choices were removed on 2026-09-02, so the picker does not need window
-   variants or window labels.
+2. **The 2026-09-02 verified picker had native 1M rows.** This dated result
+   does not establish capacity for every row in today's dynamic catalog.
 
 ---
 
 ## 0. Mental model — where things can break
 
 ```
-seam-acp .env (CLAUDE_MODELS, CLAUDE_DEFAULT_MODEL)
-   │  the model string you chose (bare full ID or `default`)
+Selected agent@host catalog (Anthropic API or live ACP + scoped verified rows)
    ▼
-seam-acp DB (sessions.config_json → cfg.model)
-   │  setSessionConfigOption(configId:"model", value:cfg.model) on every
-   │  newSession AND loadSession
+Saved thread/preset selection, otherwise the host profile default
    ▼
-claude-agent-acp 0.73.0  ← exact-matches the value against the agent's
-   │                        advertised model list FIRST; a full canonical ID
-   │                        that IS advertised resolves to itself.
-   │                        resolveModelPreference() is now only a fuzzy
-   │                        FALLBACK for aliases. CAVEAT: an un-advertised full
-   │                        ID can be REJECTED (see account caveat, §5).
+Seam Claude profile → canonical ID forwarded through ANTHROPIC_MODEL
    ▼
-Claude Code CLI  ← resolves correctly on its own
+claude-agent-acp → advertised model configuration option
    ▼
-Anthropic API  → writes entry.message.model into the JSONL = GROUND TRUTH
+Delegated Claude Code → Anthropic API
+   ▼
+Assistant JSONL entry.message.model and top-level effort = served ground truth
 ```
 
 Two independent things must both be right:
@@ -233,7 +210,7 @@ explicitly report on each of these categories:
 
 | Category | What to look for | Why it matters here |
 |---|---|---|
-| **New models** | New Opus/Sonnet/Haiku versions, new full IDs | The picker (`CLAUDE_MODELS`) must be updated AND re-verified |
+| **New models** | New Opus/Sonnet/Haiku versions, new full IDs | Refresh the scoped catalog; verify any new overlay/selection with JSONL |
 | **Model config option / resolver** | changes to the `"model"` `SessionConfigSelect`, `setSessionConfigOption`, `resolveModelPreference`, advertised `availableModels`, or the exact-match-before-fuzzy order | Highest-risk category: this is how models are selected in 1.x. A regression here can reject full IDs or re-introduce cross-family fuzzy matching. |
 | **Effort defaults** | New default effort per model, new tiers (`xhigh`, `max`, `ultra`) | Unset effort uses the model default; a default change silently alters behavior |
 | **Context window** | new model windows, 1M support, auto-upgrade rules | Verify the scoped catalog row and runtime budget |
@@ -441,36 +418,27 @@ agrees with it.**
 
 ## 5. Update the list of model choices
 
-The picker is `CLAUDE_MODELS` in `.env`, comma-separated `modelId:Label` pairs.
-`CLAUDE_DEFAULT_MODEL` is the model new threads start on.
+Inspect the selected host's `/seam config model` picker and catalog generation.
+The host bridge's `CLAUDE_DEFAULT_MODEL` supplies a profile default; saved
+thread/preset overrides take precedence. A controller environment CSV does not
+supply picker rows.
 
-Rules (enforced by §4 evidence, not by intuition):
-- **Bare full IDs only — no `[1m]` suffix.** The suffix is retired; window is a
-  property verified for the selected backend and recorded in its scoped catalog
-  row (§6), not the string.
-  Current picker: `claude-fable-5-1`, `claude-opus-5`, `claude-opus-4-8`,
-  `claude-opus-4-7`, `claude-fable-5`, `claude-sonnet-5`, and
-  `claude-haiku-5-5`, plus the
-  `default` alias.
-- **One entry per model.** No trap variants, no redundant pairs.
-- **`default`** → the auto-rolling "latest Opus @ 1M" entry (Max tier); the proven
-  path (always advertised).
-- **Full IDs are subject to the account caveat.** A raw session may reject an
-  un-advertised full ID. Seam's profile forwards canonical full IDs through
-  `ANTHROPIC_MODEL`; §4 must exercise that path and confirm both JSONL model and
-  context window before a new row is admitted.
-- Do not add fuzzy-matching aliases like `opus`/`best`.
-- Label format: `Name` (+ `⭐` for the recommended default). All admitted models
-  are native 1M, so context-window labels are intentionally omitted.
-
-After editing `.env`, **re-run §4** for every entry you added or changed. Then
-record the verified scoped catalog row (§6/§13) and deploy:
-```bash
-npm run redeploy
+Refresh only the intended binding:
+```text
+/seamadmin catalog refresh agent:claude@<host>
 ```
+Inspect the response's generation, source, scope, CLI provenance and failures
+([catalog contract](model-catalog.md)). API-backed canonical inventory is
+authoritative; without that credential, ACP discovery is supplemented by scoped
+`CLAUDE_VERIFIED_OVERLAY` rows in `claude-catalog.ts` (§13).
 
-If you removed or renamed a model that existing sessions point at, migrate the
-DB (§9).
+- Use bare canonical IDs and the verified `default` alias, never `[1m]` variants
+  or fuzzy aliases. Re-verify `default` when it rolls.
+- Before adding/changing a verified overlay, run §4/§4a for the affected model
+  and credential scope; record versions, date, JSONL identity, effort and capacity.
+- An advertised row or label alone proves neither served identity nor 1M context.
+- Deploy source changes normally, refresh that binding, and verify fresh/resumed
+  sessions. Catalog refresh alone does not migrate saved selections (§9).
 
 ---
 
@@ -554,55 +522,19 @@ dedicated test thread that nothing else writes to.
 
 ## 9. Confirm existing sessions keep working (migrations)
 
-When you change `CLAUDE_MODELS` (rename/remove a value) or fix a resolver bug,
-existing rows in `sessions.config_json` may still point at a stale/broken model.
+After a catalog/provider change or model rename, audit effective model selection
+and its saved thread, channel and bridge preset layers. Catalog refresh does not
+rewrite those settings.
 
-Audit:
-```bash
-node -e '
-const D=require("./node_modules/better-sqlite3");
-const db=new D("./data/seam.db",{readonly:true});
-for(const r of db.prepare("SELECT id,config_json FROM sessions WHERE agent_id LIKE ?").all("%claude%")){
-  console.log(r.id.slice(-19), "→", JSON.parse(r.config_json||"{}").model);
-}
-db.close();
-'
-```
+Use `/seam config show` or `config_describe` for the audit. Apply a verified model
+through `/seam config model`, the configuration editor, or
+`configure_thread(thread, { model })`; update affected presets through their
+supported editor or `config_propose`. Inspect the reported applied selection
+and runtime transition instead of rewriting `sessions.config_json` directly.
 
-Migrate any broken/removed values to a verified one (adjust the `broken` list and
-target):
-```bash
-node -e '
-const D=require("./node_modules/better-sqlite3");
-const db=new D("./data/seam.db");
-// Removed picker values should migrate to the always-advertised proven path.
-const broken=["opus","best","claude-opus-4-6","claude-sonnet-4-6","claude-haiku-4-5"];
-const target="default";
-let n=0;
-for(const r of db.prepare("SELECT id,config_json FROM sessions WHERE agent_id LIKE ?").all("%claude%")){
-  const c=JSON.parse(r.config_json||"{}");
-  if(broken.includes(c.model)){
-    c.model=target; delete c.lastContextUsage;
-    db.prepare("UPDATE sessions SET config_json=?,updated_utc=? WHERE id=?")
-      .run(JSON.stringify(c,null,2),new Date().toISOString(),r.id);
-    console.log("migrated",r.id.slice(-19),"→",target); n++;
-  }
-}
-console.log("migrated",n,"sessions"); db.close();
-'
-```
-
-**Migration safety notes:**
-- Do migrations while the process is **stopped/restarting** so a concurrent
-  `persistConfig` write can't race and re-stamp the old value. (A live request
-  has rewritten a just-migrated row before — confirm with §9 audit after deploy.)
-- Always clear `lastContextUsage` when changing the model — it was measured under
-  the old model and would seed the panel with a mismatched window.
-- After `npm run redeploy`, re-run the audit to confirm nothing reverted.
-
-If code changes (not just config) are needed for old sessions to keep working,
-verify the resume path (§8) on a real pre-existing thread before considering it
-done — a clean build is not proof.
+Verify fresh and resumed sessions against JSONL (§4/§8), including effort and
+matching capacity. A clean build or successful picker edit does not prove the
+served model. Preserve the dated evidence for each tested credential scope.
 
 ---
 
@@ -632,10 +564,9 @@ turn instead of costing you days of wrong-model / wrong-effort work.
 
 ## 11. Reasoning effort
 
-Effort (`low|medium|high|xhigh|max`) has two supported upstream paths in
-claude-agent-acp 0.73.0: the wrapper's `effort` session config option and the SDK
-query option named `effort`. Seam uses the query option so the stored thread
-configuration is applied identically to new and resumed sessions.
+Seam supplies the SDK query option `effort` so the stored configuration applies
+to fresh and resumed sessions. Use the selected model's host-scoped catalog
+choices and verify the applied level from JSONL.
 
 **The one working injection point (pure seam-acp, no wrapper patch):**
 `_meta.claudeCode.options.effort` at `session/new`. The wrapper spreads
@@ -674,11 +605,8 @@ grep -n "EffortLevel =" "$SDK/sdk.d.ts"
 ```
 As of SDK 0.3.257 (bundled inside claude-agent-acp 0.73.0):
 `'low' | 'medium' | 'high' | 'xhigh' | 'max'`.
-**`ultra` is NOT in the SDK** (even latest) — it appears to be interactive-CLI
-branding, not exposed programmatically. The SDK is *bundled inside*
-claude-agent-acp, so it can't be updated independently; `ultra` arrives only when
-a new wrapper bundles a new SDK that adds it. Keep `/seam effort` choices in sync
-with `EffortLevel` (`packages/core/src/platforms/discord/commands.ts`).
+That is dated type evidence. Inspect the installed host's SDK and catalog before
+claiming which levels a newer stack supports; verify the served effort in JSONL.
 
 **Unsupported-but-valid levels** (e.g. `xhigh` on a model that tops out at `high`)
 fall back to the highest supported level per Claude Code's documented behavior.
@@ -812,18 +740,17 @@ Measured 2026-09-08 on claude-agent-acp 0.73.0, the wrapper advertises exactly:
 default, opus[1m], claude-fable-5-1[1m], sonnet, haiku
 ```
 
-Five canonical models in the §5 picker are **absent** from that list —
+In that dated observation, five verified canonical rows were **absent** —
 `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-fable-5`,
 `claude-sonnet-5` — and are reachable only because the Seam profile forwards the
 canonical id through `ANTHROPIC_MODEL` (§3a). So:
 
-- **live-only** would silently delete five verified, working models;
-- **static-only** (the pre-#232 behavior) never measures capability — it offered
-  `haiku` an effort level `haiku` does not advertise.
+- **live-only** omits those five verified models;
+- **static-only** cannot measure advertised model-specific effort.
 
-The live list is therefore the operational base, and `CLAUDE_VERIFIED_OVERLAY`
-(`packages/adapters/src/profiles/claude-catalog.ts`) re-adds a verified model
-**only when ACP does not advertise it**.
+On the ACP discovery path, `CLAUDE_VERIFIED_OVERLAY` in `claude-catalog.ts`
+adds verified rows missing from that host's live list. With a catalog API
+credential, API canonical inventory is authoritative instead.
 
 ### 13.2 What discovery may and may not do
 

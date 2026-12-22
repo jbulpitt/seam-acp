@@ -1,4 +1,4 @@
-import { isModelFallbackPlan, readErrorClassification, type ModelFallbackPlan } from "@seam/adapters";
+import { errorMessage, isModelFallbackPlan, readErrorClassification, type ModelFallbackPlan } from "@seam/adapters";
 
 export interface ModelAcquisitionIdentity {
   agentId: string;
@@ -34,8 +34,10 @@ export function matchingModelAcquisition(value: unknown, identity: ModelAcquisit
 
 export class ModelAcquisitionExhaustedError extends Error {
   readonly acquisitionRecoveryExhausted = true;
-  constructor(cause?: unknown) {
-    super("model fallback acquisition exhausted its recorded candidates; the conversation is preserved", { cause });
+  constructor(cause?: unknown, identity?: Pick<ModelAcquisitionIdentity, "agentId" | "requestedModel">) {
+    const target = identity ? ` for agent "${identity.agentId}" (requested model "${identity.requestedModel}")` : "";
+    const detail = cause === undefined ? "" : `: ${errorMessage(cause) || String(cause)}`;
+    super(`model fallback acquisition exhausted its recorded candidates${target}; the conversation is preserved${detail}`, { cause });
   }
 }
 
@@ -96,5 +98,5 @@ export async function acquireWithModelFallback<T>(input: {
     return result;
   }
   input.save({ ...state, phase: "exhausted" });
-  throw new ModelAcquisitionExhaustedError(cause);
+  throw new ModelAcquisitionExhaustedError(cause, input.identity);
 }

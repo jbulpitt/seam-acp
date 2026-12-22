@@ -14,6 +14,8 @@ import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/ad
 import { logger as journal } from "../packages/core/src/lib/logger.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { localBridgeWiring } from "./local-bridge-fixture.js";
+import { passthroughCatalog } from "./catalog-passthrough-fixture.js";
+import { executeGoogleChatCommand } from "../packages/core/src/platforms/google-chat/command-actions.js";
 
 // Only the provider boundary is fake; SQL, overlay validation and transitions are real.
 vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => {
@@ -59,14 +61,13 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function fixture(channel = chat) {
+function fixture(channel = chat, catalog = fixtureModelCatalog(profiles)) {
   const file = path.join(dir, "presets.json");
   const sibling = { model: { value: "discord-kept" }, role: { value: "worker" } };
   fs.writeFileSync(file, JSON.stringify({ channels: {}, threads: { "222222222222222222": sibling } }));
   const maps = buildChannelPresetMaps(file);
   const store = new SessionStore(path.join(dir, "seam.db"));
   cleanup.push(() => store.close());
-  const catalog = fixtureModelCatalog(profiles);
   const router = new SessionRouter({ store, logger, profiles, modelCatalog: catalog, ...maps,
     defaultAgentId: "claude", defaultModel: "claude-default", defaultCwd: dir,
     defaultPermissionMode: "always", seamMcp: localBridgeWiring(profiles) });
@@ -86,6 +87,25 @@ function fixture(channel = chat) {
 }
 
 describe("platform-aware persisted thread overlays", () => {
+  it("saves a typed Google Chat model and replies with the shared offered-model advice", async () => {
+    const cache = await passthroughCatalog(true, "local");
+    cleanup.push(() => cache.close());
+    const h = fixture(chat, cache.catalog);
+    const replies: string[] = [];
+    const result = await executeGoogleChatCommand({ command: "model", args: "knwon", space: "spaces/fixture",
+      thread: null, user: { id: actor.id, name: actor.name } }, {
+      channelFor: () => chat, store: h.store, router: h.router, mutation: h.mutation,
+      runtimeTransition: h.runtime, configPlan: h.plan, modelCatalog: cache.catalog,
+      cancelChannel: vi.fn() as any, cwd: dir, respond: async (_channel, text) => { replies.push(text); },
+    });
+    expect(result).toMatchObject({ command: "model", outcome: { ok: true } });
+    expect(h.router.describeConfig(h.record()).model.value).toBe("knwon");
+    expect(replies[0]).toContain('"knwon" is not offered in the current catalog for claude@local');
+    expect(replies[0]).toContain("unverified");
+    expect(replies[0]).toContain("Closest offered models: `known`");
+    expect(replies[0]).toContain("/model known");
+  });
+
   it("persists and reloads real agent/model changes for a flat shared Chat session", async () => {
     const flat = { platform: "google-chat", id: "nk7nBqAAAAE", parentId: undefined } as any;
     const h = fixture(flat);

@@ -1475,8 +1475,8 @@ describe("SeamMcpServer", () => {
     h = await makeHarness();
     const { body } = await h.call("tools/list", undefined, { "X-Seam-Session": "good-token" });
     const byName = new Map(body.result.tools.map((t: any) => [t.name, t]));
-    // Options do not add tools; service status is supplied by its plugin.
-    expect(body.result.tools).toHaveLength(41);
+    // Options do not add tools; the unwired image inspector is not mounted.
+    expect(body.result.tools).toHaveLength(40);
     expect(byName.get("handoff").inputSchema.properties.watchFeedback.type).toBe("boolean");
   });
 
@@ -2760,7 +2760,7 @@ describe("SeamMcpServer", () => {
     h = await makeHarness();
     const { body } = await h.call("tools/list", undefined, { "X-Seam-Session": "good-token" });
     // Params on `send` must not add a tool.
-    expect(body.result.tools).toHaveLength(41);
+    expect(body.result.tools).toHaveLength(40);
     const byName = new Map(body.result.tools.map((t: any) => [t.name, t]));
     expect(byName.get("send").inputSchema.properties.interrupt.type).toBe("boolean");
     expect(byName.get("send").inputSchema.properties.fresh.type).toBe("boolean");

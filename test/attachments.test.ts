@@ -232,6 +232,7 @@ describe("text attachment delivery", () => {
   it("stages text above 5 MiB with its real bytes and host path", async () => {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "seam-large-text-delivery-"));
     const { attachment, bytes, tail } = textAttachment(MAX_BYTES_PER_ATTACHMENT + 1);
+    const download = vi.spyOn(globalThis, "fetch").mockImplementation(fakeFetch({ [attachment.url]: { body: bytes } }));
     let stagedPath = "";
     const hostWriter = vi.fn(async (filename: string, content: Buffer) => {
       const written = await writeHostAttachment({ requestedCwd: cwd, fallbackCwd: cwd,
@@ -255,6 +256,7 @@ describe("text attachment delivery", () => {
       expect(await mapAttachmentsToBlocks(result.inline, { capabilities: { embeddedContext: true } }))
         .toEqual({ blocks: [], rejected: [] });
     } finally {
+      download.mockRestore();
       await fs.rm(cwd, { recursive: true, force: true });
     }
   });

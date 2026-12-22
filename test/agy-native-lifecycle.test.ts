@@ -15,7 +15,6 @@ import { createRung1Recovery } from "../packages/bridge/src/rung1-recovery.js";
 import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
 import { ModelCatalogService } from "../packages/core/src/core/model-catalog/service.js";
 import { ModelCatalogStore } from "../packages/core/src/core/model-catalog/store.js";
-import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
 import * as processGroup from "../packages/adapters/src/process-group.js";
 
 const fixtures = fileURLToPath(new URL("./fixtures/agy-native-capabilities/", import.meta.url));

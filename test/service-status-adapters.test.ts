@@ -848,6 +848,19 @@ describe("Google Cloud adapter", () => {
     expect(result.notes.join(" ")).toMatch(/missing-product.*absent from products.json/);
   });
 
+  it("retains the recorded outage for a configured unknown product with its catalogue caveat", () => {
+    const id = "aProductIdMissingFromCatalogue";
+    const result = normalizeGoogleCloud({ ...config, relevantProductIds: [id] }, {
+      products: fixture("google-cloud/products.json"),
+      incidents: fixture("google-cloud/case-unknown-product-id.json"),
+    }, NOW);
+    validateAdapterResult(result);
+    expect(result.incidents.map(incident => incident.externalId)).toEqual(["GcUnknownProductFixture01"]);
+    expect(result.notes.join(" ")).toMatch(/aProductIdMissingFromCatalogue.*absent from products.json/);
+    expect(computeEffectiveStatus({ baseline: result.baseline, components: result.components,
+      activeIncidents: result.incidents.filter(incident => incident.stage === "active") })).toBe("major_outage");
+  });
+
   it("processes an over-500 feed in full, including the final relevant outage", () => {
     const template = JSON.parse(fixture("google-cloud/case-active-gemini.json"))[0];
     const entries = Array.from({ length: 500 }, (_, i) => ({ ...template, id: `unrelated-${i}`,

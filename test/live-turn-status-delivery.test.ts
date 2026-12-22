@@ -47,7 +47,7 @@ function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-
   let statusReleased = false;
   let run: Promise<void> | undefined;
   const pending: Promise<void>[] = [];
-  const profile = { id: agentId, defaultModel: "fixture-model" } as AgentAdapter;
+  const profile = { id: agentId, harness: agentId, defaultModel: "fixture-model" } as AgentAdapter;
   const runtime = new AgentRuntime({ profile, logger: logger as never,
     spawnFn: () => { throw new Error("provider spawning forbidden"); } });
   const feed = (update: SessionUpdate) => {

@@ -104,6 +104,66 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     if (source === "inbound") expect(store.getInbound("message")?.state).toBe("completed");
   });
 
+  it.each(["dispatch", "inbound"] as const)("Cancel commits before an in-flight %s retry can recover, without its own lookup", async source => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
+    const { id, orch, watcher } = setup(platform, source);
+    orch.adapter.getThreadLiveState.mockRejectedValue(new Error("initial target lookup outage"));
+    await automaticLookupFailure(orch, id);
+    const card = store.listOpenChoiceCards(platform, "worker")[0]!;
+    const cancelIndex = card.options.findIndex(option => parkedTurnAction(option.payload)?.action === "cancel");
+    expect(cancelIndex).toBeGreaterThanOrEqual(0);
+    let releaseRetry!: (value: { locked: boolean; archived: boolean }) => void;
+    let releaseCancel!: (value: { locked: boolean; archived: boolean }) => void;
+    const retryLookup = new Promise<{ locked: boolean; archived: boolean }>(resolve => { releaseRetry = resolve; });
+    const cancelLookup = new Promise<{ locked: boolean; archived: boolean }>(resolve => { releaseCancel = resolve; });
+    orch.adapter.getThreadLiveState.mockReset().mockReturnValue(cancelLookup).mockReturnValueOnce(retryLookup);
+    const requeue = vi.spyOn(watcher, "requeueStale"), inbound = vi.spyOn(orch, "startRecoveredInbound");
+    const resume = vi.spyOn(orch, "continueSuspendedTurn");
+    const reply = vi.fn(async () => {});
+    let click: Promise<void> | undefined;
+    try {
+      vi.setSystemTime(start + 60_000);
+      await orch.reconcileRemoteRecoveries();
+      await vi.waitFor(() => expect(orch.adapter.getThreadLiveState).toHaveBeenCalledOnce());
+      click = orch.handleChoiceCardInteraction({ kind: "button", channel: { platform, id: "worker", parentId: "parent" },
+        customId: makeChoiceCustomId(card.id, cancelIndex), messageId: card.messageId, userId: "operator", userName: "Operator",
+        replyEphemeral: vi.fn(async () => {}), followUpEphemeral: reply });
+      await vi.waitFor(() => expect(store.turnAttempts.get(id)?.state).toBe("cancelled"));
+      expect(orch.adapter.getThreadLiveState).toHaveBeenCalledOnce();
+      releaseRetry({ locked: false, archived: false });
+      await orch.settleTrackedContinuations(); await click;
+      expect(reply).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Cancelled"));
+      expect(store.turnAttempts.get(id)).toMatchObject({ state: "cancelled", generation: 1, acpSessionId: "original-acp" });
+      expect(store.getChoiceCard(card.id)?.status).not.toBe("open");
+      expect(resume).not.toHaveBeenCalled(); expect(requeue).not.toHaveBeenCalled(); expect(inbound).not.toHaveBeenCalled();
+      if (source === "inbound") expect(store.getInbound("message")?.state).toBe("completed");
+      vi.setSystemTime(start + 120_000); await reconcileLookup(orch);
+      expect(orch.adapter.getThreadLiveState).toHaveBeenCalledOnce();
+    } finally {
+      releaseRetry({ locked: false, archived: false }); releaseCancel({ locked: false, archived: false });
+      await click; await orch.settleTrackedContinuations();
+    }
+  });
+
+  it("Cancel still uses saved scope and rejects an unauthorized person without a platform lookup", async () => {
+    const { id, orch } = setup(platform, "dispatch");
+    await orch.postParkedTurnNotice("worker", store.turnAttempts.get(id)!, "original runtime refusal");
+    const card = store.listOpenChoiceCards(platform, "worker")[0]!;
+    const cancelIndex = card.options.findIndex(option => parkedTurnAction(option.payload)?.action === "cancel");
+    expect(cancelIndex).toBeGreaterThanOrEqual(0);
+    orch.adapter.getThreadLiveState.mockClear();
+    expect(await orch.workflowActionRefusal("cancel", id, "another-thread")).toContain("No parked turn");
+    orch.adapter.isAllowedUser = () => false;
+    const reply = vi.fn(async () => {});
+    await orch.handleChoiceCardInteraction({ kind: "button", channel: { platform, id: "worker", parentId: "parent" },
+      customId: makeChoiceCustomId(card.id, cancelIndex), messageId: card.messageId, userId: "not-allowed", userName: "Other",
+      replyEphemeral: reply, followUpEphemeral: vi.fn(async () => {}) });
+    expect(reply).toHaveBeenCalledExactlyOnceWith("This bot is not available to you.");
+    expect(store.turnAttempts.get(id)?.state).toBe("suspended");
+    expect(orch.adapter.getThreadLiveState).not.toHaveBeenCalled();
+  });
+
   it("an already-expired scheduled reclaim stays suspended with its cause and usable Resume/Cancel card", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);

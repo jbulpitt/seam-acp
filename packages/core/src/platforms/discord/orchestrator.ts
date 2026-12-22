@@ -16788,7 +16788,8 @@ export class Orchestrator {
   }
 
   /** Unified interrupted/abandoned inventory for `/seam workflows`. */
-  private async collectInterruptedRows(channelRef?: string, displayChannelRef = channelRef): Promise<InterruptedTurnRow[]> {
+  private async collectInterruptedRows(channelRef?: string, displayChannelRef = channelRef,
+    action?: ParkedTurnAction): Promise<InterruptedTurnRow[]> {
     const rows: InterruptedTurnRow[] = [];
     const seen = new Set<string>();
     const inScope = (target: string) => !channelRef || target === channelRef;
@@ -16867,6 +16868,7 @@ export class Orchestrator {
       row.actions = [];
       if (attempt.state !== "suspended") continue;
       row.actions = ["cancel"];
+      if (action === "cancel") continue;
       if (attempt.source === "dispatch") {
         const spec = stale.get(row.id);
         let lookupFailed = false;
@@ -17060,7 +17062,7 @@ export class Orchestrator {
   }
 
   private async workflowActionRefusal(action: ParkedTurnAction, id: string, channelRef?: string): Promise<string | null> {
-    const row = (await this.collectInterruptedRows(channelRef)).find(row => row.id === id);
+    const row = (await this.collectInterruptedRows(channelRef, channelRef, action)).find(row => row.id === id);
     if (!row) return `No parked turn \`${id}\` in this scope; it may already have finished.`;
     if (action === "resume" && row.resumeRefusal) return `Cannot resume \`${id}\` — ${row.resumeRefusal}.`;
     return interruptedRowActions(row).includes(action) ? null

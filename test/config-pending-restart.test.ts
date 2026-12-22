@@ -21,7 +21,7 @@ const changes = ["fresh-model", "reload-model", "live-model", "meta-effort", "li
 
 it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, busyAtAttach }))))(
   "cold controller applies $change after retained reply (busy at attach=$busyAtAttach)", async ({ change, busyAtAttach }) => {
-    const h = await savedSessionHost({ ...executables, promptGate: true });
+    const h = await savedSessionHost({ ...executables, promptGate: true, threadRef: "111111111111111111" });
     const profile = { id: "codex", defaultModel: "old",
       staticModels: ["old", "new"].map(modelId => ({ modelId, name: modelId })),
       effort: { mechanism: change.startsWith("live") ? "configOption" : "meta", configId: "effort", levels: ["low", "high"] },
@@ -82,13 +82,14 @@ it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, b
         identityCommitted: async () => {}, repoDisplay: cwd => cwd ?? "", unregisteredAgentMessage: (_id, fallback) => fallback,
       });
       const overlay = change.endsWith("effort") ? { effort: "high" } : { model: "new" };
-      expect((await plan.saveEditor({ id: "owned-card", threadId: h.record.channelRef, userId: actor.id,
+      const saved = await plan.saveEditor({ id: "owned-card", threadId: h.record.channelRef, userId: actor.id,
         createdAt: Date.now(), updatedAt: Date.now(), warnings: [], overlay,
         snapshot: snapshotFromDescribe(before, {
           location: "fixture", agent: "codex", model: "old", effort: "low", cwd: h.root,
           permission: before.permission.value, detached: false, fastMode: false, statusCardStyle: "full",
           simpleCardGif: false, role: null, disableThreadPrefix: false,
-        }) }, actor, () => true)).ok).toBe(true);
+        }) }, actor, () => true);
+      expect(saved.ok, saved.ok ? undefined : saved.error).toBe(true);
       expect(previous.hasPendingRuntimeTransition(h.record.id)).toBe(true);
       expect(old.busy).toBe(true);
       expect(h.store.get(h.record.id)?.acpSessionId).toBe(SAVED_SESSION);

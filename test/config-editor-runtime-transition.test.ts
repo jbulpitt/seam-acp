@@ -206,6 +206,34 @@ describe("saved settings during an active reply", () => {
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
   });
 
+  it("keeps the actual host through retained hand-back after saving a future host", async () => {
+    const h = await fixture("claude", true), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    let replacement: typeof h.warm | undefined, continued: Promise<unknown> | undefined;
+    try {
+      expect((await applySet(h, setRequest({ agent: "claude@other" }))).ok).toBe(true);
+      await h.warm.detach();
+      h.router.releaseRecoveryRuntime(h.record.id, h.warm);
+      replacement = h.router.adoptRecoveryRuntime(store.get(h.record.id)!, {} as never, "existing-context",
+        undefined, "owned-submission", "local");
+      continued = replacement.prompt("retained original reply"); void continued.catch(() => {});
+      expect((h.router as any).runtimeLocations.get(replacement)).toBe("local");
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("local");
+      h.router.planRuntimeSpawn(store.get(h.record.id)!);
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("local");
+      expect((await h.hub!.readAttachmentForSession(h.record.id, dir, "proof.txt"))?.bytes.toString()).toBe("attachment from local");
+      (replacement as any).finishPrompt(); await continued;
+      (h.warm as any).finishPrompt(); await running;
+      const next = await h.next();
+      expect(next).not.toBe(replacement);
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("other");
+      expect((h.router as any).runtimeLocations.get(next)).toBe("other");
+    } finally {
+      (h.warm as any).finishPrompt?.(); (replacement as any)?.finishPrompt?.();
+      await Promise.allSettled([running, continued]); await h.close();
+    }
+  });
+
   it("keeps cached host routing after a failed configure save rolls back", async () => {
     const h = await fixture("claude", true), running = h.warm.prompt("original request");
     void running.catch(() => {});
@@ -230,7 +258,7 @@ describe("saved settings during an active reply", () => {
     const first = path.join(dir, "first-repo"), second = path.join(dir, "second-repo");
     fs.mkdirSync(first); fs.mkdirSync(second);
     const keep = async (repo: string) => expect((await applySet(h, setRequest({ repo }))).ok).toBe(true);
-    const fresh = async (cwd: string) => expect((await h.save({ cwd })).ok).toBe(true);
+    const fresh = async (cwd: string) => expect((await h.runtime.configure(h.record, store.get(h.record.id)!, { cwd }, actor)).ok).toBe(true);
     try {
       if (order === "fresh-keep") { await fresh(first); await keep(second); }
       else {
@@ -304,7 +332,8 @@ describe("saved settings during an active reply", () => {
       (h.warm as any).finishPrompt(); await running;
       applying = h.next(); void applying.catch(() => {}); await reached;
       await h.warm.detach();
-      expect(h.router.releaseRecoveryRuntime(h.record.id, h.warm)).toBe(true);
+      expect(h.router.releaseRecoveryRuntime(h.record.id, h.warm)).toBe(false);
+      expect(h.router.getRuntime(h.record.id)).toBeUndefined();
       replacement = h.router.adoptRecoveryRuntime(store.get(h.record.id)!, {} as never, "existing-context");
       replacementTurn = replacement.prompt("re-adopted reply"); void replacementTurn.catch(() => {});
       const setter = vi.spyOn(replacement, "setModel");

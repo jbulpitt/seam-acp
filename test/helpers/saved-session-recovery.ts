@@ -25,6 +25,7 @@ export const SAVED_SESSION = "saved-conversation";
 
 export async function savedSessionHost(options: {
   agentFixture?: string;
+  threadRef?: string;
   onInputUnavailable?: (slot: number, error: Error) => void;
   failLoad?: boolean;
   loadGate?: boolean;
@@ -139,7 +140,8 @@ export async function savedSessionHost(options: {
   const db = path.join(root, "sessions.db");
   const store = new SessionStore(db);
   const now = new Date().toISOString();
-  const record = { id: "discord:fixture-thread", platform: "discord", channelRef: "fixture-thread",
+  const threadRef = options.threadRef ?? "fixture-thread";
+  const record = { id: `discord:${threadRef}`, platform: "discord", channelRef: threadRef,
     parentRef: null, agentId: "codex", acpSessionId: SAVED_SESSION, repoPath: root,
     configJson: "{}", createdUtc: now, updatedUtc: now };
   store.upsert(record);

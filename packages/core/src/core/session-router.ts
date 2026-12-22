@@ -1447,12 +1447,14 @@ export class SessionRouter {
     acpSessionId: string,
     retained?: { busy: boolean },
     submissionId?: string,
+    executionLocation?: string,
   ): AgentRuntime {
     if (this.runtimes.has(record.id) || this.creationLocks.has(record.id) || this.retirements.has(record.id)) {
       throw new Error("thread runtime is already owned by this controller");
     }
-    const runtime = this.makeAttachedRuntime(record, this.planRuntimeSpawn(record, true), child, acpSessionId, retained, submissionId);
+    const runtime = this.makeAttachedRuntime(record, this.planRuntimeSpawn(record, true), child, acpSessionId, retained, submissionId, executionLocation);
     this.runtimes.set(record.id, runtime);
+    this.bindRecordLocation(record);
     return runtime;
   }
 
@@ -1494,8 +1496,9 @@ export class SessionRouter {
   }
 
   private makeAttachedRuntime(record: SessionRecord, plan: RuntimeSpawnPlan,
-    child: Parameters<AgentRuntime["attachRecovery"]>[0], acpSessionId: string, retained?: { busy: boolean }, submissionId?: string): AgentRuntime {
-    const runtime = this.makeRuntime(record, plan, plan.model, plan.effort);
+    child: Parameters<AgentRuntime["attachRecovery"]>[0], acpSessionId: string, retained?: { busy: boolean }, submissionId?: string,
+    executionLocation = plan.location): AgentRuntime {
+    const runtime = this.makeRuntime(record, plan, plan.model, plan.effort, executionLocation);
     const cfg = this.store.readConfig(this.store.get(record.id) ?? record);
     const modes = cfg.codexModes;
     const capabilities = cfg.acpPromptCapabilities;
@@ -1840,6 +1843,7 @@ export class SessionRouter {
     plan: RuntimeSpawnPlan,
     model: string,
     effort: string | undefined,
+    executionLocation = plan.location,
   ): AgentRuntime {
     const { agentId, location, profile, effortDescriptor, mcpServers } = plan;
     const runtime = new AgentRuntime({
@@ -1886,7 +1890,7 @@ export class SessionRouter {
         ? { loadSessionTimeoutMs: this.sessionLoadTimeoutMs }
         : {}),
     });
-    this.runtimeLocations.set(runtime, location);
+    this.runtimeLocations.set(runtime, executionLocation);
     runtime.modelOverride = model;
     runtime.effortOverride = effort;
     return runtime;

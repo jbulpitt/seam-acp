@@ -15618,6 +15618,7 @@ export class Orchestrator {
           binding.acpSessionId,
           undefined,
           binding.submissionId,
+          binding.location,
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;

@@ -25,6 +25,7 @@ import {
 } from "./mcp-url.js";
 import { tokenMatchesHash } from "./bridge-pairing.js";
 import type { BridgeHostConfig, Config } from "../config.js";
+import { isGrokDisabled } from "./parked-agents.js";
 import type { Logger } from "../lib/logger.js";
 import {
   safeNativeAgyRuntimeProvenance,
@@ -606,6 +607,7 @@ export class BridgeHub {
       metadata?: AgentClientMetadata;
     }>();
     for (const a of hello.agents ?? []) {
+      if (isGrokDisabled(a.agentId, this.config.GROK_ENABLED)) continue;
       agents.set(a.agentId, {
         version: a.version,
         installed: a.installed,

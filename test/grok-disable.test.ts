@@ -1,0 +1,200 @@
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { pino } from "pino";
+import { readErrorClassification, type AgentAdapter } from "@seam/adapters";
+import { BridgeHub } from "../packages/core/src/core/bridge-hub.js";
+import { SessionRouter } from "../packages/core/src/core/session-router.js";
+import { SessionStore } from "../packages/core/src/core/session-store.js";
+import { GROK_DISABLED_MESSAGE } from "../packages/core/src/core/parked-agents.js";
+import { controllerQuotaProfiles } from "../packages/core/src/core/quota/controller-profiles.js";
+import { installAgentLocationDeny } from "../packages/core/src/core/location.js";
+import { SeamTokenRegistry } from "../packages/core/src/core/mcp/token-registry.js";
+import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
+import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
+import { bridgeHello } from "../packages/bridge/src/hello.js";
+import { PROTOCOL_VERSION } from "@seam/adapters";
+import { fixtureModelCatalog } from "./model-catalog-fixture.js";
+import { scheduledOccurrenceKey } from "../packages/core/src/core/scheduled-prompts/occurrence-store.js";
+import type { Preset } from "../packages/core/src/core/types.js";
+import type { ScheduledPrompt } from "../packages/core/src/core/scheduled-prompts/types.js";
+
+const logger = pino({ level: "silent" }) as any;
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+function fixture(enabled = false, location = "local", online = true) {
+  const dir = mkdtempSync(path.join(tmpdir(), "seam-grok-disabled-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new SessionStore(path.join(dir, "sessions.db"));
+  cleanups.push(() => store.close());
+  const spawn = vi.fn(() => { throw new Error("disabled agent must not spawn"); });
+  const profiles = ["grok", "copilot"].map(id => ({ id, displayName: id, defaultModel: "default", spawn }) as unknown as AgentAdapter);
+  const catalog = fixtureModelCatalog(profiles);
+  const mux = { spawn, rpc: vi.fn(), releaseStdin: vi.fn() };
+  const threadPresets = new Map([["worker", { location }]]);
+  const makeRouter = (grokEnabled = enabled) => new SessionRouter({ logger, store, profiles, modelCatalog: catalog, grokEnabled,
+    defaultAgentId: "copilot", defaultModel: "default", threadPresets,
+    seamMcp: { registry: new SeamTokenRegistry(), getPort: () => undefined,
+      isBridgeSession: () => true, muxForSession: () => mux, bindSessionLocation: () => {} } });
+  const router = makeRouter();
+  const now = new Date().toISOString();
+  const record = { id: "discord:worker", platform: "discord", channelRef: "worker", parentRef: "parent",
+    agentId: "grok", acpSessionId: "saved-grok-session", repoPath: dir, configJson: "{}", createdUtc: now, updatedUtc: now };
+  store.upsert(record);
+  const preset: Preset = { id: "grok-preset", name: "saved-grok", projectRef: null, description: null,
+    agentId: "grok", model: "default", effort: null, repoPath: dir, role: null, disableThreadPrefix: null,
+    permission: null, toolsAllow: null, toolsExclude: null, instructions: null, statusCardStyle: null,
+    createdBy: "fixture", createdUtc: now, updatedUtc: now };
+  store.upsertPreset(preset);
+  const row: ScheduledPrompt = { id: "grok-schedule", platform: "discord", channelRef: "worker", parentRef: "parent",
+    name: "Saved Grok schedule", promptText: "synthetic input", cron: "* * * * *", timezone: "UTC", model: null,
+    cwd: null, targetChannel: null, outputType: "card", sessionMode: "isolated", catchupSeconds: 0, enabled: true,
+    legacyAttachmentCount: 0, createdBy: "fixture", createdUtc: now, updatedUtc: now, lastRunUtc: null,
+    lastStatus: null, nextRunUtc: null, pinnedSessionId: null };
+  store.upsertScheduled(row);
+  const adapter = { sendPanel: vi.fn(async (channel: any, _panel: unknown) => ({ channel, id: "panel" })),
+    sendMessage: vi.fn(async (channel: any, _text: string) => ({ channel, id: "message" })),
+    editPanel: vi.fn(async () => {}), editMessage: vi.fn(async () => {}),
+    findMessageByNonce: vi.fn(async () => ({ status: "absent" })) };
+  const orch = new Orchestrator({ logger, store, router, adapter: adapter as any, renderer: discordRenderer,
+    modelCatalog: catalog, config: { DATA_DIR: dir, REPOS_ROOT: dir, TURN_TIMEOUT_SECONDS: 30,
+      GROK_ENABLED: enabled, REPO_EMOJIS: new Map(), SEAM_TURN_RESUME_ENABLED: true, channelPresets: new Map(), threadPresets,
+      bridgePresets: new Map([[location, { id: location }]]) } as any });
+  const onBridgeReady = vi.fn(() => () => {});
+  orch.setBridgeHub({ isBridgeReady: () => online, get: () => online ? { mux } : undefined, markSessionBridge() {},
+    onBridgeReady, defaultCwdForLocation: () => dir, mcpServersForBridgeSpawn: () => undefined } as any);
+  return { dir, store, router, makeRouter, record, preset, row, spawn, mux, adapter, orch, profiles, catalog, onBridgeReady };
+}
+
+function visible(h: ReturnType<typeof fixture>): string {
+  return JSON.stringify([h.adapter.sendPanel.mock.calls, h.adapter.editPanel.mock.calls,
+    h.adapter.sendMessage.mock.calls, h.adapter.editMessage.mock.calls]);
+}
+
+describe("controller Grok off switch", () => {
+  it.each([false, true])("accepts host inventory with GROK_ENABLED=%s without changing the bridge advertisement", async enabled => {
+    const hub = Object.assign(Object.create(BridgeHub.prototype), { config: { GROK_ENABLED: enabled },
+      connections: new Map(), readyEvents: new EventEmitter(), logger });
+    for (const location of ["local", "remote-a"]) {
+      const mux = { helloAck: vi.fn(), rpc: vi.fn(async () => ({})) };
+      const hello = bridgeHello({ bridgeId: location, instanceId: location, protocolVersion: PROTOCOL_VERSION,
+        host: { os: "linux", arch: "x64" }, agents: ["grok", "copilot"].map(agentId => ({ agentId, version: 1, installed: true })) });
+      const before = JSON.stringify(hello);
+      await hub.onHello(location, mux, hello);
+      expect(mux.helloAck).toHaveBeenCalledWith(true);
+      expect(hub.installedAgentsByHost().get(location)).toEqual(new Set(enabled ? ["grok", "copilot"] : ["copilot"]));
+      expect(mux.rpc.mock.calls.map((call: any[]) => call[2].agentId)).toEqual(enabled ? ["grok", "copilot"] : ["copilot"]);
+      expect(JSON.stringify(hello)).toBe(before);
+      expect(hub.isBridgeReady(location)).toBe(true);
+    }
+    expect(hub.listConnected().flatMap((bridge: any) => [...bridge.agents.keys()]).includes("grok")).toBe(enabled);
+  });
+
+  it.each(["local", "remote-a"])("refuses a saved warm %s selection despite cached metadata, without killing its runtime", async location => {
+    const h = fixture(false, location);
+    const warm = { markActivity: vi.fn(), kill: vi.fn(), prompt: vi.fn() };
+    (h.router as any).runtimes.set(h.record.id, warm);
+    expect(h.router.getProfile("grok", location)).toBeUndefined();
+    expect(h.router.listProfiles(location).map(profile => profile.id)).toEqual(["copilot"]);
+    let cause: unknown;
+    try { await h.router.getOrStartRuntime(h.record); } catch (error) { cause = error; }
+    expect(cause).toBeInstanceOf(Error);
+    expect((cause as Error).message).toBe(GROK_DISABLED_MESSAGE);
+    expect(readErrorClassification(cause)?.errorKind).toBe("invalid_request");
+    expect(h.router.getRuntime(h.record.id)).toBe(warm);
+    expect(warm.kill).not.toHaveBeenCalled();
+    expect(warm.prompt).not.toHaveBeenCalled();
+    expect(warm.markActivity).not.toHaveBeenCalled();
+    expect(h.spawn).not.toHaveBeenCalled();
+    expect(h.store.get(h.record.id)).toEqual(h.record);
+    expect(h.store.getPreset(h.preset.id)).toEqual(h.preset);
+  });
+
+  it("reattaches already-running work while disabled and observes its completion without another request", async () => {
+    const h = fixture();
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
+      stderr: new PassThrough(), killed: false, kill: vi.fn() });
+    const writes = vi.fn(); child.stdin.on("data", writes);
+    const runtime = h.router.adoptRecoveryRuntime(h.record, child as any, h.record.acpSessionId, { busy: true });
+    cleanups.push(() => runtime.detach());
+    expect(runtime.busy).toBe(true);
+    child.emit("remoteSession", { acpSessionId: h.record.acpSessionId, busy: false });
+    await runtime.idle();
+    expect(runtime.getSessionInfo()?.sessionId).toBe(h.record.acpSessionId);
+    expect(runtime.busy).toBe(false);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalled();
+    expect(h.spawn).not.toHaveBeenCalled();
+    await expect(h.router.getOrStartRuntime(h.record)).rejects.toThrow(GROK_DISABLED_MESSAGE);
+  });
+
+  it("re-enables the saved configuration without a migration or replacement choice", () => {
+    const h = fixture(false, "remote-a");
+    expect(h.router.getProfile("grok", "remote-a")).toBeUndefined();
+    const enabled = h.makeRouter(true);
+    expect(enabled.listProfiles("remote-a").map(profile => profile.id)).toContain("grok");
+    expect(enabled.planRuntimeSpawn(h.record)).toMatchObject({ agentId: "grok", location: "remote-a", model: "default" });
+    expect(h.store.get(h.record.id)).toEqual(h.record);
+    expect(h.store.getPreset(h.preset.id)).toEqual(h.preset);
+    expect(h.spawn).not.toHaveBeenCalled();
+  });
+
+  it("keeps existing host restrictions on retained metadata", () => {
+    const h = fixture();
+    installAgentLocationDeny(h.router, [{ agentId: "grok", location: "local" }]);
+    expect(h.router.getProfile("grok", "local", true)).toBeUndefined();
+    expect(() => h.router.planRuntimeSpawn(h.record, true)).toThrow();
+    expect(h.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each((["live", "isolated"] as const).flatMap(mode => [true, false].map(online => ({ mode, online }))))
+  ("settles a disabled $mode schedule with host online=$online without submission or changing its saved selection", async ({ mode, online }) => {
+    const h = fixture(false, "remote-a", online);
+    h.store.upsertScheduled({ ...h.row, sessionMode: mode });
+    const key = scheduledOccurrenceKey(h.row.id);
+    await h.orch.runScheduledPrompt(h.row.id, key);
+    const occurrence = h.store.scheduledOccurrences.get(key.id);
+    expect(occurrence).toMatchObject({ settled: true });
+    expect(JSON.stringify(occurrence)).toContain(GROK_DISABLED_MESSAGE);
+    const attempt = h.store.turnAttempts.get(key.id);
+    expect(attempt?.submissions ?? []).toEqual([]);
+    expect(attempt?.remoteRecovery).toBeFalsy();
+    expect(visible(h)).toContain(GROK_DISABLED_MESSAGE);
+    expect(h.adapter.sendPanel).toHaveBeenCalledTimes(1);
+    await h.orch.runScheduledPrompt(h.row.id, key);
+    expect(h.adapter.sendPanel).toHaveBeenCalledTimes(1);
+    expect(h.spawn).not.toHaveBeenCalled();
+    expect(h.mux.rpc).not.toHaveBeenCalled();
+    expect(h.onBridgeReady).not.toHaveBeenCalled();
+    expect(h.store.get(h.record.id)?.agentId).toBe("grok");
+    expect(h.store.getScheduled(h.row.id)?.enabled).toBe(true);
+  });
+
+  it.each(["thread", "agent", "preset"] as const)("settles a saved %s handoff with the off message and no replacement submission", async selection => {
+    const h = fixture();
+    const id = `disabled-${selection}`;
+    await expect(h.orch.dispatchInjectTurn({ id, target: "worker", prompt: "synthetic input", kind: "handoff",
+      session: selection === "thread" ? "live" : "isolated", reportBack: false,
+      ...(selection === "agent" ? { agentId: "grok" } : {}),
+      ...(selection === "preset" ? { preset: h.preset.name } : {}), createdUtc: new Date().toISOString() }))
+      .rejects.toThrow(GROK_DISABLED_MESSAGE);
+    expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "completed", deliveryDone: true,
+      outcome: { status: "failed", error: GROK_DISABLED_MESSAGE }, submissions: [] });
+    expect(visible(h)).toContain(GROK_DISABLED_MESSAGE);
+    expect(h.adapter.sendPanel).toHaveBeenCalledTimes(1);
+    expect(h.spawn).not.toHaveBeenCalled();
+    expect(h.mux.rpc).not.toHaveBeenCalled();
+    expect(h.store.getPreset(h.preset.id)).toEqual(h.preset);
+  });
+
+  it.each([false, true])("matches quota registration to GROK_ENABLED=%s without touching other sources", enabled => {
+    const { profiles } = controllerQuotaProfiles({ GROK_ENABLED: enabled, COPILOT_PROFILES: [], CLAUDE_PROFILES: [],
+      CODEX_ENABLED: false, AGY_ENABLED: false, AGY_OLD_ROLLBACK_ENABLED: false,
+      OLLAMA_CLOUD_ENABLED: false, ZAI_ENABLED: false } as any, logger);
+    expect(profiles.map(profile => profile.id)).toEqual(enabled ? ["copilot", "claude", "grok"] : ["copilot", "claude"]);
+  });
+});

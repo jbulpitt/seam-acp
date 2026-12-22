@@ -344,6 +344,7 @@ import {
 } from "../../core/elicitation/manager.js";
 import type { InboundAdmission } from "../../core/inbound-admission/types.js";
 import { CANCEL_SIGNAL_TIMEOUT_MS, DefaultAgentUnavailableError, SessionRouter, simpleCardGifForRender, statusCardStyleForRender } from "../../core/session-router.js";
+import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "../../core/parked-agents.js";
 import {
   describeFastModeOutcome,
 } from "../../core/fast-mode.js";
@@ -4038,7 +4039,7 @@ export class Orchestrator {
         status.setState("Waiting");
         status.setAction("Reconnecting to session…");
         await refresh(true);
-      });
+      }, described.agent.value);
       this.assertQueueFence(queueFence);
       const refusal = humanRefusal();
       if (refusal) throw refusal;
@@ -4925,7 +4926,8 @@ export class Orchestrator {
       status.setState("Failed");
       status.setAction(this.renderer.trimShort(isSessionGoneError(err) ? "Session lost — please resend your message." : errMsg, 120));
       if (humanAttempt && humanOutcomeOwned && !humanDelivered) {
-        await this.adapter.sendMessage(channel, `The turn failed before its response was delivered.${
+        await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
+          ? GROK_DISABLED_MESSAGE : `The turn failed before its response was delivered.${
           readErrorClassification(err)?.errorKind === "output_overflow" ? ` ${errMsg}` : ""
         }`);
         // A captured successful output must remain deliverable even if a
@@ -5685,12 +5687,13 @@ export class Orchestrator {
     };
     const acquire = <T>(operation: () => Promise<T>): Promise<T> =>
       opts.lifecycle?.acquire ? opts.lifecycle.acquire(operation) : operation();
-    const waitForHost = (location: string): Promise<void> => this.waitForTurnHost(
+    const waitForHost = (location: string, agentId = activityBinding?.agentId): Promise<void> => this.waitForTurnHost(
       typeof opts.logContext?.dispatch === "string" ? opts.logContext.dispatch
         : opts.correlationId ?? (target && isSessionRecord(target) ? target.id : activityTurnId),
       location, undefined, outputTo
         ? async () => { await this.adapter.sendMessage(outputTo, "Reconnecting to session…"); }
         : undefined,
+      agentId,
     );
     const runPrompt = async (rt: AgentRuntime): Promise<PromptOutcome | "timeout"> => {
       if (activityBinding) await waitForHost(activityBinding.location);
@@ -5933,7 +5936,8 @@ export class Orchestrator {
           cwd: opts.cwd ?? this.config.REPOS_ROOT,
         });
     try {
-      await waitForHost(this.router.describeConfig(record).location.value);
+      const binding = this.router.describeConfig(record);
+      await waitForHost(binding.location.value, binding.agent.value);
       if (!opts.resumeSessionId) await this.ensureOwnSession(record, target);
       const liveConfig = this.router.describeConfig(record);
       const resumeSessionId = opts.resumeSessionId || record.acpSessionId;
@@ -6895,7 +6899,8 @@ export class Orchestrator {
   }
 
   private async waitForTurnHost(attemptId: string, location: string, acquisition?: DispatchAcquisitionPhase,
-    onWaiting?: () => Promise<void>): Promise<void> {
+    onWaiting?: () => Promise<void>, agentId?: string): Promise<void> {
+    assertGrokEnabled(agentId, this.config.GROK_ENABLED);
     const hub = this.bridgeHub;
     if (!hub || hub.isBridgeReady(location)) return;
     if (location !== LOCAL_LOCATION && !this.config.bridgePresets?.has(location)) {
@@ -9618,7 +9623,8 @@ export class Orchestrator {
         ? this.router.getProfile(this.router.describeConfig(record).agent.value, workerLocation)
         : undefined;
     if (requestedAgentId && !presetProfile) {
-      throw new Error(`dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`);
+      throw new Error(this.router.unregisteredAgentMessage(requestedAgentId,
+        `dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`));
     }
     const isolatedWorkerCwd = effectiveSession === "isolated"
       ? this.isolatedDispatchCwd({ spec, preset, record, workerLocation })
@@ -9672,7 +9678,8 @@ export class Orchestrator {
         await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
           (next, resume) => this.dispatchInjectTurn(next, resume, queueFence));
       }
-      await this.waitForTurnHost(spec.id, workerLocation, phase);
+      await this.waitForTurnHost(spec.id, workerLocation, phase, undefined,
+        requestedAgentId ?? this.router.describeConfig(record).agent.value);
       if (effectiveSession === "live") {
         if (spec.interrupt?.fresh && !isResume) {
           await this.router.invalidate(record.id, {
@@ -12842,6 +12849,15 @@ export class Orchestrator {
     });
     if (!identity.ok) {
       this.patchScheduledStatus(id, `error: ${identity.error}`);
+      if (isGrokDisabled(identity.agentId, this.config.GROK_ENABLED)) {
+        if (owned && !this.store.turnAttempts.complete(owned.attempt, { id: owned.attempt.id,
+          target: row.channelRef, status: "failed", error: identity.error, finishedUtc: new Date().toISOString() })) {
+          throw DispatchSuspendedError.superseded(owned.attempt.id, "another generation owns this occurrence");
+        }
+        await this.sendResultCard(target, `⏰ ${row.name} — failed`, identity.error, 0xe74c3c, [], owned?.attempt.id);
+        if (owned) this.store.turnAttempts.markDeliveryDone(owned.attempt.id);
+        return;
+      }
       skip(identity.error);
       return;
     }
@@ -15165,7 +15181,7 @@ export class Orchestrator {
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;
-        const profile = this.router.getProfile(identity.agent, binding.location)!;
+        const profile = this.router.getProfile(identity.agent, binding.location, true)!;
         const platform = this.platformForAttempt(attempt);
         const source = this.recordForChannel(attempt.spec.target, platform);
         const record: SessionRecord = {

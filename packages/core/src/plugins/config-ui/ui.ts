@@ -144,9 +144,11 @@ export class ConfigUi {
     }
     const cfg = this.ports.readConfig(record);
     const json = JSON.stringify(cfg, null, 2);
-    const content = this.ports.codeBlock(json, "json");
+    const mode = i.isThread ? this.ports.snapshot(record).desc.messagesWhileBusy : undefined;
+    const summary = mode ? `Messages while busy: \`${mode.value}\` (${mode.source}).\n` : "";
+    const content = summary + this.ports.codeBlock(json, "json");
     await i.reply(content.length <= 1800 ? { content, flags: MessageFlags.Ephemeral } : {
-      content: "Configuration attached as config.json.",
+      content: summary + "Configuration attached as config.json.",
       files: [new AttachmentBuilder(Buffer.from(json, "utf8"), { name: "config.json" })],
       flags: MessageFlags.Ephemeral,
     });

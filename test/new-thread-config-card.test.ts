@@ -280,7 +280,7 @@ describe("/seam new membership (#157)", () => {
     expect(panels).toHaveLength(1);
   });
 
-  it("adds the user before configuration, so a card failure cannot lose them", async () => {
+  it("still adds the user when configuration card publication fails", async () => {
     const { orch, addedMembers, panels } = makeOrch({
       sendPanel: async () => {
         throw new Error("panel boom");

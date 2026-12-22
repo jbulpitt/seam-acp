@@ -36,7 +36,7 @@ export function seamHelpSections(pluginHelp: readonly string[] = []): string[] {
       "Free-form messages in a thread are sent to the agent.",
       "",
       "**`/seam`** — everyday surface",
-      "`/seam new [name]` — create a new agent thread + config card",
+      "`/seam new [name] [queue-mode:on|off|default]` — create a configured thread",
       "`/seam cancel` — gracefully cancel this thread's turn",
       "`/seam cancel force:true` — escalate if the turn ignores cancel",
       "`/seam cancel scope:all` — force-kill every active session",

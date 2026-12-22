@@ -65,8 +65,9 @@ export interface RecoveryStoryFacts {
   retryBudget?: number;
   backoffSeconds?: number;
   defaultBranch?: DefaultBranchHead;
-  /** Original request, quoted to the model only. */
+  /** Original request and its file names, quoted to the model only. */
   request?: string;
+  attachments?: string[];
 }
 
 export interface RecoveryAttemptSource {
@@ -77,7 +78,8 @@ export interface RecoveryAttemptSource {
   promptStarted?: boolean;
   providerIdentity?: string | null;
   identity?: string | null;
-  spec?: { cwd?: string; prompt?: string };
+  spec?: { cwd?: string; prompt?: string; voiceNotes?: { attachments: Array<{ filename: string }> } };
+  attachments?: Array<{ filename: string }>;
   location?: string;
 }
 
@@ -152,8 +154,10 @@ export function recoveryFactsFromAttempt(
     ...(cwd ? { cwd } : {}),
     ...(provider ? { provider } : {}),
     promptStarted: source.promptStarted === true,
-    ...(cause === "reauthentication" && source.promptStarted && source.spec?.prompt
-      ? { request: source.spec.prompt } : {}),
+    ...(cause === "reauthentication" && source.promptStarted
+      ? { request: source.spec?.prompt,
+        attachments: [...source.attachments ?? [], ...source.spec?.voiceNotes?.attachments ?? []].map(file => file.filename) }
+      : {}),
   };
 }
 
@@ -259,7 +263,7 @@ function situation(facts: RecoveryStoryFacts): string[] {
 
   if (facts.cause === "reauthentication") {
     if (facts.promptStarted) {
-      lines.push("The prompt had already been submitted. Do not repeat it. The transcript in this session is the work done before the stop.");
+      lines.push("This request was interrupted. Check what is already done, don't repeat it, and finish the rest.");
       lines.push(TRANSCRIPT);
     } else {
       lines.push("The pending prompt has not been submitted yet.");
@@ -285,9 +289,8 @@ function integer(value: number | undefined): number | undefined {
 /** Model prompt and human note from one fact set. */
 export function recoveryStory(facts: RecoveryStoryFacts): RecoveryRender {
   const body = situation(facts).join("\n");
-  const quoted = facts.request
-    ? `\n\nThe original request, quoted for reference only. Do not repeat work that is already finished:\n\n${facts.request.replace(/^/gm, "> ")}`
-    : "";
+  const quoted = (facts.request ? `\n\nThe request:\n\n${facts.request.replace(/^/gm, "> ")}` : "")
+    + (facts.attachments?.length ? `\n\nIts attachments: ${facts.attachments.join(", ")}` : "");
   const prompt = `${CONTINUE_PROMPT}\n\n${LEAD}\n\n${body}${quoted}`;
   // After a restart the person sees one line; the details are for the model
   // and the log (#631).

@@ -193,7 +193,7 @@ export function reauthWaitNotice(park: ReauthPark, context?: ReauthNoticeContext
   if (context?.scheduled) lines.push("Its next schedule tick will try this parked run once. If sign-in still fails, it waits for the following tick or a click.");
   lines.push(context
     ? `After signing in, use ‘Authentication is done — continue’. ${context.promptStarted === false
-      ? "The pending prompt has not been sent; it will be sent once."
+      ? "No tool ran. The request will be sent after sign-in."
       : "The original prompt will not be replayed."}`
     : "After signing in, use ‘Authentication is done — continue’. The parked attempt stays recorded.");
   return lines.join("\n");
@@ -206,13 +206,13 @@ const signInFailed = (send: SubmissionEvidence): boolean => send.outcome === "fa
   && (send.failure?.kind === "auth_required" || send.failure?.kind === "auth_expired");
 
 /** True only when every recorded send proves no tool ran. Missing or unfinished
- * records, and stdout fallback (no tool updates), count as work done. */
+ * records, lost output, and stdout fallback (no tool updates) count as work done. */
 function neverRanTool(attempt: SendRecords | null, previouslySubmitted: boolean): boolean {
   const sends = attempt?.submissions;
   if (!attempt || attempt.stdoutFallback || !sends?.length) return false;
   if (previouslySubmitted && !sends.some(send => send.generation < attempt.generation)) return false;
-  return sends.every(send => send.outcome === "not_sent"
-    || (signInFailed(send) && !send.observedUpdateTypes.some(type => type.startsWith("tool_call"))));
+  return sends.every(send => !send.outputGap && (send.outcome === "not_sent"
+    || (signInFailed(send) && !send.observedUpdateTypes.some(type => type.startsWith("tool_call")))));
 }
 
 /** A continuation already failed on sign-in, so a tick must not add another. */

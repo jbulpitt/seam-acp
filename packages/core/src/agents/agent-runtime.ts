@@ -2380,6 +2380,15 @@ export class AgentRuntime {
       evidence.observedUpdateTypes.push(update.sessionUpdate);
       void this.publishSubmission(evidence);
     }
+    // Noted on arrival: resume-replay handling can drop the message carrying it.
+    const fallback = objectRecord(objectRecord(update._meta)?.[SEAM_AGY_STDOUT_FALLBACK_META]);
+    // Refuse only malformed/foreign telemetry. The answer and existing caveat
+    // still flow; neither prose nor an unrelated adapter can assert this fact.
+    if ((this.profile.harness === "agy" || this.profile.id === "agy") &&
+        (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
+        typeof fallback?.code === "string" && permitsAgyStdoutFallback(fallback.code)) {
+      void this.emit({ kind: "agy-stdout-fallback", code: fallback.code });
+    }
     // Process updates one at a time, in arrival order. See `sessionUpdates`.
     return this.sessionUpdates.run(() => this.handleSessionUpdateInner(update));
   }
@@ -2449,14 +2458,6 @@ export class AgentRuntime {
   private async dispatchSessionUpdate(update: SessionUpdate): Promise<void> {
     const failure = readSessionFailure(update);
     if (failure) this.logger.warn({ agentId: this.profile.id, ...failure }, "ACP session failure update");
-    const fallback = objectRecord(objectRecord(update._meta)?.[SEAM_AGY_STDOUT_FALLBACK_META]);
-    // Refuse only malformed/foreign telemetry. The answer and existing caveat
-    // still flow; neither prose nor an unrelated adapter can assert this fact.
-    if ((this.profile.harness === "agy" || this.profile.id === "agy") &&
-        (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
-        typeof fallback?.code === "string" && permitsAgyStdoutFallback(fallback.code)) {
-      await this.emit({ kind: "agy-stdout-fallback", code: fallback.code });
-    }
     switch (update.sessionUpdate) {
       case "notice": {
         const notice = {

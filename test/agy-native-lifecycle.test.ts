@@ -346,7 +346,7 @@ describe.sequential("R5 native production lifecycle", () => {
     } finally { await f.close(); }
   }, 15_000);
 
-  it("keeps generated-image IO in the ACP application layer after translation (#262)", async () => {
+  it("keeps generated-image IO in the ACP application layer and reports it as a tool call (#262, #1213)", async () => {
     const f = await fixture();
     try {
       await expect(f.runtime.prompt("capability-generated-image")).resolves.toMatchObject({ stopReason: "end_turn" });
@@ -360,7 +360,8 @@ describe.sequential("R5 native production lifecycle", () => {
           base64: true,
         }),
       ]);
-      expect(f.events.some((event) => event.kind === "tool-start" && event.title === "generate image")).toBe(false);
+      // Counted as a tool, so a resume never takes this turn for one that did nothing.
+      expect(f.events.filter((event) => event.kind === "tool-start" && event.title === "Generate image")).toHaveLength(1);
     } finally { await f.close(); }
   }, 15_000);
 

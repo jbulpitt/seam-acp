@@ -571,7 +571,9 @@ export class TurnAttemptStore {
       const index = submissions.findIndex(entry => entry.id === evidence.id);
       if (index >= 0 && (submissions[index]!.generation !== a.generation
         || submissions[index]!.revision >= evidence.revision)) return false;
-      const entry = { ...evidence, generation: a.generation };
+      // The gap is the controller's observation; the runtime's snapshots lack it.
+      const entry = { ...evidence, generation: a.generation,
+        ...(submissions[index]?.outputGap ? { outputGap: true as const } : {}) };
       if (index < 0) submissions.push(entry); else submissions[index] = entry;
       return this.db.prepare(`UPDATE turn_attempts SET runtime_json=?
         WHERE id=? AND generation=? AND owner_boot=? AND state='active'`)
@@ -580,6 +582,12 @@ export class TurnAttemptStore {
           ...(current?.remoteRecovery ? { remoteRecovery: current.remoteRecovery } : {}) }),
         a.id, a.generation, a.ownerBoot).changes === 1;
     })();
+  }
+
+  /** Mark the latest send as missing output. */
+  markOutputGap(id: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET runtime_json=json_set(runtime_json, '$.submissions[#-1].outputGap', json('true'))
+      WHERE id=? AND json_array_length(runtime_json, '$.submissions') > 0`).run(id);
   }
 
   /** #467: delegation is durable before the original prompt bytes are sent.

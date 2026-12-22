@@ -175,7 +175,7 @@ describe("acceptReauthWait", () => {
     expect(story).not.toBeNull();
     expect(story!.prompt.startsWith("continue\n")).toBe(true);
     expect(story!.prompt).toContain("Authentication was completed outside this turn.");
-    expect(story!.prompt).toContain("Do not repeat it.");
+    expect(story!.prompt).toContain("don't repeat it, and finish the rest.");
     expect(story!.prompt).toContain("The attempt was last recorded 2h ago.");
     expect(story!.prompt).toContain("> ORIGINAL-BRIEF-DO-NOT-REPLAY");
     expect(story!.note).not.toContain("ORIGINAL-BRIEF-DO-NOT-REPLAY");

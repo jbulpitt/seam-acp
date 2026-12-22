@@ -2251,6 +2251,9 @@ class AgyAgent implements Agent {
       return;
     }
     if (event.kind === "generated-image") {
+      // A tool call, so a resume never takes this turn for one that did nothing.
+      await this.conn.sessionUpdate({ sessionId: event.sessionId, update: { sessionUpdate: "tool_call",
+        toolCallId: `agy-step-${event.stepIndex}`, title: "Generate image", status: "completed", kind: "other" } });
       await this.emitGeneratedImageBlock(event.sessionId, event.content);
       return;
     }

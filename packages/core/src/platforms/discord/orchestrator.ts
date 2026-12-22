@@ -3680,7 +3680,7 @@ export class Orchestrator {
       if (humanResume && priorHuman) {
         const staged = this.stagedRecovery.get(channel.id);
         this.stagedRecovery.delete(channel.id);
-        const render = staged ?? await this.processRestartRender(priorHuman);
+        const render = staged ?? await this.processRestartRender({ ...priorHuman, attachments: admission?.attachments });
         if (!staged && !priorHuman.stalledReason?.startsWith(REAUTH_CHECKING_TEXT)) {
           await this.postResumeNotice(channel.id, render.note, admission?.deliveryChannel);
         }
@@ -6947,9 +6947,12 @@ export class Orchestrator {
 
   private async notifyBridgeOutputGap(gap: BridgeOutputGap): Promise<void> {
     const { bridgeId, slot, afterSeq, firstAvailableSeq, droppedFrames } = gap;
-    const attempt = (["active", "suspended"] as const).flatMap(state =>
-      this.store.turnAttempts.list(state)).find(row =>
+    const owners = (["active", "suspended"] as const).flatMap(state =>
+      this.store.turnAttempts.list(state)).filter(row =>
       row.remoteRecovery?.slot === slot && normalizeLocation(row.remoteRecovery.location) === bridgeId);
+    // Before any await: the frames after the gap have not been processed yet.
+    for (const owner of owners) this.store.turnAttempts.markOutputGap(owner.id);
+    const attempt = owners[0];
     // Live runtimes can receive replay before prompt ownership is delegated.
     const channel = attempt?.spec.target ?? this.store.listSessionsUncapped().find(record =>
       this.bridgeHub?.sessionBridgeId(record.id) === bridgeId

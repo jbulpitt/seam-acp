@@ -398,6 +398,28 @@ describe("#454 prompt park", () => {
     h.store.close();
   });
 
+  it("does not resend a request whose send lost bridge output", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const spec: DispatchSpec = { id: "gap-dispatch", target: h.record.channelRef, prompt: "ORIGINAL-ONCE",
+      session: "live", kind: "handoff", createdUtc: h.record.createdUtc, stream: false };
+    h.prompt.mockImplementationOnce(async () => {
+      expect(h.store.turnAttempts.recordRemoteRecovery(h.store.turnAttempts.get(spec.id)!, { version: 1,
+        location: "local", slot: 3, submissionId: "s", acpSessionId: "fixture-acp",
+        delegatedUtc: h.record.createdUtc })).toBe(true);
+      await (h.orch as any).notifyBridgeOutputGap({ bridgeId: "local", slot: 3, afterSeq: 1,
+        firstAvailableSeq: 9, droppedFrames: 7 });
+      throw new RequestError(-32603, OAUTH, { errorKind: "authentication_failed" });
+    });
+    await expect(h.orch.dispatchInjectTurn(spec)).rejects.toMatchObject({
+      reason: expect.stringContaining("reauth-waiting:"),
+    });
+    const row = h.store.turnAttempts.get(spec.id)!;
+    expect(row.promptStarted).toBe(true);
+    // Later revisions of the send keep the mark.
+    expect(row.submissions?.at(-1)).toMatchObject({ outputGap: true, outcome: "failed" });
+    h.store.close();
+  });
+
   it("suspends a started turn instead of completing it, and does not send the prompt again", async () => {
     const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
     failAfterTool(h);

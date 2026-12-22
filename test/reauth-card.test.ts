@@ -45,7 +45,7 @@ describe("reauthChoiceSpec", () => {
     expect(spec.body).toContain("Codex on worker-host");
     expect(spec.body).toContain("codex login");
     expect(spec.body).toContain("Cause: Authentication required");
-    expect(spec.body).toContain("The pending prompt has not been sent; it will be sent once.");
+    expect(spec.body).toContain("No tool ran. The request will be sent after sign-in.");
     expect(spec.options.map(option => option.payload)).toEqual([
       "reauth-accept:attempt-1", "parked-turn:cancel:attempt-1",
     ]);

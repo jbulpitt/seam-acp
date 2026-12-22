@@ -70,6 +70,30 @@ describe("active-turn watchdog", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("an expired old epoch cannot cancel the newer reply after force recovery", async () => {
+    const { orchestrator, abortTurn } = makeOrchestrator(dir);
+    let finishOld!: () => void, finishNew!: () => void;
+    let cancelled = false;
+    const oldGate = new Promise<void>(resolve => { finishOld = resolve; });
+    const nextGate = new Promise<void>(resolve => { finishNew = resolve; });
+    abortTurn.mockImplementation(async () => { cancelled = true; finishNew(); return "killed"; });
+    const old = (orchestrator as any).queueOnChannel("thread-1", () => oldGate) as Promise<void>;
+    const expired = old.catch(error => error);
+    await vi.advanceTimersByTimeAsync(30_000);
+    (orchestrator as any).advanceChannelQueueEpoch("thread-1");
+    const next = (orchestrator as any).queueOnChannel("thread-1", async () => {
+      await nextGate; return cancelled ? "cancelled" : "new reply finished";
+    }) as Promise<string>;
+    try {
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await expired).toBeInstanceOf(TurnWatchdogTimeoutError);
+      expect(abortTurn).not.toHaveBeenCalled();
+      finishNew(); await expect(next).resolves.toBe("new reply finished");
+    } finally {
+      finishOld(); finishNew(); await Promise.allSettled([old, next]);
+    }
+  });
+
   it.each([false, true])("expires silent work and lets the FIFO continue (connected acquisition=%s)", async acquiring => {
     const { orchestrator, abortTurn } = makeOrchestrator(dir);
     const ready = vi.fn(() => true);

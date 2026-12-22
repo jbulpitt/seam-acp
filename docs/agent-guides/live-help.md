@@ -76,7 +76,8 @@ course, cancel the call and create a new one with a better `system` prompt.
 
 A provider socket close or error ends the call and releases its voice
 connection. The end reason retains the provider's close code/reason or error
-message; it does not imply the conversation completed successfully.
+message. The originating text thread receives a short "Live help ended" notice
+with that reason; it does not imply the conversation completed successfully.
 
 `notifyThread` is opt-in. Set it only when the deployment's transcript policy
 allows a short transcript in that thread. Calls do not save WAV or PCM files.

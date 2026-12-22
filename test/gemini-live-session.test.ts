@@ -1,12 +1,19 @@
 import { EventEmitter, once } from "node:events";
+import fs from "node:fs";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { Collection, ChannelType, type Client } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import { GeminiLiveSession } from "../packages/core/src/core/audio/gemini-live.js";
 import { runLiveHelpCall } from "../packages/core/src/platforms/discord/live-help-call.js";
 import type { LiveHelpSession } from "../packages/core/src/core/live-help/types.js";
+import { LiveHelpManager } from "../packages/core/src/core/live-help/manager.js";
+import { SessionStore } from "../packages/core/src/core/session-store.js";
+import { VoiceLeaseManager } from "../packages/core/src/core/voice-lease.js";
+import type { SessionRecord } from "../packages/core/src/core/types.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
 
 // Redirect only this fixture's production client. The real ws implementation
@@ -294,4 +301,54 @@ it.each(["close", "parser error", "cancel"])("ends the actual voice-call loop on
     expect(voice.destroy).toHaveBeenCalledTimes(1);
     expect(client.listenerCount("voiceStateUpdate")).toBe(0);
   } finally { abort.abort(); await running; }
+});
+
+it.each(["close", "parser error", "setup refusal"])("posts the actual %s cause in the originating Live Help thread", async (ending) => {
+  const speaking = Object.assign(new EventEmitter(), { users: new Map() });
+  voice.destroy.mockReset(); voice.stop.mockReset();
+  voice.connection = { receiver: { speaking, subscriptions: new Map() }, destroy: voice.destroy };
+  const channel = { id: "123456789012345678", type: ChannelType.GuildVoice, name: "Fixture Voice", parentId: null,
+    isVoiceBased: () => true, members: new Collection([["human", { id: "human", user: { bot: false } }]]),
+    guild: { id: "fixture-guild", voiceAdapterCreator: {}, voiceStates: { cache: new Collection() } } };
+  const client = Object.assign(new EventEmitter(), { user: { id: "bot" }, channels: { fetch: async () => channel } });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-live-help-notice-"));
+  const store = new SessionStore(path.join(dir, "test.db"));
+  const leases = new VoiceLeaseManager();
+  const notify = vi.fn(async (_thread: string, _text: string) => {});
+  const logger = { child() { return this; }, info() {}, warn() {}, debug() {}, error() {} } as unknown as Logger;
+  const manager = new LiveHelpManager({ store, leases, logger, apiKey: () => "fixture-key", host: {
+    inspectVoiceChannel: async () => ({ ok: true, guildId: channel.guild.id, channelName: channel.name,
+      type: channel.type, obfuscated: false }),
+    runCall: opts => runLiveHelpCall({ ...opts, client: client as unknown as Client, apiKey: "fixture-key", logger }),
+    notify,
+  } });
+  const record: SessionRecord = { id: "discord:fixture-thread", platform: "discord", channelRef: "fixture-thread",
+    parentRef: "fixture-parent", agentId: "copilot", acpSessionId: "existing-text-session", repoPath: null,
+    configJson: "{}", createdUtc: "2026-01-01T00:00:00Z", updatedUtc: "2026-01-01T00:00:00Z" };
+  store.upsert(record);
+  const original = store.get(record.id);
+  if (ending === "setup refusal") upgradeRefused = true;
+  try {
+    const minted = await manager.mint(record, { voiceChannelId: channel.id, system: "synthetic tutor" }, "fixture-user");
+    if (!minted.ok) throw new Error(minted.error);
+    if (ending !== "setup refusal") {
+      await vi.waitFor(() => expect(store.getLiveHelp(minted.liveId)?.status).toBe("live"));
+      if (ending === "close") peer.close(1011, "fixture quota unavailable");
+      else wire.write(Buffer.from([0x83, 0x00]));
+    }
+    const reason = ending === "close" ? "live provider closed (code=1011 reason=fixture quota unavailable)"
+      : ending === "parser error" ? "live provider error: Invalid WebSocket frame: invalid opcode 3"
+      : "Unexpected server response: 403";
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledExactlyOnceWith(record.channelRef,
+      `🎙️ Live help ended in **Fixture Voice** (\`${minted.liveId}\`): ${reason}.`), { timeout: 1800 });
+    expect(store.getLiveHelp(minted.liveId)).toMatchObject({ status: "ended", endReason: reason });
+    expect(store.get(record.id)).toEqual(original);
+    expect(leases.get(channel.guild.id)).toBeUndefined();
+    expect(voice.destroy).toHaveBeenCalledTimes(1);
+    expect(client.listenerCount("voiceStateUpdate")).toBe(0);
+  } finally {
+    await manager.stopAll();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

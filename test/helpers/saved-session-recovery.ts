@@ -31,6 +31,8 @@ export async function savedSessionHost(options: {
   loadGate?: boolean;
   newGate?: boolean;
   promptGate?: boolean;
+  /** What a gated prompt says once released. */
+  finalText?: string;
   sessionGone?: boolean;
   legacy?: boolean;
   oldAuthDisarm?: boolean;
@@ -126,6 +128,7 @@ export async function savedSessionHost(options: {
       ...(options.loadGate ? { FAKE_AGENT_LOAD_GATE: path.join(root, "load.release") } : {}),
       ...(options.newGate ? { FAKE_AGENT_NEW_GATE: path.join(root, "new.release") } : {}),
       ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
+      ...(options.finalText ? { FAKE_AGENT_FINAL_TEXT: options.finalText } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",

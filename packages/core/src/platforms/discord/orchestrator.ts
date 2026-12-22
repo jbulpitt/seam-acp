@@ -10412,7 +10412,7 @@ export class Orchestrator {
               await this.emitClosedFence(target, fence, ++streamFenceCounter, {
                 turnOrigin: spec,
                 notice,
-                preferredRoot: isolatedWorkerCwd ?? this.effectiveCwd(record),
+                preferredRoot: isolatedWorkerCwd,
               });
               return true;
             },
@@ -10461,7 +10461,7 @@ export class Orchestrator {
             await this.emitClosedFence(target, fence, ++fenceCounter, {
               turnOrigin: spec,
               notice,
-              preferredRoot: isolatedWorkerCwd ?? this.effectiveCwd(record),
+              preferredRoot: isolatedWorkerCwd,
             });
             return true;
           },
@@ -15695,7 +15695,6 @@ export class Orchestrator {
             await this.emitClosedFence(target, fence, fenceCounter, {
               turnOrigin: attempt.spec,
               notice,
-              preferredRoot: this.effectiveCwd(recoveryRecord!),
             });
             return true;
           },
@@ -19734,7 +19733,7 @@ export class Orchestrator {
   private async emitAttachFence(
     channel: ChannelRef,
     fence: CompletedFence,
-    opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions;
+    opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions; turnOrigin?: DispatchSpec;
       job?: { location: string; cwd: string } }
   ): Promise<void> {
     const note = opts.notice ? `\n\n${opts.notice}` : "";
@@ -19751,11 +19750,15 @@ export class Orchestrator {
     const reqPath = (fence.content.split("\n").find((l) => l.trim()) ?? "").trim();
     if (!reqPath) return;
     const record = this.store.getByChannel(channel.platform, channel.id);
-    // An isolated job names its own host and folder; a turn uses its thread's.
-    if (this.bridgeHub && (opts.job || record)) {
+    // The attempt records where its reply runs. An isolated worker has its own host and folder; a live
+    // reply keeps its thread's host and the folder it started in.
+    const ran = opts.turnOrigin && parseExecutionIdentity(this.store.turnAttempts.get(opts.turnOrigin.id)?.identity ?? "");
+    const job = opts.job ?? (ran?.session === "isolated" ? ran : undefined);
+    const preferredRoot = opts.preferredRoot ?? ran?.cwd;
+    if (this.bridgeHub && (job || record)) {
       try {
-        const cwd = opts.job?.cwd ?? opts.preferredRoot ?? this.effectiveCwd(record!);
-        const bridgeId = opts.job ? normalizeLocation(opts.job.location)
+        const cwd = job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
+        const bridgeId = job ? normalizeLocation(job.location)
           : this.bridgeHub.sessionBridgeId(record!.id) ?? this.router.describeConfig(record!).location.value;
         let ferried: { bytes: Buffer; filename: string; size: number } | null = null;
         if (this.config.ATTACH_ALLOW_ANY_PATH && this.bridgeHub.muxFor(bridgeId)) {
@@ -19766,7 +19769,7 @@ export class Orchestrator {
           );
           ferried = { bytes: Buffer.from(file.bytesBase64, "base64"), filename: file.filename, size: file.size };
         } else {
-          ferried = await (opts.job ? this.bridgeHub.readAttachmentOn(bridgeId, cwd, reqPath)
+          ferried = await (job ? this.bridgeHub.readAttachmentOn(bridgeId, cwd, reqPath)
             : this.bridgeHub.readAttachmentForSession(record!.id, cwd, reqPath));
         }
         if (ferried) {
@@ -19794,7 +19797,7 @@ export class Orchestrator {
       }
     }
     const resolved = await this.resolveAllowedHostFile(reqPath, {
-      preferredRoot: opts.preferredRoot ?? null,
+      preferredRoot: preferredRoot || null,
     });
     if (!resolved) {
       await this.adapter

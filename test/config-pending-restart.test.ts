@@ -321,8 +321,8 @@ it.each(["boot", "sweep"].flatMap(via => ["agent", "host", "model", "effort"].ma
 
 
 /** A turn held open on the real bridge fixture, whose controller then goes away. */
-async function restartFixture() {
-  const h = await savedSessionHost({ ...executables, promptGate: true });
+async function restartFixture(finalText?: string) {
+  const h = await savedSessionHost({ ...executables, promptGate: true, finalText });
   const profile = { id: "codex", defaultModel: "old",
     staticModels: ["old", "new"].map(modelId => ({ modelId, name: modelId })),
     effort: { mechanism: "meta", configId: "effort", levels: ["low", "high"] },
@@ -353,13 +353,13 @@ async function restartFixture() {
 
   /** Claim the attempt, then `switchBeforeStart`, then prompt: the order dispatch uses. */
   const interrupt = async (recorded: { agent: string; model: string }, kind: "parked" | "migrate_self",
-    switchBeforeStart?: () => void, migration?: DispatchSpec["migration"]) => {
+    switchBeforeStart?: () => void, migration?: DispatchSpec["migration"], mode: "live" | "isolated" = "live") => {
     const previous = makeRouter();
     h.store.turnAttempts.registerOwner("original-controller");
     const attempt = h.store.turnAttempts.claim({ id: "interrupted-original", target: h.record.channelRef,
-      targetPlatform: "discord", prompt: "held synthetic reply", session: "live", kind,
+      targetPlatform: "discord", prompt: "held synthetic reply", session: mode, kind,
       ...(migration ? { migration } : {}) },
-    executionIdentity({ agent: recorded.agent, location: "fixture", model: recorded.model, effort: "low", cwd: h.root,
+    executionIdentity({ agent: recorded.agent, location: "fixture", session: mode, model: recorded.model, effort: "low", cwd: h.root,
       config: h.store.get(h.record.id)!.configJson }), "original-controller");
     switchBeforeStart?.();
     const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
@@ -473,6 +473,94 @@ it("boot adoption names the re-attached process by the agent its slot reports", 
     f.h.store.turnAttempts.cancel(turn.attempt.id);
     await expect(adoption).resolves.toBe(true);
   } finally { await f.close(); }
+}, 35_000);
+
+it.each(["live", "isolated"] as const)("reads a re-attached %s reply's attachment from the folder it started in", async mode => {
+  const f = await restartFixture("\n\n```seam-attach\nreport.md\n```");
+  try {
+    f.save("codex", "old", SAVED_SESSION);
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked", undefined, undefined, mode);
+    // The folder is changed while the reply is still running; it applies next turn.
+    f.h.store.upsert({ ...f.h.store.get(f.h.record.id)!, repoPath: path.join(f.h.root, "next-folder") });
+    const folders: string[] = [];
+    const read = async (_id: string, cwd: string) => {
+      folders.push(cwd);
+      return { bytes: Buffer.from("report"), filename: "report.md", size: 6 };
+    };
+    const sendFile = vi.fn(async () => ({ channel: { platform: "discord", id: f.h.record.channelRef }, id: "file" }));
+    const orch = f.h.makeOrchestrator(f.makeRouter(), { sendFile });
+    orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => f.h.mux, onBridgeReady: () => () => {},
+      sessionBridgeId: () => "fixture", readAttachmentForSession: read, readAttachmentOn: read } as any);
+    await orch.loadPlugins();
+    const adoption = (orch as any).adoptRemoteRecoveryOwned(f.h.store.turnAttempts.get(turn.attempt.id));
+    await f.h.releasePrompt();
+    await expect(adoption).resolves.toBe(true);
+    expect(folders).toEqual([f.h.root]);
+    expect(sendFile).toHaveBeenCalledOnce();
+  } finally { await f.close(); }
+}, 35_000);
+
+it.each([true, false])("reads a dispatched live reply's attachment from the folder it started in (stream: %s)", async stream => {
+  const h = await savedSessionHost({ ...executables, promptGate: true, finalText: "\n\n```seam-attach\nreport.md\n```" });
+  try {
+    h.store.upsert({ ...h.record, repoPath: null });
+    const router = h.makeRouter();
+    const save = (cwd: string) => (router as any).threadPresets.set(h.record.channelRef,
+      { location: "fixture", cwd: { value: cwd } });
+    save(h.root);
+    const folders: string[] = [];
+    const read = async (_id: string, cwd: string) => {
+      folders.push(cwd);
+      return { bytes: Buffer.from("report"), filename: "report.md", size: 6 };
+    };
+    const sendFile = vi.fn(async () => ({ channel: { platform: "discord", id: h.record.channelRef }, id: "file" }));
+    const orch = h.makeOrchestrator(router, { sendFile });
+    (orch as any).config.SEAM_DISPATCH_STATUS_PANEL = false;
+    orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
+      sessionBridgeId: () => "fixture", readAttachmentForSession: read } as any);
+    await orch.loadPlugins();
+    const turn = orch.dispatchInjectTurn({ id: "held-reply", target: h.record.channelRef, prompt: "attach the report",
+      session: "live", kind: "handoff", stream, reportBack: false, createdUtc: new Date().toISOString() });
+    await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+    save(path.join(h.root, "next-folder"));
+    await h.releasePrompt();
+    await turn;
+    expect(folders).toEqual([h.root]);
+    expect(sendFile).toHaveBeenCalledOnce();
+  } finally { await h.close(); }
+}, 35_000);
+
+it.each([
+  { output: "streamed messages", kind: "forward", stream: true },
+  { output: "streamed card", kind: "handoff", stream: true },
+  { output: "non-streamed", kind: "forward", stream: false },
+  { output: "stateless card", kind: "handoff", stream: false },
+] as const)("reads a worker's attachment from its own host and folder ($output)", async ({ kind, stream }) => {
+  const h = await savedSessionHost({ ...executables, promptGate: true, finalText: "\n\n```seam-attach\nproof.txt\n```" });
+  try {
+    const folder = path.join(h.root, "worker");
+    await fs.mkdir(folder);
+    const reads: string[][] = [];
+    const read = async (from: string, cwd: string) => {
+      reads.push([from, cwd]);
+      return { bytes: Buffer.from("proof"), filename: "proof.txt", size: 5 };
+    };
+    const sendFile = vi.fn(async () => ({ channel: { platform: "discord", id: h.record.channelRef }, id: "file" }));
+    const orch = h.makeOrchestrator(h.makeRouter(), { sendFile });
+    (orch as any).config.SEAM_DISPATCH_STATUS_PANEL = false;
+    // The thread's agent is on "fixture"; the fixture bridge also serves the worker's host.
+    orch.setBridgeHub({ isBridgeReady: () => true, onBridgeReady: () => () => {}, muxFor: () => h.mux,
+      get: () => ({ mux: h.mux }), markSessionBridge: () => {}, mcpServersForBridgeSpawn: () => undefined,
+      defaultCwdForLocation: () => folder, rpc: async () => ({}), sessionBridgeId: () => "fixture",
+      readAttachmentOn: read, readAttachmentForSession: read } as any);
+    await orch.loadPlugins();
+    await h.releasePrompt();
+    await orch.dispatchInjectTurn({ id: "worker-reply", target: h.record.channelRef, prompt: "attach the proof",
+      session: "isolated", preset: "codex", location: "worker-host", kind, stream, reportBack: false,
+      createdUtc: new Date().toISOString() });
+    expect(reads).toEqual([["worker-host", folder]]);
+    expect(sendFile).toHaveBeenCalledOnce();
+  } finally { await h.close(); }
 }, 35_000);
 
 it("retires the old process without clearing a session saved after it attached", async () => {

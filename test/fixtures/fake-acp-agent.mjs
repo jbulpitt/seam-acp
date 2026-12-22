@@ -111,7 +111,7 @@ process.stdin.on("data", (chunk) => {
           : { code: -32000, message: "Authentication required" } });
         continue;
       }
-      if (text.includes("continue")) {
+      if (text.includes("continue") && !process.env.FAKE_AGENT_FINAL_TEXT) {
         if (process.env.FAKE_AGENT_REQUIRE_MODE && currentModeId !== process.env.FAKE_AGENT_REQUIRE_MODE) {
           send({ id: message.id, error: { code: -32000, message: "Codex mode lost on resume" } });
           continue;
@@ -140,7 +140,7 @@ process.stdin.on("data", (chunk) => {
           const timer = setInterval(() => {
             if (!fs.existsSync(process.env.FAKE_AGENT_PROMPT_GATE)) return;
             clearInterval(timer);
-            update("ORIGINAL_FINISHED");
+            update(process.env.FAKE_AGENT_FINAL_TEXT ?? "ORIGINAL_FINISHED");
             send({ id: message.id, result: { stopReason: "end_turn" } });
           }, 20);
         }

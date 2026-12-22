@@ -6,6 +6,7 @@ import { pino } from "pino";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+import { dispatchDirs } from "../packages/core/src/core/dispatch/types.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { makeChoiceCustomId, type ChoiceCard } from "../packages/core/src/core/choice/types.js";
 import type { TurnAttempt } from "../packages/core/src/core/dispatch/attempt-store.js";
@@ -79,6 +80,39 @@ afterEach(() => {
 });
 
 describe("refused automatic continuation controls", () => {
+  it.each(["deleted", "locked"])("settles a target that becomes %s during the real boot bridge wait without a click", async state => {
+    const attempt = parked(), orch = controller();
+    const origin = "1543323221439414374";
+    store.upsert({ ...store.get("discord:worker")!, id: `discord:${origin}`, channelRef: origin, acpSessionId: "origin-acp" });
+    const spec = { ...attempt.spec, returnTo: origin, reportBack: true, location: "fixture" };
+    store.turnAttempts.claim(spec, attempt.identity, attempt.ownerBoot, "dispatch", true);
+    store.turnAttempts.markStalled(id, "bridge detached");
+    store.recordDelegation({ id, kind: "handoff", sourceRef: origin, targetRef: "worker", worker: null,
+      promptPreview: "ORIGINAL-NOT-REPLAYED", correlationId: null, status: "interrupted" });
+    for (const directory of Object.values(dispatchDirs(dir))) fs.mkdirSync(directory, { recursive: true });
+    Object.assign(orch.config, { SEAM_TURN_RESUME_ENABLED: true });
+    orch.recoverScheduledOutput = async () => {};
+    orch.recoverInboundOutput = async () => {};
+    let ready = false, changed = false;
+    let announce!: (location: string) => void, entered!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    orch.bridgeHub = { isBridgeReady: () => ready, markSessionBridge: () => {},
+      onBridgeReady: (listener: (location: string) => void) => { announce = listener; entered(); return () => {}; } };
+    orch.adapter.getThreadLiveState = async (channel: { id: string }) => channel.id === "worker" && changed
+      ? state === "deleted" ? undefined : { locked: true, archived: false }
+      : { locked: false, archived: false };
+    const recovery = orch.recoverInterruptedTurns();
+    await waiting;
+    changed = true; ready = true; announce("fixture");
+    await recovery;
+    expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
+    expect(orch.adapter.sendChoiceCard).not.toHaveBeenCalled();
+    const report = store.getReportBackByCorrelation(id);
+    expect(report).toMatchObject({ kind: "report_back", targetRef: origin });
+    expect(store.turnAttempts.get(report!.id)?.spec.prompt).toContain(state);
+    expect(store.listRecentDelegations(20).filter(row => row.kind === "report_back")).toHaveLength(1);
+  });
+
   it.each(["discord", "google-chat"])("replaces the plain warning with one durable %s card", async platform => {
     const attempt = parked(platform), orch = controller(platform);
     const card = await refusal(orch, attempt);

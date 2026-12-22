@@ -2559,6 +2559,9 @@ export class Orchestrator {
     await previous;
     try {
       if (!recovered && this.store.getInbound(msg.messageId)) { msg.onAdmitted?.(); return; }
+      if (/^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, msg.channel.id, msg.messageId)) {
+        msg = { ...msg, preemptive: false };
+      }
       const interrupt = msg.userMessageAction === "interrupt";
       await this.handleAdmittedUserMessage({ ...msg, onAdmitted: () => {
         msg.onAdmitted?.();
@@ -2604,11 +2607,13 @@ export class Orchestrator {
       }
     }
 
-    const waiting = this.isChannelBusy(msg.channel) || !!this.store.getParkedByChannel(msg.channel.platform, channelId);
+    const parkedPrompt = this.store.getParkedByChannel(msg.channel.platform, channelId);
+    const waiting = this.isChannelBusy(msg.channel) || !!parkedPrompt;
     const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
       : this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt";
-    if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" && busyMode === "queue" &&
-        waiting)) {
+    if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" &&
+        ((busyMode === "queue" && waiting) || (!recovered && !preemptive && parkedPrompt && msg.messageId &&
+          /^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
       await this.appendQueuedUserMessage(msg);
       return;
     }
@@ -3404,13 +3409,10 @@ export class Orchestrator {
    * Catch up after the adapter is ready, starting after the newest durable
    * inbound message to cover shutdown refusals and gateway downtime.
    */
-  async catchUpAfterRestart(): Promise<void> {
+  async catchUpAfterRestart(after: string | null = this.store.newestInboundMessageId(this.adapter.platform) ?? null): Promise<void> {
     if (!this.adapter.catchUpMessagesAfter) return;
-    const platform = this.adapter.platform;
-    const after = this.store.newestInboundMessageId(platform);
     if (!after) return;
-    const found = await this.adapter.catchUpMessagesAfter(after);
-    this.logger.info({ platform, after, found }, "caught up on platform messages sent during the restart");
+    await this.adapter.catchUpMessagesAfter(after);
   }
 
   /**

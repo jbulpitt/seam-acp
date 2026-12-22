@@ -530,29 +530,55 @@ export class DiscordAdapter implements ChatAdapter {
   /**
    * Replay thread messages this process never took (#653): those refused
    * after shutdown closed admission, and those sent while no process held the
-   * gateway. A thread whose last message predates `sinceMs` costs nothing past
+   * gateway. A thread whose last message predates `after` costs nothing past
    * the one active-threads call per guild. Inbound admission is keyed by
    * message id, so a message that was taken live is ignored.
    */
   async catchUpMessagesAfter(after: string): Promise<number> {
-    const missed: Message[] = [];
-    for (const guild of this.client.guilds.cache.values()) {
-      const { threads } = await guild.channels.fetchActiveThreads();
-      for (const thread of threads.values()) {
-        if (!thread.lastMessageId || BigInt(thread.lastMessageId) <= BigInt(after)) continue;
-        const page = await thread.messages.fetch({ after, limit: 100 });
-        for (const msg of page.values()) {
-          if (this.isPersonAuthor(msg.author) && this.config.DISCORD_ALLOWED_USER_IDS.has(msg.author.id)) missed.push(msg);
+    const cutoff = BigInt(after);
+    const pending = new Set<Promise<void>>();
+    let found = 0, failedThreads = 0, failedGuilds = 0;
+    const readThread = async (thread: ThreadChannel, guildId: string): Promise<void> => {
+      const through = BigInt(thread.lastMessageId!);
+      let cursor = after;
+      try {
+        while (true) {
+          const page = await thread.messages.fetch({ after: cursor, limit: 100 });
+          const messages = [...page.values()].sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+          for (const msg of messages) {
+            if (BigInt(msg.id) <= cutoff || !this.isPersonAuthor(msg.author)
+              || !this.config.DISCORD_ALLOWED_USER_IDS.has(msg.author.id)) continue;
+            found++;
+            this.handleMessage(msg).catch((err) => {
+              this.logger.error({ err, guildId, threadId: thread.id, messageId: msg.id }, "caught-up message handler crashed");
+            });
+          }
+          const newest = messages.at(-1)?.id;
+          if (page.size < 100 || !newest || BigInt(newest) >= through) break;
+          cursor = newest;
         }
+      } catch (err) {
+        failedThreads++;
+        this.logger.warn({ err, guildId, threadId: thread.id }, "restart message catch-up thread fetch failed");
+      }
+    };
+    for (const guild of this.client.guilds.cache.values()) {
+      try {
+        const { threads } = await guild.channels.fetchActiveThreads();
+        for (const thread of threads.values()) {
+          if (!thread.lastMessageId || BigInt(thread.lastMessageId) <= cutoff) continue;
+          const work = readThread(thread, guild.id).finally(() => { pending.delete(work); });
+          pending.add(work);
+          if (pending.size >= 5) await Promise.race(pending);
+        }
+      } catch (err) {
+        failedGuilds++;
+        this.logger.warn({ err, guildId: guild.id }, "restart message catch-up active-thread listing failed");
       }
     }
-    missed.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
-    for (const msg of missed) {
-      this.handleMessage(msg).catch((err) => {
-        this.logger.error({ err, messageId: msg.id }, "caught-up message handler crashed");
-      });
-    }
-    return missed.length;
+    await Promise.all(pending);
+    this.logger.info({ found, failedThreads, failedGuilds }, "restart message catch-up scan finished");
+    return found;
   }
 
   async configurationThread(channel: ChannelRef) {

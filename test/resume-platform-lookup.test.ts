@@ -324,6 +324,19 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(orch.adapter.getThreadLiveState).not.toHaveBeenCalled(); expect(resume).not.toHaveBeenCalled();
   });
 
+  it("a confirmed archived schedule target still reaches its existing executor", async () => {
+    const { id, orch } = setup(platform, "schedule");
+    orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: true });
+    const execute = vi.spyOn(orch, "runScheduledPromptInner").mockImplementation(async (_row: unknown, context: any) => {
+      store.turnAttempts.complete(context.attempt, { id, target: "worker", status: "completed", finishedUtc: new Date().toISOString() });
+    });
+    await orch.runDurableScheduledPrompt(store.getScheduled("schedule"), store.scheduledOccurrences.get(id));
+    expect(execute).toHaveBeenCalledOnce();
+    expect(store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 2 });
+    expect(store.turnAttempts.get(id)?.resumeLookupFailure).toBeUndefined();
+    expect(orch.adapter.sendChoiceCard).not.toHaveBeenCalled();
+  });
+
   it("automatic scheduled recovery keeps the occurrence's own model and folder", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);

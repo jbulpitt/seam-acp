@@ -184,7 +184,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(store.scheduledOccurrences.get(id)?.settled).toBe(false);
     const retainedCard = store.getChoiceCard(card.id)!;
     expect(retainedCard.status).toBe("open");
-    expect(retainedCard.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel"]);
+    expect(retainedCard.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel", "rebuild"]);
     expect(await orch.workflowActionRefusal("resume", id, "worker")).toBeNull();
     expect(await orch.workflowActionRefusal("cancel", id, "worker")).toBeNull();
   });
@@ -456,7 +456,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     const card = store.listOpenChoiceCards(platform, "worker")[0]!;
     expect(card).toBeDefined();
     expect(card.body).toContain(error.message);
-    expect(card.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel"]);
+    expect(card.options.map(option => parkedTurnAction(option.payload)?.action)).toEqual(["resume", "cancel", "rebuild"]);
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ err: error }), expect.any(String));
     const click = { kind: "button", channel: { platform, id: "worker", parentId: "parent" },
       customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",

@@ -13947,12 +13947,14 @@ export class Orchestrator {
     }
 
     const settled = opts.lifecycle.settled;
+    let renderFailure: string | undefined;
+    const noteRenderError = (err: unknown) => { renderFailure = err instanceof Error ? err.message : String(err); };
     const paint = async (view: CardView): Promise<boolean> => {
       const shaped = completionView(view, { settled, expiredNote: LONG_JOB_CARD_EXPIRED_NOTE });
       if (!settled) {
         // `refresh` is a no-op once the card has settled, so this cannot
         // resurrect controls even if expiry lands between the check and here.
-        return opts.lifecycle.refresh(shaped);
+        return opts.lifecycle.refresh(shaped, noteRenderError);
       }
       try {
         // Bypasses the settle guard on purpose — `refresh` paints CONTROLS and
@@ -13961,6 +13963,7 @@ export class Orchestrator {
         await opts.lifecycle.renderSettledResult(shaped);
         return true;
       } catch (err) {
+        noteRenderError(err);
         this.logger.debug({ err }, "long job: settled-card render failed");
         return false;
       }
@@ -13973,6 +13976,9 @@ export class Orchestrator {
         ? [opts.view, { ...opts.view, files: [] }]
         : [opts.view];
     for (const attempt of attempts) {
+      if (attempt !== opts.view && renderFailure !== undefined) {
+        attempt.content = [attempt.content, `⚠️ File was not attached: ${renderFailure}`].filter(Boolean).join("\n");
+      }
       if (await paint(attempt)) return settled ? "inert" : "live";
     }
 
@@ -16639,6 +16645,7 @@ export class Orchestrator {
       channel = this.deliveryForChannel(channel, attempt.id.slice("inbound-".length)).channel;
     }
     // Persisted uncertainty avoids repeating the bounded lookup on each boot.
+    if (attempt.deliveryAbandonedReason) return "abandoned";
     if (attempt.deliveryUncertainReason) return "uncertain";
     // Legacy output lacks a receipt proving whether it was already delivered.
     if (
@@ -17049,7 +17056,8 @@ export class Orchestrator {
     return `No interrupted/cancelled turn \`${id}\`.`;
   }
 
-  async cancelTurnManually(id: string): Promise<string> {
+  async cancelTurnManually(id: string, assertCurrent?: () => void): Promise<string> {
+    assertCurrent?.();
     const completed = this.store.turnAttempts.get(id);
     if (completed?.state === "completed") {
       const cancelled = this.store.turnAttempts.abandonDelivery(id, "cancelled by operator");
@@ -17059,6 +17067,7 @@ export class Orchestrator {
         : `No retained output to cancel for \`${id}\`.`;
     }
     const live = await this.liveTurnInventory();
+    assertCurrent?.();
     const marker = live.find((m) => m.id === id);
     if (marker) {
       await this.abandonLiveMarker(marker, "cancelled by operator");
@@ -17066,6 +17075,7 @@ export class Orchestrator {
       return `🚫 Cancelled live turn \`${id}\`.`;
     }
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
+    assertCurrent?.();
     const spec = stale.find((s) => s.id === id);
     if (spec) {
       await this.abandonDispatchSpec(spec, "cancelled by operator");
@@ -17090,10 +17100,11 @@ export class Orchestrator {
       : `Cannot ${action} \`${id}\` — ${(action === "resume" ? row.resumeRefusal : null) ?? row.reason ?? "no action is currently available"}.`;
   }
 
-  private async performWorkflowAction(action: ParkedTurnAction, id: string, channelRef?: string): Promise<string> {
+  private async performWorkflowAction(action: ParkedTurnAction, id: string, channelRef?: string, assertCurrent?: () => void): Promise<string> {
     const refusal = await this.workflowActionRefusal(action, id, channelRef);
     if (refusal) return refusal;
-    return action === "resume" ? this.resumeTurnManually(id) : this.cancelTurnManually(id);
+    return action === "resume" ? this.resumeTurnManually(id)
+      : assertCurrent ? this.cancelTurnManually(id, assertCurrent) : this.cancelTurnManually(id);
   }
 
   private async cancelOldWorkflows(days: number, channelRef?: string): Promise<string> {
@@ -18087,6 +18098,7 @@ export class Orchestrator {
     observedAtStart: string;
     attachIntent: AttachIntent;
     onProgress?: (msg: string) => void;
+    beforeAttach?: () => void;
   }): Promise<{
     newSessionId: string;
     attachment: AttachOutcome;
@@ -18229,6 +18241,7 @@ export class Orchestrator {
         leadIn: null,
       });
       await card.setStage("attaching");
+      args.beforeAttach?.();
       const attachment = await this.attachCompactedSession({
         record,
         sourceId: observedAtStart,
@@ -20482,14 +20495,17 @@ export class Orchestrator {
       const { id: messageId, ...ref } = await this.adapter.sendMessage({ platform, id: channelRef }, body);
       return { ...ref, messageId };
     }
+    const rebuild = attempt.spec.session === "live" && !isAwaitingReauth(attempt.stalledReason)
+      && !!this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
     const spec = parkedTurnChoiceSpec(attempt.id, body, {
       resume: workflowActionLabel("resume", current!, new Date()), cancel: workflowActionLabel("cancel", current!, new Date()),
-    }, actions);
+    }, actions, rebuild ? attempt.generation : undefined);
     // A notice timestamp cannot deduplicate a card whose availability changed.
-    if (notices.some(card => card.body === body && card.options.length === actions.length
+    if (notices.some(card => card.body === spec.body && card.options.length === spec.options.length
       && card.options.every((option, index) => option.kind === "prompt"
         && option.payload === spec.options[index]!.payload
-        && option.label.startsWith(actions[index] === "resume" ? "Resume " : "Cancel ")))) return;
+        && (index === actions.length ? option.label === "Rebuild"
+          : option.label.startsWith(actions[index] === "resume" ? "Resume " : "Cancel "))))) return;
     await this.retireParkedTurnCards(attempt.id);
     const record = await this.bindThreadRecord({ platform, id: channelRef });
     const posted = await this.publishChoiceCard(record, spec);
@@ -20498,7 +20514,7 @@ export class Orchestrator {
   }
 
   private async handleParkedTurnChoice(evt: ChoiceInteraction, card: ChoiceCard, optionIndex: number,
-    request: { action: ParkedTurnAction; attemptId: string }): Promise<void> {
+    request: { action: ParkedTurnAction | "rebuild"; attemptId: string; generation?: number }): Promise<void> {
     const access = { kind: "mutating" as const };
     const scope = evt.channel.parentId ?? evt.channel.id;
     const refusal = Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access })
@@ -20506,6 +20522,61 @@ export class Orchestrator {
       : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access })
         ? "🔒 This channel is locked — its configuration can't be changed." : null;
     const attempt = this.store.turnAttempts.get(request.attemptId);
+    if (request.action === "rebuild") {
+      const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
+      if (refusal || admins?.size && !admins.has(evt.userId)) {
+        await evt.followUpEphemeral(refusal ?? "🔒 `/seamadmin rebuild` is admin-only."); return;
+      }
+      const assertCurrent = () => {
+        const current = this.store.turnAttempts.get(request.attemptId);
+        if (!current || current.state !== "suspended" || current.generation !== request.generation
+          || current.spec.session !== "live" || isAwaitingReauth(current.stalledReason)) {
+          throw new Error("This attempt has finished or changed; nothing was rebuilt.");
+        }
+      };
+      try { assertCurrent(); } catch (err) { await evt.followUpEphemeral((err as Error).message); return; }
+      const queueRef = this.queueChannelRef(attempt!.spec.target, this.platformForAttempt(attempt!));
+      const busy = this.channelQueues.has(queueRef);
+      const claimed = this.store.claimChoiceClick({ choiceId: card.id, userId: evt.userId, userName: evt.userName, optionIndex });
+      if (!claimed.ok) { await evt.followUpEphemeral("This parked-turn card has already been used or closed."); return; }
+      let stopped: string;
+      try { stopped = await this.performWorkflowAction("cancel", attempt!.id, attempt!.spec.target, assertCurrent); }
+      catch (err) { stopped = err instanceof Error ? err.message : String(err); }
+      await this.refreshChoiceCard(this.store.getChoiceCard(card.id) ?? claimed.card);
+      const cancelled = this.store.turnAttempts.get(attempt!.id);
+      if (!stopped.startsWith("🚫 Cancelled") || cancelled?.state !== "cancelled" || cancelled.generation !== request.generation) {
+        await evt.followUpEphemeral(`${stopped} This card is used up; use \`/seam workflows\` to Resume or Cancel the parked work if still available.`); return;
+      }
+      let queueHeld = true;
+      const rebuild = this.queueOnChannel(queueRef, async (fence) => {
+        const record = this.recordForChannel(attempt!.spec.target, this.platformForAttempt(attempt!));
+        if (!record) return "The attempt was stopped; no session record is bound to this thread. /seamadmin rebuild tries again.";
+        const observedAtStart = record.acpSessionId;
+        try {
+          const result = await this.reconstructSessionFromDiscord({ record,
+            channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
+            observedAtStart, attachIntent: "attach", beforeAttach: () => {
+              this.assertQueueFence(fence);
+              if (!queueHeld) throw new Error("The rebuild was dropped after its queue position was released.");
+            } });
+          if (!result.attachment.attached) throw new Error(result.attachment.reason);
+          return "The attempt was stopped and the thread was rebuilt from its history. The original prompt was not sent again.";
+        } catch (err) {
+          const binding = this.store.get(record.id)?.acpSessionId === observedAtStart
+            ? "The thread still has its old conversation." : "The thread's conversation has changed.";
+          return `The attempt was stopped; the rebuild didn't finish because ${err instanceof Error ? err.message : String(err)}. ${binding} /seamadmin rebuild tries again.`;
+        }
+      });
+      const result = rebuild.catch(error => {
+        queueHeld = false;
+        const reason = error instanceof TurnWatchdogTimeoutError ? "took too long"
+          : `lost its queue position (${error instanceof Error ? error.message : String(error)})`;
+        return `The attempt was stopped; the rebuild ${reason} and was dropped. The thread keeps its old conversation. /seamadmin rebuild tries again.`;
+      });
+      if (busy) await evt.followUpEphemeral("The rebuild will start when the current reply finishes.");
+      await evt.followUpEphemeral(await result);
+      return;
+    }
     const unavailable = refusal ?? (!attempt ? "This parked turn is no longer available."
       : await this.workflowActionRefusal(request.action, request.attemptId, attempt.spec.target));
     if (unavailable) {

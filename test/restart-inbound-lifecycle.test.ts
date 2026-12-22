@@ -27,7 +27,7 @@ afterEach(() => { for (const f of cleanups.splice(0).reverse()) f(); vi.restoreA
 function setup(logger = pino({ level: "silent" }), recoverySleep?: (ms: number) => Promise<void>, claimInbound = true) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-250-inbound-"));
   cleanups.push(() => rmSync(dir, { force: true, recursive: true }));
-  const store = new SessionStore(path.join(dir, "test.db"));
+  let store = new SessionStore(path.join(dir, "test.db"));
   cleanups.push(() => store.close());
   const now = new Date().toISOString();
   const record = { id: "discord:worker", platform: "discord", channelRef: "worker",
@@ -87,7 +87,8 @@ function setup(logger = pino({ level: "silent" }), recoverySleep?: (ms: number) 
   const message = { messageId: "1", channel: { platform: "discord", id: "worker" },
     authorId: "user", authorIsBot: false, text: "ORIGINAL DISPOSABLE WORK" };
   const run = (host = orch) => (host as any).handleIncomingMessageInner(message) as Promise<void>;
-  return { dir, store, record, started, release, runtime, router, adapter, orch, make, run,
+  return { dir, get store() { return store; }, record, started, release, runtime, router, adapter, orch, make, run,
+    reopen: () => { store.close(); store = new SessionStore(path.join(dir, "test.db")); return make(); },
     evidence: (evidence: unknown) => onEvent({ kind: "submission-evidence", evidence }),
     fallback: (code: string) => onEvent({ kind: "agy-stdout-fallback", code }),
     emit: (text: string) => onEvent({ kind: "agent-text", text }),
@@ -991,6 +992,40 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     // equality reintroduces at-least-once duplicate delivery.
     expect(replayDelivery).toEqual(firstDelivery);
     expect(replayDelivery).toMatchObject({ enforceNonce: true });
+  });
+
+  it.each([true, false])("recovers an undelivered inbound reply after reopen (cancelled=%s)", async cancelled => {
+    const h = setup();
+    const attempts = h.store.turnAttempts;
+    attempts.registerOwner("old-owner");
+    const attempt = attempts.claim({ id: "inbound-1", target: "worker", prompt: "original request",
+      session: "live", kind: "parked", createdUtc: new Date().toISOString() },
+    "synthetic-identity", "old-owner", "inbound");
+    attempts.complete(attempt, { id: attempt.id, target: "worker", status: "completed",
+      output: "completed but undelivered", finishedUtc: new Date().toISOString() });
+    const receipt = attempts.prepareDelivery(attempt.id, "worker", {
+      kind: "message", text: "completed but undelivered",
+    });
+    if (cancelled) expect(await h.orch.cancelTurnManually(attempt.id)).toContain("Cancelled retained output");
+    expect(h.store.getInbound("1")?.state).toBe("running");
+
+    await h.reopen().recoverInterruptedTurns();
+
+    expect(h.store.getInbound("1")?.state).toBe("completed");
+    expect(h.store.turnAttempts.get(attempt.id)).toMatchObject({ state: "completed",
+      deliveryDone: !cancelled, deliveryAbandonedReason: cancelled ? "cancelled by operator" : null });
+    expect(h.adapter.findMessageByNonce).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+    expect(h.adapter.sendMessage).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+    if (!cancelled) expect(h.adapter.sendMessage).toHaveBeenCalledWith(
+      { platform: "discord", id: "worker" }, "completed but undelivered",
+      { nonce: receipt.nonce, enforceNonce: true });
+
+    await h.reopen().recoverInterruptedTurns();
+
+    expect(h.adapter.findMessageByNonce).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+    expect(h.adapter.sendMessage).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+    expect(h.adapter.sendFile).not.toHaveBeenCalled();
+    expect(h.runtime.prompt).not.toHaveBeenCalled();
   });
 
   it("#702 splits an existing oversized recorded payload during boot replay", async () => {

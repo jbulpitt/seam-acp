@@ -16639,6 +16639,7 @@ export class Orchestrator {
       channel = this.deliveryForChannel(channel, attempt.id.slice("inbound-".length)).channel;
     }
     // Persisted uncertainty avoids repeating the bounded lookup on each boot.
+    if (attempt.deliveryAbandonedReason) return "abandoned";
     if (attempt.deliveryUncertainReason) return "uncertain";
     // Legacy output lacks a receipt proving whether it was already delivered.
     if (

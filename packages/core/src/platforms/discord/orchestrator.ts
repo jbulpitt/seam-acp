@@ -2295,7 +2295,7 @@ export class Orchestrator {
   }
 
   /** Publish the retained cause with current actions, or settle Cancel-only work. */
-  async observeRetainedDispatch(spec: DispatchSpec, err?: DispatchSuspendedError, continuationRefused = false): Promise<void> {
+  async observeRetainedDispatch(spec: DispatchSpec, err?: DispatchSuspendedError): Promise<void> {
     const reason = err?.reason
       ?? this.store.turnAttempts.get(spec.id)?.stalledReason
       ?? RETAINED_WITHOUT_REASON;
@@ -2306,8 +2306,7 @@ export class Orchestrator {
     // An ingest caller's refs can name an endpoint rather than a chat channel.
     const requester = [spec.returnTo, spec.originThreadRef].find(ref =>
       ref && (this.recordForChannel(ref) || isDiscordSnowflake(ref))) ?? spec.target;
-    if (continuationRefused) await this.postContinuationRecoveryCard(stalled, reason, requester);
-    else await this.notifyParkedTurn(stalled, requester,
+    await this.notifyParkedTurn(stalled, requester,
       `⚠️ Dispatch \`${spec.id}\` to <#${spec.target}> is parked: ${reason}.`);
     this.logger.warn(
       { id: spec.id, target: spec.target, requester, reason },
@@ -15994,7 +15993,7 @@ export class Orchestrator {
           bindSessionLocation(this.bridgeHub, this.recordForChannel(spec.target, spec.targetPlatform)?.id
             ?? makeSessionId(this.platformForDispatch(spec), spec.target), loc);
           const refusal = await this.requestDispatchContinuation(spec);
-          if (refusal) await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal), true);
+          if (refusal) await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
         })());
       }
     }
@@ -19960,7 +19959,7 @@ export class Orchestrator {
     body = `⚠️ Turn \`${attempt.id}\` is parked: ${attempt.stalledReason}.`): Promise<void> {
     if (attempt.state !== "suspended" || !attempt.stalledUtc || isAwaitingReauth(attempt.stalledReason)) return;
     try {
-      await this.postParkedTurnNotice(channelRef, attempt, body);
+      await this.postParkedTurnNotice(channelRef, attempt, body, true);
       this.store.turnAttempts.markStallNoticeDelivered(attempt.id);
     } catch (err) {
       this.logger.warn({ err, id: attempt.id, channelRef, reason: attempt.stalledReason },
@@ -19970,6 +19969,14 @@ export class Orchestrator {
 
   private async postContinuationRecoveryCard(attempt: TurnAttempt, cause: string,
     channelRef = attempt.spec.target): Promise<void> {
+    const current = this.store.turnAttempts.get(attempt.id);
+    if (!current || current.state !== "suspended" || current.generation !== attempt.generation
+      || isAwaitingReauth(current.stalledReason)) return;
+    await this.postParkedTurnNotice(channelRef, current, cause, true);
+  }
+
+  private async publishContinuationRecoveryCard(attempt: TurnAttempt, cause: string,
+    channelRef: string): Promise<(MessageLink & { messageId: string }) | undefined> {
     const current = this.store.turnAttempts.get(attempt.id);
     if (!current || current.state !== "suspended" || current.generation !== attempt.generation
       || isAwaitingReauth(current.stalledReason)) return;
@@ -19994,13 +20001,15 @@ export class Orchestrator {
         this.store.setChoiceBody(existing.id, body);
         await this.refreshChoiceCard(this.store.getChoiceCard(existing.id)!);
       }
-      return;
+      return existing.messageId ? { messageId: existing.messageId,
+        jumpLinkUnavailableReason: "Reusing this attempt's existing recovery card." } : undefined;
     }
     const posted = await this.publishChoiceCard({ ...record, platform: delivery.platform,
       channelRef: delivery.id, parentRef: delivery.parentId ?? record.parentRef },
     continuationRecoveryChoice(expected, body), choiceId);
     if (!posted.ok) throw new Error(posted.error);
     this.store.turnAttempts.markStallNoticeDelivered(current.id);
+    return posted;
   }
 
   private continuationRecoveryRefusal(request: ContinuationRecoveryAction, checkRecord = true): string | null {
@@ -20129,7 +20138,9 @@ export class Orchestrator {
     }, channelRef);
   }
 
-  private async postParkedTurnNotice(channelRef: string, attempt: TurnAttempt, body: string): Promise<(MessageLink & { messageId: string }) | undefined> {
+  private async postParkedTurnNotice(channelRef: string, attempt: TurnAttempt, body: string,
+    continuationControls = false): Promise<(MessageLink & { messageId: string }) | undefined> {
+    const recoveryCause = body;
     const isolatedIngest = attempt.spec.kind === "ingest" && attempt.spec.session === "isolated";
     const notifyThread = isolatedIngest && isDiscordSnowflake(attempt.spec.target) ? attempt.spec.target : null;
     if (isolatedIngest && notifyThread) channelRef = notifyThread;
@@ -20168,6 +20179,10 @@ export class Orchestrator {
     // The pending HTTP result and recorded stalled reason survive a park.
     // Only a configured notify thread also receives a Discord notice.
     if (isolatedIngest && !notifyThread) return;
+    if (continuationControls && attempt.spec.session === "live" && actions.includes("resume")
+      && this.adapter.sendChoiceCard && !isAwaitingReauth(attempt.stalledReason)) {
+      return this.publishContinuationRecoveryCard(attempt, recoveryCause, channelRef);
+    }
     if (this.adapter.sendChoiceCard && actions.includes("resume") && !isAwaitingReauth(attempt.stalledReason)) {
       body += "\nUse Resume or `/seam workflows resume:<id>` to continue under the thread's current configuration, or Cancel.";
     }

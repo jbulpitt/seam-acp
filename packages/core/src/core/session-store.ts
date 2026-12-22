@@ -404,9 +404,6 @@ export class SessionStore {
     ]) {
       try { this.db.exec(ddl); } catch { /* column already exists */ }
     }
-    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_elicitation_codex_async
-      ON elicitations(session_record_id, request_correlation)
-      WHERE source_kind = 'codex_async'`);
   }
 
   private migrateDelegationTerminalReason(): void {
@@ -1290,37 +1287,6 @@ export class SessionStore {
   bindElicitationRequest(id: string, correlation: string, nowUtc: string): void {
     this.db.prepare("UPDATE elicitations SET request_correlation = ?, updated_utc = ? WHERE id = ? AND status = 'open'")
       .run(correlation, nowUtc, id);
-  }
-
-  getCodexAsyncElicitation(sessionRecordId: string, correlation: string): ElicitationRow | null {
-    const row = this.db
-      .prepare<[string, string], ElicitationDbRow>(
-        `SELECT * FROM elicitations
-          WHERE session_record_id = ? AND source_kind = 'codex_async'
-            AND request_correlation = ? LIMIT 1`
-      )
-      .get(sessionRecordId, correlation);
-    return row ? mapElicitation(row) : null;
-  }
-
-  /** Claim one async card answer exactly once while retaining its values until
-   * the synthetic inbound admission is durable. */
-  claimCodexAsyncElicitationAnswer(
-    id: string,
-    answerMessageId: string,
-    valuesJson: string,
-    nowUtc: string,
-    leaseToken?: string
-  ): ElicitationRow | null {
-    const changed = this.db.prepare(
-      `UPDATE elicitations
-          SET answer_message_id = ?, values_json = ?, updated_utc = ?,
-              lease_token = NULL, lease_expires_utc = NULL
-        WHERE id = ? AND status = 'open' AND source_kind = 'codex_async'
-          AND answer_message_id IS NULL
-          AND (? IS NULL OR lease_token = ?)`
-    ).run(answerMessageId, valuesJson, nowUtc, id, leaseToken ?? null, leaseToken ?? null).changes;
-    return changed === 1 ? this.getElicitation(id) : null;
   }
 
   listOpenElicitations(): ElicitationRow[] {
@@ -7516,7 +7482,7 @@ interface ElicitationDbRow {
   authorized_user_id: string;
   acp_session_id: string | null;
   request_correlation: string;
-  source_kind: "request" | "codex_async";
+  source_kind: "request";
   answer_message_id: string | null;
   mode: "form" | "url";
   elicitation_id: string | null;

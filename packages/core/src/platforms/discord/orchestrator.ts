@@ -343,7 +343,6 @@ import type { SessionStore } from "../../core/session-store.js";
 import { makeSessionId } from "../../core/session-store.js";
 import {
   ElicitationManager,
-  type CodexAsyncAnswerDelivery,
 } from "../../core/elicitation/manager.js";
 import type { InboundAdmission } from "../../core/inbound-admission/types.js";
 import { CANCEL_SIGNAL_TIMEOUT_MS, DefaultAgentUnavailableError, SessionRouter, simpleCardGifForRender, statusCardStyleForRender } from "../../core/session-router.js";
@@ -1051,8 +1050,6 @@ export class Orchestrator {
       adapter: this.adapter,
       logger: this.logger,
       currentUserId: (channelRef) => this.currentAuthorIds.get(channelRef),
-      isTurnActive: (channelRef) => this.channelQueues.has(this.queueChannelRef(channelRef)),
-      onCodexAsyncAnswer: (delivery) => this.admitCodexAsyncAnswer(delivery),
       owner: async (row, response) => {
         const record = this.store.get(row.sessionRecordId);
         if (!record || record.acpSessionId !== row.acpSessionId) return {
@@ -3043,37 +3040,6 @@ export class Orchestrator {
     });
   }
 
-  private async admitCodexAsyncAnswer(delivery: CodexAsyncAnswerDelivery): Promise<boolean> {
-    const { row } = delivery;
-    if (!/^\d+$/.test(delivery.interactionId) || !row.acpSessionId) return false;
-    const current = this.store.get(row.sessionRecordId);
-    if (!current || current.platform !== row.platform || current.channelRef !== row.channelRef ||
-        current.acpSessionId !== row.acpSessionId) return false;
-    const input = {
-      messageId: delivery.interactionId,
-      platform: row.platform,
-      channelRef: row.channelRef,
-      parentRef: row.parentRef,
-      sessionRecordId: row.sessionRecordId,
-      authorId: row.authorizedUserId,
-      authorName: delivery.authorName ?? null,
-      text: delivery.prompt,
-      attachments: [],
-      expectedAcpSessionId: row.acpSessionId,
-      preemptive: false,
-      createdUtc: new Date().toISOString(),
-    };
-    const inserted = this.store.admitInbound(input);
-    const admission = this.store.getInbound(delivery.interactionId);
-    if (!admission || admission.platform !== input.platform ||
-        admission.channelRef !== input.channelRef ||
-        admission.sessionRecordId !== input.sessionRecordId ||
-        admission.authorId !== input.authorId || admission.text !== input.text ||
-        admission.expectedAcpSessionId !== input.expectedAcpSessionId || admission.preemptive) return false;
-    if (inserted || admission.state === "pending") this.startRecoveredInbound(admission);
-    return true;
-  }
-
   /** Fence and repair exactly one thread at an operator's explicit request. */
   async recoverChannel(
     channelRef: string,
@@ -4244,10 +4210,6 @@ export class Orchestrator {
           }
           case "recovery": {
             await this.adapter.sendMessage(msg.channel, event.message);
-            return;
-          }
-          case "async-user-input": {
-            await this.elicitations.createCodexAsync(record, event);
             return;
           }
           case "agent-text": {
@@ -10477,15 +10439,6 @@ export class Orchestrator {
               await this.adapter.sendMessage(target, event.message);
               return;
             }
-            // Questions are interactive control events, not optional status
-            // output. Refuse only an unanswerable question; keep work running.
-            if (event.kind === "async-user-input") {
-              await this.elicitations.createCodexAsync(record, event, {
-                session: isLiveDispatch ? "live" : "isolated",
-                responderUserId: spec.responderUserId,
-              });
-              return;
-            }
             if (event.kind === "agent-text") {
               if (dispatchSpeech) {
                 this.voiceConsole?.acceptVisibleAgentText(
@@ -15497,9 +15450,6 @@ export class Orchestrator {
             return;
           case "recovery":
             await this.adapter.sendMessage(target, event.message);
-            return;
-          case "async-user-input":
-            await this.elicitations.createCodexAsync(recoveryRecord!, event);
             return;
           case "cwd-fallback":
           case "tool-update":

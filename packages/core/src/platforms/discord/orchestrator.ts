@@ -11399,7 +11399,7 @@ export class Orchestrator {
       // #179: state the attachment outcome explicitly, including the cases
       // where the binding was deliberately left alone. Silence used to be the
       // only signal that the seeded session had nothing pointing at it.
-      const summary =
+      let summary =
         `✅ Compacted into a new session \`${res.newSessionId}\` via the multi-agent pipeline ` +
         `(${res.stats.chunks} chunk(s)` +
         (res.analysisExecutor
@@ -11411,7 +11411,13 @@ export class Orchestrator {
       await finalize(summary);
       await statusPanel?.finalize("Done", `Compacted (${res.stats.chunks} chunk(s))`).catch(() => {});
       // Attach the full premium report for review, alongside the panel.
-      await this.sendResultFile(target, res.originalSessionId, res.reportMarkdown, "premium-compaction").catch(() => {});
+      await this.sendResultFile(target, res.originalSessionId, res.reportMarkdown, "premium-compaction").catch(async err => {
+        const warning = `Compaction succeeded, but its report was not delivered: ${err instanceof Error ? err.message : String(err)}`;
+        summary += `\n\n⚠️ ${warning}`;
+        this.logger.warn({ err, dispatch: spec.id }, "compact-dispatch: report delivery failed");
+        await this.adapter.sendMessage(target, `⚠️ ${warning}`).catch(noticeError =>
+          this.logger.warn({ err: noticeError, dispatch: spec.id }, "compact-dispatch: report warning delivery failed"));
+      });
       try { this.store.updateDelegationStatus(spec.id, "completed"); } catch { /* best-effort */ }
       this.logger.info(
         { dispatch: spec.id, actor, target: spec.target, newSessionId: res.newSessionId, attachment: res.attachment },

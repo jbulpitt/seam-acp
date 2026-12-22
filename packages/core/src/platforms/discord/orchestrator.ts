@@ -16312,7 +16312,7 @@ export class Orchestrator {
       told = true;
       void this.publishContinuationRecoveryCard(attempt,
         `Still reconnecting to session on \`${binding.location}\` (slot ${binding.slot}) after 15 minutes. `
-          + "The bridge is unavailable. Recovery continues while you choose what to do.", target)
+          + "The bridge is unavailable. I'll keep trying, and this turn continues as soon as it's back.", target)
         .catch(err => this.logger.warn({ err, attemptId: attempt.id }, "recovery card was not posted"));
     }, 15 * 60_000);
     notice.unref?.();
@@ -20715,6 +20715,7 @@ export class Orchestrator {
     if (isolatedIngest && !notifyThread) return;
     if (attempt.spec.session === "live" && actions.includes("resume")
       && this.adapter.sendChoiceCard && !isAwaitingReauth(attempt.stalledReason)) {
+      if (notices.length) await this.retireParkedTurnCards(attempt.id);
       return this.publishContinuationRecoveryCard(attempt, recoveryCause, channelRef);
     }
     if (this.adapter.sendChoiceCard && actions.includes("resume") && !isAwaitingReauth(attempt.stalledReason)) {

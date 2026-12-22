@@ -89,9 +89,11 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     await orch.postParkedTurnNotice("worker", store.turnAttempts.get(id)!, reason);
     const card = store.listOpenChoiceCards(platform, "worker")[0]!;
     const reply = vi.fn(async () => {});
+    const scheduledRuns = vi.spyOn(orch, "runScheduledPrompt");
     await orch.handleChoiceCardInteraction({ kind: "button", channel: { platform, id: "worker", parentId: "parent" },
       customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",
       replyEphemeral: vi.fn(async () => {}), followUpEphemeral: reply });
+    await Promise.all(scheduledRuns.mock.results.map(result => result.value));
     await orch.settleTrackedContinuations();
     if (source !== "schedule") {
       expect(reply).toHaveBeenCalledWith(expect.stringContaining("temporary lookup outage"));

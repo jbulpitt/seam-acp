@@ -368,7 +368,10 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
           resumeLookupFailure: { firstFailedUtc: new Date(start).toISOString(), waiting: true } });
         expect((await h.orch["collectInterruptedRows"]("worker")).find(row => row.id === h.key.id)?.actions).toContain("resume");
         lookup.mockResolvedValue({ locked: false, archived: true });
-        await h.orch.resumeTurnManually(h.key.id); await h.orch["settleTrackedContinuations"]();
+        const manualRun = vi.spyOn(h.orch, "runScheduledPrompt");
+        await h.orch.resumeTurnManually(h.key.id);
+        await manualRun.mock.results.at(-1)!.value;
+        await h.orch["settleTrackedContinuations"]();
         expect(transport.prompt).toHaveBeenCalledOnce();
         expect(h.store.turnAttempts.get(h.key.id)?.state).toBe("completed");
       } finally { vi.useRealTimers(); }

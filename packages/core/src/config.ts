@@ -384,7 +384,6 @@ const Schema = z.object({
   AGY_DEFAULT_MODEL: z.string().default(""),
   /** Optional native static catalog; the package collector does not consume it. */
   AGY_MODELS: ModelsListSchema,
-  /** Package-backed model used by the tool-mediated image inspector. */
 
   /**
    * Register the OpenAI Codex agent: `@agentclientprotocol/codex-acp` — a

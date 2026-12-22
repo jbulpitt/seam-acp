@@ -202,6 +202,98 @@ async function saveCard(h: Awaited<ReturnType<typeof fixture>>, overlay: DraftOv
   return { result: results[0]!, followUp, edit, remove };
 }
 
+describe("repo commands after a typed repo pin", () => {
+  it.each([false, true])("uses the requested repo and keeps the command's fresh-conversation policy, busy=%s", async busy => {
+    const h = await fixture();
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    let current = h.warm, running: Promise<unknown> | undefined;
+    try {
+      expect((await applySet(h, setRequest({ repo: a }))).ok).toBe(true);
+      current = await h.next();
+      const originalSession = store.get(h.record.id)!.acpSessionId;
+      if (busy) { running = current.prompt("still working"); void running.catch(() => {}); }
+      const result = await h.plan.applyRepoChange({ platform: "discord", id: threadId, parentId: parentRef },
+        store.get(h.record.id)!, b, actor);
+      expect(result).toMatchObject({ ok: true, sessionReset: !busy, resetPending: busy });
+      if (!result.ok) throw new Error(result.error);
+      expect(result.message).toContain(`Repo set to \`${b}\``);
+      expect(result.message).toContain(busy ? "current turn finishes unchanged" : "Session reset;");
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(b);
+      expect(store.get(h.record.id)!.repoPath).toBeNull();
+      expect(store.readConfig(store.get(h.record.id)!).sessionCwdExplicit).toBeUndefined();
+      if (busy) {
+        expect((current as any).disposed).toBe(false);
+        expect((current as any).sessionCwd).toBe(a);
+        expect(store.get(h.record.id)!.acpSessionId).toBe(originalSession);
+        (current as any).finishPrompt(); await running;
+      }
+      const next = await h.next();
+      expect((next as any).sessionCwd).toBe(b);
+      expect(next.getSessionInfo()?.sessionId).not.toBe(originalSession);
+    } finally { (current as any).finishPrompt?.(); await running?.catch(() => {}); await h.close(); }
+  });
+
+  it.each([false, true])("restores both repo stores after a failed command session write, busy=%s", async busy => {
+    const h = await fixture();
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    let current = h.warm, running: Promise<unknown> | undefined;
+    const upsert = vi.spyOn(store, "upsert");
+    try {
+      expect((await applySet(h, setRequest({ repo: a }))).ok).toBe(true);
+      current = await h.next();
+      if (busy) { running = current.prompt("still working"); void running.catch(() => {}); }
+      const before = store.get(h.record.id)!;
+      const overlay = h.mutation.readThreadPresetEntry(threadId);
+      upsert.mockImplementationOnce(() => { throw new Error("fixture repo-command session write failed"); });
+      const failed = await h.plan.applyRepoChange({ platform: "discord", id: threadId, parentId: parentRef }, before, b, actor);
+      expect(failed).toMatchObject({ ok: false, error: expect.stringContaining("fixture repo-command session write failed") });
+      expect(store.get(h.record.id)).toEqual(before);
+      expect(h.mutation.readThreadPresetEntry(threadId)).toEqual(overlay);
+      expect(h.router.describeConfig(store.get(h.record.id)!).cwd.value).toBe(a);
+      expect((current as any).disposed).toBe(false);
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+    } finally { upsert.mockRestore(); (current as any).finishPrompt?.(); await running?.catch(() => {}); await h.close(); }
+  });
+
+  it.each([false, true])("a mixed typed repo and role:auto save uses the already-fixed overlay route, busy=%s", async busy => {
+    const h = await fixture();
+    const a = path.join(dir, "repo-a"), b = path.join(dir, "repo-b");
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    let current = h.warm, running: Promise<unknown> | undefined;
+    try {
+      expect((await applySet(h, setRequest({ repo: a, role: "worker" }))).ok).toBe(true);
+      current = await h.next();
+      const record = store.get(h.record.id)!;
+      const originalSession = record.acpSessionId;
+      if (busy) { running = current.prompt("still working"); void running.catch(() => {}); }
+      const channel = { platform: "discord", id: threadId, parentId: parentRef };
+      const request = setRequest({ repo: b, role: "auto" });
+      const prepared = await h.plan.prepareConfigSet(record, channel, request);
+      expect(prepared.ok && prepared.prepared.kind).toBe("overlay");
+      if (!prepared.ok) throw new Error(prepared.message);
+      const saved = await h.plan.applyPreparedConfigSet(record, channel, request, prepared.prepared, actor,
+        { retireRuntime: true, applyName: true });
+      expect(saved.ok).toBe(true);
+      if (!saved.ok) throw new Error(saved.message);
+      expect(saved.effective.cwd.value).toBe(b);
+      expect(saved.effective.role.value).toBeNull();
+      expect(store.get(record.id)!.repoPath).toBeNull();
+      expect(store.readConfig(store.get(record.id)!).sessionCwdExplicit).toBeUndefined();
+      expect(store.get(record.id)!.acpSessionId).toBe(originalSession);
+      if (busy) {
+        expect((current as any).disposed).toBe(false);
+        expect((current as any).sessionCwd).toBe(a);
+        (current as any).finishPrompt(); await running;
+      }
+      const next = await h.next();
+      expect((next as any).sessionCwd).toBe(b);
+      expect(next.getSessionInfo()?.sessionId).toBe(originalSession);
+    } finally { (current as any).finishPrompt?.(); await running?.catch(() => {}); await h.close(); }
+  });
+});
+
 describe("repo picks across typed settings and the settings card", () => {
   it.each([
     { busy: false, order: "typed-card" }, { busy: true, order: "typed-card" },

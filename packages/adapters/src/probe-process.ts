@@ -214,26 +214,35 @@ const CREDENTIAL_PATTERNS: ReadonlyArray<RegExp> = [
 /**
  * Remove anything that could be a secret from diagnostic text.
  *
- * Two layers: every non-trivial VALUE from the env the adapter supplied (a
- * child that echoes its own environment is the exact hostile case), then
- * credential-shaped patterns for secrets that never appeared in that env.
+ * Match environment values and credential-shaped patterns on the original
+ * text, so masking one cannot hide an overlapping secret from another.
  */
 export function redactProbeText(
   text: string,
   env?: NodeJS.ProcessEnv,
   sensitiveValues: ReadonlyArray<string> = [],
 ): string {
-  let out = text;
+  const ranges: Array<[number, number]> = [];
   const values = [
     ...(env ? Object.values(env) : []),
     ...sensitiveValues,
   ]
-    .filter((value): value is string => typeof value === "string" && value.length >= 4)
-    // Longest first, so an overlapping shorter value cannot leave a fragment.
-    .sort((a, b) => b.length - a.length);
-  for (const value of values) out = out.split(value).join("[redacted]");
-  for (const pattern of CREDENTIAL_PATTERNS) out = out.replace(pattern, "[redacted]");
-  return out;
+    .filter((value): value is string => typeof value === "string" && value.length >= 4);
+  for (const value of values) {
+    for (let start = text.indexOf(value); start !== -1; start = text.indexOf(value, start + 1)) {
+      ranges.push([start, start + value.length]);
+    }
+  }
+  for (const pattern of CREDENTIAL_PATTERNS) {
+    for (const match of text.matchAll(pattern)) ranges.push([match.index, match.index + match[0].length]);
+  }
+  ranges.sort((a, b) => a[0] - b[0]);
+  let out = "", end = 0;
+  for (const [start, nextEnd] of ranges) {
+    if (start >= end) out += text.slice(end, start) + "[redacted]";
+    end = Math.max(end, nextEnd);
+  }
+  return out + text.slice(end);
 }
 
 interface CloseStep { step: ProbeCloseStep; phase: ProbeClosePhase }

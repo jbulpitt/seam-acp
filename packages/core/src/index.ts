@@ -373,7 +373,7 @@ async function main(): Promise<void> {
       thinkingDisplay: config.CLAUDE_THINKING_DISPLAY,
     },
     profileMetadata: (id, location, retained) => bridgeHub?.agentMetadata(location, id, retained),
-    profileIds: location => bridgeHub?.installedAgentsByHost().get(location)
+    profileIds: location => bridgeHub?.installedAgentsByHost(true).get(location)
       ?? modelCatalog.knownBindings().filter(binding => binding.location === location).map(binding => binding.agentId),
     profileCatalog: (id, location) => {
       return {

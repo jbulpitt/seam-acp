@@ -106,8 +106,8 @@ export interface ConnectedBridge {
     runtime?: AdapterRuntimeDescriptor;
     metadata?: AgentClientMetadata;
   }>;
-  /** Hidden launch choices still have metadata needed by retained children. */
-  retainedAgentMetadata?: ReadonlyMap<string, AgentClientMetadata>;
+  /** Retained children still need hidden host identities and optional metadata. */
+  retainedAgents?: ReadonlyMap<string, { metadata?: AgentClientMetadata }>;
   mux: ReturnType<typeof makeMux>;
   connectedAt: number;
 }
@@ -222,7 +222,7 @@ export class BridgeHub {
   agentMetadata(bridgeId: string, agentId: string, retained = false): AgentClientMetadata | undefined {
     const connection = this.connections.get(bridgeId);
     return connection?.agents.get(agentId)?.metadata
-      ?? (retained ? connection?.retainedAgentMetadata?.get(agentId) : undefined);
+      ?? (retained ? connection?.retainedAgents?.get(agentId)?.metadata : undefined);
   }
 
   connectedIds(): Set<string> {
@@ -230,13 +230,14 @@ export class BridgeHub {
   }
 
   /** Installed agent ids per connected bridge (hello inventory). */
-  installedAgentsByHost(): Map<string, Set<string>> {
+  installedAgentsByHost(retained = false): Map<string, Set<string>> {
     const out = new Map<string, Set<string>>();
     for (const c of this.connections.values()) {
       const ids = new Set<string>();
       for (const [id, info] of c.agents) {
         if (info.installed) ids.add(id);
       }
+      if (retained) for (const id of c.retainedAgents?.keys() ?? []) ids.add(id);
       out.set(c.bridgeId, ids);
     }
     return out;
@@ -614,10 +615,10 @@ export class BridgeHub {
       runtime?: AdapterRuntimeDescriptor;
       metadata?: AgentClientMetadata;
     }>();
-    const retainedAgentMetadata = new Map<string, AgentClientMetadata>();
+    const retainedAgents = new Map<string, { metadata?: AgentClientMetadata }>();
     for (const a of hello.agents ?? []) {
       if (isGrokDisabled(a.agentId, this.config.GROK_ENABLED)) {
-        if (a.installed && a.metadata) retainedAgentMetadata.set(a.agentId, a.metadata);
+        if (a.installed) retainedAgents.set(a.agentId, { ...(a.metadata ? { metadata: a.metadata } : {}) });
         continue;
       }
       agents.set(a.agentId, {
@@ -645,7 +646,7 @@ export class BridgeHub {
       releaseSha,
       ...(hello.sessiond ? { sessiond: { ...hello.sessiond, releaseSha: releaseShaFromHello(hello.sessiond.releaseSha) } } : {}),
       agents,
-      retainedAgentMetadata,
+      retainedAgents,
       mux,
       connectedAt: Date.now(),
     };

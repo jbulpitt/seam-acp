@@ -137,7 +137,7 @@ describe("controller Grok off switch", () => {
     await expect(h.router.getOrStartRuntime(h.record)).rejects.toThrow(GROK_DISABLED_MESSAGE);
   });
 
-  it("retains advertised client metadata for cold-controller adoption without a registry or catalog snapshot", async () => {
+  it.each([true, false])("retains host identity for cold adoption without a registry/cache (advertised metadata=%s)", async hasMetadata => {
     const h = fixture(false, "remote-a");
     const store = new ModelCatalogStore(path.join(h.dir, "cold-catalog.db"));
     cleanups.push(() => store.close());
@@ -151,11 +151,11 @@ describe("controller Grok off switch", () => {
     const mux = { helloAck: vi.fn(), rpc: vi.fn() };
     await hub.onHello("remote-a", mux, bridgeHello({ bridgeId: "remote-a", instanceId: "cold-controller",
       protocolVersion: PROTOCOL_VERSION, host: { os: "linux", arch: "x64" },
-      agents: [{ agentId: "grok", version: 1, installed: true, metadata }] }));
+      agents: [{ agentId: "grok", version: 1, installed: true, ...(hasMetadata ? { metadata } : {}) }] }));
     const cold = new SessionRouter({ logger, store: h.store, profiles: [], modelCatalog: catalog,
       grokEnabled: false, defaultAgentId: "copilot", defaultModel: "default",
       threadPresets: new Map([["worker", { location: "remote-a" }]]),
-      profileIds: location => hub.installedAgentsByHost().get(location) ?? [],
+      profileIds: location => hub.installedAgentsByHost(true).get(location) ?? [],
       profileMetadata: (id, location, retained) => hub.agentMetadata(location, id, retained),
       profileCatalog: () => ({ scope: () => metadata.catalogScope, fetch }),
       executionBridge: { isBridgeSession: () => true, muxForSession: () => h.mux } });
@@ -163,7 +163,9 @@ describe("controller Grok off switch", () => {
     expect(cold.listProfiles("remote-a")).toEqual([]);
     expect(cold.getProfile("grok", "remote-a")).toBeUndefined();
     expect(hub.agentMetadata("remote-a", "grok")).toBeUndefined();
-    expect(cold.getProfile("grok", "remote-a", true)?.displayName).toBe(metadata.displayName);
+    expect(hub.installedAgentsByHost().get("remote-a")).toEqual(new Set());
+    expect(hub.installedAgentsByHost(true).get("remote-a")).toEqual(new Set(["grok"]));
+    expect(cold.getProfile("grok", "remote-a", true)?.displayName).toBe(hasMetadata ? metadata.displayName : "grok");
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
       stderr: new PassThrough(), killed: false, kill: vi.fn() });
     const writes = vi.fn(); child.stdin.on("data", writes);

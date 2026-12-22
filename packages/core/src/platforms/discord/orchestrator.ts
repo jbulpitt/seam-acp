@@ -10412,7 +10412,7 @@ export class Orchestrator {
               await this.emitClosedFence(target, fence, ++streamFenceCounter, {
                 turnOrigin: spec,
                 notice,
-                preferredRoot: isolatedWorkerCwd ?? this.effectiveCwd(record),
+                preferredRoot: isolatedWorkerCwd,
               });
               return true;
             },
@@ -10461,7 +10461,7 @@ export class Orchestrator {
             await this.emitClosedFence(target, fence, ++fenceCounter, {
               turnOrigin: spec,
               notice,
-              preferredRoot: isolatedWorkerCwd ?? this.effectiveCwd(record),
+              preferredRoot: isolatedWorkerCwd,
             });
             return true;
           },
@@ -19738,7 +19738,7 @@ export class Orchestrator {
   private async emitAttachFence(
     channel: ChannelRef,
     fence: CompletedFence,
-    opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions;
+    opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions; turnOrigin?: DispatchSpec;
       job?: { location: string; cwd: string } }
   ): Promise<void> {
     const note = opts.notice ? `\n\n${opts.notice}` : "";
@@ -19755,10 +19755,13 @@ export class Orchestrator {
     const reqPath = (fence.content.split("\n").find((l) => l.trim()) ?? "").trim();
     if (!reqPath) return;
     const record = this.store.getByChannel(channel.platform, channel.id);
+    // A live reply keeps the folder it started in; one saved since applies next turn.
+    const ran = opts.turnOrigin && parseExecutionIdentity(this.store.turnAttempts.get(opts.turnOrigin.id)?.identity ?? "");
+    const preferredRoot = opts.preferredRoot ?? (ran && ran.session !== "isolated" ? ran.cwd : undefined);
     // An isolated job names its own host and folder; a turn uses its thread's.
     if (this.bridgeHub && (opts.job || record)) {
       try {
-        const cwd = opts.job?.cwd ?? opts.preferredRoot ?? this.effectiveCwd(record!);
+        const cwd = opts.job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
         const bridgeId = opts.job ? normalizeLocation(opts.job.location)
           : this.bridgeHub.sessionBridgeId(record!.id) ?? this.router.describeConfig(record!).location.value;
         let ferried: { bytes: Buffer; filename: string; size: number } | null = null;
@@ -19798,7 +19801,7 @@ export class Orchestrator {
       }
     }
     const resolved = await this.resolveAllowedHostFile(reqPath, {
-      preferredRoot: opts.preferredRoot ?? null,
+      preferredRoot: preferredRoot || null,
     });
     if (!resolved) {
       await this.adapter

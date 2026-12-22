@@ -111,7 +111,7 @@ process.stdin.on("data", (chunk) => {
           : { code: -32000, message: "Authentication required" } });
         continue;
       }
-      if (text.includes("continue")) {
+      if (text.includes("continue") && !process.env.FAKE_AGENT_FINAL_TEXT) {
         if (process.env.FAKE_AGENT_REQUIRE_MODE && currentModeId !== process.env.FAKE_AGENT_REQUIRE_MODE) {
           send({ id: message.id, error: { code: -32000, message: "Codex mode lost on resume" } });
           continue;

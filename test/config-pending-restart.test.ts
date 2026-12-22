@@ -500,6 +500,36 @@ it.each(["live", "isolated"] as const)("reads a re-attached %s reply's attachmen
   } finally { await f.close(); }
 }, 35_000);
 
+it.each([true, false])("reads a dispatched live reply's attachment from the folder it started in (stream: %s)", async stream => {
+  const h = await savedSessionHost({ ...executables, promptGate: true, finalText: "\n\n```seam-attach\nreport.md\n```" });
+  try {
+    h.store.upsert({ ...h.record, repoPath: null });
+    const router = h.makeRouter();
+    const save = (cwd: string) => (router as any).threadPresets.set(h.record.channelRef,
+      { location: "fixture", cwd: { value: cwd } });
+    save(h.root);
+    const folders: string[] = [];
+    const read = async (_id: string, cwd: string) => {
+      folders.push(cwd);
+      return { bytes: Buffer.from("report"), filename: "report.md", size: 6 };
+    };
+    const sendFile = vi.fn(async () => ({ channel: { platform: "discord", id: h.record.channelRef }, id: "file" }));
+    const orch = h.makeOrchestrator(router, { sendFile });
+    (orch as any).config.SEAM_DISPATCH_STATUS_PANEL = false;
+    orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
+      sessionBridgeId: () => "fixture", readAttachmentForSession: read } as any);
+    await orch.loadPlugins();
+    const turn = orch.dispatchInjectTurn({ id: "held-reply", target: h.record.channelRef, prompt: "attach the report",
+      session: "live", kind: "handoff", stream, reportBack: false, createdUtc: new Date().toISOString() });
+    await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+    save(path.join(h.root, "next-folder"));
+    await h.releasePrompt();
+    await turn;
+    expect(folders).toEqual([h.root]);
+    expect(sendFile).toHaveBeenCalledOnce();
+  } finally { await h.close(); }
+}, 35_000);
+
 it("retires the old process without clearing a session saved after it attached", async () => {
   const f = await restartFixture();
   try {

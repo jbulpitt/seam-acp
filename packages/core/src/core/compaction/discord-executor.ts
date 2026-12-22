@@ -7,7 +7,8 @@
  */
 
 export const DISCORD_COMPACTION_EXECUTOR_ID = "agy";
-export const DISCORD_COMPACTION_MODEL = "gemini-helium-high";
+export const DISCORD_COMPACTION_MODELS = ["gemini-helium-high", "gemini-3.8-flash-high"] as const;
+export const DISCORD_COMPACTION_MODEL = DISCORD_COMPACTION_MODELS[0];
 export const DISCORD_COMPACTION_EXECUTOR_LABEL =
   `AGY · ${DISCORD_COMPACTION_MODEL}`;
 
@@ -53,6 +54,15 @@ export function resolveDiscordCompactionProfile<
     );
   }
   return { profile, manager: manager as NonNullable<T["sessionManager"]> };
+}
+
+/** Choose once from the selected executor's catalogue, never another profile. */
+export function selectDiscordCompactionModel(catalog: ReadonlyArray<{ modelId: string }>): string {
+  const model = DISCORD_COMPACTION_MODELS.find(id => catalog.some(entry => entry.modelId === id));
+  if (!model) throw new DiscordCompactionUnavailableError(
+    `Premium Compact (Discord) requires an AGY model from ${DISCORD_COMPACTION_MODELS.join(", ")} in the selected profile's live catalog; neither is available.`
+  );
+  return model;
 }
 
 export function requireExactCatalogModel(

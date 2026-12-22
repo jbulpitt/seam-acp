@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  selectDiscordCompactionModel,
   DISCORD_COMPACTION_EXECUTOR_ID,
   DISCORD_COMPACTION_EXECUTOR_LABEL,
   DISCORD_COMPACTION_MODEL,
@@ -25,6 +26,20 @@ describe("Discord premium compaction executor policy", () => {
       displayName: "AGY",
       model: "gemini-helium-high",
     });
+  });
+
+  it.each([
+    { ids: ["gemini-helium-high"], expected: "gemini-helium-high" },
+    { ids: ["gemini-3.8-flash-high"], expected: "gemini-3.8-flash-high" },
+    { ids: ["gemini-3.8-flash-high", "gemini-helium-high"], expected: "gemini-helium-high" },
+  ])("selects the ordered model from the given catalogue: $expected", ({ ids, expected }) => {
+    expect(selectDiscordCompactionModel(ids.map(modelId => ({ modelId })))).toBe(expected);
+  });
+
+  it("refuses with both model names when neither is present", () => {
+    expect(() => selectDiscordCompactionModel([{ modelId: "default" }])).toThrow(
+      /gemini-helium-high, gemini-3.8-flash-high.*neither is available/
+    );
   });
 
   it("resolves the AGY profile independently of the destination profile", () => {

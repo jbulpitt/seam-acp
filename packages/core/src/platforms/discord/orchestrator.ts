@@ -99,10 +99,8 @@ import {
 import { parseSessionCoverage, detectGaps, type TimeRange, type GapReport } from "../../core/compaction/gap-detector.js";
 import { runPremiumCompaction, type PremiumCompactionResult, type RunAgent } from "../../core/compaction/pipeline.js";
 import {
-  DISCORD_COMPACTION_EXECUTOR_LABEL,
-  DISCORD_COMPACTION_MODEL,
   discordCompactionExecutor,
-  requireExactCatalogModel,
+  selectDiscordCompactionModel,
   resolveDiscordCompactionProfile,
 } from "../../core/compaction/discord-executor.js";
 import { pinnedFactsPrompt, parseJsonOutput, mergePinnedFacts, coercePinnedFacts, PINNED_FACTS_JSON_SCHEMA, assembleNewSession, type PinnedFacts } from "../../core/compaction/prompts.js";
@@ -6295,8 +6293,9 @@ export class Orchestrator {
       name: model.displayName,
       ...(model.context.effective ? { contextLimit: model.context.effective } : {}),
     }));
-    requireExactCatalogModel(catalog, DISCORD_COMPACTION_MODEL);
-    log(`analysis executor: ${DISCORD_COMPACTION_EXECUTOR_LABEL}`);
+    const analysisModel = selectDiscordCompactionModel(catalog);
+    analysisExecutor.model = analysisModel;
+    log(`analysis executor: ${analysisExecutor.displayName} · ${analysisModel}`);
 
     if (!channel) {
       throw new Error("Discord compaction requires an active channel context.");
@@ -6351,9 +6350,9 @@ export class Orchestrator {
 
     const runAgent = this.makeCompactionRunAgent(analysisProfile, analysisManager, {
       bindingThread: channel,
-      model: DISCORD_COMPACTION_MODEL,
+      model: analysisModel,
       strictModel: true,
-      effort: this.compactionEffortFor(analysisProfile, DISCORD_COMPACTION_MODEL, "premium"),
+      effort: this.compactionEffortFor(analysisProfile, analysisModel, "premium"),
       ...(args.restrictionChannelId ? { restrictionChannelId: args.restrictionChannelId } : {}),
     });
     return runPremiumCompaction({

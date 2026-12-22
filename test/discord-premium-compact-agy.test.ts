@@ -226,6 +226,15 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
     }
   );
 
+  it.each(["gemini-helium-high", "gemini-3.8-flash-high"])("passes selected %s through every analysis call and report", async model => {
+    const t = makePolicyOrch({ destId: "codex", destModel: "gpt-5.4", destEffort: "medium", agy: { models: [model] } });
+    const result = await t.orch.compactThread(t.record, { source: "discord" });
+    expect(t.injectCalls.length).toBeGreaterThan(0);
+    expect(t.injectCalls.every(call => call.profileId === "agy" && call.model === model && call.strictModel === true)).toBe(true);
+    expect(result.analysisExecutor.model).toBe(model);
+    expect(result.reportMarkdown).toContain(`AGY · ${model}`);
+  });
+
   it("fails closed when AGY is missing and never calls the destination", async () => {
     const t = makePolicyOrch({
       destId: "codex",

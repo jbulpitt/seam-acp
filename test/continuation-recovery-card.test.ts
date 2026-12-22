@@ -519,6 +519,39 @@ describe("refused automatic continuation controls", () => {
     expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
   });
 
+  describe.each(["discord", "google-chat"])("%s renewed controls after a failed edit", platform => {
+    it.each(["boot", "repost"])("repairs the same message through %s without replaying a consumed click", async refresh => {
+      const orch = controller(platform), card = await refusal(orch, parked(platform));
+      const rebuild = vi.spyOn(orch, "reconstructSessionFromDiscord").mockRejectedValue(new Error("synthetic history unavailable"));
+      const editFailure = new Error("synthetic choice PATCH rate limit");
+      orch.adapter.editChoiceCard.mockRejectedValueOnce(editFailure);
+      const warn = vi.spyOn(orch.logger, "warn");
+      await orch.handleChoiceCardInteraction(click(card, 1));
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ err: editFailure }), "choice: card edit failed");
+      const renewed = store.listOpenChoiceCards(platform, "worker")[0]!;
+      expect(renewed.id).not.toBe(card.id);
+      expect(renewed.messageId).toBe(card.messageId);
+      expect(store.getChoiceCard(card.id)?.status).not.toBe("open");
+      let next = orch;
+      if (refresh === "boot") {
+        store.close(); store = new SessionStore(path.join(dir, "seam.db"));
+        next = controller(platform);
+        await next.refreshContinuationRecoveryCards();
+      } else await next.postContinuationRecoveryCard(store.turnAttempts.get(id)!, reason);
+      expect(next.adapter.editChoiceCard).toHaveBeenLastCalledWith(
+        { channel: { platform, id: "worker" }, id: card.messageId },
+        expect.objectContaining({ choiceId: renewed.id, disabled: false, hideButtons: false }));
+      const old = click(card, 1);
+      await next.handleChoiceCardInteraction(old);
+      expect(old.replyEphemeral).toHaveBeenCalledWith("This card is closed.");
+      expect(rebuild).toHaveBeenCalledOnce();
+      await next.handleChoiceCardInteraction(click(renewed, 2));
+      expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
+      expect(orch.adapter.sendChoiceCard).toHaveBeenCalledOnce();
+      if (next !== orch) expect(next.adapter.sendChoiceCard).not.toHaveBeenCalled();
+    });
+  });
+
   it("restores Stop after a failed action changes the thread conversation", async () => {
     const orch = controller(), card = await refusal(orch, parked());
     vi.spyOn(orch, "reconstructSessionFromDiscord").mockImplementation(async () => {

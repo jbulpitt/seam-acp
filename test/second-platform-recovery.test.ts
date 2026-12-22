@@ -240,6 +240,48 @@ describe("restart recovery retains the chat platform", () => {
     if (platform !== "discord") expect(h.store.getByChannel("discord", h.channel.id)).toBeNull();
   });
 
+  describe.each(["discord", "google-chat"])("%s bridge notice cannot settle an owner", platform => {
+    it.each(["lookup-failed", "deleted", "locked", "archived"])("survives %s at notice time and adopts the original result once", async state => {
+      const h = setup(platform), attempt = suspended(h, "inbound", true);
+      if (state === "lookup-failed") h.adapter.getThreadLiveState.mockRejectedValue(new Error("synthetic platform lookup outage"));
+      else h.adapter.getThreadLiveState.mockResolvedValue(state === "deleted" ? undefined as any
+        : { locked: state === "locked", archived: state === "archived" });
+      const child = Object.assign(new EventEmitter(), { detach: vi.fn(), kill: vi.fn() });
+      const mux = { adopt: vi.fn(() => child), sendCmd: vi.fn(async () => ({ health: [{ slot: 6, alive: true, attached: true,
+        recovery: { version: 1, owner: "bridge", submissionId: "submission", acpSessionId: "saved-acp",
+          rung: 1, phase: "executing", retry: 0, budget: 3, remaining: 3, disposition: "none", updatedUtc: attempt.updatedUtc } }] })) };
+      const recoveryRuntime = { onEvent: vi.fn(), idle: async () => {}, watchInFlightHang: async () => {} };
+      vi.spyOn(h.router, "adoptRecoveryRuntime").mockReturnValue(recoveryRuntime as any);
+      vi.spyOn(h.router, "releaseRecoveryRuntime").mockReturnValue(false);
+      let ready!: (location: string) => void;
+      const unsubscribe = vi.fn();
+      h.orch.setBridgeHub({ muxFor: () => mux, slotHealthFor: () => [],
+        onBridgeReady: (listener: (location: string) => void) => { ready = listener; return unsubscribe; } } as any);
+      vi.useFakeTimers();
+      (h.orch as any).deferRemoteRecoveryAdoption(attempt);
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(h.store.turnAttempts.get(attempt.id)).toMatchObject({ state: "suspended", generation: attempt.generation,
+        remoteRecovery: attempt.remoteRecovery });
+      expect((h.orch as any).remoteAdoptionWaiters.has(attempt.id)).toBe(true);
+      expect(unsubscribe).not.toHaveBeenCalled();
+      expect(h.adapter.getThreadLiveState).not.toHaveBeenCalled();
+      expect(h.visible.some(text => text.includes("15 minutes"))).toBe(true);
+      vi.useRealTimers();
+      h.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
+      ready("local"); await drain();
+      expect(mux.adopt).toHaveBeenCalledOnce();
+      const result = { version: 1, submissionId: "submission", acpSessionId: "saved-acp", status: "completed",
+        text: "ORIGINAL_RECOVERED_RESULT", stopReason: "end_turn", finishedUtc: new Date().toISOString() };
+      child.emit("remoteRecoveryResult", result); child.emit("remoteRecoveryResult", result);
+      await (h.orch as any).queueOnChannel(h.channel.id, async () => {}); await drain();
+      expect(h.store.turnAttempts.get(attempt.id)).toMatchObject({ state: "completed", generation: attempt.generation,
+        acpSessionId: "saved-acp", deliveryDone: true });
+      expect(h.visible.filter(text => text === result.text)).toHaveLength(1);
+      expect(h.runtime.prompt).not.toHaveBeenCalled(); expect(h.start).not.toHaveBeenCalled();
+      expect(child.kill).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(["test", "discord"])("adopts a surviving %s owner and delivers once without a new prompt", async platform => {
     const h = setup(platform);
     const attempt = suspended(h, "inbound", true);

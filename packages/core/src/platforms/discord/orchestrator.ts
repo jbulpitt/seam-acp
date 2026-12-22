@@ -16727,8 +16727,7 @@ export class Orchestrator {
   /** Release terminal occurrences before timers start; delivery remains recoverable. */
   private async recoverScheduledOutput(): Promise<void> {
     for (const state of ["cancelled", "completed"] as const) {
-      for (const attempt of this.store.turnAttempts.list(state)) {
-        if (attempt.source !== "schedule") continue;
+      for (const attempt of this.store.turnAttempts.listScheduledOutputCandidates(state)) {
         const occurrence = this.store.scheduledOccurrences.get(attempt.id);
         if (!occurrence) continue;
         if (state === "cancelled") {
@@ -16748,19 +16747,17 @@ export class Orchestrator {
 
   /** Deliver the captured winner, never re-enter a provider. */
   private async recoverInboundOutput(): Promise<void> {
-    const unfinished = new Set((await listLiveMarkers(this.config.DATA_DIR)).map(marker => marker.id));
-    for (const a of this.store.turnAttempts.list("cancelled")) {
-      if (a.source !== "inbound") continue;
+    const unfinished = (await listLiveMarkers(this.config.DATA_DIR)).map(marker => marker.id);
+    for (const a of this.store.turnAttempts.listInboundOutputCandidates("cancelled", unfinished)) {
       const row = this.store.getInbound(a.id.slice("inbound-".length));
-      if (!row || (row.state !== "pending" && row.state !== "running" && !unfinished.has(a.id))) continue;
+      if (!row) continue;
       await this.renderPersistedAttemptCard(a);
       this.store.settleInboundExecution(row.messageId);
       await finishLiveTurn(this.config.DATA_DIR, { id: a.id, status: "cancelled",
         channelRef: a.spec.target, finishedUtc: new Date().toISOString(), reason: "durable cancellation" });
     }
-    for (const a of this.store.turnAttempts.list("completed")) {
-      if (a.source !== "inbound" || a.deliveryDone || !a.outcome) continue;
-      if (this.adoptingRemoteResults.has(a.id)) continue;
+    for (const a of this.store.turnAttempts.listInboundOutputCandidates("completed")) {
+      if (!a.outcome || this.adoptingRemoteResults.has(a.id)) continue;
       const row = this.store.getInbound(a.id.slice("inbound-".length));
       if (!row || row.channelRef !== a.spec.target) continue;
       const channel = this.inboundMessage(row).channel;
@@ -16789,27 +16786,20 @@ export class Orchestrator {
 
   /** Unified interrupted/abandoned inventory for `/seam workflows`. */
   private async collectInterruptedRows(channelRef?: string, displayChannelRef = channelRef,
-    action?: ParkedTurnAction): Promise<InterruptedTurnRow[]> {
+    action?: ParkedTurnAction, attemptId?: string): Promise<InterruptedTurnRow[]> {
     const rows: InterruptedTurnRow[] = [];
     const seen = new Set<string>();
     const inScope = (target: string) => !channelRef || target === channelRef;
-    for (const attempt of this.store.turnAttempts.list("completed")) {
-      if (!inScope(attempt.spec.target)) continue;
-      seen.add(attempt.id);
-      const row = interruptedRowForCompletedAttempt(attempt);
-      if (row) rows.push({ ...row, channelRef: attempt.spec.target });
-    }
-    for (const attempt of this.store.turnAttempts.list("suspended")) {
-      if (!inScope(attempt.spec.target)) continue;
-      seen.add(attempt.id);
-      rows.push({ id: attempt.id, source: attempt.source === "dispatch" ? "dispatch" : "live",
-        channelRef: attempt.spec.target, correlationId: attempt.spec.correlationId ?? null,
-        status: "interrupted", startedUtc: attempt.updatedUtc, acpSessionId: attempt.acpSessionId,
-        targetRef: attempt.spec.target, reason: attempt.stalledReason,
-        context: this.parkedAttemptContext(attempt, displayChannelRef) });
+    for (const state of ["completed", "suspended"] as const) {
+      for (const attempt of this.store.turnAttempts.listWorkflowAttempts(state, channelRef, attemptId)) {
+        seen.add(attempt.id);
+        const row = this.interruptedAttemptRow(attempt, displayChannelRef);
+        if (row) rows.push(row);
+      }
     }
     for (const e of this.store.listDelegationsByStatus(["interrupted", "abandoned"], channelRef)) {
-      if (seen.has(e.id)) continue;
+      if ((attemptId && e.id !== attemptId) || seen.has(e.id)
+        || this.store.turnAttempts.hasWorkflowAttempt(e.id, channelRef)) continue;
       seen.add(e.id);
       rows.push({
         id: e.id,
@@ -16827,7 +16817,7 @@ export class Orchestrator {
     }
     const live = await this.liveTurnInventory();
     for (const m of live) {
-      if (seen.has(m.id) || !inScope(m.channelRef) || this.store.turnAttempts.get(m.id)) continue;
+      if ((attemptId && m.id !== attemptId) || seen.has(m.id) || !inScope(m.channelRef) || this.store.turnAttempts.get(m.id)) continue;
       rows.push({
         id: m.id,
         source: "live",
@@ -16843,7 +16833,8 @@ export class Orchestrator {
       () => [] as Awaited<ReturnType<typeof listAbandonedLiveTurns>>
     );
     for (const r of abandonedLive) {
-      if (seen.has(r.id) || !inScope(r.channelRef)) continue;
+      if ((attemptId && r.id !== attemptId) || seen.has(r.id) || !inScope(r.channelRef)
+        || this.store.turnAttempts.hasWorkflowAttempt(r.id, channelRef)) continue;
       rows.push({
         id: r.id,
         source: "live",
@@ -16859,39 +16850,69 @@ export class Orchestrator {
     }
     const stale = new Map(((await this.dispatchWatcher?.listStaleRunning()) ?? []).map(spec => [spec.id, spec]));
     for (const row of rows) {
-      if (row.actions) continue;
-      const attempt = this.store.turnAttempts.get(row.id);
-      if (!attempt) {
-        row.actions = row.source === "live" ? interruptedRowActions(row) : [];
-        continue;
-      }
-      row.actions = [];
-      if (attempt.state !== "suspended") continue;
-      row.actions = ["cancel"];
-      if (action === "cancel") continue;
-      if (attempt.source === "dispatch") {
-        const spec = stale.get(row.id);
-        let lookupFailed = false;
-        const refusal = await this.dispatchContinuationRefusal(spec ?? attempt.spec, () => { lookupFailed = true; });
-        if (refusal) row.resumeRefusal = refusal;
-        if (!refusal || lookupFailed) row.actions = ["resume", "cancel"];
-      } else {
-        const inbound = attempt.source === "inbound" ? this.store.getInbound(row.id.slice("inbound-".length)) : null;
-        const backed = attempt.source === "inbound"
-          ? inbound && inbound.state !== "completed"
-          : this.store.scheduledOccurrences.get(row.id)?.settled === false;
-        if (backed && !isAwaitingReauth(attempt.stalledReason) && attempt.source === "schedule") {
-          row.actions = ["resume", "cancel"];
-        } else if (backed && !isAwaitingReauth(attempt.stalledReason)) {
-          let lookupError: unknown;
-          const pre = await this.checkResumePreconditions({ platform: this.platformForAttempt(attempt), id: row.channelRef },
-            err => { lookupError = err; });
-          if (pre === "ok" || pre === "unreachable") row.actions = ["resume", "cancel"];
-          if (pre === "unreachable") row.resumeRefusal = this.resumeLookupFailure(lookupError);
-        }
-      }
+      if (!row.actions) await this.resolveInterruptedRowActions(row, this.store.turnAttempts.get(row.id), action, stale.get(row.id) ?? null);
     }
     return rows.sort((a, b) => b.startedUtc.localeCompare(a.startedUtc) || a.id.localeCompare(b.id));
+  }
+
+  private interruptedAttemptRow(attempt: TurnAttempt, displayChannelRef?: string): InterruptedTurnRow | null {
+    if (attempt.state === "completed") {
+      const row = interruptedRowForCompletedAttempt(attempt);
+      return row ? { ...row, channelRef: attempt.spec.target } : null;
+    }
+    if (attempt.state !== "suspended") return null;
+    return { id: attempt.id, source: attempt.source === "dispatch" ? "dispatch" : "live",
+      channelRef: attempt.spec.target, correlationId: attempt.spec.correlationId ?? null,
+      status: "interrupted", startedUtc: attempt.updatedUtc, acpSessionId: attempt.acpSessionId,
+      targetRef: attempt.spec.target, reason: attempt.stalledReason,
+      context: this.parkedAttemptContext(attempt, displayChannelRef) };
+  }
+
+  private async interruptedRow(id: string, channelRef?: string, action?: ParkedTurnAction): Promise<InterruptedTurnRow | null> {
+    const attempt = this.store.turnAttempts.get(id);
+    if (attempt && (attempt.state === "completed" || attempt.state === "suspended")) {
+      if (channelRef && attempt.spec.target !== channelRef) return null;
+      const row = this.interruptedAttemptRow(attempt, channelRef);
+      if (row) await this.resolveInterruptedRowActions(row, attempt, action);
+      return row;
+    }
+    // Legacy markers/ledger rows keep their existing availability rules.
+    return (await this.collectInterruptedRows(channelRef, channelRef, action, id)).find(row => row.id === id) ?? null;
+  }
+
+  private async resolveInterruptedRowActions(row: InterruptedTurnRow, attempt: TurnAttempt | null,
+    action?: ParkedTurnAction, staleSpec?: DispatchSpec | null): Promise<void> {
+    if (row.actions) return;
+    if (!attempt) {
+      row.actions = row.source === "live" ? interruptedRowActions(row) : [];
+      return;
+    }
+    row.actions = [];
+    if (attempt.state !== "suspended") return;
+    row.actions = ["cancel"];
+    if (action === "cancel") return;
+    if (attempt.source === "dispatch") {
+      const spec = staleSpec === undefined
+        ? ((await this.dispatchWatcher?.listStaleRunning()) ?? []).find(spec => spec.id === row.id) : staleSpec;
+      let lookupFailed = false;
+      const refusal = await this.dispatchContinuationRefusal(spec ?? attempt.spec, () => { lookupFailed = true; });
+      if (refusal) row.resumeRefusal = refusal;
+      if (!refusal || lookupFailed) row.actions = ["resume", "cancel"];
+    } else {
+      const inbound = attempt.source === "inbound" ? this.store.getInbound(row.id.slice("inbound-".length)) : null;
+      const backed = attempt.source === "inbound"
+        ? inbound && inbound.state !== "completed"
+        : this.store.scheduledOccurrences.get(row.id)?.settled === false;
+      if (backed && !isAwaitingReauth(attempt.stalledReason) && attempt.source === "schedule") {
+        row.actions = ["resume", "cancel"];
+      } else if (backed && !isAwaitingReauth(attempt.stalledReason)) {
+        let lookupError: unknown;
+        const pre = await this.checkResumePreconditions({ platform: this.platformForAttempt(attempt), id: row.channelRef },
+          err => { lookupError = err; });
+        if (pre === "ok" || pre === "unreachable") row.actions = ["resume", "cancel"];
+        if (pre === "unreachable") row.resumeRefusal = this.resumeLookupFailure(lookupError);
+      }
+    }
   }
 
   /** Modern live inventory is derived from SQL. Only genuinely legacy,
@@ -17062,7 +17083,7 @@ export class Orchestrator {
   }
 
   private async workflowActionRefusal(action: ParkedTurnAction, id: string, channelRef?: string): Promise<string | null> {
-    const row = (await this.collectInterruptedRows(channelRef, channelRef, action)).find(row => row.id === id);
+    const row = await this.interruptedRow(id, channelRef, action);
     if (!row) return `No parked turn \`${id}\` in this scope; it may already have finished.`;
     if (action === "resume" && row.resumeRefusal) return `Cannot resume \`${id}\` — ${row.resumeRefusal}.`;
     return interruptedRowActions(row).includes(action) ? null
@@ -20416,7 +20437,7 @@ export class Orchestrator {
     const notifyThread = isolatedIngest && isDiscordSnowflake(attempt.spec.target) ? attempt.spec.target : null;
     if (isolatedIngest && notifyThread) channelRef = notifyThread;
     body = [...this.parkedAttemptContext(attempt, channelRef), body].join("\n");
-    const current = (await this.collectInterruptedRows(attempt.spec.target)).find(item => item.id === attempt.id);
+    const current = await this.interruptedRow(attempt.id, attempt.spec.target);
     const actions = current ? interruptedRowActions(current) : [];
     const platform = channelRef === attempt.spec.target ? this.platformForAttempt(attempt) : this.platformForChannel(channelRef);
     const notices = this.store.listOpenChoiceCards(platform, channelRef).filter(card =>

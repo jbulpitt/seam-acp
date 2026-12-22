@@ -7,7 +7,7 @@ import {
   type ModelValueSnapshotRow,
   type ModelValueTier,
 } from "./types.js";
-import { matchArtificialAnalysis, matchCopilotPricing, normalizeAaEffort, normalizeExternalModelName } from "../model-intelligence/matching.js";
+import { matchArtificialAnalysis, matchCopilotPricing, normalizeAaEffort, normalizeExternalModelName, prepareMatchingSources, type PreparedMatchingSources } from "../model-intelligence/matching.js";
 
 export { normalizeAaEffort, normalizeExternalModelName as normalizeModelName };
 
@@ -54,17 +54,17 @@ export function buildModelValueSnapshot(input: {
   cacheWriteTokens?: number;
   longContextThresholdTokens?: number;
   fetchedAt: string;
-}): BuildSnapshotResult {
+}, prepared: PreparedMatchingSources = prepareMatchingSources(input.aaModels, input.pricing)): BuildSnapshotResult {
   const intermediate = input.copilotModels.map((model) => {
     const matchable = {
       modelId: model.modelId, displayName: model.displayName, aliases: model.aliases,
       effortChoices: model.validEffortTiers, effortDefault: model.effortDefault,
       effortMechanism: model.effortMechanism,
     };
-    const aa = matchArtificialAnalysis(matchable, input.aaModels);
+    const aa = matchArtificialAnalysis(matchable, prepared);
     const totalInput = input.inputTokens + (input.cachedInputTokens ?? 0) + (input.cacheWriteTokens ?? 0);
     const priceTier = totalInput > (input.longContextThresholdTokens ?? 200_000) ? "long-context" : "default";
-    const priceMatch = matchCopilotPricing(matchable, input.pricing, priceTier);
+    const priceMatch = matchCopilotPricing(matchable, prepared, priceTier);
     return { model, aa, priceMatch, pricing: priceMatch.row };
   });
   const thresholds = tierThresholds(

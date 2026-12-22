@@ -125,7 +125,7 @@ export async function savedSessionHost(options: {
       ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}) },
     onFrame: frame => socket.deliver(frame), onStderr: () => {} });
   slots = makeSlots();
-  const mux = makeMux({ id: "fixture" });
+  let mux = makeMux({ id: "fixture" });
   mux.attach(socket as never);
   socket.deliver({ type: "hello", instanceId: "fixture", capabilities: { durableSlots: true } });
   const db = path.join(root, "sessions.db");
@@ -165,10 +165,11 @@ export async function savedSessionHost(options: {
   }
   const requests = async () => (await fs.readFile(path.join(root, "requests.jsonl"), "utf8"))
     .trim().split("\n").map(line => JSON.parse(line));
-  return { root, db, record, store, mux, server, get slots() { return slots; }, get client() { return client; },
+  return { root, db, record, store, get mux() { return mux; }, server, get slots() { return slots; }, get client() { return client; },
     commands, inputFailures, notices, makeRouter, makeOrchestrator, requests,
-    reconnectController() {
+    reconnectController(cold = false) {
       socket.close();
+      if (cold) mux = makeMux({ id: "fixture" });
       socket = new Socket();
       mux.attach(socket as never);
       socket.deliver({ type: "hello", instanceId: "fixture", capabilities: { durableSlots: true } });

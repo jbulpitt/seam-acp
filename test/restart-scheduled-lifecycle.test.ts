@@ -544,6 +544,53 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
   });
 
+  it.each([false, true])("confirms sign-in while the scheduled continuation is blocked; fails again=%s", async failsAgain => {
+    const h = setup("isolated", "claude");
+    h.row.cwd = "/synthetic/blocked-signin-folder";
+    h.row.model = "blocked-signin-model";
+    h.store.upsertScheduled(h.row);
+    Object.assign(h.adapter, { sendChoiceCard: vi.fn(async (channel: unknown) => ({ channel, id: "signin-card" })),
+      editChoiceCard: vi.fn(async () => {}) });
+    const orch = h.make();
+    (orch as any).config.DISCORD_ALLOWED_USER_IDS = new Set(["user"]);
+    const first = scheduledOccurrenceKey(h.row.id);
+    const authFailure = () => new ReauthParked({ action: "park", reason: "Authentication required",
+      park: { errorKind: "auth_required" } }, new Error("Authentication required"));
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    transport.prompt.mockRejectedValueOnce(authFailure()).mockImplementationOnce(async () => {
+      entered(); await gate;
+      if (failsAgain) throw authFailure();
+      return { stopReason: "end_turn" };
+    });
+    await orch.runScheduledPrompt(h.row.id, first);
+    const card = h.store.listOpenChoiceCards("discord", h.row.channelRef)[0]!;
+    const confirmation = vi.fn(async (_text: string) => {});
+    const click = orch["handleChoiceCardInteraction"]({ kind: "button", channel: { platform: "discord", id: "worker" },
+      customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId!, userId: "user", userName: "Fixture",
+      deferUpdate: async () => {}, replyEphemeral: async () => {}, followUpEphemeral: confirmation, showModal: async () => {} });
+    try {
+      await started;
+      await vi.waitFor(() => expect(confirmation).toHaveBeenCalledExactlyOnceWith(
+        "Continuing the parked turn. The original prompt is not sent again."));
+      await click;
+      expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "active", generation: 2,
+        spec: { model: h.row.model, cwd: h.row.cwd } });
+      expect(transport.loadOptions.mock.calls.at(-1)![0]).toMatchObject({ model: h.row.model, cwd: h.row.cwd });
+      const drained = vi.fn();
+      const drain = orch["settleTrackedContinuations"]().then(drained);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(drained).not.toHaveBeenCalled();
+      release(); await drain;
+      expect(h.store.turnAttempts.get(first.id)?.state).toBe(failsAgain ? "suspended" : "completed");
+      expect(h.store.getScheduled(h.row.id)?.lastStatus).toContain(failsAgain ? "waiting for provider sign-in since" : "ok");
+      expect(transport.prompt).toHaveBeenCalledTimes(2);
+      expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
+      expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+    } finally { release(); await click; await orch["settleTrackedContinuations"](); }
+  });
+
   it("Workflows Resume still selects the thread model/folder instead of the job overrides", async () => {
     const h = setup(); simulateRetiredOwnerProcess();
     h.row.cwd = "/synthetic/workflow-job-folder";

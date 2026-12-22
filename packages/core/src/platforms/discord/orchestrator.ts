@@ -20578,7 +20578,8 @@ export class Orchestrator {
       return;
     }
     const promptStarted = this.store.turnAttempts.get(attemptId)?.promptStarted === true;
-    const refusal = await this.continueSuspendedTurn(attemptId, false);
+    // Keep job overrides while acknowledging the click before the run settles.
+    const refusal = await this.continueSuspendedTurn(attemptId, false, false);
     await evt.followUpEphemeral(
       refusal
         ? `Authentication was recorded. The parked turn did not continue: ${refusal}`
@@ -20590,7 +20591,7 @@ export class Orchestrator {
   }
 
   /** Shared executors retain session, identity and submission checks. */
-  private async continueSuspendedTurn(attemptId: string, manualResume: boolean): Promise<string | null> {
+  private async continueSuspendedTurn(attemptId: string, manualResume: boolean, waitForSchedule = true): Promise<string | null> {
     let attempt = this.store.turnAttempts.get(attemptId);
     if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
     if ((attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) || isAwaitingReauth(attempt.stalledReason))
@@ -20607,7 +20608,7 @@ export class Orchestrator {
       const run = this.runScheduledPrompt(occurrence.scheduleId, occurrence, manualResume).catch((err) => {
         this.logger.warn({ err, id: attemptId }, "parked schedule continuation failed");
       });
-      if (manualResume) this.trackContinuation(run);
+      if (manualResume || !waitForSchedule) this.trackContinuation(run);
       else await run;
       return null;
     }

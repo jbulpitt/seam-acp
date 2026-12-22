@@ -4507,7 +4507,7 @@ export class Orchestrator {
             // A corrected window can clear an earlier conservative estimate.
             agyAutoCompactNeeded =
               this.config.AGY_AUTO_COMPACT_THRESHOLD > 0 &&
-              this.router.getProfile(described.agent.value, described.location.value)?.harness === "agy" &&
+              (described.agent.value.startsWith("agy") || this.router.getProfile(described.agent.value, described.location.value)?.harness === "agy") &&
               used / size >= this.config.AGY_AUTO_COMPACT_THRESHOLD;
             void refresh();
             return;
@@ -19177,7 +19177,7 @@ export class Orchestrator {
     }
     if (!id) {
       await replyToInteraction(i, {
-        content: ["codex", "agy", "grok"].includes(profile.harness)
+        content: ["codex", "agy", "grok"].includes(profile.harness) || ["codex", "agy", "grok"].includes(profile.id)
           ? `Agent \`${profile.id}\` (${profile.displayName}) does not expose account info.`
           :
           `Agent \`${profile.id}\` (${profile.displayName}) — no logged-in account found. ` +

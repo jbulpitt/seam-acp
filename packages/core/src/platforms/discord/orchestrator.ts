@@ -2893,9 +2893,9 @@ export class Orchestrator {
           } else {
             this.logger.error(
               { err, channelId, timeoutMs: err.timeoutMs },
-              "channel turn watchdog expired; releasing the turn and force-aborting runtime"
+              "channel turn watchdog expired"
             );
-            this.abortWatchdogTurn(channelId);
+            if (this.queueFenceCurrent(fence)) this.abortWatchdogTurn(channelId);
           }
         }
         throw err;

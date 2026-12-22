@@ -115,9 +115,11 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
     removeTemporaryAttachment: vi.fn(async (_location: string, stagedPath: string) =>
       hostFiles.removeTemporaryHostAttachment(stagedPath)),
   };
+  const catalogProfile = { ...profile, staticModels: [{ modelId: MODEL, name: MODEL }] };
+  const modelCatalog = fixtureModelCatalog([catalogProfile]);
   const make = () => {
     const orch = new Orchestrator({ logger: options.logger ?? silent, store, router: router as any, adapter: {} as any,
-      renderer: discordRenderer, modelCatalog: fixtureModelCatalog([profile]),
+      renderer: discordRenderer, modelCatalog,
       config: { DATA_DIR: cwd, REPOS_ROOT: cwd, TURN_TIMEOUT_SECONDS: 15,
         REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map(),
         bridgePresets: new Map([[REMOTE, {}]]) } as any });
@@ -128,6 +130,19 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
 }
 
 describe("#480 compaction execution boundary", () => {
+  it.each(["local", REMOTE])("uses the host catalog default for omitted-model seed effort on %s", async location => {
+    const h = setup(location, { agentId: "codex",
+      effort: { mechanism: "configOption", configId: "reasoning_effort", levels: ["low", "high"] } });
+    Object.assign(h.profile, { defaultModel: "stale-profile-default" });
+    expect(await (h.make() as any).seedNewSession({ profile: h.profile, restrictionChannelId: "parent", cwd: h.cwd,
+      location, sessionId: h.record.id, effort: "low", summary: "catalog default seed", leadIn: null,
+    })).toBe("compaction-acp");
+    expect(h.calls.configChanges).toEqual([{ sessionId: "compaction-acp", configId: "reasoning_effort", value: "low" }]);
+    expect(h.calls.servedEfforts).toEqual(["low"]);
+    expect(h.calls.prompts).toHaveLength(1);
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("live-session-untouched");
+  });
+
   it.each(["local", REMOTE])("applies pinned Codex seed effort before prompting on %s", async location => {
     const h = setup(location, { agentId: "codex",
       effort: { mechanism: "configOption", configId: "reasoning_effort", levels: ["low", "high"] } });

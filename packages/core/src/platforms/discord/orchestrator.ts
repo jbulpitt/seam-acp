@@ -6724,7 +6724,7 @@ export class Orchestrator {
         sessionId: args.sessionId ?? restrictionChannelId,
       });
       const effortDescriptor = this.modelCatalog.model(
-        { agentId: profile.id, location }, model ?? profile.defaultModel ?? "default"
+        { agentId: profile.id, location }, model ?? "default"
       )?.effort;
       rt = new AgentRuntime({
         profile,

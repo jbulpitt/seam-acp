@@ -370,6 +370,65 @@ it.each([
   } finally { watcher.stop(); await watcher.drain(); orch.suspendForRestart(); requeue.mockRestore(); await h.close(); }
 }, 30_000);
 
+it("retries an unavailable target after spending proof, then parks a second sign-in failure without another automatic try", async () => {
+  const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
+  let reachable = true;
+  const orch = h.makeOrchestrator(h.makeRouter(), {
+    getThreadLiveState: async () => {
+      if (!reachable) throw new Error("synthetic target temporarily unreachable");
+      return { locked: false, archived: false };
+    },
+  });
+  const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+    dataDir: h.root, pollMs: 1_000_000, logger: pino({ level: "silent" }) });
+  orch.setDispatchWatcher(watcher);
+  const id = "proof-target-recovery";
+  try {
+    await watcher.start();
+    await enqueueDispatchSpec(h.root, { ...spec(id), target: h.record.channelRef,
+      location: "fixture", prompt: "ORIGINAL-BEFORE-TARGET-OUTAGE", reportBack: false }, h.store.turnAttempts);
+    await watcher.tick();
+    const held = h.store.turnAttempts.get(id)!;
+    expect(held).toMatchObject({ state: "suspended", promptStarted: true });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    reachable = false;
+    const proof = successfulTurn(h.store, "proof-before-outage", held.identity, new Date(start + 1).toISOString());
+    await (orch as any).settleTrackedContinuations();
+    expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: held.generation,
+      automaticReauthProof: proof.id, resumeLookupFailure: { waiting: true,
+        cause: expect.stringContaining("synthetic target temporarily unreachable") } });
+    expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1);
+
+    reachable = true;
+    vi.setSystemTime(start + 60_000);
+    await orch.reconcileRemoteRecoveries();
+    await (orch as any).settleTrackedContinuations();
+    await watcher.tick();
+    await vi.waitFor(() => expect(h.store.turnAttempts.get(id)).toMatchObject({
+      state: "suspended", generation: held.generation + 1, automaticReauthProof: proof.id,
+      stalledReason: expect.stringContaining(REAUTH_WAITING_TEXT),
+    }));
+    const prompts = (await h.requests()).filter(row => row.method === "session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1].params.sessionId).toBe(prompts[0].params.sessionId);
+    expect(prompts[1].params.prompt[0].text).toMatch(/^continue\n/);
+    expect(prompts[1].params.prompt[0].text).not.toContain("ORIGINAL-BEFORE-TARGET-OUTAGE");
+
+    successfulTurn(h.store, "later-proof-after-second-auth-failure", held.identity,
+      new Date(start + 60_001).toISOString());
+    await (orch as any).settleTrackedContinuations();
+    for (const minute of [2, 3, 16]) {
+      vi.setSystemTime(start + minute * 60_000);
+      await orch.reconcileRemoteRecoveries(); await orch.recoverWaitingTurns("fixture"); await watcher.tick();
+      await (orch as any).settleTrackedContinuations();
+    }
+    expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: held.generation + 1,
+      automaticReauthProof: proof.id, stalledReason: expect.stringContaining(REAUTH_WAITING_TEXT) });
+    expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(2);
+  } finally { vi.useRealTimers(); watcher.stop(); await watcher.drain(); orch.suspendForRestart(); await h.close(); }
+}, 30_000);
+
 it.each([false, true])("uses the existing native continuation once; auth fails again=%s", async failsAgain => {
   const h = await savedSessionHost({ authFailure: true, authExpired: true, authOutputFirst: true });
   const orch = h.makeOrchestrator(h.makeRouter());

@@ -22,7 +22,7 @@ const logger = pino({ level: "silent" }) as unknown as Logger;
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 
-async function fixture() {
+async function fixture(opts: { cold?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "seam-scoped-handoff-"));
   const store = new SessionStore(":memory:");
   const profiles = ["agy", "codex"].map(id => asLocalAdapter({
@@ -35,12 +35,18 @@ async function fixture() {
     }),
     spawn: () => { throw new Error("fixture uses controlled bridge RPC"); },
   }));
-  const modelCatalog = fixtureModelCatalog(profiles);
+  let bridgeReady = !opts.cold;
+  const readyEvents = new EventEmitter();
+  const publishedCatalog = fixtureModelCatalog(profiles);
+  const emptyCatalog = fixtureModelCatalog([]);
+  const modelCatalog = new Proxy(publishedCatalog, {
+    get: (_target, key) => Reflect.get(bridgeReady ? publishedCatalog : emptyCatalog, key),
+  });
   const threadPresets = new Map([["fixture-thread", { location: "fixture-host" }]]);
   const router = new SessionRouter({
-    logger, store, profiles, modelCatalog, defaultAgentId: "codex", defaultModel: "caller-model",
+    logger, store, profiles: opts.cold ? [] : profiles, modelCatalog, defaultAgentId: "codex", defaultModel: "caller-model",
     defaultCwd: root, threadPresets,
-    profileIds: () => profiles.map(profile => profile.id),
+    profileIds: () => bridgeReady ? profiles.map(profile => profile.id) : [],
     profileCatalog: (id, location) => ({
       scope: () => {
         const scope = modelCatalog.lookup({ agentId: id, location }).snapshot?.candidate.scope;
@@ -69,12 +75,17 @@ async function fixture() {
       DEFAULT_AGENT: "codex", DEFAULT_MODEL: "caller-model", SEAM_DISPATCH_STATUS_PANEL: true,
       REPO_EMOJIS: new Map(),
       SEAM_DISPATCH_OUTPUT_STYLE: "messages", channelPresets: new Map(), threadPresets,
+      bridgePresets: new Map([["fixture-host", {}]]),
     } as any,
   });
   const requests: Array<Record<string, unknown>> = [];
   let slot = 0;
   orch.setBridgeHub({
-    isBridgeReady: () => true, defaultCwdForLocation: () => root,
+    isBridgeReady: () => bridgeReady, defaultCwdForLocation: () => root,
+    onBridgeReady: (listener: (host: string) => void) => {
+      readyEvents.on("ready", listener);
+      return () => { readyEvents.off("ready", listener); };
+    },
     markSessionBridge: vi.fn(), mcpServersForBridgeSpawn: () => undefined,
     get: () => ({ mux: {
       spawn: () => Object.assign(new EventEmitter(), {
@@ -134,10 +145,57 @@ async function fixture() {
     expect(admitted).toHaveLength(1);
     return admitted[0]!;
   }
-  return { root, store, router, caller, orch, panels, requests, inject, admitted, preset, handoff, admit };
+  return { root, store, router, caller, orch, panels, requests, inject, admitted, preset, handoff, admit,
+    hostWaiters: () => readyEvents.listenerCount("ready"),
+    reconnect: () => { bridgeReady = true; readyEvents.emit("ready", "fixture-host"); },
+  };
 }
 
 describe("scoped preset handoff admission and selection", () => {
+  it("waits for a cold offline host before resolving a real direct-agent handoff", async () => {
+    const f = await fixture({ cold: true });
+    const spec = await f.admit("codex@fixture-host");
+    expect(f.router.getProfile("codex", "fixture-host")).toBeUndefined();
+    const run = f.orch.dispatchInjectTurn(spec);
+    void run.catch(() => {});
+    await vi.waitFor(() => expect(f.hostWaiters()).toBe(1));
+    expect(f.store.turnAttempts.get(spec.id)).toMatchObject({ state: "pending", generation: 0 });
+    expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
+    f.reconnect();
+    await expect(run).resolves.toMatchObject({ output: "FIXTURE_DONE" });
+    await expect(f.orch.dispatchInjectTurn(spec)).resolves.toMatchObject({ output: "FIXTURE_DONE" });
+    expect(f.inject).toHaveBeenCalledTimes(1);
+    expect(f.requests).toEqual([expect.objectContaining({ agentId: "codex" })]);
+  });
+
+  it("waits for a cold offline host before failing an unoffered name once", async () => {
+    const f = await fixture({ cold: true });
+    const spec = await f.admit("missing-worker");
+    const run = f.orch.dispatchInjectTurn(spec);
+    void run.catch(() => {});
+    await vi.waitFor(() => expect(f.hostWaiters()).toBe(1));
+    expect(f.store.turnAttempts.get(spec.id)).toMatchObject({ state: "pending", generation: 0 });
+    f.reconnect();
+    await expect(run).rejects.toThrow('unknown preset "missing-worker"');
+    const settled = f.store.turnAttempts.get(spec.id);
+    expect(settled).toMatchObject({ state: "completed", outcome: { status: "failed" } });
+    await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "missing-worker"');
+    expect(f.store.turnAttempts.get(spec.id)).toEqual(settled);
+    expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
+  });
+
+  it("fails an unoffered name once when its host is already connected", async () => {
+    const f = await fixture();
+    const spec = await f.admit("missing-worker");
+    await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "missing-worker"');
+    expect(f.hostWaiters()).toBe(0);
+    const settled = f.store.turnAttempts.get(spec.id);
+    expect(settled).toMatchObject({ state: "completed", outcome: { status: "failed" } });
+    await expect(f.orch.dispatchInjectTurn(spec)).rejects.toThrow('unknown preset "missing-worker"');
+    expect(f.store.turnAttempts.get(spec.id)).toEqual(settled);
+    expect(f.inject).not.toHaveBeenCalled(); expect(f.requests).toEqual([]);
+  });
+
   it("shows the qualified preset identity and defaults on the queued card", async () => {
     const f = await fixture();
     const preset = f.preset("reviewer", "project-b");

@@ -9586,59 +9586,10 @@ export class Orchestrator {
     const target: ChannelRef = this.dispatchChannel(spec);
     let record = await this.bindThreadRecord(target, spec.cwd);
 
-    // Preset worker (#23): dispatch to a reusable stateless identity instead of
-    // the target thread's own session. Resolve the preset, force an isolated run
-    // under its agent/model/effort/cwd, and prepend its instructions as cold-start
-    // identity. `target` remains where output is posted for visibility.
-    const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
     const threadLocation = this.router.describeConfig(record).location?.value
       ?? resolveThreadLocation(this.config, spec.target);
-    const requestedWorkerLocation = spec.location ?? threadLocation;
-    const restrictionChannelId = record.parentRef ?? record.channelRef;
-    // #308: protects handoff, forward, steer, parked, wake, and chain dispatch
-    // identities; deleting it lets that durable dispatch source run a barred agent.
-    const agentOverride =
-      spec.agentId ??
-      (!preset && spec.preset && this.router.resolveProfileForChannel(
-        spec.preset,
-        restrictionChannelId,
-        requestedWorkerLocation
-      )
-        ? spec.preset
-        : undefined);
-    if (spec.preset && !preset && !agentOverride) {
-      const retained = this.store.turnAttempts.get(spec.id);
-      if (retained?.state === "suspended" && !retained.promptStarted
-        && !retained.acpSessionId && !retained.remoteRecovery) {
-        // Claim only the unsent owner so the ordinary failure path can settle it.
-        this.store.turnAttempts.registerOwner(this.attemptBoot);
-        this.store.turnAttempts.claim(spec, retained.identity, this.attemptBoot, "dispatch", operatorResume);
-      } else if (retained?.state === "suspended") {
-        throw DispatchSuspendedError.defect(spec.id, `dispatch: unknown preset "${spec.preset}"`);
-      }
-      throw new Error(`dispatch: unknown preset "${spec.preset}"`);
-    }
-    const effectiveSession = preset || agentOverride ? "isolated" : spec.session;
+    const effectiveSession = spec.preset || spec.agentId ? "isolated" : spec.session;
     const workerLocation = effectiveSession === "live" ? threadLocation : spec.location ?? threadLocation;
-    const requestedAgentId = preset?.agentId ?? agentOverride;
-    const presetProfile = requestedAgentId
-      ? this.router.resolveProfileForChannel(requestedAgentId, restrictionChannelId, workerLocation)
-      : operatorResume && effectiveSession === "isolated"
-        ? this.router.getProfile(this.router.describeConfig(record).agent.value, workerLocation)
-        : undefined;
-    if (requestedAgentId && !presetProfile) {
-      throw new Error(`dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`);
-    }
-    const isolatedWorkerCwd = effectiveSession === "isolated"
-      ? this.isolatedDispatchCwd({ spec, preset, record, workerLocation })
-      : undefined;
-    const isolatedConfig = effectiveSession === "isolated"
-      ? this.router.describeConfig(record, { agent: requestedAgentId, location: workerLocation,
-          model: preset?.model ?? spec.model, effort: preset?.effort ?? spec.effort })
-      : undefined;
-    const workerProfile = isolatedConfig
-      ? this.router.resolveProfileForChannel(isolatedConfig.agent.value, restrictionChannelId, workerLocation)
-      : presetProfile;
     // #76: a resume is the SAME spec with two substitutions — prompt →
     // "continue", session acquisition → loadSession(recorded id). Everything
     // else (returnTo / correlationId / kind / chainId) rides along untouched
@@ -9695,6 +9646,54 @@ export class Orchestrator {
     };
     // Keep the FIFO position while the host is away; execution clocks start after readiness.
     if (effectiveSession === "isolated") await prepareRun();
+    // Preset worker (#23): dispatch to a reusable stateless identity instead of
+    // the target thread's own session. Resolve the preset, force an isolated run
+    // under its agent/model/effort/cwd, and prepend its instructions as cold-start
+    // identity. `target` remains where output is posted for visibility.
+    const preset = spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef) : null;
+    const restrictionChannelId = record.parentRef ?? record.channelRef;
+    // #308: protects handoff, forward, steer, parked, wake, and chain dispatch
+    // identities; deleting it lets that durable dispatch source run a barred agent.
+    const agentOverride =
+      spec.agentId ??
+      (!preset && spec.preset && this.router.resolveProfileForChannel(
+        spec.preset,
+        restrictionChannelId,
+        workerLocation
+      )
+        ? spec.preset
+        : undefined);
+    if (spec.preset && !preset && !agentOverride) {
+      const retained = this.store.turnAttempts.get(spec.id);
+      if (retained?.state === "suspended" && !retained.promptStarted
+        && !retained.acpSessionId && !retained.remoteRecovery) {
+        // Claim only the unsent owner so the ordinary failure path can settle it.
+        this.store.turnAttempts.registerOwner(this.attemptBoot);
+        this.store.turnAttempts.claim(spec, retained.identity, this.attemptBoot, "dispatch", operatorResume);
+      } else if (retained?.state === "suspended") {
+        throw DispatchSuspendedError.defect(spec.id, `dispatch: unknown preset "${spec.preset}"`);
+      }
+      throw new Error(`dispatch: unknown preset "${spec.preset}"`);
+    }
+    const requestedAgentId = preset?.agentId ?? agentOverride;
+    const presetProfile = requestedAgentId
+      ? this.router.resolveProfileForChannel(requestedAgentId, restrictionChannelId, workerLocation)
+      : operatorResume && effectiveSession === "isolated"
+        ? this.router.getProfile(this.router.describeConfig(record).agent.value, workerLocation)
+        : undefined;
+    if (requestedAgentId && !presetProfile) {
+      throw new Error(`dispatch: unknown agent "${requestedAgentId}" at ${workerLocation}`);
+    }
+    const isolatedWorkerCwd = effectiveSession === "isolated"
+      ? this.isolatedDispatchCwd({ spec, preset, record, workerLocation })
+      : undefined;
+    const isolatedConfig = effectiveSession === "isolated"
+      ? this.router.describeConfig(record, { agent: requestedAgentId, location: workerLocation,
+          model: preset?.model ?? spec.model, effort: preset?.effort ?? spec.effort })
+      : undefined;
+    const workerProfile = isolatedConfig
+      ? this.router.resolveProfileForChannel(isolatedConfig.agent.value, restrictionChannelId, workerLocation)
+      : presetProfile;
     const isolatedSpawn =
       effectiveSession === "isolated"
         ? this.remoteDispatchSpawnOpts({

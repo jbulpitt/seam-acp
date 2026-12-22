@@ -6,6 +6,47 @@ import { recoveryArmFixture } from "./helpers/recovery-arm.js";
 afterEach(() => { vi.useRealTimers(); });
 
 describe("pre-submit recovery arm ownership", () => {
+  it("recovers a confirmed pre-write arm refusal on the same session with one prompt submission", async () => {
+    vi.useFakeTimers();
+    const h = recoveryArmFixture({ fail: "refused" });
+    const result = h.runtime.prompt("synthetic unsent request", undefined, h.opts).catch(error => error);
+    await h.armPending;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.prompt).not.toHaveBeenCalled();
+    expect(h.evidence.filter(e => e.kind === "submission-evidence").at(-1)).toMatchObject({
+      evidence: { phase: "intent", outcome: "not_sent", acceptance: { reason: "rpc_never_invoked" } },
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await result).toEqual({ stopReason: "end_turn", cancelled: false });
+    expect(h.prompt).toHaveBeenCalledExactlyOnceWith({ sessionId: h.sid, prompt: [{ type: "text", text: "synthetic unsent request" }] });
+    const arms = h.sendCmd.mock.calls.filter(([action]) => action === "armRung1Recovery");
+    expect(arms).toHaveLength(2);
+    expect(arms[1]![1]).toEqual(arms[0]![1]);
+    expect(h.bind).toHaveBeenCalledOnce();
+    expect(h.runtime.getSessionInfo()).toBeUndefined();
+    expect(h.evidence.filter(e => e.kind === "recovery").map(e => e.message).join("\n")).toContain(h.refusal.message);
+    expect(h.evidence.filter(e => e.kind === "submission-evidence").at(-1)).toMatchObject({ evidence: { outcome: "completed", acceptance: { state: "unknown" } } });
+  });
+
+  it.each(["competing", "timeout", "changed-session"] as const)("retains the first refusal and never submits after %s on reattachment", async afterRefusal => {
+    vi.useFakeTimers();
+    const h = recoveryArmFixture({ fail: "refused", afterRefusal });
+    const result = h.runtime.prompt("synthetic unsent request", undefined, h.opts).catch(error => error);
+    await h.armPending;
+    await vi.advanceTimersByTimeAsync(10_000);
+    const error = await result;
+    expect(error).toBeInstanceOf(Error);
+    expect(h.prompt).not.toHaveBeenCalled();
+    expect(h.bind).not.toHaveBeenCalled();
+    expect(h.evidence.filter(e => e.kind === "recovery").map(e => e.message).join("\n")).toContain(h.refusal.message);
+    if (afterRefusal === "competing") expect(h.owner.snapshot(h.slot)).toMatchObject({ phase: "executing", submissionId: "other-submission" });
+    if (afterRefusal === "timeout") {
+      expect(error).toBe(h.timeout);
+      expect(h.owner.snapshot(h.slot)).toMatchObject({ phase: "armed" });
+    }
+    if (afterRefusal === "changed-session") expect(h.sendCmd.mock.calls.filter(([a]) => a === "armRung1Recovery")).toHaveLength(1);
+  });
+
   it("preserves the 15s lost-arm timeout and lets the next ordinary requests use the same session once", async () => {
     vi.useFakeTimers();
     const h = recoveryArmFixture({ fail: "timeout" });

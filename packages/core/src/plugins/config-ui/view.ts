@@ -23,7 +23,7 @@ export function configSetSummary(effective: ConfigDescription, repoDisplay: (rep
     `effort \`${effective.effort.value ?? "default"}\`, repo ` +
     `\`${repoDisplay(effective.cwd.value)}\`, role \`${effective.role.value ?? "auto"}\`, ` +
     `permissions \`${effective.permission.value}\`, card \`${effective.statusCardStyle.value}\`, ` +
-    `gif \`${effective.simpleCardGif.value ? "on" : "off"}\``
+    `gif \`${effective.simpleCardGif.value ? "on" : "off"}\`, messages while busy \`${effective.messagesWhileBusy?.value ?? "interrupt"}\``
   );
 }
 

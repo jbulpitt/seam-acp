@@ -45,7 +45,7 @@ function setup(platform: string, source: "dispatch" | "schedule" | "inbound", ov
     onDispatch: async () => ({ output: "SYNTHETIC", stopReason: "end_turn" }) });
   watchers.push(watcher);
   const orch = Object.create(Orchestrator.prototype) as any;
-  Object.assign(orch, { store, dispatchWatcher: watcher, logger, reauthChecks: new Map(), pendingContinuations: new Set(),
+  Object.assign(orch, { store, dispatchWatcher: watcher, logger, beginTurn: () => () => {}, pendingContinuations: new Set(),
     adoptedDeliveryRetryAfter: new Map(), attemptBoot: "fixture-boot", resumeScheduler: { run: (fn: () => unknown) => fn() },
     config: { DATA_DIR: dir, REPOS_ROOT: dir, SEAM_TURN_RESUME_ENABLED: true,
       DISCORD_ALLOWED_USER_IDS: new Set(["operator"]), channelPresets: new Map(), threadPresets: new Map() },
@@ -92,49 +92,59 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     await orch.handleChoiceCardInteraction({ kind: "button", channel: { platform, id: "worker", parentId: "parent" },
       customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",
       replyEphemeral: vi.fn(async () => {}), followUpEphemeral: reply });
-    expect(reply).toHaveBeenCalledWith(expect.stringContaining("temporary lookup outage"));
-    expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+    await orch.settleTrackedContinuations();
+    if (source !== "schedule") {
+      expect(reply).toHaveBeenCalledWith(expect.stringContaining("temporary lookup outage"));
+      expect(store.getChoiceCard(card.id)).toMatchObject({ status: "open", clickCount: 0 });
+    }
     expect(store.turnAttempts.get(id)?.resumeLookupFailure).toBeUndefined();
     const restarted = Object.assign(Object.create(Orchestrator.prototype), orch,
-      { resumeLookupRetries: undefined, resumeLookupRetriesLoaded: false, resumeLookupRetryRun: undefined });
+      { resumeLookupRetries: undefined, resumeLookupRetriesLoaded: false });
     restarted.loadResumeLookupRetries();
     await restarted.collectInterruptedRows("worker");
     const resume = vi.spyOn(restarted, "continueSuspendedTurn").mockResolvedValue(null);
     orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
     for (const minute of [1, 2, 16]) { vi.setSystemTime(start + minute * 60_000); await reconcileLookup(restarted); }
     expect(resume).not.toHaveBeenCalled();
-    expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: 1, stalledReason: reason });
+    expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended" });
+    if (source !== "schedule") expect(store.turnAttempts.get(id)?.stalledReason).toBe(reason);
     expect(store.turnAttempts.get(id)?.resumeLookupFailure).toBeUndefined();
   });
 
-  it("a slow lookup does not hold bridge/delivery reconciliation and only one lookup pass runs", async () => {
+  it("one hung lookup leaves other attempts, expiry and bridge/delivery reconciliation independent", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch } = setup(platform, "dispatch");
     orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary failure"));
     await automaticLookupFailure(orch, id);
+    const second = store.turnAttempts.claim({ id: "second", target: "second-worker", targetPlatform: platform,
+      prompt: "SECOND", createdUtc: new Date().toISOString(), session: "live" }, "second-identity", "fixture-boot");
+    store.turnAttempts.bind(second, "second-acp"); store.turnAttempts.startPrompt(second);
+    store.turnAttempts.markStalled(second.id, "second original refusal");
+    orch.recordAutomaticResumeLookupFailure(store.turnAttempts.get(second.id), new Error("second lookup failure"));
     let release!: (state: { locked: boolean; archived: boolean }) => void;
     const blocked = new Promise<{ locked: boolean; archived: boolean }>(resolve => { release = resolve; });
-    orch.adapter.getThreadLiveState.mockClear().mockImplementation(() => blocked);
+    orch.adapter.getThreadLiveState.mockClear().mockImplementation((target: any) => target.id === "worker"
+      ? blocked : Promise.resolve({ locked: false, archived: false }));
     const owners = vi.spyOn(orch, "reconcileRemoteRecoveriesInner"), delivery = vi.spyOn(orch, "retryAdoptedDeliveries");
     const resume = vi.spyOn(orch, "continueSuspendedTurn").mockResolvedValue(null);
-    vi.setSystemTime(start + 60_000);
-    const pass = orch.reconcileRemoteRecoveries();
-    let completed = false; void pass.then(() => { completed = true; });
     try {
+      vi.setSystemTime(start + 60_000); await orch.reconcileRemoteRecoveries();
       await new Promise(resolve => setImmediate(resolve));
-      expect(completed).toBe(true);
-      const inFlight = orch.resumeLookupRetryRun;
-      expect(inFlight).toBeDefined();
-      vi.setSystemTime(start + 61_000); await orch.reconcileRemoteRecoveries();
+      expect(resume).toHaveBeenCalledExactlyOnceWith(second.id, false);
+      expect(orch.resumeLookupRetries.get(id).running).toBe(true);
+      vi.setSystemTime(start + 120_000); await orch.reconcileRemoteRecoveries();
       expect(owners).toHaveBeenCalledTimes(2); expect(delivery).toHaveBeenCalledTimes(2);
-      expect(orch.adapter.getThreadLiveState).toHaveBeenCalledTimes(1);
-      expect(orch.resumeLookupRetryRun).toBe(inFlight);
+      expect(orch.adapter.getThreadLiveState).toHaveBeenCalledTimes(2);
+      vi.setSystemTime(start + 15 * 60_000); await orch.reconcileRemoteRecoveries();
+      expect(orch.resumeLookupRetries.size).toBe(0);
+      const before = store.turnAttempts.get(id);
+      release({ locked: false, archived: false }); await orch.settleTrackedContinuations();
+      expect(store.turnAttempts.get(id)).toEqual(before);
+      expect(resume).toHaveBeenCalledOnce();
     } finally {
-      release({ locked: false, archived: false }); await pass; await orch.settleTrackedContinuations();
+      release({ locked: false, archived: false }); await orch.settleTrackedContinuations();
     }
-    expect(resume).toHaveBeenCalledExactlyOnceWith(id, false);
-    expect(orch.resumeLookupRetryRun).toBeUndefined();
   });
 
   it.each(["another cause", "expired deadline"])("an in-flight lookup cannot continue after %s", async outcome => {
@@ -158,12 +168,12 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(resume).not.toHaveBeenCalled();
     if (outcome === "another cause") expect(store.turnAttempts.get(id)?.resumeLookupFailure?.waiting).toBe(false);
     const restarted = Object.assign(Object.create(Orchestrator.prototype), orch,
-      { resumeLookupRetries: undefined, resumeLookupRetriesLoaded: false, resumeLookupRetryRun: undefined });
+      { resumeLookupRetries: undefined, resumeLookupRetriesLoaded: false });
     restarted.loadResumeLookupRetries();
     expect(restarted.resumeLookupRetries?.size ?? 0).toBe(0);
   });
 
-  it.each(["dispatch", "schedule", "inbound"] as const)("automatically rechecks only the failed %s lookup once per minute", async source => {
+  it.each(["dispatch", "inbound"] as const)("automatically rechecks only the failed %s lookup once per minute", async source => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch, watcher, attempt } = setup(platform, source);
@@ -190,7 +200,6 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     await orch.settleTrackedContinuations();
     expect(resume).toHaveBeenCalledExactlyOnceWith(id, false);
     if (source === "dispatch") expect(requeue).toHaveBeenCalledExactlyOnceWith(id, false);
-    if (source === "schedule") expect(schedule).toHaveBeenCalledWith("schedule", expect.objectContaining({ id }), false);
     if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }));
     expect(store.turnAttempts.get(id)).toMatchObject({ promptStarted: true, acpSessionId: "original-acp",
       spec: { prompt: "ORIGINAL-NOT-REPLAYED" } });
@@ -201,7 +210,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(orch.adapter.getThreadLiveState.mock.calls.every(([target]: any) => target.platform === platform)).toBe(true);
   });
 
-  it.each(["dispatch", "schedule", "inbound"] as const)("a healthy inventory view cannot strand the automatic %s retry", async source => {
+  it.each(["dispatch", "inbound"] as const)("a healthy inventory view cannot strand the automatic %s retry", async source => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch, watcher, attempt } = setup(platform, source);
@@ -220,7 +229,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(resume).toHaveBeenCalledExactlyOnceWith(id, false);
   });
 
-  it.each(["dispatch", "schedule", "inbound"] as const)("stops %s checks at fifteen minutes but leaves human Resume usable", async source => {
+  it.each(["dispatch", "inbound"] as const)("stops %s checks at fifteen minutes but leaves human Resume usable", async source => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
     const { id, orch, watcher, attempt } = setup(platform, source);
@@ -247,7 +256,6 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
       customId: makeChoiceCustomId(card.id, 0), messageId: card.messageId, userId: "operator", userName: "Operator",
       replyEphemeral: vi.fn(async () => {}), followUpEphemeral: vi.fn(async () => {}) });
     if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true);
-    if (source === "schedule") expect(schedule).toHaveBeenCalledWith("schedule", expect.objectContaining({ id }), true, undefined);
     if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined);
   });
 
@@ -288,7 +296,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
   });
 
   describe.each(["deleted", "locked", "archived"])("lookup later confirms %s", state => {
-    it.each(["dispatch", "schedule", "inbound"] as const)("uses existing %s settlement", async source => {
+    it.each(["dispatch", "inbound"] as const)("uses existing %s settlement", async source => {
       vi.useFakeTimers({ toFake: ["Date"] });
       const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
       const { id, orch, attempt } = setup(platform, source);
@@ -300,7 +308,6 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
       vi.setSystemTime(start + 60_000); await reconcileLookup(orch);
       expect(resume).not.toHaveBeenCalled();
       expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
-      if (source === "schedule") expect(store.scheduledOccurrences.get(id)?.settled).toBe(true);
       if (source === "inbound") expect(store.getInbound("message")?.state).toBe("completed");
     });
   });
@@ -324,42 +331,7 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     expect(orch.adapter.getThreadLiveState).not.toHaveBeenCalled(); expect(resume).not.toHaveBeenCalled();
   });
 
-  it("a confirmed archived schedule target still reaches its existing executor", async () => {
-    const { id, orch } = setup(platform, "schedule");
-    orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: true });
-    const execute = vi.spyOn(orch, "runScheduledPromptInner").mockImplementation(async (_row: unknown, context: any) => {
-      store.turnAttempts.complete(context.attempt, { id, target: "worker", status: "completed", finishedUtc: new Date().toISOString() });
-    });
-    await orch.runDurableScheduledPrompt(store.getScheduled("schedule"), store.scheduledOccurrences.get(id));
-    expect(execute).toHaveBeenCalledOnce();
-    expect(store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 2 });
-    expect(store.turnAttempts.get(id)?.resumeLookupFailure).toBeUndefined();
-    expect(orch.adapter.sendChoiceCard).not.toHaveBeenCalled();
-  });
-
-  it("automatic scheduled recovery keeps the occurrence's own model and folder", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const start = Date.parse("2026-12-22T12:00:00.000Z"); vi.setSystemTime(start);
-    const { id, orch, attempt } = setup(platform, "schedule", { model: "saved-job-model", cwd: "/saved/job-folder" });
-    orch.adapter.getThreadLiveState.mockRejectedValue(new Error("temporary platform failure"));
-    await automaticLookupFailure(orch, id);
-    orch.scheduleExecution = vi.fn((row: ScheduledPrompt) => ({ agentId: "codex", location: "local",
-      model: row.model, cwd: row.cwd, effort: null, fingerprint: attempt.identity }));
-    const execute = vi.spyOn(orch, "runScheduledPromptInner").mockImplementation(async (_row: unknown, context: any) => {
-      expect(context.operatorResume).toBe(false);
-      expect(context.stopped).toMatchObject({ promptStarted: true, acpSessionId: "original-acp" });
-      store.turnAttempts.complete(context.attempt, { id, target: "worker", status: "completed", finishedUtc: new Date().toISOString() });
-    });
-    vi.spyOn(orch, "runScheduledPrompt").mockImplementation(async (_schedule: unknown, key: any, manual: any) =>
-      orch.runDurableScheduledPrompt(store.getScheduled("schedule"), key, manual));
-    orch.adapter.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
-    vi.setSystemTime(start + 60_000); await reconcileLookup(orch); await orch.settleTrackedContinuations();
-    expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: "saved-job-model", cwd: "/saved/job-folder" }), expect.anything());
-    expect(store.turnAttempts.get(id)).toMatchObject({ state: "completed", generation: 2,
-      acpSessionId: "original-acp", spec: { model: "saved-job-model", cwd: "/saved/job-folder" } });
-  });
-
-  it.each(["dispatch", "schedule", "inbound"] as const)("retains %s, shows the real cause and permits existing Resume after recovery", async source => {
+  it.each(["dispatch", "inbound"] as const)("retains %s, shows the real cause and permits existing Resume after recovery", async source => {
     const { id, orch, watcher, logger, attempt } = setup(platform, source);
     const error = new Error(`${platform} lookup: synthetic rate limit with Retry-After`);
     const warn = vi.spyOn(logger, "warn");
@@ -367,7 +339,6 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
     expect(store.turnAttempts.get(id)).toMatchObject({ state: "suspended", generation: attempt.generation,
       acpSessionId: "original-acp", promptStarted: true });
-    if (source === "schedule") expect(store.scheduledOccurrences.get(id)?.settled).toBe(false);
     if (source === "inbound") expect(store.getInbound("message")?.state).not.toBe("completed");
     const card = store.listOpenChoiceCards(platform, "worker")[0]!;
     expect(card).toBeDefined();
@@ -387,20 +358,18 @@ describe.each(["discord", "google-chat"])("%s temporary platform lookup", platfo
     await orch.handleChoiceCardInteraction(click);
     expect(click.followUpEphemeral).toHaveBeenLastCalledWith(expect.stringMatching(/continuation requested/i));
     if (source === "dispatch") expect(requeue).toHaveBeenCalledWith(id, true);
-    if (source === "schedule") expect(schedule).toHaveBeenCalledWith("schedule", expect.objectContaining({ id }), true, undefined);
     if (source === "inbound") expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ messageId: "message", platform }), true, undefined);
     expect(store.turnAttempts.get(id)?.generation).toBe(attempt.generation);
     expect(orch.adapter.getThreadLiveState.mock.calls.every(([channel]: any) => channel.platform === platform)).toBe(true);
   });
 
   describe.each(["deleted", "locked", "archived"])("confirmed %s target", state => {
-    it.each(["dispatch", "schedule", "inbound"] as const)("preserves existing automatic %s settlement", async source => {
+    it.each(["dispatch", "inbound"] as const)("preserves existing automatic %s settlement", async source => {
       const { id, orch, attempt } = setup(platform, source);
       orch.adapter.getThreadLiveState.mockResolvedValue(state === "deleted" ? undefined : { locked: state === "locked", archived: state === "archived" });
       await orch.postParkedTurnNotice("worker", attempt, "original runtime refusal");
       expect(store.turnAttempts.get(id)?.state).toBe("cancelled");
       expect(orch.adapter.sendChoiceCard).not.toHaveBeenCalled();
-      if (source === "schedule") expect(store.scheduledOccurrences.get(id)?.settled).toBe(true);
       if (source === "inbound") expect(store.getInbound("message")?.state).toBe("completed");
     });
   });

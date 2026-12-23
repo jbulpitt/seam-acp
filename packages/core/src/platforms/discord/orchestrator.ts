@@ -15982,6 +15982,10 @@ export class Orchestrator {
       ? attempt.deliveryPayload : undefined;
     const adoptedChunks: string[] = [...(recordedStream?.texts ?? [])];
     const recordedChunks = [...adoptedChunks];
+    // The previous controller read text but recorded none of it, so only the
+    // bridge's result still has the opening. Post the whole reply from there.
+    const openingHeld = recordedChunks.length === 0 && attempt.submissions?.some(entry =>
+      entry.id === binding.submissionId && entry.observedUpdateTypes.includes("agent_message_chunk"));
     let adoptedText = "";
     let collectOnly = false;
     let catchingUp = false;
@@ -16028,7 +16032,10 @@ export class Orchestrator {
             return;
           case "agent-text":
             // The bridge's result has no link text, so it would never match there.
-            if (!event.fromLink) adoptedText += event.text;
+            if (!event.fromLink) {
+              if (openingHeld) return;
+              adoptedText += event.text;
+            }
             renderer.feed(event.text);
             return;
           case "tool-start":

@@ -4,6 +4,7 @@ import { ContextBudgetStore } from "./context-budget-store.js";
 import { ActionCardStore } from "./action-cards/store.js";
 import { TurnAttemptStore, inboundAttemptId } from "./dispatch/attempt-store.js";
 import type { DispatchSpec } from "./dispatch/types.js";
+import { authorLabel, BATCH_SEPARATOR, mergeAuthors, parkedAuthors, quoteLabels, type TurnAuthor } from "./turn-authors.js";
 import { ScheduledOccurrenceStore } from "./scheduled-prompts/occurrence-store.js";
 import { GoogleChatSpaceStore } from "../platforms/google-chat/space-store.js";
 import fs from "node:fs";
@@ -401,6 +402,7 @@ export class SessionStore {
       "ALTER TABLE inbound_admissions ADD COLUMN delivery_channel_json TEXT",
       "ALTER TABLE inbound_admissions ADD COLUMN user_action TEXT",
       "ALTER TABLE inbound_admissions ADD COLUMN interrupt_applied INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE inbound_admissions ADD COLUMN authors_json TEXT",
     ]) {
       try { this.db.exec(ddl); } catch { /* column already exists */ }
     }
@@ -955,6 +957,7 @@ export class SessionStore {
     const columns = new Set(this.db.prepare("PRAGMA table_info(parked_prompts)").all().map(c => (c as { name: string }).name));
     if (!columns.has("revision")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     if (!columns.has("delivery_channel_json")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN delivery_channel_json TEXT");
+    if (!columns.has("authors_json")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN authors_json TEXT");
   }
 
 
@@ -2490,10 +2493,10 @@ export class SessionStore {
         .prepare(
         `INSERT INTO parked_prompts
            (id, platform, channel_ref, parent_ref, location, kind, prompt,
-           author_id, author_name, notice_message_id, attachments_json, created_utc, revision, delivery_channel_json)
+           author_id, author_name, notice_message_id, attachments_json, created_utc, revision, delivery_channel_json, authors_json)
          VALUES
            (@id, @platform, @channelRef, @parentRef, @location, @kind, @prompt,
-            @authorId, @authorName, @noticeMessageId, @attachmentsJson, @createdUtc, @revision, @deliveryChannelJson)
+            @authorId, @authorName, @noticeMessageId, @attachmentsJson, @createdUtc, @revision, @deliveryChannelJson, @authorsJson)
          ON CONFLICT(platform, channel_ref) DO UPDATE SET
            id                 = excluded.id,
            parent_ref         = excluded.parent_ref,
@@ -2506,7 +2509,8 @@ export class SessionStore {
            attachments_json   = excluded.attachments_json,
            created_utc        = excluded.created_utc,
            revision           = excluded.revision,
-           delivery_channel_json = excluded.delivery_channel_json`
+           delivery_channel_json = excluded.delivery_channel_json,
+           authors_json       = excluded.authors_json`
       )
         .run({
           id: p.id,
@@ -2523,6 +2527,7 @@ export class SessionStore {
           createdUtc: p.createdUtc,
           revision: p.revision ?? 0,
           deliveryChannelJson: p.deliveryChannel ? JSON.stringify(p.deliveryChannel) : null,
+          authorsJson: p.authors ? JSON.stringify(p.authors) : null,
         });
       if (completedInboundMessageId) {
         const completed = this.db
@@ -2549,10 +2554,20 @@ export class SessionStore {
         return { parked: this.getParkedByChannel(p.platform, p.channelRef), duplicate: true };
       }
       const old = this.getParkedByChannel(p.platform, p.channelRef);
-      const merged: ParkedPrompt = old ? { ...old,
-        prompt: `${old.prompt}\n\n---\n\n${p.prompt}`,
-        attachments: [...old.attachments, ...p.attachments], revision: (old.revision ?? 0) + 1,
-      } : { ...p, revision: 1 };
+      let merged: ParkedPrompt = { ...p, revision: 1 };
+      if (old) {
+        const before = parkedAuthors(old), added = parkedAuthors(p);
+        const authors = mergeAuthors(before, added);
+        const shared = authors.length > 1;
+        // Once a second person joins, every part carries its author.
+        const kept = shared && before.length === 1
+          ? quoteLabels(old.prompt).split(BATCH_SEPARATOR).map(part => `${authorLabel(before[0]!)}\n${part}`).join(BATCH_SEPARATOR)
+          : old.prompt;
+        merged = { ...old, authors,
+          prompt: `${kept}${BATCH_SEPARATOR}${shared ? `${authorLabel(added[0]!)}\n${quoteLabels(p.prompt) || "(attachment only)"}` : p.prompt}`,
+          attachments: [...old.attachments, ...p.attachments], revision: (old.revision ?? 0) + 1,
+        };
+      }
       this.upsertParked(merged, inbound.messageId);
       return { parked: merged, duplicate: false };
     })();
@@ -2622,11 +2637,11 @@ export class SessionStore {
           `INSERT OR IGNORE INTO inbound_admissions
              (message_id, platform, channel_ref, parent_ref, session_record_id,
               author_id, author_name, prompt, attachments_json, state,
-              queue_epoch, created_utc, updated_utc, expected_acp_session_id, preemptive, command_result_json, delivery_channel_json, user_action)
+              queue_epoch, created_utc, updated_utc, expected_acp_session_id, preemptive, command_result_json, delivery_channel_json, user_action, authors_json)
            VALUES
              (@messageId, @platform, @channelRef, @parentRef, @sessionRecordId,
               @authorId, @authorName, @text, @attachmentsJson, 'pending',
-              NULL, @createdUtc, @createdUtc, @expectedAcpSessionId, @preemptive, @commandResultJson, @deliveryChannelJson, @userAction)`
+              NULL, @createdUtc, @createdUtc, @expectedAcpSessionId, @preemptive, @commandResultJson, @deliveryChannelJson, @userAction, @authorsJson)`
         )
         .run({
           ...input,
@@ -2638,6 +2653,7 @@ export class SessionStore {
           commandResultJson: input.commandResult ? JSON.stringify(input.commandResult) : null,
           deliveryChannelJson: input.deliveryChannel ? JSON.stringify(input.deliveryChannel) : null,
           userAction: input.userMessageAction ?? null,
+          authorsJson: input.authors ? JSON.stringify(input.authors) : null,
         });
         if (result.changes !== 1) return false;
       // A normal user message is a priority replacement, not FIFO. Make
@@ -2660,6 +2676,14 @@ export class SessionStore {
       return true;
     });
     return admit();
+  }
+
+  /** End one older message the way `admitInbound` does when a newer one replaces it. */
+  supersedeInbound(messageId: string): void {
+    this.turnAttempts.cancel(inboundAttemptId(messageId));
+    this.db.prepare(`UPDATE inbound_admissions SET state='completed', updated_utc=?
+      WHERE message_id=? AND state IN ('pending','running') AND command_result_json IS NULL`)
+      .run(new Date().toISOString(), messageId);
   }
 
   cancelUnstartedUserBatches(platform: string, channelRef: string): number {
@@ -7357,6 +7381,7 @@ interface ParkedRow {
   created_utc: string;
   revision: number;
   delivery_channel_json: string | null;
+  authors_json: string | null;
 }
 
 function parseParkedAttachments(raw: string): ParkedAttachment[] {
@@ -7391,6 +7416,7 @@ const mapParked = (r: ParkedRow): ParkedPrompt => ({
   createdUtc: r.created_utc,
   ...(r.revision ? { revision: r.revision } : {}),
   ...(r.delivery_channel_json ? { deliveryChannel: JSON.parse(r.delivery_channel_json) as ChannelRef } : {}),
+  ...(r.authors_json ? { authors: JSON.parse(r.authors_json) as TurnAuthor[] } : {}),
 });
 
 // --- durable inbound admission schema + row mapping (#180) -----------------
@@ -7534,6 +7560,7 @@ interface InboundAdmissionRow {
   preemptive: number;
   command_result_json: string | null;
   delivery_channel_json: string | null;
+  authors_json: string | null;
   created_utc: string;
   updated_utc: string;
 }
@@ -7578,6 +7605,7 @@ const mapInboundAdmission = (r: InboundAdmissionRow): InboundAdmission => ({
   preemptive: r.preemptive !== 0,
   ...(r.delivery_channel_json == null ? {} : { deliveryChannel: JSON.parse(r.delivery_channel_json) as ChannelRef }),
   ...(r.command_result_json === null ? {} : { commandResult: JSON.parse(r.command_result_json) as InboundCommandResult }),
+  ...(r.authors_json ? { authors: JSON.parse(r.authors_json) as TurnAuthor[] } : {}),
 });
 
 /** Defensive parse of the stored hops array — a corrupt row degrades to an

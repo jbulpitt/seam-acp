@@ -265,12 +265,12 @@ describe("SEAM_MIDTURN_REPLY_MODE config (#63)", () => {
     REPOS_ROOT: os.tmpdir(),
   };
 
-  it("defaults to 'abort' (ships dark — no behavior change)", () => {
-    expect(loadConfig({ env: baseEnv }).SEAM_MIDTURN_REPLY_MODE).toBe("abort");
+  it("queues by default", () => {
+    expect(loadConfig({ env: baseEnv }).SEAM_MIDTURN_REPLY_MODE).toBe("queue");
   });
 
-  it("accepts 'inbox' when explicitly set", () => {
-    expect(loadConfig({ env: { ...baseEnv, SEAM_MIDTURN_REPLY_MODE: "inbox" } }).SEAM_MIDTURN_REPLY_MODE).toBe("inbox");
+  it.each(["abort", "inbox"] as const)("accepts '%s' when explicitly set", mode => {
+    expect(loadConfig({ env: { ...baseEnv, SEAM_MIDTURN_REPLY_MODE: mode } }).SEAM_MIDTURN_REPLY_MODE).toBe(mode);
   });
 });
 

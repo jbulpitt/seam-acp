@@ -1,4 +1,5 @@
 import type { ChannelRef, MessageAttachment } from "../../platforms/chat-adapter.js";
+import type { TurnAuthor } from "../turn-authors.js";
 import type { GoogleChatCardsMessage } from "../../platforms/google-chat/card-renderer.js";
 
 export type InboundAdmissionState = "pending" | "running" | "completed";
@@ -53,6 +54,8 @@ export interface InboundAdmission {
   sessionRecordId: string;
   authorId: string;
   authorName: string | null;
+  /** Everyone whose words are in this message, when more than its author's. */
+  authors?: TurnAuthor[];
   text: string;
   attachments: MessageAttachment[];
   state: InboundAdmissionState;
@@ -77,6 +80,7 @@ export interface NewInboundAdmission {
   sessionRecordId: string;
   authorId: string;
   authorName?: string | null;
+  authors?: TurnAuthor[];
   text: string;
   attachments?: MessageAttachment[];
   createdUtc: string;

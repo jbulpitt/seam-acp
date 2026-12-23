@@ -17,7 +17,7 @@ async function runBatch(h: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe.each(["discord", "google-chat"])("%s user-message queue and explicit interrupt", platform => {
-  it("keeps ordinary messages preemptive by default without overlapping prompts", async () => {
+  it("keeps ordinary messages preemptive in abort mode without overlapping prompts", async () => {
     const h = await fixture(platform);
     await h.message("a", "ACTIVE"); await h.began.promise;
     await h.message("b", "REPLACEMENT");
@@ -26,6 +26,38 @@ describe.each(["discord", "google-chat"])("%s user-message queue and explicit in
     expect(h.prompts[1]).toContain("REPLACEMENT");
     expect(h.maxConcurrent()).toBe(1);
     expect(h.store.get(h.record.id)?.acpSessionId).toBe("same-acp");
+  });
+
+  it("queues ordinary messages when the deployment default is queue, unless the session turns it off", async () => {
+    const h = await fixture(platform, false, { config: { SEAM_MIDTURN_REPLY_MODE: "queue" } });
+    expect(h.host.messagesWhileBusy(h.channel)).toBe("queue");
+    await h.message("a", "ACTIVE"); await h.began.promise;
+    await h.message("b", "WAITS");
+    expect(pending(h)?.prompt).toBe("WAITS");
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
+    await h.command("off", "queue-mode", "off");
+    await h.message("c", "REPLACEMENT");
+    await wait(() => expect(h.prompts).toHaveLength(2));
+    expect(h.router.abortTurn).toHaveBeenCalledOnce();
+    expect(h.prompts[1]).toContain("REPLACEMENT");
+  });
+
+  it("closes the running turn's question when a typed answer is queued, but not for /queue", async () => {
+    const h = await fixture(platform, false, { config: { SEAM_MIDTURN_REPLY_MODE: "queue" } });
+    await h.message("a", "ACTIVE"); await h.began.promise;
+    // Spy once the turn runs: the first message closes older questions on its way in.
+    const cancel = vi.spyOn((h.host as any).elicitations, "cancelForSession").mockImplementation(async () => {
+      expect(pending(h)?.prompt).toContain("MY_ANSWER");
+      return 1;
+    });
+    await h.command("q", "queue", "LATER");
+    expect(cancel).not.toHaveBeenCalled();
+    await h.message("b", "MY_ANSWER");
+    await wait(() => expect(cancel).toHaveBeenCalledOnce());
+    expect(cancel).toHaveBeenCalledWith(h.record.id, "superseded", expect.any(String));
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
+    await runBatch(h);
+    expect(h.prompts[1]).toContain("LATER\n\n---\n\nMY_ANSWER");
   });
 
   it("runs an idle ordinary message in Queue mode and lets default-mode ordinary input clear a waiting batch", async () => {

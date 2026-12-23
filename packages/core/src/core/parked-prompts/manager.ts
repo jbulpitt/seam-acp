@@ -42,6 +42,7 @@ export class ParkedPromptManager {
   private readonly hostOf: NonNullable<ParkedPromptManagerOpts["hostOf"]>;
   private offReady?: () => void;
   private readonly firing = new Set<string>();
+  private readonly refire = new Set<string>();
   private readonly activeFires = new Set<Promise<void>>();
   private stopped = false;
 
@@ -103,15 +104,26 @@ export class ParkedPromptManager {
    */
   fireLocation(location: string): Promise<void> {
     if (this.stopped) return Promise.resolve();
-    if (this.firing.has(location)) return Promise.resolve();
+    // The pass in progress listed its rows already, so it runs once more for this request.
+    if (this.firing.has(location)) {
+      this.refire.add(location);
+      return Promise.resolve();
+    }
     this.firing.add(location);
-    const running = this.fireLocationInner(location);
+    const running = this.firePasses(location);
     const tracked = running.finally(() => {
       this.firing.delete(location);
       this.activeFires.delete(tracked);
     });
     this.activeFires.add(tracked);
     return tracked;
+  }
+
+  private async firePasses(location: string): Promise<void> {
+    do {
+      this.refire.delete(location);
+      await this.fireLocationInner(location);
+    } while (this.refire.has(location) && !this.stopped);
   }
 
   private async fireLocationInner(location: string): Promise<void> {

@@ -1,6 +1,7 @@
 import type { SessionRecord, StructuredLayout, StructuredPanel } from "../core/types.js";
 import type { MessagePage, MessagePageRequest } from "../core/message-reader.js";
 import type { ComponentAcknowledgement } from "./interaction-response.js";
+import type { TurnAuthor } from "../core/turn-authors.js";
 
 /** Reference to a channel or thread on a chat platform. */
 export interface ChannelRef {
@@ -55,6 +56,8 @@ export interface MessageAttachment {
   url: string;
   /** Original audio link when url points at retained bytes. */
   voiceSourceUrl?: string;
+  /** Who sent it, when a turn carries several people's files. */
+  speakerName?: string;
   filename: string;
   /** MIME type if the platform reported one. */
   contentType: string | null;
@@ -76,6 +79,8 @@ export interface IncomingMessage {
   deliveryChannel?: ChannelRef;
   /** Explicit user command; ordinary messages resolve the bound session setting. */
   userMessageAction?: "queue" | "interrupt";
+  /** Everyone whose words are in this message, when more than its author's. */
+  authors?: TurnAuthor[];
   /** False queues behind active work instead of replacing it. */
   preemptive?: boolean;
   authorId: string;

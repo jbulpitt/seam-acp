@@ -39,6 +39,8 @@ interface ArmedRecovery {
   /** Retries already spent per kind; indexes `backoffMsByKind` (#626). */
   kindRetries: Map<AdapterErrorKind, number>;
   text: string;
+  /** A tool ran since the last reply text. */
+  toolCalled?: boolean;
   result?: RemoteRecoveryResult;
   terminal: boolean;
   resultLimitExceeded: boolean;
@@ -90,6 +92,19 @@ function textChunk(message: JsonRpcRecord, sessionId: string): string | undefine
   return content?.type === "text" && typeof content.text === "string"
     ? content.text
     : undefined;
+}
+
+function textFrame(sessionId: string, text: string): string {
+  return `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+    sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+  } })}\n`;
+}
+
+/** The newlines still missing before text that follows a tool call. */
+function toolBreak(state: ArmedRecovery, next: string): string {
+  if (!state.toolCalled || !next) return "";
+  state.toolCalled = false;
+  return "\n\n".slice(/\n*$/.exec(state.text)![0].length + /^\n*/.exec(next)![0].length);
 }
 
 function terminalFor(message: JsonRpcRecord, id: string | number | undefined): boolean {
@@ -352,22 +367,29 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       const chunk = textChunk(message, state.acpSessionId);
       if (chunk !== undefined) {
         const text = state.replyGate ? state.replyGate.push(chunk) : chunk;
-        if (state.text.length + text.length <= MAX_RESULT_CHARS) state.text += text;
+        const gap = toolBreak(state, text);
+        if (state.text.length + gap.length + text.length <= MAX_RESULT_CHARS) state.text += gap + text;
         else state.resultLimitExceeded = true;
+        // Its own frame, so the agent's chunk reaches the controller unchanged.
+        const before = gap ? textFrame(state.acpSessionId, gap) : "";
         if (state.replyGate) {
           if (!text) return { forward: null };
           const params = record(message.params)!;
           const update = record(params.update)!;
           progress(slot, state, { ...update, content: { ...record(update.content), text } });
-          return { forward: `${JSON.stringify({ ...message, params: { ...params,
+          return { forward: `${before}${JSON.stringify({ ...message, params: { ...params,
             update: { ...update, content: { ...record(update.content), text } } } })}\n` };
         }
         progress(slot, state, record(message.params)?.update);
-        return { forward: line };
+        return { forward: before + line };
       }
 
       const params = record(message.params);
       if (message.method === "session/update" && params?.sessionId === state.acpSessionId) {
+        const update = record(params.update);
+        // A subagent's tools run while the main agent is still writing. Claude marks its calls.
+        if (update?.sessionUpdate === "tool_call" && state.text
+          && !record(record(update._meta)?.claudeCode)?.parentToolUseId) state.toolCalled = true;
         progress(slot, state, params.update);
       }
 
@@ -382,11 +404,10 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         line = `${JSON.stringify(message)}\n`;
       }
       if ("result" in message) {
-        const tail = state.replyGate?.flush() ?? "";
+        const held = state.replyGate?.flush() ?? "";
+        const tail = toolBreak(state, held) + held;
         state.text += tail;
-        const prefix = tail ? `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
-          sessionId: state.acpSessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: tail } },
-        } })}\n` : "";
+        const prefix = tail ? textFrame(state.acpSessionId, tail) : "";
         if (state.resultLimitExceeded) {
           finish(slot, state, "failed", {
             phase: "exhausted",

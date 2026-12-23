@@ -211,4 +211,48 @@ describe("a directive ahead of a report-back (#1347)", () => {
     expect(f.h.store.turnAttempts.get("report")?.outcome?.error).toBeUndefined();
     await vi.waitFor(() => expect(f.host.channelQueues.has(f.h.channel.id)).toBe(false));
   }, 15_000);
+
+  // #1351: a refused row stays pending, and the promotion picked it again until the process exited.
+  it.each([
+    { behind: "nothing", ids: ["urgent-one"] },
+    { behind: "a second directive", ids: ["urgent-one", "urgent-two"] },
+  ])("stops at the restart cutoff with $behind behind the running directive", async ({ ids }) => {
+    const f = await fixture("interrupt");
+    const running = f.held.URGENT_one = deferred();
+    f.gap.resolve();
+
+    const attempted: string[] = [];
+    const dispatch = f.host.dispatchInjectTurn.bind(f.host);
+    f.host.dispatchInjectTurn = async (spec: DispatchSpec, ...rest: unknown[]) => {
+      attempted.push(spec.id);
+      // Ends the endless picking of the old code, so this fails instead of hanging.
+      if (attempted.filter(id => id === "urgent-two").length > 5) f.h.store.turnAttempts.cancel("urgent-two");
+      return dispatch(spec, ...rest);
+    };
+
+    const held = await reportBehindBlocker(f);
+    const ticks = [];
+    for (const [index, id] of ids.entries()) {
+      ticks.push((await directive(f, id, index ? "URGENT_two" : "URGENT_one", index + 1)).tick);
+    }
+    f.blocker.resolve();
+    await vi.waitFor(() => expect(f.events).toContain("start:URGENT_one"));
+
+    // Shutdown order: intake closes, then the cutoff. The running directive's outcome is then refused.
+    f.h.watcher.stop();
+    f.host.suspendForRestart();
+    running.resolve();
+    await Promise.all([...held, ...ticks]);
+    await f.h.watcher.drain();
+
+    // Only the second directive's own tick tries it.
+    expect(attempted.filter(id => id === "urgent-two")).toHaveLength(ids.length - 1);
+    expect(turns(f)).toEqual(["start:URGENT_one", "end:URGENT_one"]);
+    expect(f.events).not.toContain("report:between");
+    expect(f.h.store.turnAttempts.get("report")).toMatchObject({ state: "pending", generation: 0 });
+    expect(f.h.store.turnAttempts.get("urgent-one")?.state).toBe("suspended");
+    if (ids.length > 1) {
+      expect(f.h.store.turnAttempts.get("urgent-two")).toMatchObject({ state: "pending", generation: 0 });
+    }
+  }, 15_000);
 });

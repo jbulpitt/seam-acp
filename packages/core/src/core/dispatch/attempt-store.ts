@@ -1303,13 +1303,15 @@ export class TurnAttemptStore {
     return settled;
   }
 
-  findByRemoteSlot(location: string, slot: number, submissionId?: string): TurnAttempt | null {
+  /** The session id keeps this to one conversation's rows, which are indexed. */
+  findByRemoteSlot(location: string, slot: number, acpSessionId: string, submissionId?: string): TurnAttempt | null {
     const row = this.db.prepare(`SELECT id FROM turn_attempts
-      WHERE json_extract(runtime_json, '$.remoteRecovery.location')=?
+      WHERE acp_session_id=?
+        AND json_extract(runtime_json, '$.remoteRecovery.location')=?
         AND json_extract(runtime_json, '$.remoteRecovery.slot')=?
         AND (? IS NULL OR json_extract(runtime_json, '$.remoteRecovery.submissionId')=?)
       ORDER BY updated_utc DESC LIMIT 1`)
-      .get(location, slot, submissionId ?? null, submissionId ?? null) as { id: string } | undefined;
+      .get(acpSessionId, location, slot, submissionId ?? null, submissionId ?? null) as { id: string } | undefined;
     return row ? this.get(row.id) : null;
   }
 

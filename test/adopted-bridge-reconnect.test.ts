@@ -963,6 +963,17 @@ describe("adopted turns across a bridge reconnect", () => {
     await finish(h);
   });
 
+  it("a handoff running here does not take the re-attached admin's turn as its own", async () => {
+    const { h } = await people("inbound", "42");
+    expect(h.orch.currentSpeaker("thread")).toBe("42");
+    const running = (h.orch as any).activeLiveDispatch as Map<string, string>;
+    running.set("thread", "handoff-1");
+    expect(h.orch.currentSpeaker("thread")).toBeUndefined();
+    expect(h.orch.currentAuthorId("thread")).toBeUndefined();
+    running.delete("thread");
+    await finish(h);
+  });
+
   it("still projects Done after an intermediate adopted card edit is rejected", async () => {
     const h = await setup();
     await drain();

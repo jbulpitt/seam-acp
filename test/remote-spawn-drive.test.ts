@@ -207,7 +207,7 @@ describe("remote spawn drives token + reachable MCP URL (#84)", () => {
     expect(plan.mcpServers.map((server) => server.name)).not.toContain("controllerOnly");
 
     const remoteSeam = seamEntry(plan.mcpServers);
-    expect(remoteSeam.url).toBe("https://reach.example/mcp");
+    expect(remoteSeam.url).toBe("https://reach.example/mcp?seamHost=mac");
     expect(remoteSeam.url.startsWith("http://127.0.0.1")).toBe(false);
     expect(remoteSeam.headers).toEqual([
       { name: "X-Seam-Session", value: expect.any(String) },
@@ -231,7 +231,7 @@ describe("remote spawn drives token + reachable MCP URL (#84)", () => {
     expect(params.env).toBeUndefined();
     const spawnedSeam = seamEntry(params.mcpServers);
     expect(spawnedSeam.headers).toEqual([{ name: "X-Seam-Session", value: remoteSeam.headers[0]!.value }]);
-    expect(spawnedSeam.url).toBe("https://reach.example/mcp");
+    expect(spawnedSeam.url).toBe("https://reach.example/mcp?seamHost=mac");
     expect(spawnedSeam.url).not.toContain("127.0.0.1");
     expect(localSpawnCalls).toHaveLength(0);
 
@@ -239,7 +239,7 @@ describe("remote spawn drives token + reachable MCP URL (#84)", () => {
     h.markSessionBridge(localRecord.id, "local");
     const localPlan = router.planRuntimeSpawn(localRecord);
     const localSeam = seamEntry(localPlan.mcpServers);
-    expect(localSeam.url).toBe("http://127.0.0.1:3000/mcp");
+    expect(localSeam.url).toBe("http://127.0.0.1:3000/mcp?seamHost=local");
     expect(localSeam.headers[0]!.name).toBe("X-Seam-Session");
     const localAgain = router.planRuntimeSpawn(localRecord);
     expect(seamEntry(localAgain.mcpServers).headers[0]!.value).toBe(localSeam.headers[0]!.value);

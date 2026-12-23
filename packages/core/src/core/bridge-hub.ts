@@ -350,10 +350,11 @@ export class BridgeHub {
     if (isLocalLocation(bridgeId)) {
       return buildSeamMcpServerEntry(port, token, {
         url: `http://127.0.0.1:${this.healthPort}/mcp`,
+        host: bridgeId,
       });
     }
-    const url = this.mcpUrlForRemote(bridgeId);
-    return buildSeamMcpServerEntry(port, token, url ? { url } : { url: resolveReachableMcpUrl({ port, healthPort: this.healthPort }) });
+    const url = this.mcpUrlForRemote(bridgeId) ?? resolveReachableMcpUrl({ port, healthPort: this.healthPort });
+    return buildSeamMcpServerEntry(port, token, { url, host: bridgeId });
   }
 
   async rpc(
@@ -427,6 +428,32 @@ export class BridgeHub {
       throw new Error(`bridge "${normalizeLocation(bridgeId)}" returned an invalid write result`);
     }
     return { path: result.path, size: result.size };
+  }
+
+  /** `callerHost` is where the calling agent runs; one launched without it uses the thread's. */
+  async hostPush(
+    sessionId: string,
+    input: { host: string; from: string; to: string },
+    callerHost = this.sessionBridge.get(sessionId)
+  ) {
+    if (!callerHost) throw new Error("calling agent session has no bridge host");
+    return this.copyHostFile(callerHost, input.from, input.host, input.to);
+  }
+
+  async hostPull(
+    sessionId: string,
+    input: { host: string; from: string; to: string },
+    callerHost = this.sessionBridge.get(sessionId)
+  ) {
+    if (!callerHost) throw new Error("calling agent session has no bridge host");
+    return this.copyHostFile(input.host, input.from, callerHost, input.to);
+  }
+
+  private async copyHostFile(sourceHost: string, from: string, targetHost: string, to: string) {
+    const file = await this.readHostFile(sourceHost, from);
+    const written = await this.writeHostFile(targetHost, to, file.bytesBase64);
+    if (written.size !== file.size) throw new Error("host file byte count mismatch");
+    return { sourceHost, targetHost, bytes: written.size, path: written.path };
   }
 
   /** Background catalog refresh; see CATALOG_FETCH_TIMEOUT_MS for the bound. */

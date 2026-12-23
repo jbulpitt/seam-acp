@@ -370,6 +370,35 @@ describe("park while remote bridge offline (#88)", () => {
     expect(pending).toEqual([]);
   });
 
+  it("firing a parked prompt leaves a running agent's host on the thread (#1299)", async () => {
+    const { orch, router } = makeOrch({ ready: true });
+    const markSessionBridge = vi.fn();
+    orch.setBridgeHub({
+      isBridgeReady: () => true,
+      onBridgeReady: () => () => {},
+      markSessionBridge,
+    } as any);
+    vi.spyOn(router, "runtimeLocation").mockReturnValue("local");
+    store.upsertParked({
+      id: "park-running",
+      platform: "discord",
+      channelRef: "thread-1",
+      parentRef: "channel-1",
+      location: "mac",
+      kind: "bridge_offline",
+      prompt: "go",
+      authorId: "u",
+      authorName: "Alex",
+      noticeMessageId: "notice-1",
+      attachments: [],
+      createdUtc: new Date().toISOString(),
+    });
+
+    await orch.fireParked(store.getParked("park-running")!);
+
+    expect(markSessionBridge).toHaveBeenCalledWith("discord:thread-1", "local");
+  });
+
   it("fire enqueues a live parked dispatch on the same host after writeAttachment", async () => {
     const rpc = vi.fn(async () => ({ path: "/Users/alex/proj/.seam-attachments/note.txt" }));
     const { orch } = makeOrch({ ready: true, rpc });

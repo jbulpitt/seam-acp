@@ -64,6 +64,7 @@ import { getSlashCommandAccess, getSlashAcknowledgement, type SlashCommandAccess
 import type {
   ChatAdapter,
   ChannelRef,
+  DeliveryNonceLookup,
   DeliveryNonceOptions,
   ComponentEvent,
   ChoiceInteraction,
@@ -16017,6 +16018,13 @@ export class Orchestrator {
       ? attempt.deliveryPayload : undefined;
     const adoptedChunks: string[] = [...(recordedStream?.texts ?? [])];
     const recordedChunks = [...adoptedChunks];
+    // The previous controller read text but recorded none of it, so only the
+    // bridge's result still has the opening. Hold new text and post the whole reply from there.
+    const openingHeld = recordedChunks.length === 0 && attempt.submissions?.some(entry =>
+      entry.id === binding.submissionId && entry.observedUpdateTypes.includes("agent_message_chunk"));
+    let heldText = "";
+    const withHeldText = (text: string): string => text.includes(heldText.trim()) ? text
+      : heldText.includes(text.trim()) ? heldText : `${heldText}\n\n${text}`;
     let adoptedText = "";
     let collectOnly = false;
     let catchingUp = false;
@@ -16026,20 +16034,26 @@ export class Orchestrator {
     if (adoptedPanel) this.attemptStatusPanels.set(attempt.id, adoptedPanel);
     if (recoveryRuntime && recoveryRecord) {
       let fenceCounter = 0;
+      const deliver = async (text: string): Promise<void> => {
+        if (collectOnly) this.store.turnAttempts.prepareStreamDelivery(attempt,
+          this.deliveryForChannel(target, attempt.source === "inbound" ? attempt.id.slice("inbound-".length) : undefined).channel.id, text, adoptedChunks.length);
+        else await this.sendStreamAttemptText(attempt, target, text, adoptedChunks.length);
+        const payload = this.store.turnAttempts.get(attempt.id)?.deliveryPayload;
+        if (payload?.kind === "messages") adoptedChunks.splice(0, adoptedChunks.length, ...payload.texts);
+        if (collectOnly) return;
+        const current = this.store.get(recoveryRecord!.id);
+        if (current) this.store.upsert({ ...current, updatedUtc: new Date().toISOString() });
+      };
       adoptedRenderer = new StreamingMessageRenderer(
-        async (text) => {
-          if (collectOnly) this.store.turnAttempts.prepareStreamDelivery(attempt,
-            this.deliveryForChannel(target, attempt.source === "inbound" ? attempt.id.slice("inbound-".length) : undefined).channel.id, text, adoptedChunks.length);
-          else await this.sendStreamAttemptText(attempt, target, text, adoptedChunks.length);
-          const payload = this.store.turnAttempts.get(attempt.id)?.deliveryPayload;
-          if (payload?.kind === "messages") adoptedChunks.splice(0, adoptedChunks.length, ...payload.texts);
-          if (collectOnly) return;
-          const current = this.store.get(recoveryRecord!.id);
-          if (current) this.store.upsert({ ...current, updatedUtc: new Date().toISOString() });
-        },
+        deliver,
         {
           logger: this.logger.child({ thread: target.id, turn: attempt.id }),
           handleFence: async (fence, notice) => {
+            // Recorded among the text around it, so the whole reply goes out in order.
+            if (openingHeld && collectOnly) {
+              await deliver(`\`\`\`${fence.lang}\n${fence.content}\n\`\`\`${notice ? `\n${notice}` : ""}`);
+              return true;
+            }
             if (fence.lang === ATTACH_FENCE_LANG) {
               // Text may repeat when its place in the result is unknown; a file must not.
               if (catchingUp && attachedFiles.has(fence.content.trim())) return true;
@@ -16063,7 +16077,10 @@ export class Orchestrator {
             return;
           case "agent-text":
             // The bridge's result has no link text, so it would never match there.
-            if (!event.fromLink) adoptedText += event.text;
+            if (!event.fromLink) {
+              if (openingHeld) { heldText += event.text; return; }
+              adoptedText += event.text;
+            }
             renderer.feed(event.text);
             return;
           case "tool-start":
@@ -16125,8 +16142,14 @@ export class Orchestrator {
       if (recoveryRuntime && !recoveryRecord) recoveryRuntime.releaseRecovery();
       this.remoteAdoptionFinishers.delete(attempt.id);
       if (!retained) child.detach();
-      if (cardSettlement) this.trackContinuation(cardSettlement.then(() => settle()));
-      else settle();
+      // No result will bring this text back. A stopping controller leaves it to the next re-attach.
+      const heldSettlement = heldText.trim() && !this.restartCutoff
+        ? this.awaitBoundedDispatchSettlement(attempt.id, "held-text", this.sendDeliveryPayload(target,
+            { kind: "message", text: heldText }, deliveryNonce(`held-${binding.submissionId}`), attempt.spec).then(() => {}))
+        : undefined;
+      if (cardSettlement || heldSettlement) {
+        this.trackContinuation(Promise.all([cardSettlement, heldSettlement]).then(() => settle()));
+      } else settle();
     };
     this.remoteAdoptionFinishers.set(attempt.id, finishAdoption);
     unsubscribeSettled = this.store.turnAttempts.onSettled(id => {
@@ -16146,6 +16169,7 @@ export class Orchestrator {
       if (result.status === "failed" && result.errorKind === "connection_closed") {
         // The agent process died mid-turn. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
+        if (adoptedRenderer && openingHeld) heldText = withHeldText(result.text);
         const cause = result.error || "the agent process exited before the turn finished";
         if (this.continueLostRemoteTurn(current, cause)) {
           void this.postResumeNotice(current.spec.target,
@@ -16168,7 +16192,7 @@ export class Orchestrator {
         }
         const start = adoptedText ? result.text.indexOf(adoptedText, through) : through;
         if (start >= 0) through = start + adoptedText.length;
-        const unseen = result.text.slice(through);
+        const unseen = openingHeld ? withHeldText(result.text) : result.text.slice(through);
         catchingUp = start < 0;
         if (unseen) adoptedRenderer.feed(!adoptedText && recordedChunks.length === 0 && binding.modelFallbackNotice
           ? `${binding.modelFallbackNotice}\n\n${unseen}` : unseen);
@@ -16198,6 +16222,7 @@ export class Orchestrator {
         finishedUtc: result.finishedUtc,
       };
       if (!this.store.turnAttempts.adoptRemoteResult(current, result, outcome)) return;
+      heldText = "";
       const identity = parseExecutionIdentity(current.identity);
       if (identity) this.plugins.turnActivity.emit({ type: "turn-completed", turnId: current.id, timestampMs: Date.now(),
         binding: { agentId: identity.agent, location: identity.location, account: identity.agent, ...(recoveryRecord ? { sessionId: recoveryRecord.id } : {}) } });
@@ -16879,7 +16904,8 @@ export class Orchestrator {
     channel: ChannelRef,
     payload: Exclude<DurableDeliveryPayload, { kind: "messages" }>,
     nonce: string,
-    turnOrigin?: DispatchSpec
+    turnOrigin?: DispatchSpec,
+    onUnsent?: () => void
   ): Promise<MessageRef | undefined> {
     const messageId = turnOrigin?.id.startsWith("inbound-") ? turnOrigin.id.slice("inbound-".length) : undefined;
     const admission = messageId ? this.store.getInbound(messageId) : null;
@@ -16890,7 +16916,7 @@ export class Orchestrator {
     if (payload.kind === "message") {
       await this.renderCapturedAgentText(authoring, payload.text, async (text) => {
         await this.adapter.sendMessage(channel, text, delivery);
-      }, turnOrigin, channel.platform === "google-chat" ? delivery : undefined);
+      }, turnOrigin, channel.platform === "google-chat" ? delivery : undefined, undefined, onUnsent);
       return;
     }
     if (payload.kind === "panel") {
@@ -17017,10 +17043,26 @@ export class Orchestrator {
       let message = reference ?? (audio.messageId ? { channel, id: audio.messageId } : undefined);
       if (!message && attempt.deliveryPayload && attempt.deliveryNonce && attempt.deliveryStartedUtc) {
         const parts = await this.deliveryParts(attempt.deliveryPayload, attempt.deliveryNonce);
-        const last = parts.at(-1);
-        if (!last || !this.adapter.findMessageByNonce) throw new Error("The final reply has no nonce-backed attachment destination.");
-        const found = await this.adapter.findMessageByNonce(channel, last.nonce, Date.parse(attempt.deliveryStartedUtc) - 300_000);
-        if (found.status !== "found") throw new Error(found.status === "indeterminate" ? found.reason : "The final Discord reply was not found for its speech attachment.");
+        if (!parts.length || !this.adapter.findMessageByNonce) throw new Error("The final reply has no nonce-backed attachment destination.");
+        const sinceMs = Date.parse(attempt.deliveryStartedUtc) - 300_000;
+        let found: DeliveryNonceLookup = { status: "absent" };
+        // Code blocks and files have no nonce, so use the last text message.
+        for (const part of parts.reverse()) {
+          found = await this.adapter.findMessageByNonce(channel, part.nonce, sinceMs);
+          if (found.status !== "absent") break;
+        }
+        if (found.status === "absent") {
+          // A reply of only blocks or files has no text message, so the audio gets its own.
+          if (!this.adapter.sendFile) throw new Error("The final Discord reply was not found for its speech attachment.");
+          const nonce = deliveryNonce(`reply-audio-${attemptId}`);
+          found = await this.adapter.findMessageByNonce(channel, nonce, sinceMs);
+          if (found.status === "indeterminate") throw new Error(found.reason);
+          const posted = found.status === "found" ? found.message
+            : await this.adapter.sendFile(channel, { ...file, speech: true }, { nonce, enforceNonce: true });
+          this.store.turnAttempts.markReplyAudioDelivered(attemptId, audio.requestKey, posted.id);
+          return true;
+        }
+        if (found.status === "indeterminate") throw new Error(found.reason);
         message = found.message;
       }
       if (!message) throw new Error("Prepared speech has no recorded final Discord reply.");
@@ -17101,6 +17143,7 @@ export class Orchestrator {
       }
       if (observed.status === "found") {
         if (part.payload.kind === "file") file = observed.message;
+        this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
         continue;
       }
       if (observed.status === "indeterminate") {
@@ -17111,7 +17154,10 @@ export class Orchestrator {
       try {
         // The same enforced nonce closes the lookup/send race at Discord: if a
         // concurrent create won, Discord returns it rather than creating another.
-        file = await this.sendDeliveryPart(channel, part.payload, part.nonce, attempt.spec);
+        let unsent = false;
+        file = await this.sendDeliveryPart(channel, part.payload, part.nonce, attempt.spec, () => { unsent = true; });
+        // A block or file has no nonce to find, so a retry must start after it. An unsent one stops the count here.
+        if (!unsent) this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
       } catch (err) {
         if (propagateError) throw err;
         const permanent = permanentDiscordDeliveryCause(err);
@@ -20007,12 +20053,13 @@ export class Orchestrator {
     turnOrigin?: DispatchSpec,
     delivery?: DeliveryNonceOptions,
     job?: { location: string; cwd: string },
+    onUnsent?: () => void,
   ): Promise<void> {
     text = agentChoiceOutput(text, turnOrigin);
     const parts = this.capturedAgentTextParts(text);
     let counter = 0;
     for (const part of parts) {
-      if ("fence" in part) await this.emitClosedFence(channel, part.fence, ++counter, { notice: part.notice, turnOrigin, delivery, job });
+      if ("fence" in part) await this.emitClosedFence(channel, part.fence, ++counter, { notice: part.notice, turnOrigin, delivery, job, onUnsent });
       else if (part.text.trim()) await postProse(part.text);
     }
     if (!text.trim()) await postProse(text);
@@ -20024,7 +20071,9 @@ export class Orchestrator {
     fence: CompletedFence,
     counter: number,
     opts: { notice?: string; preferredRoot?: string | null; turnOrigin?: DispatchSpec; delivery?: DeliveryNonceOptions;
-      job?: { location: string; cwd: string } } = {}
+      job?: { location: string; cwd: string };
+      /** Called when a failed send was only logged. */
+      onUnsent?: () => void } = {}
   ): Promise<void> {
     // Explicit file-attach signal: a fence tagged `seam-attach` whose body is a
     // workspace file path. Upload the real file (resolved against the thread's
@@ -20055,7 +20104,7 @@ export class Orchestrator {
     }
 
     if (fence.lang === CHOICE_FENCE_LANG) {
-      await this.emitChoiceFence(channel, fence, opts.turnOrigin);
+      await this.emitChoiceFence(channel, fence, opts.turnOrigin, opts.onUnsent);
       return;
     }
 
@@ -20073,7 +20122,7 @@ export class Orchestrator {
       ...(this.adapter.sendFile ? { sendFile: async (file: { data: Buffer; filename: string; mimeType: string }) => {
         await this.adapter.sendFile!(channel, file);
       } } : {}),
-      fallback: notice => this.emitFenceInline(channel, fence, { notice: notice ?? opts.notice }),
+      fallback: notice => this.emitFenceInline(channel, fence, { ...opts, notice: notice ?? opts.notice }),
     } })) return;
 
     // Inline-rendered total size = ```lang\n<content>\n``` plus optional
@@ -20101,7 +20150,7 @@ export class Orchestrator {
     channel: ChannelRef,
     fence: CompletedFence,
     opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions; turnOrigin?: DispatchSpec;
-      job?: { location: string; cwd: string } }
+      job?: { location: string; cwd: string }; onUnsent?: () => void }
   ): Promise<void> {
     const note = opts.notice ? `\n\n${opts.notice}` : "";
     if (!this.adapter.sendFile) {
@@ -20159,7 +20208,7 @@ export class Orchestrator {
         const cause = err instanceof Error ? err.message : String(err);
         await this.adapter
           .sendMessage(channel, `_(couldn't read \`${reqPath}\` from the host: ${cause})_${note}`)
-          .catch(() => {});
+          .catch(() => opts.onUnsent?.());
         return;
       }
     }
@@ -20198,7 +20247,7 @@ export class Orchestrator {
       this.logger.warn({ err, realPath: resolved.realPath }, "seam-attach read/upload failed");
       await this.adapter
         .sendMessage(channel, `_(Failed to read \`${reqPath}\` for attachment.)_${note}`)
-        .catch(() => {});
+        .catch(() => opts.onUnsent?.());
     }
   }
 
@@ -20770,7 +20819,8 @@ export class Orchestrator {
     }
   }
 
-  private async emitChoiceFence(channel: ChannelRef, fence: CompletedFence, turnOrigin?: DispatchSpec): Promise<void> {
+  private async emitChoiceFence(channel: ChannelRef, fence: CompletedFence, turnOrigin?: DispatchSpec,
+    onUnsent?: () => void): Promise<void> {
     const record = this.store.getByChannel(channel.platform, channel.id);
     const refusal = agentChoiceRefusal(turnOrigin ?? (record ? this.choiceTurnOrigin(record) : undefined));
     if (refusal) {
@@ -20797,7 +20847,7 @@ export class Orchestrator {
     const specForPublish = wantedIngress ? { ...parsed.spec, ingress: undefined } : parsed.spec;
     const result = await this.createChoice(record, specForPublish, turnOrigin);
     if (!result.ok) {
-      await this.adapter.sendMessage(channel, `_(Choice card not published: ${result.error})_`).catch(() => {});
+      await this.adapter.sendMessage(channel, `_(Choice card not published: ${result.error})_`).catch(() => onUnsent?.());
       return;
     }
     this.logger.info({ choiceId: result.choiceId, channel: channel.id }, "choice: published via seam-choice fence");
@@ -21413,7 +21463,7 @@ export class Orchestrator {
   private async emitFenceInline(
     channel: ChannelRef,
     fence: CompletedFence,
-    opts: { notice?: string } = {}
+    opts: { notice?: string; onUnsent?: () => void } = {}
   ): Promise<void> {
     const body = `\`\`\`${fence.lang}\n${fence.content}\n\`\`\``;
     const text = opts.notice ? `${body}\n\n${opts.notice}` : body;
@@ -21421,6 +21471,7 @@ export class Orchestrator {
       await this.adapter.sendMessage(channel, text);
     } catch (err) {
       this.logger.warn({ err }, "fence inline send failed");
+      opts.onUnsent?.();
     }
   }
 
@@ -21433,7 +21484,7 @@ export class Orchestrator {
     channel: ChannelRef,
     fence: CompletedFence,
     counter: number,
-    opts: { notice?: string } = {}
+    opts: { notice?: string; onUnsent?: () => void } = {}
   ): Promise<void> {
     if (!this.adapter.sendFile) {
       await this.emitFenceInline(channel, fence, opts);
@@ -21471,6 +21522,7 @@ export class Orchestrator {
       }
     } catch (err) {
       this.logger.warn({ err, filename }, "fence upload failed");
+      opts.onUnsent?.();
     }
   }
 

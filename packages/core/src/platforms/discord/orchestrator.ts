@@ -7599,17 +7599,20 @@ export class Orchestrator {
     caller: SessionRecord,
     target: SessionRecord,
     outcome: ConfigureThreadSuccess
-  ): Promise<{ confirmationPosted: boolean; threadIdentityUpdated: boolean; warning?: string }> {
+  ): Promise<{ confirmationPosted: boolean; threadIdentityUpdated: boolean; threadTitlePending: boolean; warning?: string }> {
     const channel: ChannelRef = {
       platform: target.platform,
       id: target.channelRef,
       ...(target.parentRef ? { parentId: target.parentRef } : {}),
     };
-    const threadIdentityUpdated = outcome.threadIdentityUpdated !== false;
+    const threadTitlePending = this.identityEffects.namePending(target.id);
+    const refused = !threadTitlePending && this.identityEffects.nameRefused(target.id);
+    const threadIdentityUpdated = !threadTitlePending && !refused && outcome.threadIdentityUpdated !== false;
     const presentationWarnings: string[] = [];
 
-    if (!threadIdentityUpdated) {
-      presentationWarnings.push("thread name was left untouched because its exact stored prefix boundary is unavailable");
+    if (!threadIdentityUpdated && !threadTitlePending) {
+      presentationWarnings.push(refused ? "Discord refused the thread rename"
+        : "thread name was left untouched because its exact stored prefix boundary is unavailable");
     }
 
     const displayField = (field: { before: string; after: string; changed: boolean }) =>
@@ -7626,6 +7629,10 @@ export class Orchestrator {
     const profile = this.router.getProfile(outcome.applied.agent, outcome.applied.location);
     const brandIconURL = this.plugins.statusCards.decorate({ state: "Done", agentId: outcome.applied.agent, provider: profile?.provider, profileBrand: profile?.brand,
       model: outcome.applied.model, style: "full", gifOn: false }).icon;
+    const notes = [
+      ...outcome.warnings.map((warning) => `⚠️ ${warning}`),
+      ...(threadTitlePending ? ["⏳ The thread title will follow when Discord allows it."] : []),
+    ];
     const panel: StructuredPanel = {
       color: 0x57f287,
       title: "✅ Thread configuration confirmed",
@@ -7642,9 +7649,7 @@ export class Orchestrator {
         { name: "Fast", value: displayField(outcome.changes.fastMode), inline: true },
         { name: "Runtime", value: runtime },
       ],
-      ...(outcome.warnings.length
-        ? { description: outcome.warnings.map((warning) => `⚠️ ${warning}`).join("\n") }
-        : {}),
+      ...(notes.length ? { description: notes.join("\n") } : {}),
       footer: `Set via Seam MCP from thread ${caller.channelRef}`,
     };
 
@@ -7667,6 +7672,7 @@ export class Orchestrator {
     return {
       confirmationPosted,
       threadIdentityUpdated,
+      threadTitlePending,
       ...(presentationWarnings.length ? { warning: presentationWarnings.join("; ") } : {}),
     };
   }
@@ -10646,6 +10652,8 @@ export class Orchestrator {
             const emsg = `${err instanceof Error ? err.message : String(err)}${
               restored && !restored.ok ? ` Overlay rollback failed: ${restored.error}` : ""}`;
             this.store.upsert(snapshot, { source: "Orchestrator.executeDispatch", cause: `migration rebuild rollback: ${emsg}` });
+            void this.identityEffects.flush(snapshot.id).catch(nameErr =>
+              this.logger.warn({ err: nameErr, dispatch: spec.id }, "thread name publication after migration rollback failed"));
             await parkForSignIn(err, emsg);
             await this.adapter.sendMessage(
               target,

@@ -127,7 +127,7 @@ describe("host-owned agent identity", () => {
     statusCards.register(plugin.id, plugin.contributions!.statusCards!, {} as never);
     const sendPanel = vi.fn(async () => ({}));
     const orchestrator = Object.assign(Object.create(Orchestrator.prototype), {
-      router, plugins: { statusCards }, adapter: { sendPanel }, logger,
+      router, plugins: { statusCards }, adapter: { sendPanel }, logger, identityEffects: { namePending: () => false, nameRefused: () => false },
     }) as Orchestrator;
     const unchanged = { before: "fixture", after: "fixture", changed: false };
     const result = await orchestrator.presentThreadConfigurationChange({ channelRef: "caller" } as never,

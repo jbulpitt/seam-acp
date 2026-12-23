@@ -985,6 +985,7 @@ async function main(): Promise<void> {
           ...outcome,
           confirmationPosted: presentation.confirmationPosted,
           threadIdentityUpdated: presentation.threadIdentityUpdated,
+          threadTitlePending: presentation.threadTitlePending,
           warnings: presentation.warning
             ? [...outcome.warnings, presentation.warning]
             : outcome.warnings,

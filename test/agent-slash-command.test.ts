@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
@@ -17,26 +18,31 @@ async function host() {
   return h;
 }
 
-/** Sends typed messages one turn at a time and returns what the agent received for each. */
-function typist(h: Host, router = h.makeRouter()) {
+function thread(h: Host, router = h.makeRouter()) {
   const orch = h.makeOrchestrator(router, {
     sendPanel: async (channel: unknown) => ({ channel, id: "fixture-card" }),
   });
+  const channel = { platform: "discord", id: h.record.channelRef };
   const prompts = async () => (await h.requests().catch(() => []))
     .filter(row => row.method === "session/prompt").map(row => row.params.prompt);
-  let sent = 0;
-  return async (text: string, extra: Record<string, unknown> = {}) => {
+  /** Runs `start` and returns what the agent received for that one turn. */
+  const turn = async (start: () => unknown) => {
     const before = (await prompts()).length;
-    const channel = { platform: "discord", id: h.record.channelRef };
-    await orch.submitUserMessage({ channel, messageId: `typed-${++sent}-${before}`, authorId: "fixture-user",
-      authorIsBot: false, text, ...extra });
+    await start();
     await vi.waitFor(async () => {
       expect(await prompts()).toHaveLength(before + 1);
       expect(orch.isChannelBusy(channel)).toBe(false);
     }, { timeout: 10_000 });
     return (await prompts()).at(-1) as Array<{ type: string; text: string }>;
   };
+  let sent = 0;
+  const send = (text: string, extra: Record<string, unknown> = {}) => turn(() => orch.submitUserMessage({
+    channel, messageId: `typed-${++sent}-${randomUUID()}`, authorId: "fixture-user", authorIsBot: false, text, ...extra }));
+  return { orch, channel, turn, send };
 }
+
+/** Sends typed messages one turn at a time. */
+const typist = (h: Host, router = h.makeRouter()) => thread(h, router).send;
 
 const withPreamble = (text: string) => [{ type: "text", text: expect.toSatisfy((sent: string) =>
   sent.startsWith("<seam-harness>") && sent.endsWith(`</seam-harness>\n\n${text}`)) }];
@@ -54,6 +60,38 @@ describe("an agent's own slash command (#1382)", () => {
       // Waiting messages run together carry their authors and are not one command.
       const batch = "/review\n\nalso check the tests";
       expect(await send(batch, { authors: [{ id: "fixture-user", name: "Fixture" }] })).toEqual(withPreamble(batch));
+    } finally { await h.close(); }
+  }, 40_000);
+
+  it("stays text for a restricted participant and an unknown author", async () => {
+    const h = await host();
+    try {
+      const { orch, channel, turn, send } = thread(h);
+      Object.assign((orch as any).config, {
+        SEAM_PARTICIPANT_USER_IDS: new Set(["student", "both"]), SEAM_CONFIG_ADMIN_USER_IDS: new Set(["both"]) });
+      expect(await send("/review", { authorId: "student" })).toEqual(withPreamble("/review"));
+      expect(await send("/review", { authorId: "unknown" })).toEqual(withPreamble("/review"));
+      // Admin wins over participant, as everywhere else.
+      expect(await send("/review", { authorId: "both" })).toEqual([{ type: "text", text: "/review" }]);
+      // A message replayed from its saved admission is judged by the author saved with it.
+      for (const [authorId, expected] of [["unknown", withPreamble("/review")], ["student", withPreamble("/review")],
+        ["fixture-user", [{ type: "text", text: "/review" }]]] as const) {
+        const messageId = `replayed-${authorId}`;
+        h.store.admitInbound({ messageId, platform: channel.platform, channelRef: channel.id, parentRef: null,
+          sessionRecordId: h.record.id, authorId, text: "/review", attachments: [],
+          createdUtc: new Date().toISOString() });
+        expect(await turn(() => (orch as any).startRecoveredInbound(h.store.getInbound(messageId))), authorId)
+          .toEqual(expected);
+      }
+    } finally { await h.close(); }
+  }, 40_000);
+
+  it("is only a typed message: a preset's opening turn keeps the preamble", async () => {
+    const h = await host();
+    try {
+      const { orch, channel, turn } = thread(h);
+      expect(await turn(() => (orch as any).startPresetOpeningTurn(channel, h.record,
+        { instructions: "/review" }, "fixture-user"))).toEqual(withPreamble("/review"));
     } finally { await h.close(); }
   }, 40_000);
 

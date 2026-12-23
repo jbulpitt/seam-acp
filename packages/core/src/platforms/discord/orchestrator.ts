@@ -4732,7 +4732,8 @@ export class Orchestrator {
       );
       const seamMcp = sessionHasSeamMcp(this.router.reuseMcpServers(record.id));
       const seamFences = true; // live user-turn loop runs emitClosedFence
-      const canAuthorChoice =
+      // Known, and not a restricted participant.
+      const unrestricted =
         Boolean(authorId) &&
         !isRestrictedParticipant(
           authorId!,
@@ -4740,15 +4741,17 @@ export class Orchestrator {
           this.config.SEAM_CONFIG_ADMIN_USER_IDS
         );
       extraRules.push(
-        ...choiceAuthoringRules({ fence: seamFences && canAuthorChoice, mcp: seamMcp && canAuthorChoice })
+        ...choiceAuthoringRules({ fence: seamFences && unrestricted, mcp: seamMcp && unrestricted })
       );
       // Add local time and a valid gap from the last update to the new preamble.
       // Resume prompts bypass it; gaps of one second or less are omitted.
       const nowMs = Date.now();
       const lastTurnMs = Date.parse(record.updatedUtc ?? "");
       // An agent reads its command only at the start of the prompt, so it goes without the preamble;
-      // the next ordinary message carries it again. A batch of waiting messages (`authors`) is not one command.
-      const agentCommand = !msg.authors && msg.text.startsWith("/") && activeRuntime.advertisesCommand(msg.text);
+      // the next ordinary message carries it again. Only one person's typed (admitted) message is a command,
+      // and not a restricted participant's: some commands change things for everyone on the host.
+      const agentCommand = Boolean(admission) && !msg.authors && unrestricted
+        && msg.text.startsWith("/") && activeRuntime.advertisesCommand(msg.text);
       let promptText = humanResume || agentCommand ? msg.text : withHarnessPreamble(msg.text, extraRules, speaker, {
         inboxAwareness: this.config.SEAM_INBOX_PREAMBLE_ENABLED,
         seamMcp,

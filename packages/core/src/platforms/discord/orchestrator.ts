@@ -1256,6 +1256,12 @@ export class Orchestrator {
       // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
       const gone = this.store.turnAttempts.get(id);
       if (gone?.state === "cancelled" && gone.source === "inbound") this.finishCancelledInbound(gone);
+      // Normally the queue link starts the next batch. After the watchdog dropped the link, only this does.
+      if (gone?.state === "completed" && gone.source === "inbound") {
+        this.trackContinuation(Promise.resolve()
+          .then(() => this.tryFireParked(gone.spec.target, this.platformForAttempt(gone)))
+          .catch(err => this.logger.warn({ err, attemptId: id }, "waiting batch after a completed turn failed")));
+      }
       if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
         this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
           `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
@@ -2070,7 +2076,9 @@ export class Orchestrator {
     return this.store.listInboundNonterminal(id).some(row => {
       if (row.platform !== platform || row.commandResult) return false;
       const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
-      return attempt ? attempt.state !== "cancelled" : !this.failedSetups?.has(row.messageId);
+      // A finished turn still owns the thread through its queue link until its answer is posted.
+      return attempt ? attempt.state !== "cancelled" && attempt.state !== "completed"
+        : !this.failedSetups?.has(row.messageId);
     });
   }
 
@@ -2089,7 +2097,7 @@ export class Orchestrator {
     const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
     // Unclaimed: queued or awaiting boot recovery. A legacy `running` row is never replayed.
     if (!attempt) return row.state === "pending" && !this.failedSetups?.has(row.messageId);
-    if (attempt.state !== "suspended") return attempt.state !== "cancelled";
+    if (attempt.state !== "suspended") return attempt.state !== "cancelled" && attempt.state !== "completed";
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The bridge still holds it, even while disconnected or silent.
     if (attempt.remoteRecovery) return true;
@@ -3652,7 +3660,8 @@ export class Orchestrator {
       let a = scheduledAttempt ? this.store.turnAttempts.get(scheduledAttempt.id)
         : msg.messageId ? this.store.turnAttempts.get(inboundAttemptId(msg.messageId)) : null;
       // A refused resume needs a person; unmarked, it would read as work still coming.
-      if (!scheduledAttempt && a?.state === "suspended" && !a.stalledReason && !a.remoteRecovery
+      if (!scheduledAttempt && a?.state === "suspended" && !a.remoteRecovery
+        && (!a.stalledReason || a.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))
         && err instanceof DispatchSuspendedError && err.suspension === "defect") {
         this.store.turnAttempts.markStalled(a.id, err.reason);
         a = this.store.turnAttempts.get(a.id);
@@ -8594,7 +8603,14 @@ export class Orchestrator {
     const record = this.recordForChannel(channelRef, platform) ?? this.store.get(channelRef);
     channelRef = record?.channelRef ?? channelRef;
     platform = record?.platform ?? platform;
-    if (this.isChannelBusy({ platform, id: channelRef })) return;
+    if (this.isChannelBusy({ platform, id: channelRef })) {
+      const waiting = this.store.getParkedByChannel(platform, channelRef);
+      if (waiting?.kind === "user_queue" && !this.intakeStopped && !this.hasWorkInProgress({ platform, id: channelRef })) {
+        await this.editParkedNotice(waiting,
+          "📥 Queued — the turn ahead needs you. Use its card, or send another message to run this now.");
+      }
+      return;
+    }
     // #174: once admission is closed, RETAIN the parked row instead of
     // deleting it and starting a turn. Firing here would admit a brand-new
     // channel turn after the quiesce snapshot; deleting without firing would
@@ -16567,7 +16583,7 @@ export class Orchestrator {
           : await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel);
         if (blocked !== "ok") {
           // An unreachable thread is retried by the lookup timer; the rest need a person.
-          if (blocked !== "unreachable" && !a.stalledReason) {
+          if (blocked !== "unreachable" && (!a.stalledReason || a.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))) {
             this.store.turnAttempts.markStalled(a.id, `not resumed after a restart (${blocked})`);
           }
           continue;

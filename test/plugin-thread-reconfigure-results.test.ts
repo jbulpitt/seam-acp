@@ -87,7 +87,8 @@ describe("bulk apply that outlasts the caller", () => {
     let finish!: (rows: BulkRow[]) => void; let fail!: (error: Error) => void;
     const ports = { preview: vi.fn(), apply: vi.fn(() => new Promise<BulkRow[]>((done, refuse) => { finish = done; fail = refuse; })) };
     const plugin = createThreadReconfigurePlugin(ports);
-    await plugin.activate!({ storage: { path: () => file } } as never);
+    const warn = vi.fn();
+    await plugin.activate!({ storage: { path: () => file }, logger: { warn } } as never);
     const call = async (name: string) => (await plugin.contributions.mcp!.find(c => c.descriptor.name === name)!.handle({
       actor, threadId: "origin", args: { id: "preview" },
     }, {} as never)).content.map(c => c.text).join("\n");
@@ -98,7 +99,7 @@ describe("bulk apply that outlasts the caller", () => {
       const early = await answer;
       expect(early).toContain("Preview ID preview"); expect(early).toContain("Still applying");
     } finally { vi.useRealTimers(); }
-    return { call, finish, fail, ports, saved: () => JSON.parse(fs.readFileSync(file, "utf8"))[0] };
+    return { dir, warn, call, finish, fail, ports, saved: () => JSON.parse(fs.readFileSync(file, "utf8"))[0] };
   }
 
   it("answers with the id, then shows the results on the page", async () => {
@@ -112,7 +113,16 @@ describe("bulk apply that outlasts the caller", () => {
   });
   it("keeps the real cause when the background apply stops", async () => {
     const h = await started();
-    h.fail(new Error("database is closed"));
+    const error = new Error("database is closed");
+    h.fail(error);
     await vi.waitFor(async () => expect(await h.call("thread_reconfiguration_page")).toContain("Apply stopped: database is closed"));
+    expect(h.warn).toHaveBeenCalledWith({ err: error, preview: "preview" }, "bulk apply stopped");
+  });
+  it("logs results it could not save", async () => {
+    const h = await started();
+    fs.rmSync(h.dir, { recursive: true });
+    h.finish([{ ...planned, status: "changed", saved: true, runtime: "next-acquisition" }]);
+    await vi.waitFor(() => expect(h.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ preview: "preview" }), "bulk apply results not saved"));
   });
 });

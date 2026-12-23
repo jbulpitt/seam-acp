@@ -282,6 +282,12 @@ describe("bulk thread configuration production facade", () => {
     expect(most).toBe(5);
     expect(p.rows.map(r => r.before.id)).toEqual(h.store.listSessionsUncapped().map(r => r.channelRef));
   });
+  it.each([undefined, "fixture"])("applies a row renamed since its preview unless the request filters by name=%s", async name => {
+    const h = await fixture(1); const p = await h.preview({ scope: "all", targetModel: "new", name });
+    h.meta.get("1000")!.name = "Fixture 0 renamed";
+    const [row] = await h.service.apply(actor, p);
+    expect(row!.status).toBe(name ? "skipped" : "changed");
+  });
   it("does not make apply wait for a held thread rename", async () => {
     const h = await fixture(2); const p = await h.preview();
     h.identity.mockImplementation(() => new Promise<void>(() => {}));

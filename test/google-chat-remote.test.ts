@@ -290,7 +290,7 @@ describe("Google Chat sessions use the existing host binding", () => {
     h.hub.writeAttachment.mockRejectedValue(new Error("ENOSPC: no space left on device"));
     h.reconnect(); await h.fired();
     await vi.waitFor(() => expect(h.store.turnAttempts.list("suspended")).toHaveLength(1));
-    await vi.waitFor(() => expect(h.request.mock.calls.some(([, req]) => JSON.stringify(req.data).includes("ENOSPC"))).toBe(true));
+    await vi.waitFor(() => expect(h.request.mock.calls.some(([, req]) => String(JSON.stringify(req.data)).includes("ENOSPC"))).toBe(true));
     expect(h.prompts).toEqual([]);
     const [attempt] = h.store.turnAttempts.list("suspended");
     expect(attempt!.spec.files).toEqual([

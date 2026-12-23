@@ -14,8 +14,8 @@ root. Automatic launches use that message as the first prompt and title.
 `/new` creates an empty session and replies with its Space link.
 
 Every native thread inside that Space shares the same session. By default a new
-message interrupts the running turn, as in Discord; its predecessor's card settles
-as cancelled. Queue mode, described below, waits instead. A top-level prompt gets top-level output; a native-thread prompt gets its status,
+message waits for the running turn, as in Discord. In Interrupt mode, described
+below, it replaces that turn, whose card settles as cancelled. A top-level prompt gets top-level output; a native-thread prompt gets its status,
 text and files in that thread. Each admitted prompt retains its own target
 through queuing, controller restart and bridge reattachment. Previously admitted
 work that has not been superseded recovers in admission order. Native-thread
@@ -412,17 +412,24 @@ deployment's terms of service or privacy policy.
 
 ## Messages while busy, queue and interrupt
 
-`/queue-mode on` makes ordinary messages wait while the session is busy or has
-a waiting batch. `/queue-mode off` restores Interrupt mode. Bare `/queue-mode`
+Queue mode is the default: ordinary messages wait while the session is busy or
+has a waiting batch. A turn waiting for a person (sign-in, or Resume/Cancel) is
+not busy: a new message replaces it, and a waiting batch still runs. `/queue-mode off` switches the session to Interrupt mode and
+`/queue-mode on` switches it back. Bare `/queue-mode`
 shows the effective mode with Enable Queue and Disable Queue buttons. Changing
 mode preserves ACP context, active work and already queued contributions. Without
-a session override, an explicit global cooperative inbox setting remains in use.
+a session override, the deployment's `SEAM_MIDTURN_REPLY_MODE` applies: `queue`
+(default), `abort` for Interrupt, or `inbox`. If the agent is waiting on a question,
+a queued message closes that question so the turn can end.
 
 `/queue <prompt>` always appends to the pending user-message batch, in either
 mode. Ordinary messages in Queue mode join that batch. Contributions keep admission
 order with `\n\n---\n\n` separators; files with the same filename stay distinct.
 When idle and the host is ready, the batch is claimed and runs once. An append
 that arrives after that claim starts a separate batch.
+
+The batch answers where its first message was sent. A message from another topic
+that joins it gets a short notice saying so.
 
 `/interrupt <prompt>` clears the pending user-message batch, cancels active work
 through the normal preemptive path and submits the replacement in the same ACP

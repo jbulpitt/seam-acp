@@ -715,7 +715,8 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     if (state === "completed") attempts.complete(a, { id: a.id, target: "worker", status: "completed", finishedUtc: new Date().toISOString() });
     if (state === "cancelled") attempts.cancel(a.id);
     expect(h.store.releaseUnstartedInbound("1", 0, new Date().toISOString())).toBe(false);
-    expect(h.store.getInbound("1")?.state).toBe("running");
+    // Cancelling a turn closes its admission; nothing returns it to pending.
+    expect(h.store.getInbound("1")?.state).toBe(state === "cancelled" ? "completed" : "running");
     expect(attempts.get(a.id)?.state).toBe(state);
   });
 

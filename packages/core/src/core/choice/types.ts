@@ -5,6 +5,7 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { StructuredPanel } from "../types.js";
+import { isRestrictedParticipant } from "../../config.js";
 
 export const CHOICE_FENCE_LANG = "seam-choice";
 export const CHOICE_CUSTOM_ID_PREFIX = "choice:";
@@ -465,8 +466,7 @@ export function isChoiceAuthoringRefused(
   participantIds: ReadonlySet<string> | undefined,
   adminIds: ReadonlySet<string> | undefined
 ): boolean {
-  if (!authorId) return false;
-  return Boolean(participantIds?.has(authorId) && !adminIds?.has(authorId));
+  return Boolean(authorId && isRestrictedParticipant(authorId, participantIds, adminIds));
 }
 
 /** D5 click auth (not a consume). */

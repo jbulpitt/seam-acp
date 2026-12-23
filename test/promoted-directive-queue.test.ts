@@ -13,6 +13,7 @@ afterEach(async () => {
   for (const f of fixtures.splice(0)) {
     f.blocker.resolve();
     f.gap.resolve();
+    for (const running of Object.values(f.held)) running.resolve();
     await f.h.close();
   }
 });
@@ -23,15 +24,19 @@ async function fixture(mode: Mode, directiveResults: Record<string, { cancelled?
   const host = h.host as any;
   const events: string[] = [];
   const blocker = deferred(), gap = deferred();
+  const held: Record<string, ReturnType<typeof deferred>> = {};
 
   // Dispatched turns: only provider execution and rendering are synthetic.
   host.postDispatchStartIndicator = async () => undefined;
   host.postDispatchOutput = async () => {};
   host.injectTurn = async (_record: unknown, prompt: string, opts: any) => {
-    const name = /URGENT_\w+/.exec(prompt)?.[0] ?? "report";
+    // A queued batch reaches this stub too, as a "parked" dispatch.
+    const name = /URGENT_\w+/.exec(prompt)?.[0] ?? (prompt.includes("WAITING") ? "waiting" : "report");
     opts.onSession?.("same-acp");
     opts.lifecycle?.beforePrompt?.();
-    events.push(`start:${name}`, `end:${name}`);
+    events.push(`start:${name}`);
+    await held[name]?.promise;
+    events.push(`end:${name}`);
     const outcome = { text: `DONE_${name}`, stopReason: "end_turn", ...directiveResults[name] };
     opts.lifecycle?.onOutcome?.(outcome);
     return outcome;
@@ -54,7 +59,7 @@ async function fixture(mode: Mode, directiveResults: Record<string, { cancelled?
     finally { events.push("end:waiting"); }
   });
 
-  const result = { h, host, events, blocker, gap };
+  const result = { h, host, events, blocker, gap, held };
   fixtures.push(result);
   return result;
 }
@@ -103,13 +108,25 @@ async function personMessage(f: Fixture, mode: Mode) {
   return { run: Promise.resolve() };
 }
 
-/** Let the report-back take the thread, then open its gap long enough for anything else to start. */
-async function runToGapAndFinish(f: Fixture) {
+/** Let the report-back take the thread, then finish it. */
+async function runToGapAndFinish(f: Fixture, batchWaiting = false) {
   f.blocker.resolve();
+  await finishFromGap(f, batchWaiting);
+}
+
+/** Hold the report-back's gap open long enough for anything else to start. */
+async function finishFromGap(f: Fixture, batchWaiting = false) {
   await vi.waitFor(() => expect(f.events).toContain("report:between"));
   await new Promise(resolve => setTimeout(resolve, 500));
   expect(f.events).not.toContain("start:waiting");
+  if (batchWaiting) expect(f.h.store.getParkedByChannel("discord", f.h.channel.id)?.prompt).toBe("WAITING");
   f.gap.resolve();
+  if (batchWaiting) {
+    // The freed thread turns the batch into a dispatch, and this watcher does not poll.
+    await vi.waitFor(() =>
+      expect(f.h.store.turnAttempts.list("pending").some(row => row.spec.kind === "parked")).toBe(true));
+    await f.h.watcher.tick();
+  }
   await vi.waitFor(() => expect(f.events).toContain("end:waiting"), { timeout: 5_000 });
 }
 
@@ -125,7 +142,7 @@ describe("a directive ahead of a report-back (#1347)", () => {
     const next = waiting === "scheduled prompt" ? await scheduledPrompt(f) : await personMessage(f, mode);
     const urgent = await directive(f, "urgent", "URGENT_one", 1);
 
-    await runToGapAndFinish(f);
+    await runToGapAndFinish(f, waiting === "person's message" && mode === "queue");
     await Promise.all([...held, urgent.tick, next.run]);
     await f.h.watcher.drain();
 
@@ -159,6 +176,39 @@ describe("a directive ahead of a report-back (#1347)", () => {
     ]);
     expect(f.h.store.turnAttempts.get("report")?.outcome?.error).toBeUndefined();
     expect(f.h.store.turnAttempts.get("urgent-two")?.outcome?.error).toBe("provider said no");
+    await vi.waitFor(() => expect(f.host.channelQueues.has(f.h.channel.id)).toBe(false));
+  }, 15_000);
+
+  it("cancels a running directive for a new message, then runs the report-back and the message", async () => {
+    const results: Record<string, { cancelled?: boolean }> = {};
+    const f = await fixture("interrupt", results);
+    const running = f.held.URGENT_one = deferred();
+    const held = await reportBehindBlocker(f);
+    const urgent = await directive(f, "urgent", "URGENT_one", 1);
+    f.blocker.resolve();
+    await vi.waitFor(() => expect(f.events).toContain("start:URGENT_one"));
+
+    // The directive is on the runtime, so the message aborts it.
+    const busy = vi.spyOn(f.h.router, "isBusy").mockReturnValue(true);
+    vi.mocked(f.h.router.abortTurn).mockImplementation(async () => {
+      busy.mockRestore();
+      results.URGENT_one = { cancelled: true };
+      running.resolve();
+      return "cancelled";
+    });
+    await f.h.message("waiting-message", "WAITING");
+
+    await finishFromGap(f);
+    await Promise.all([...held, urgent.tick]);
+    await f.h.watcher.drain();
+
+    expect(turns(f)).toEqual([
+      "start:URGENT_one", "end:URGENT_one", "start:report", "end:report", "start:waiting", "end:waiting",
+    ]);
+    expect(f.h.router.abortTurn).toHaveBeenCalledOnce();
+    expect(f.h.store.turnAttempts.get("urgent")?.state).toBe("cancelled");
+    await vi.waitFor(() => expect(f.h.store.turnAttempts.get("report")?.state).toBe("completed"));
+    expect(f.h.store.turnAttempts.get("report")?.outcome?.error).toBeUndefined();
     await vi.waitFor(() => expect(f.host.channelQueues.has(f.h.channel.id)).toBe(false));
   }, 15_000);
 });

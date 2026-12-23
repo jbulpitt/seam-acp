@@ -16930,7 +16930,11 @@ export class Orchestrator {
     const unpainted = this.store.turnAttempts.listUnpaintedCards();
     if (unpainted.length > 0) {
       this.trackContinuation((async () => {
-        for (const attempt of unpainted) await this.renderPersistedAttemptCard(attempt);
+        for (const attempt of unpainted) {
+          // A restart does not wait for the rest; the next boot finds them.
+          if (this.intakeStopped) return;
+          await this.renderPersistedAttemptCard(attempt);
+        }
       })());
     }
     await this.recoverScheduledOutput();

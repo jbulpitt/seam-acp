@@ -365,6 +365,8 @@ export class AgentRuntime {
   private readonly permissionPolicy: PermissionPolicy;
   private readonly permissionMode?: () => PermissionPolicyMode;
   private readonly onSessionModes?: (info: SessionInfo) => void;
+  private readonly onCommands?: (sessionId: string, names: string[]) => void;
+  private commandNames: ReadonlySet<string> = new Set();
   private readonly mcpServers: McpServer[];
   private readonly onDead?: () => void;
   private readonly onCatalogRefresh?: (candidate?: AdapterCatalogCandidate) => void | Promise<void>;
@@ -540,6 +542,7 @@ export class AgentRuntime {
     permissionPolicy?: PermissionPolicy;
     permissionMode?: () => PermissionPolicyMode;
     onSessionModes?: (info: SessionInfo) => void;
+    onCommands?: (sessionId: string, names: string[]) => void;
     mcpServers?: McpServer[];
     /** Model-specific transport declaration from the pinned catalog generation. */
     effortDescriptor?: CatalogEffort;
@@ -577,6 +580,7 @@ export class AgentRuntime {
     this.profile = opts.profile;
     this.permissionMode = opts.permissionMode;
     this.onSessionModes = opts.onSessionModes;
+    this.onCommands = opts.onCommands;
     this.logger = opts.logger.child({ agent: opts.profile.id });
     this.mcpServers = opts.mcpServers ?? [];
     this.catalogEffort = opts.effortDescriptor;
@@ -618,8 +622,9 @@ export class AgentRuntime {
   /** Reattach the application side while the bridge retains prompt ownership. */
   attachRecovery(child: ReturnType<AgentAdapter["spawn"]>, sessionId: string,
     modes?: Pick<SessionInfo, "availableModes" | "currentModeId">, lastActivityAtMs?: number,
-    retained?: { busy: boolean }, promptCapabilities?: PromptCapabilities): void {
+    retained?: { busy: boolean }, promptCapabilities?: PromptCapabilities, commandNames?: readonly string[]): void {
     if (this.connection || this.child) throw new Error("runtime is already attached");
+    this.commandNames = new Set(commandNames);
     this.child = child;
     this.sessionId = sessionId;
     this.promptCapabilities = promptCapabilities;
@@ -775,7 +780,7 @@ export class AgentRuntime {
         this.permissionPolicy(params, { requestId, signal })
       )
       .onNotification(methods.client.session.update, async ({ params }) => {
-        await this.handleSessionUpdate(params.update);
+        await this.handleSessionUpdate(params.update, params.sessionId);
       })
       .onNotification("_x.ai/session/update", (params: unknown) => params, async ({ params }) => {
         await this.handleGrokSessionUpdate(params);
@@ -2413,7 +2418,19 @@ export class AgentRuntime {
     return this.sessionUpdates.run(() => this.emit({ kind: "agent-state", state }));
   }
 
-  private handleSessionUpdate(update: SessionUpdate): Promise<void> {
+  /** True when `text` starts with a slash command this session's agent advertised. */
+  advertisesCommand(text: string): boolean {
+    const name = /^\/(\S+)/.exec(text)?.[1];
+    return name !== undefined && this.commandNames.has(name);
+  }
+
+  private handleSessionUpdate(update: SessionUpdate, sessionId = this.sessionId): Promise<void> {
+    // The first list can arrive before session/new replies, so it is keyed by the notification's id.
+    if (update.sessionUpdate === "available_commands_update") {
+      const names = update.availableCommands.map((command) => command.name);
+      this.commandNames = new Set(names);
+      if (sessionId) this.onCommands?.(sessionId, names);
+    }
     const evidence = this.receivingSubmission;
     if (evidence && !evidence.observedUpdateTypes.includes(update.sessionUpdate)) {
       evidence.observedUpdateTypes.push(update.sessionUpdate);
@@ -2594,8 +2611,7 @@ export class AgentRuntime {
         return;
       }
       default:
-        // user_message_chunk, plan, available_commands_update,
-        // session_info_update — currently ignored.
+        // user_message_chunk, plan, session_info_update — currently ignored.
         return;
     }
   }

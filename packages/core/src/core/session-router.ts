@@ -1554,7 +1554,8 @@ export class SessionRouter {
     const capabilities = cfg.acpPromptCapabilities;
     runtime.attachRecovery(child, acpSessionId, modes?.sessionId === acpSessionId ? modes : undefined,
       Date.parse(record.updatedUtc), retained,
-      capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined);
+      capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined,
+      cfg.advertisedCommands?.sessionId === acpSessionId ? cfg.advertisedCommands.names : undefined);
     const current = this.describeConfig(record);
     // A changed default is nobody's choice, so only a set model, effort or folder is compared.
     const differs = (field: "model" | "effort" | "cwd", was: string) =>
@@ -1953,6 +1954,14 @@ export class SessionRouter {
         const modes = { sessionId: info.sessionId, availableModes: info.availableModes, currentModeId: info.currentModeId };
         if (JSON.stringify(cfg.codexModes) === JSON.stringify(modes)) return;
         this.store.upsert({ ...live, configJson: this.store.writeConfig({ ...cfg, codexModes: modes }) });
+      },
+      onCommands: (sessionId, names) => {
+        const live = this.store.get(record.id);
+        if (!live) return;
+        const cfg = this.store.readConfig(live);
+        const advertisedCommands = { sessionId, names };
+        if (JSON.stringify(cfg.advertisedCommands) === JSON.stringify(advertisedCommands)) return;
+        this.store.upsert({ ...live, configJson: this.store.writeConfig({ ...cfg, advertisedCommands }) });
       },
       ...(this.sessionLoadTimeoutMs !== undefined
         ? { loadSessionTimeoutMs: this.sessionLoadTimeoutMs }

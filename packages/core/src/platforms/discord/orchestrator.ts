@@ -4746,7 +4746,10 @@ export class Orchestrator {
       // Resume prompts bypass it; gaps of one second or less are omitted.
       const nowMs = Date.now();
       const lastTurnMs = Date.parse(record.updatedUtc ?? "");
-      let promptText = humanResume ? msg.text : withHarnessPreamble(msg.text, extraRules, speaker, {
+      // An agent reads its command only at the start of the prompt, so it goes without the preamble;
+      // the next ordinary message carries it again. A batch of waiting messages (`authors`) is not one command.
+      const agentCommand = !msg.authors && msg.text.startsWith("/") && activeRuntime.advertisesCommand(msg.text);
+      let promptText = humanResume || agentCommand ? msg.text : withHarnessPreamble(msg.text, extraRules, speaker, {
         inboxAwareness: this.config.SEAM_INBOX_PREAMBLE_ENABLED,
         seamMcp,
         hostTools: areHostToolsEnabled(this.config, record.parentRef ?? undefined),

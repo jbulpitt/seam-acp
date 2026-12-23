@@ -47,7 +47,7 @@ export const authorLabel = (a: TurnAuthor): string => `[From ${describe(a)}]`;
 
 /** Marks a label someone typed, so it cannot pass for a stamped one. */
 export const quoteLabels = (text: string): string =>
-  text.replace(/^((?:[^\S\n]|\p{Cf})*)\[(?=[\s\p{Cf}]*from\b)/gimu, "$1(quoted) [");
+  text.replace(/^((?:(?![\n\r\u2028\u2029])[\s\p{Cf}])*)\[(?=[\s\p{Cf}]*from\b)/gimu, "$1(quoted) [");
 
 /** Preamble line for a turn with more than one person behind it. */
 export function sharedTurnRule(authors: readonly TurnAuthor[]): string {

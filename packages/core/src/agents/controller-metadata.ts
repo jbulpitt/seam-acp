@@ -34,6 +34,8 @@ export function controllerMetadataAdapter(
     catalog,
     ...metadata,
     ...sessionPolicy,
+    // A bridge that predates the flag still says which harness it runs.
+    sessionsBoundToCwd: metadata?.sessionsBoundToCwd ?? (metadata?.harness === "agy" || profile.sessionsBoundToCwd === true),
     fastMode,
     classifyError,
     harness: metadata?.harness ?? UNKNOWN_AGENT_IDENTITY.harness,

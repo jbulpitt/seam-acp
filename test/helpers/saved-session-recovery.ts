@@ -49,6 +49,8 @@ export async function savedSessionHost(options: {
   authToolFirst?: boolean;
   connectionFailure?: boolean;
   writerLock?: boolean;
+  /** The agent refuses to load a session from any folder but the one it started in. */
+  folderBound?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
   runtimeIdleTtlMs?: number;
 } & Partial<SessionExecutables> = {}) {
@@ -135,6 +137,7 @@ export async function savedSessionHost(options: {
       ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
       ...(options.finalText ? { FAKE_AGENT_FINAL_TEXT: options.finalText } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
+      ...(options.folderBound ? { FAKE_AGENT_SESSION_CWD: root } : {}),
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",
         data: classifyClaudeError(new Error("Failed to authenticate: OAuth session expired and could not be refreshed"), "codex") }) } : {}),

@@ -108,6 +108,15 @@ describe("factory session policy through hello, empty router and actual ACP requ
     expect(h.events.filter(event => event.kind === "submission-evidence").at(-1)?.evidence.providerMessage.state).toBe("unknown");
   });
 
+  it.each([
+    [{ harness: "agy" }, true],
+    [{ harness: "codex" }, false],
+    [{ harness: "agy", sessionsBoundToCwd: false }, false],
+    [{ harness: "codex", sessionsBoundToCwd: true }, true],
+  ])("reads folder-tied sessions from the host, or from the harness when the bridge predates the flag: %o", (fields, bound) => {
+    expect(controllerMetadataAdapter({ id: "renamed", catalog }, meta(fields)).sessionsBoundToCwd).toBe(bound);
+  });
+
   it("publishes explicit wire absence without changing direct adapter types", () => {
     const p = adapters.asLocalAdapter({ id: "copilot-empty", displayName: "Empty", defaultModel: "default", catalog,
       spawn() { throw new Error("no native process"); } });

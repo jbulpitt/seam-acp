@@ -5,7 +5,7 @@ import { afterAll, expect, it, vi } from "vitest";
 import type { AgentAdapter, RemoteRecoveryResult } from "@seam/adapters";
 import { PresetsFileSchema, type Config, type ThreadPreset } from "../packages/core/src/config.js";
 import { ConfigMutationService } from "../packages/core/src/core/config-mutation.js";
-import { createConfigFacades } from "../packages/core/src/core/config-apply-plan.js";
+import { CONFIG_SET_FIELD_NAMES, createConfigFacades, type ConfigSetFieldName } from "../packages/core/src/core/config-apply-plan.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
@@ -321,9 +321,9 @@ it.each(["boot", "sweep"].flatMap(via => ["agent", "host", "model", "effort"].ma
 
 
 /** A turn held open on the real bridge fixture, whose controller then goes away. */
-async function restartFixture(finalText?: string) {
-  const h = await savedSessionHost({ ...executables, promptGate: true, finalText });
-  const profile = { id: "codex", defaultModel: "old",
+async function restartFixture(finalText?: string, folderBound = false) {
+  const h = await savedSessionHost({ ...executables, promptGate: true, finalText, folderBound });
+  const profile = { id: "codex", defaultModel: "old", sessionsBoundToCwd: folderBound,
     staticModels: ["old", "new"].map(modelId => ({ modelId, name: modelId })),
     effort: { mechanism: "meta", configId: "effort", levels: ["low", "high"] },
     spawn() { throw new Error("only the owned bridge fixture may spawn"); },
@@ -627,5 +627,67 @@ it("cold controller applies a saved folder after retained reply and keeps the co
     const loads = (await h.requests()).filter(row => row.method === "session/load");
     expect(loads.at(-1)!.params).toMatchObject({ sessionId: SAVED_SESSION, cwd: moved });
     expect(h.store.get(h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("cold controller starts a fresh conversation in a saved folder when sessions are tied to their folder (#1302)", async () => {
+  const f = await restartFixture(undefined, true);
+  const { h } = f;
+  const moved = path.join(h.root, "moved");
+  try {
+    await fs.mkdir(moved);
+    f.save("codex", "old", SAVED_SESSION);
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked");
+
+    f.threadPresets.set(h.record.channelRef, { location: "fixture", cwd: { value: moved } });
+    const cold = f.makeRouter();
+    const retained = f.attach(cold, turn);
+    await f.finish(cold, retained, turn);
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("");
+
+    await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+    const opened = (await h.requests()).filter(row => row.method === "session/new");
+    expect(opened.at(-1)!.params).toMatchObject({ cwd: moved });
+  } finally { await f.close(); }
+}, 35_000);
+
+
+it("/seam config set replaces the conversation of an agent whose sessions are tied to their folder", async () => {
+  const f = await restartFixture(undefined, true);
+  const { h } = f;
+  const moved = path.join(h.root, "moved");
+  try {
+    await fs.mkdir(moved);
+    f.save("codex", "old", SAVED_SESSION);
+    const router = f.makeRouter();
+    await router.getOrStartRuntime(h.store.get(h.record.id)!);
+    const presetsFile = path.join(h.root, "presets.json");
+    await fs.writeFile(presetsFile, JSON.stringify({ channels: {}, threads: { [h.record.channelRef]: { location: "fixture" } } }));
+    const mutation = new ConfigMutationService({ store: h.store, logger, modelCatalog: f.catalog, presetsFile,
+      tierCEnabled: true, describeConfig: record => router.describeConfig(record), isAgentAvailable: () => true,
+      reloadPresets: () => ({ ok: true }) });
+    const { plan } = createConfigFacades({ store: h.store, router, mutation, modelCatalog: f.catalog, logger,
+      config: { REPOS_ROOT: h.root, channelPresets: new Map(), threadPresets: f.threadPresets } as Config,
+      persistConfig: (record, cfg) => h.store.upsert({ ...record, configJson: h.store.writeConfig(cfg) }),
+      resolveRequestedRepoPath: async (_channel: unknown, repo: string) => repo,
+      identityCommitted: async () => {}, repoDisplay: cwd => cwd ?? "", unregisteredAgentMessage: (_id, fallback) => fallback,
+    });
+    const channel = { platform: "discord", id: h.record.channelRef };
+    const values = { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(name => [name, null])), repo: moved } as
+      Record<ConfigSetFieldName, string | null>;
+    const request = { scope: null, json: null, rebuild: false, values, supplied: ["repo" as const] };
+    const prepared = await plan.prepareConfigSet(h.store.get(h.record.id)!, channel, request);
+    expect(prepared.ok, prepared.ok ? undefined : prepared.message).toBe(true);
+    if (!prepared.ok) return;
+    const applied = await plan.applyPreparedConfigSet(h.store.get(h.record.id)!, channel, request, prepared.prepared,
+      actor, { retireRuntime: true, applyName: false });
+    expect(applied).toMatchObject({ ok: true, startsFresh: true });
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("");
+
+    const next = await router.getOrStartRuntime(h.store.get(h.record.id)!);
+    const opened = (await h.requests()).filter(row => row.method === "session/new");
+    expect(opened.at(-1)!.params).toMatchObject({ cwd: moved });
+    await h.releasePrompt();
+    expect(await next.prompt("continue with the next message")).toMatchObject({ stopReason: "end_turn" });
   } finally { await f.close(); }
 }, 35_000);

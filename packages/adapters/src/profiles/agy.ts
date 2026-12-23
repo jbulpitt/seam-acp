@@ -789,6 +789,7 @@ export function makeAgyProfile(opts: {
     effort: { mechanism: "modelBaked", levels: [] },
     runtime: runtime.descriptor,
     sessionMetaCodec: "unknown",
+    sessionsBoundToCwd: true,
     errorClassifier: "agy",
     classifyError(error: unknown) {
       return classifyAndAttach(error, classifyAgyError(error, agentId));

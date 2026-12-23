@@ -55,6 +55,13 @@ process.stdin.on("data", (chunk) => {
         }, 20);
       } else reply();
     } else if (message.method === "session/load") {
+      // Antigravity's rule: a saved session loads only from the folder it started in.
+      const bound = process.env.FAKE_AGENT_SESSION_CWD;
+      if (bound && message.params.cwd !== bound) {
+        const details = `AGY session ${message.params.sessionId} belongs to cwd ${bound}`;
+        send({ id: message.id, error: { code: -32602, message: details, data: { details } } });
+        continue;
+      }
       if (process.env.FAKE_AGENT_WRITER_LOCK) {
         let writer;
         try { writer = JSON.parse(fs.readFileSync(process.env.FAKE_AGENT_WRITER_LOCK, "utf8")); } catch {}

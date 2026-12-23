@@ -46,7 +46,7 @@ import { planModelFallbacks, type ModelFallbackPlan } from "./model-fallback.js"
 import type { ModelMetadataStore } from "./model-metadata/store.js";
 import { matchesContextBudget, validContextUsage } from "./context-budget.js";
 import { acquireWithModelFallback, matchingModelAcquisition } from "./model-acquisition.js";
-import { executionIdentity, parseExecutionIdentity } from "./dispatch/execution-identity.js";
+import { executionIdentity, parseExecutionIdentity, type ExecutionIdentity } from "./dispatch/execution-identity.js";
 
 export class DefaultAgentUnavailableError extends Error {
   constructor(message: string) {
@@ -529,14 +529,15 @@ export class SessionRouter {
   }
 
   /** #308: resolves only after enforcing the runtime channel allowlist; deleting
-   * this check lets any caller resolve a barred agent outside its audit rule. */
+   * this check lets any caller resolve a barred agent outside its audit rule.
+   * `retained` re-attaches a process that is already running, so it starts nothing. */
   resolveProfileForChannel(
     agentId: string,
     channelId: string | null | undefined,
     location = "local",
     retained = false,
   ): AgentAdapter | undefined {
-    this.assertAgentAllowedForChannel(agentId, channelId);
+    if (!retained) this.assertAgentAllowedForChannel(agentId, channelId);
     return this.getProfile(agentId, location, retained);
   }
 
@@ -1448,14 +1449,36 @@ export class SessionRouter {
     retained?: { busy: boolean },
     submissionId?: string,
     executionLocation?: string,
+    slotAgentId?: string,
   ): AgentRuntime {
     if (this.runtimes.has(record.id) || this.creationLocks.has(record.id) || this.retirements.has(record.id)) {
       throw new Error("thread runtime is already owned by this controller");
     }
-    const runtime = this.makeAttachedRuntime(record, this.planRuntimeSpawn(record, true), child, acpSessionId, retained, submissionId, executionLocation);
+    const location = executionLocation ?? this.bindRecordLocation(record);
+    const runtime = this.makeAttachedRuntime(record, location, child, acpSessionId, retained, submissionId, slotAgentId);
     this.runtimes.set(record.id, runtime);
     this.bindRecordLocation(record);
     return runtime;
+  }
+
+  /** What a retained slot's turn was started with; saved settings may be newer. */
+  private startedIdentity(record: SessionRecord, location: string, slot: number | undefined,
+    acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): ExecutionIdentity | null {
+    if (slot === undefined || !submissionId) return null;
+    const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot, submissionId);
+    if (!attempt || attempt.acpSessionId !== acpSessionId || attempt.spec.target !== record.channelRef) return null;
+    const identity = parseExecutionIdentity(attempt.identity);
+    if (identity?.location !== location) return null;
+    // The attempt is recorded before its process starts, and migrate_self switches after that.
+    // The slot's agent wins; a stale record's model and effort give way to the migration target,
+    // or to the saved ones without it.
+    if (attempt.spec.kind !== "migrate_self" && (slotAgentId ?? identity.agent) === identity.agent) return identity;
+    const saved = this.describeConfig(record);
+    const target = attempt.spec.migration;
+    const savedEffort = saved.effort.value ?? "";
+    return { ...identity, agent: slotAgentId ?? saved.agent.value, model: target?.model ?? saved.model.value,
+      // An inherited selection saves no effort, so an unset one still matches the process.
+      effort: target?.inheritSelection && !savedEffort ? "" : target?.effort ?? savedEffort };
   }
 
   /** Undefined means an older child has not supplied its session identity. */
@@ -1475,52 +1498,59 @@ export class SessionRouter {
     if (!identity) return undefined;
     return this.store.findByAcpSessionId(identity.acpSessionId).find(record => {
       const described = this.describeConfig(record);
-      return described.agent.value === identity.agentId && described.location.value === location
+      const started = this.startedIdentity(record, location, slot.slot, identity.acpSessionId,
+        slot.recovery?.submissionId, slot.session?.agentId);
+      return (started?.agent ?? described.agent.value) === identity.agentId
+        && (started !== null || described.location.value === location)
         && (!identity.threadId || record.channelRef === identity.threadId);
     }) ?? null;
   }
 
-  rebindRetainedSlot(record: SessionRecord, slot: BridgeSlotHealth): AgentRuntime | undefined {
+  rebindRetainedSlot(record: SessionRecord, slot: BridgeSlotHealth, location: string): AgentRuntime | undefined {
     const cached = this.runtimes.get(record.id);
     if (cached || this.creationLocks.has(record.id) || this.retirements.has(record.id)) return cached;
-    const plan = this.planRuntimeSpawn(record, true);
-    const mux = this.executionBridge?.muxForLocation(plan.location);
+    const mux = this.executionBridge?.muxForLocation(location);
     if (!mux?.adopt || mux.isBound?.(slot.slot)) return undefined;
     const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
     const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
     try {
-      const runtime = this.adoptRecoveryRuntime(record, child, record.acpSessionId, { busy }, slot.recovery?.submissionId);
-      this.logger.info({ sessionId: record.id, location: plan.location, slot: slot.slot }, "reattached retained session");
+      const runtime = this.adoptRecoveryRuntime(record, child, record.acpSessionId, { busy }, slot.recovery?.submissionId,
+        location, slot.session?.agentId);
+      this.logger.info({ sessionId: record.id, location, slot: slot.slot }, "reattached retained session");
       return runtime;
     } catch (error) { child.detach?.(); throw error; }
   }
 
-  private makeAttachedRuntime(record: SessionRecord, plan: RuntimeSpawnPlan,
-    child: Parameters<AgentRuntime["attachRecovery"]>[0], acpSessionId: string, retained?: { busy: boolean }, submissionId?: string,
-    executionLocation = plan.location): AgentRuntime {
-    const runtime = this.makeRuntime(record, plan, plan.model, plan.effort, executionLocation);
+  private makeAttachedRuntime(record: SessionRecord, location: string,
+    child: Parameters<AgentRuntime["attachRecovery"]>[0], acpSessionId: string, retained?: { busy: boolean },
+    submissionId?: string, slotAgentId?: string): AgentRuntime {
+    // The running process keeps what it started with, not what was saved since.
+    const started = this.startedIdentity(record, location, (child as { slot?: number }).slot, acpSessionId,
+      submissionId, slotAgentId);
+    const plan = this.planRuntimeSpawn(record, true, started ?? undefined);
+    const runtime = this.makeRuntime(record, plan, plan.model, plan.effort, location);
     const cfg = this.store.readConfig(this.store.get(record.id) ?? record);
     const modes = cfg.codexModes;
     const capabilities = cfg.acpPromptCapabilities;
     runtime.attachRecovery(child, acpSessionId, modes?.sessionId === acpSessionId ? modes : undefined,
       Date.parse(record.updatedUtc), retained,
       capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined);
-    const slot = runtime.getSlot();
-    // The exact retained submission predates any selection saved during its turn.
-    const attempt = slot === undefined || !submissionId ? null
-      : this.store.turnAttempts.findByRemoteSlot(plan.location, slot, submissionId);
-    const identity = attempt && attempt.acpSessionId === acpSessionId && attempt.spec.target === record.channelRef
-      ? parseExecutionIdentity(attempt.identity) : null;
     const current = this.describeConfig(record);
-    if (identity && identity.agent === current.agent.value && identity.location === current.location.value && (
-      identity.model !== current.model.value || identity.effort !== (current.effort.value ?? "")
-    )) {
+    if (started && (started.agent !== current.agent.value || started.location !== current.location.value
+      || started.model !== current.model.value || started.effort !== (current.effort.value ?? ""))) {
       const before = { ...current,
-        model: { ...current.model, value: identity.model },
-        effort: { ...current.effort, value: identity.effort || null },
+        agent: { ...current.agent, value: started.agent },
+        location: { ...current.location, value: started.location },
+        model: { ...current.model, value: started.model },
+        effort: { ...current.effort, value: started.effort || null },
       };
-      this.queueRuntimeTransition(record.id, keepSessionOnCwdChange =>
-        this.applySavedRuntimeSelection(this.store.get(record.id) ?? record, before, keepSessionOnCwdChange));
+      this.queueRuntimeTransition(record.id, async keepSessionOnCwdChange => {
+        const saved = this.store.get(record.id) ?? record;
+        // A newer saved session (Migrate) is already the replacement: retire only the old process.
+        if (saved.acpSessionId && saved.acpSessionId !== acpSessionId) {
+          await this.invalidate(record.id, { clearAcpSession: false });
+        } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange);
+      });
     }
     if (capabilities?.sessionId !== acpSessionId) {
       this.logger.warn({ sessionId: record.id, acpSessionId },
@@ -1547,13 +1577,13 @@ export class SessionRouter {
    * are courtesy refusals, not sufficient alone. Throwaway runtimes must call
    * assertAgentAllowedForChannel directly when they cannot use this plan.
    */
-  planRuntimeSpawn(record: SessionRecord, retained = false): RuntimeSpawnPlan {
+  planRuntimeSpawn(record: SessionRecord, retained = false, started?: ExecutionIdentity): RuntimeSpawnPlan {
     if (this.store.needsAgyIdentityRebuild(record.id)) {
       throw new Error("Native restoration requires Discord reconstruction before this session can run");
     }
-    const location = this.bindRecordLocation(record);
+    const location = this.bindRecordLocation(record, started?.location);
     const described = this.describeConfig(record);
-    const agentId = described.agent.value;
+    const agentId = started?.agent ?? described.agent.value;
     if (!retained) assertGrokEnabled(agentId, this.grokEnabled);
     const migrationError = this.agyMigrationErrors.get(record.id);
     if (migrationError && ["agy", "agy-old"].includes(agentId)) {
@@ -1577,7 +1607,7 @@ export class SessionRouter {
     const cfg = this.store.readConfig(record);
     const catalogSelection = this.modelCatalog.resolve(
       { agentId, location },
-      { model: described.model.value, effort: described.effort.value ?? undefined }
+      { model: started?.model ?? described.model.value, effort: (started?.effort ?? described.effort.value) || undefined }
     );
     const model = catalogSelection.raw.model;
     // Until this runtime observes usage, preserve capacity rather than guess
@@ -1660,6 +1690,12 @@ export class SessionRouter {
       bridgeHealth,
       spawnChild,
     };
+  }
+
+  /** Where the session's running agent is, whatever is saved for its next turn. */
+  runtimeLocation(sessionId: string): string | undefined {
+    const runtime = this.runtimes.get(sessionId);
+    return runtime && this.runtimeLocations.get(runtime);
   }
 
   /**
@@ -1764,7 +1800,10 @@ export class SessionRouter {
       if (slot) {
         const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
         const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
-        try { return this.makeAttachedRuntime(record, plan, child, record.acpSessionId, { busy }, slot.recovery?.submissionId); }
+        try {
+          return this.makeAttachedRuntime(record, plan.location, child, record.acpSessionId, { busy },
+            slot.recovery?.submissionId, slot.session?.agentId);
+        }
         catch (error) { child.detach(); throw error; }
       }
     }

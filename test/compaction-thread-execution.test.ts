@@ -10,6 +10,7 @@ import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
+import type { SessionRecord } from "../packages/core/src/core/types.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
@@ -29,6 +30,7 @@ async function fixture(location: string, preset?: "thread" | "channel") {
     const prompts: Array<{ sessionId: string; prompt: Array<{ text?: string }> }> = [];
     const launches: any[] = [];
     const calls: Array<{ method: "new" | "load" | "set"; sessionId: string; value?: unknown }> = [];
+    const hooks: { summarizing?: () => void } = {};
     const options = (current: string) => [{
       id: "model", name: "Model", type: "select" as const, currentValue: current,
       options: ["fixture-model", "preset-model"].map(value => ({ value, name: value })),
@@ -70,6 +72,7 @@ async function fixture(location: string, preset?: "thread" | "channel") {
         })
         .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
           prompts.push(params as any);
+          if (prompts.length === 1) hooks.summarizing?.();
           await client.notify(methods.client.session.update, {
             sessionId: params.sessionId, update: {
               sessionUpdate: "agent_message_chunk", content: { type: "text", text: "fixture summary" },
@@ -110,7 +113,7 @@ async function fixture(location: string, preset?: "thread" | "channel") {
       ] } as any,
     });
     orch.setBridgeHub(hub);
-    return { cwd, store, router, orch, record, prompts, launches, calls };
+    return { cwd, store, router, orch, record, prompts, launches, calls, hooks, threadPresets };
 }
 
 describe("Discord thread reconstruction uses one bridge path", () => {
@@ -155,4 +158,64 @@ describe.each(["thread", "channel"] as const)("seeding under a %s preset that di
       expect(calls.filter(call => call.method === "new")).toHaveLength(sessionsCreated);
       await router.disposeAll();
     }, 15_000);
+});
+
+describe.each(["Compact from Thread", "Import"] as const)("%s from a card opened earlier (#1295)", action => {
+  async function opened() {
+    const h = await fixture("local");
+    const profile = h.router.getProfile("claude", "local")!;
+    // The card holds its own copy of the record from here on.
+    const actions = (h.orch as any).makeSessionActions(h.store.get(h.record.id), profile, profile.sessionManager,
+      { agentId: "claude", location: "local" }, h.cwd);
+    const run = () => action === "Import"
+      ? actions.import("original-preserved", h.cwd, "fixture-model", async () => {})
+      : actions.compactFromThread({ platform: "discord", id: "thread" });
+    const save = (patch: Partial<SessionRecord>, config: object) => {
+      const now = h.store.get(h.record.id)!;
+      h.store.upsert({ ...now, ...patch, configJson: JSON.stringify({ ...h.store.readConfig(now), ...config }) });
+    };
+    const moveTo = (name: string) => {
+      const folder = path.join(h.cwd, name);
+      fs.mkdirSync(folder);
+      save({ repoPath: folder }, { sessionCwdExplicit: true });
+      return folder;
+    };
+    return { ...h, run, save, moveTo };
+  }
+
+  it("keeps a setting saved while it ran", async () => {
+    const h = await opened();
+    h.hooks.summarizing = () => h.save({}, { role: "qa" });
+    await h.run();
+    const after = h.store.get(h.record.id)!;
+    expect(after.acpSessionId).not.toBe("original-preserved");
+    expect(h.store.readConfig(after).role).toBe("qa");
+    await h.router.disposeAll();
+  }, 15_000);
+
+  it.each(["agent", "host", "folder"])("leaves the new conversation unattached when the %s changed while it ran", async changed => {
+    const h = await opened();
+    let folder: string | undefined;
+    h.hooks.summarizing = () => {
+      if (changed === "agent") h.save({ agentId: "codex" }, {});
+      else if (changed === "host") h.threadPresets.set("thread", { location: "elsewhere" });
+      else folder = h.moveTo("newer");
+    };
+    await expect(h.run()).rejects.toThrow("was not attached");
+    const after = h.store.get(h.record.id)!;
+    expect(after.acpSessionId).toBe("original-preserved");
+    if (changed === "agent") expect(after.agentId).toBe("codex");
+    if (changed === "folder") expect(after.repoPath).toBe(folder);
+    await h.router.disposeAll();
+  }, 15_000);
+
+  it.runIf(action === "Compact from Thread")("runs in a folder chosen after the card opened", async () => {
+    const h = await opened();
+    const folder = h.moveTo("chosen-later");
+    await h.run();
+    expect(h.launches.map(params => params.cwd)).toEqual([folder, folder]);
+    expect(h.store.get(h.record.id)).toMatchObject({ repoPath: folder });
+    expect(h.store.get(h.record.id)!.acpSessionId).not.toBe("original-preserved");
+    await h.router.disposeAll();
+  }, 15_000);
 });

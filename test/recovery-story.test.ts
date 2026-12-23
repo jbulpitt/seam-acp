@@ -124,7 +124,7 @@ describe("recoveryStory", () => {
     const { prompt, note } = recoveryStory(facts);
     expect(prompt.startsWith("continue\n")).toBe(true);
     expect(prompt).toContain("Authentication was completed outside this turn.");
-    expect(prompt).toContain("Do not repeat it.");
+    expect(prompt).toContain("don't repeat it, and finish the rest.");
     expect(prompt).toContain("The attempt was last recorded 2h ago.");
     expect(prompt).not.toContain("retries it as-is");
     expect(prompt).not.toContain("The process restarted");
@@ -139,7 +139,7 @@ describe("recoveryStory", () => {
     expect(prompt).toContain("The pending prompt has not been submitted yet.");
     expect(note).toContain("Authentication was completed outside this turn.");
     expect(prompt).not.toContain("had already been submitted");
-    expect(prompt).not.toContain("Do not repeat it.");
+    expect(prompt).not.toContain("finish the rest");
   });
 
   it("a classified retry with no output says it is retrying the request", () => {

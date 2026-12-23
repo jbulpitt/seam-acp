@@ -1185,7 +1185,7 @@ describe("#466 scheduled execution boundary", () => {
     }, { agentId: "agy" });
     expect(h.hub.get).toHaveBeenCalledWith(REMOTE);
     expect(h.hub.markSessionBridge).toHaveBeenCalledWith(h.record.id, REMOTE);
-    expect(h.hub.mcpServersForBridgeSpawn).toHaveBeenCalledExactlyOnceWith(h.record.id);
+    expect(h.hub.mcpServersForBridgeSpawn).toHaveBeenCalledExactlyOnceWith(h.record.id, REMOTE);
     expect(h.router.reuseMcpServers).toHaveBeenCalledExactlyOnceWith(h.record.id);
     expect(h.calls.news).toEqual([expect.objectContaining({ cwd: h.cwd, mcpServers: [h.globalMcp, h.remoteSeam] })]);
     expect(h.calls.configs).toEqual([]); // The advertised model is already exact.

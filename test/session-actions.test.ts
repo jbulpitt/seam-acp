@@ -81,7 +81,8 @@ function fixture(location = "local") {
     router: {
       invalidate, getProfile: (id: string) => id === "source" ? source : id === "target" ? target : undefined,
       listProfiles: () => [source, target], assertAgentAllowedForRecord: vi.fn(), permissionOptions: () => ({}),
-      describeConfig: () => ({ model: { value: "chosen-model" }, effort: { value: "medium" } }),
+      describeConfig: (row: SessionRecord) => ({ model: { value: "chosen-model" }, effort: { value: "medium" },
+        agent: { value: row.agentId }, location: { value: location }, cwd: { value: row.repoPath } }),
     },
     services: {
       modelCatalog: { resolve, model: () => null }, reposRoot: "/srv/repos", compactionModel: () => "summarizer",
@@ -92,7 +93,8 @@ function fixture(location = "local") {
     },
   } as unknown as ConstructorParameters<typeof SessionActions>[0];
   return { actions: new SessionActions(deps), deps, record, manager, rpc, events, invalidate, seed, cleanup, launch, resolve, adoptMigration,
-    current: () => stored, rebind: (id: string) => { stored.acpSessionId = id; } };
+    current: () => stored, rebind: (id: string) => { stored.acpSessionId = id; },
+    change: (patch: Partial<SessionRecord>) => { stored = { ...stored, ...patch }; } };
 }
 
 beforeEach(() => { runtime.events = []; runtime.sessions = []; runtime.fail = undefined; });
@@ -127,6 +129,20 @@ describe("SessionActions", () => {
     });
     expect(h.record.acpSessionId).toBe("");
   });
+
+  it("attaches onto the current record, keeping settings saved since the card opened", async () => {
+    const h = fixture(); h.change({ configJson: '{"role":"qa"}' });
+    await h.actions.attach("attached");
+    expect(h.current()).toMatchObject({ acpSessionId: "attached", configJson: '{"role":"qa"}' });
+  });
+
+  it.each([{ agentId: "target" }, { repoPath: "/srv/repos/other" }])(
+    "does not attach a conversation the thread has moved away from (%j)", async (change) => {
+      const h = fixture(); h.change(change);
+      await expect(h.actions.attach("attached")).rejects.toThrow("`attached` was not attached");
+      expect(h.current()).toMatchObject({ ...change, acpSessionId: "active" });
+      expect(h.invalidate).not.toHaveBeenCalled();
+    });
 
   it("does not let compaction steal a binding changed since admission", async () => {
     const h = fixture(); h.rebind("elsewhere");

@@ -10,7 +10,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import { pino } from "pino";
-import { classifyClaudeError, classifyCodexError, type AgentAdapter } from "@seam/adapters";
+import { classifyClaudeError, classifyCodexError, SEAM_AGY_STDOUT_FALLBACK_META, type AgentAdapter } from "@seam/adapters";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
@@ -22,7 +22,7 @@ import type { ThreadPreset } from "../packages/core/src/config.js";
 import type { ChoiceInteraction, IncomingMessage } from "../packages/core/src/platforms/chat-adapter.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
-import { localBridgeWiring } from "./local-bridge-fixture.js";
+import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
 import * as owners from "../packages/core/src/core/dispatch/process-owner.js";
 import { acceptReauthWait } from "../packages/core/src/core/reauth-negotiation.js";
 
@@ -49,7 +49,7 @@ function modelOptions() {
 }
 
 type AcpMode = "ok" | "no-load" | "reject-load" | "reject-load-with-cause" | "reject-load-once" | "hang-load" | "hang-load-once" | "codex-auth"
-  | "claude-prompt-auth" | "claude-prompt-auth-after-output";
+  | "claude-prompt-auth" | "claude-prompt-auth-after-tool" | "agy-fallback-auth";
 function syntheticAcp(calls: AcpCalls, mode: AcpMode) {
   return () => {
     const stdin = new PassThrough();
@@ -93,13 +93,20 @@ function syntheticAcp(calls: AcpCalls, mode: AcpMode) {
         const text = params.prompt
           .filter((block): block is Extract<(typeof params.prompt)[number], { type: "text" }> => block.type === "text")
           .map((block) => block.text).join("");
-        if ((mode === "claude-prompt-auth" || mode === "claude-prompt-auth-after-output") && calls.authRequired) {
+        if ((mode === "claude-prompt-auth" || mode === "claude-prompt-auth-after-tool") && calls.authRequired) {
           calls.rejectedPrompts.push(text);
-          if (mode === "claude-prompt-auth-after-output") {
+          if (mode === "claude-prompt-auth-after-tool") {
             await client.notify(methods.client.session.update, { sessionId: params.sessionId,
-              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial work" } } });
+              update: { sessionUpdate: "tool_call", toolCallId: "synthetic-tool", title: "Synthetic tool" } });
           }
           // Production 2026-10-08, claude@plex-server: claude-agent-acp session/prompt.
+          throw new RequestError(-32000, "Authentication required", null);
+        }
+        if (mode === "agy-fallback-auth" && calls.authRequired) {
+          calls.rejectedPrompts.push(text);
+          await client.notify(methods.client.session.update, { sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "live stream refused" },
+              _meta: { [SEAM_AGY_STDOUT_FALLBACK_META]: { code: "unauthenticated" } } } });
           throw new RequestError(-32000, "Authentication required", null);
         }
         calls.prompts.push(text);
@@ -122,6 +129,7 @@ interface Harness {
   orch: Orchestrator;
   calls: AcpCalls;
   adapter: { sendMessage: ReturnType<typeof vi.fn> };
+  connectHub(): void;
 }
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -134,11 +142,12 @@ function harness(location: "local" | "bridge-a", mode: AcpMode, logger = silent)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-302-runtime-"));
   const store = new SessionStore(path.join(dir, "seam.db"));
   const calls: AcpCalls = { authRequired: true, initialized: 0, loads: [], news: 0, prompts: [], rejectedPrompts: [], children: [] };
-  const agentId = mode === "codex-auth" ? "codex" : "claude";
+  const agentId = mode === "codex-auth" ? "codex" : mode === "agy-fallback-auth" ? "agy" : "claude";
   const profile = {
     id: agentId,
     ...(agentId === "codex" ? { classifyError: classifyCodexError } : {}),
     ...(mode.startsWith("claude-prompt-auth") ? { classifyError: classifyClaudeError } : {}),
+    ...(mode === "agy-fallback-auth" ? { classifyError: classifyClaudeError, catalog: { scope: () => undefined } } : {}),
     displayName: "Synthetic Claude",
     defaultModel: MODEL,
     staticModels: [{ modelId: MODEL, name: "Opus" }],
@@ -153,9 +162,10 @@ function harness(location: "local" | "bridge-a", mode: AcpMode, logger = silent)
   store.upsert({ id: `discord:${THREAD}`, platform: "discord", channelRef: THREAD, parentRef: PARENT,
     agentId, acpSessionId: RECORDED, repoPath: dir, configJson: JSON.stringify({ model: MODEL }),
     createdUtc: now, updatedUtc: now });
+  const wiring = localBridgeWiring(profile);
   const router = new SessionRouter({ logger: silent, store, profiles: [profile], modelCatalog: catalog,
     defaultAgentId: agentId, defaultModel: MODEL, defaultPermissionMode: "deny",
-    threadPresets, defaultCwd: dir, seamMcp: localBridgeWiring(profile),
+    threadPresets, defaultCwd: dir, seamMcp: wiring,
     ...(mode === "hang-load" || mode === "hang-load-once" ? { sessionLoadTimeoutMs: 25 } : {}) });
   (router as any).startFailureCooldownMs = 0;
   if (location !== "local") {
@@ -183,17 +193,19 @@ function harness(location: "local" | "bridge-a", mode: AcpMode, logger = silent)
       SEAM_DISPATCH_STATUS_PANEL: false, channelPresets: new Map(), threadPresets,
       bridgePresets: new Map(), REPO_EMOJIS: new Map() } as any });
   cleanups.push(async () => { await router.disposeAll(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  return { dir, store, router, orch, calls, adapter };
+  // Isolated jobs spawn through the hub, not the session router.
+  const connectHub = () => orch.setBridgeHub(localBridgeHub([profile], dir, wiring));
+  return { dir, store, router, orch, calls, adapter, connectHub };
 }
 
-function seedPromptedAttempt(h: Harness, promptStarted = true, providerIdentity?: string): string {
+function seedPromptedAttempt(h: Harness, promptStarted = true, providerIdentity?: string, attachmentsJson = "[]"): string {
   const currentOwner = owners.processOwner();
   if (!currentOwner) throw new Error("synthetic ownership fixture requires readable process identity");
   const ownerSpy = vi.spyOn(owners, "processOwner").mockReturnValue({ ...currentOwner, start: "0" });
   const record = h.store.get(`discord:${THREAD}`)!;
   h.store.admitInbound({ messageId: "msg-302", platform: "discord", channelRef: THREAD,
     parentRef: PARENT, sessionRecordId: record.id, authorId: "human", authorName: "Human",
-    text: ORIGINAL, attachmentsJson: "[]", createdUtc: new Date().toISOString(),
+    text: ORIGINAL, attachments: JSON.parse(attachmentsJson), createdUtc: new Date().toISOString(),
     expectedAcpSessionId: RECORDED, preemptive: false } as never);
   const described = h.router.describeConfig(record);
   const { lastContextUsage: _usage, ...identityConfig } = h.store.readConfig(record);
@@ -407,7 +419,7 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.calls.prompts).toHaveLength(1);
     if (promptStarted) {
       expect(h.calls.prompts[0]).toMatch(/^continue\n/);
-      expect(h.calls.prompts[0]).not.toContain(ORIGINAL);
+      expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
     } else {
       expect(h.calls.prompts[0]).toContain(ORIGINAL);
       expect(h.calls.prompts[0]).not.toMatch(/^continue\n/);
@@ -458,11 +470,70 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.calls.prompts).toHaveLength(1);
     if (promptStarted) {
       expect(h.calls.prompts[0]).toMatch(/^continue\n/);
-      expect(h.calls.prompts[0]).not.toContain(ORIGINAL);
+      expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
     } else {
       expect(h.calls.prompts[0]).toContain(ORIGINAL);
       expect(h.calls.prompts[0]).not.toMatch(/^continue\n/);
     }
+    expect(h.store.turnAttempts.get(spec.id)?.state).toBe("completed");
+  });
+
+  it("continues with the request and its attachments, and asks to finish the rest", async () => {
+    const h = harness("local", "codex-auth");
+    const id = seedPromptedAttempt(h, true, undefined, JSON.stringify([
+      { url: "https://files.example.com/notes.txt", filename: "notes.txt", contentType: "text/plain", size: 4 }]));
+    await resume(h);
+    h.calls.authRequired = false;
+    expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
+    await resume(h);
+    expect(h.calls.prompts).toHaveLength(1);
+    expect(h.calls.prompts[0]).toContain("finish the rest");
+    expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
+    expect(h.calls.prompts[0]).toContain("Its attachments: notes.txt");
+  });
+
+  const dispatchSpec = () => ({ id: "parked-dispatch", target: THREAD, prompt: ORIGINAL,
+    session: "live" as const, kind: "handoff" as const, stream: false, reportBack: false });
+
+  it("counts an agy live-stream refusal on the first prompt after a reload as possible tool use", async () => {
+    const h = harness("local", "agy-fallback-auth");
+    const spec = dispatchSpec();
+    await expect(h.orch.dispatchInjectTurn(spec)).rejects.toMatchObject({ reason: expect.stringMatching(/^reauth-waiting:/) });
+    expect(h.calls.loads).toEqual([RECORDED]);
+    expect(h.calls.rejectedPrompts).toHaveLength(1);
+    expect(h.store.turnAttempts.get(spec.id)).toMatchObject({ state: "suspended", promptStarted: true,
+      stdoutFallback: { count: 1 } });
+  });
+
+  it("does not reset the session when a fresh interrupt parked on sign-in runs again", async () => {
+    const h = harness("local", "claude-prompt-auth");
+    const spec = { ...dispatchSpec(), interrupt: { fresh: true } };
+    await expect(h.orch.dispatchInjectTurn(spec)).rejects.toMatchObject({ reason: expect.stringMatching(/^reauth-waiting:/) });
+    expect(h.calls.news).toBe(1);
+    h.calls.authRequired = false;
+    expect(acceptReauthWait(h.store.turnAttempts, spec.id)).not.toBeNull();
+    await h.orch.dispatchInjectTurn(spec);
+    expect(h.calls.news).toBe(1);
+    expect(h.calls.prompts).toHaveLength(1);
+    expect(h.calls.prompts[0]).toContain(ORIGINAL);
+    expect(h.store.turnAttempts.get(spec.id)).toMatchObject({ state: "completed", acpSessionId: "acp-replacement" });
+  });
+
+  it("reloads a parked isolated ingest job's session and sends the request", async () => {
+    const h = harness("local", "claude-prompt-auth");
+    h.connectHub();
+    const spec = { id: "parked-ingest", target: "ingest:fixture", kind: "ingest" as const,
+      session: "isolated" as const, agentId: "claude", location: "local", prompt: ORIGINAL,
+      createdUtc: new Date().toISOString() };
+    await expect(h.orch.dispatchInjectTurn(spec)).rejects.toMatchObject({ reason: expect.stringMatching(/^reauth-waiting:/) });
+    expect(h.store.turnAttempts.get(spec.id)).toMatchObject({ promptStarted: false, acpSessionId: "acp-replacement" });
+    h.calls.authRequired = false;
+    expect(acceptReauthWait(h.store.turnAttempts, spec.id)).not.toBeNull();
+    await h.orch.dispatchInjectTurn(spec);
+    expect(h.calls.news).toBe(1);
+    expect(h.calls.loads).toEqual(["acp-replacement"]);
+    expect(h.calls.prompts).toHaveLength(1);
+    expect(h.calls.prompts[0]).toContain(ORIGINAL);
     expect(h.store.turnAttempts.get(spec.id)?.state).toBe("completed");
   });
 
@@ -479,7 +550,7 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     });
     const notice = h.adapter.sendMessage.mock.calls.map(call => String(call[1])).join("\n");
     expect(notice).toContain("Cause: Authentication required");
-    expect(notice).toContain("The pending prompt has not been sent; it will be sent once.");
+    expect(notice).toContain("No tool ran. The request will be sent after sign-in.");
     expect(notice).not.toContain("will not be replayed");
     h.calls.authRequired = false;
     expect(acceptReauthWait(h.store.turnAttempts, id)).not.toBeNull();
@@ -516,12 +587,12 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.calls.loads).toEqual([RECORDED, RECORDED]);
     expect(h.calls.prompts).toHaveLength(1);
     expect(h.calls.prompts[0]).toMatch(/^continue\n/);
-    expect(h.calls.prompts[0]).not.toContain(ORIGINAL);
+    expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
     expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
   });
 
-  it.each([false, true])("after a Claude session/prompt auth rejection (output first=%s), sign-in sends the brief once only if nothing was output", async outputFirst => {
-    const h = harness("local", outputFirst ? "claude-prompt-auth-after-output" : "claude-prompt-auth");
+  it.each([false, true])("after a Claude session/prompt auth rejection (tool first=%s), sign-in sends the brief again only if no tool ran", async toolFirst => {
+    const h = harness("local", toolFirst ? "claude-prompt-auth-after-tool" : "claude-prompt-auth");
     const spec = { id: "prompt-auth-dispatch", target: THREAD, prompt: ORIGINAL,
       session: "live" as const, kind: "handoff" as const, stream: false, reportBack: false };
 
@@ -530,21 +601,21 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.calls.rejectedPrompts[0]).toContain(ORIGINAL);
     expect(h.calls.prompts).toEqual([]);
     expect(h.store.turnAttempts.get(spec.id)).toMatchObject({
-      state: "suspended", acpSessionId: RECORDED, promptStarted: outputFirst, outcome: null,
+      state: "suspended", acpSessionId: RECORDED, promptStarted: toolFirst, outcome: null,
       stalledReason: expect.stringMatching(/^reauth-waiting:/),
     });
     const notice = h.adapter.sendMessage.mock.calls.map(call => String(call[1])).join("\n");
     expect(notice).toContain("Cause: Authentication required");
-    expect(notice).toContain(outputFirst ? "The original prompt will not be replayed." : "The pending prompt has not been sent; it will be sent once.");
+    expect(notice).toContain(toolFirst ? "The original prompt will not be replayed." : "No tool ran. The request will be sent after sign-in.");
 
     h.calls.authRequired = false;
     expect(acceptReauthWait(h.store.turnAttempts, spec.id)).not.toBeNull();
     await h.orch.dispatchInjectTurn(spec);
     expect(h.calls.rejectedPrompts).toHaveLength(1);
     expect(h.calls.prompts).toHaveLength(1);
-    if (outputFirst) {
+    if (toolFirst) {
       expect(h.calls.prompts[0]).toMatch(/^continue\n/);
-      expect(h.calls.prompts[0]).not.toContain(ORIGINAL);
+      expect(h.calls.prompts[0]).toContain(`> ${ORIGINAL}`);
     } else {
       expect(h.calls.prompts[0]).toContain(ORIGINAL);
       expect(h.calls.prompts[0]).not.toMatch(/^continue\n/);

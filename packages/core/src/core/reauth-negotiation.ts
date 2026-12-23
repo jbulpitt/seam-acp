@@ -10,6 +10,7 @@
  * A sign-in confirmation or the schedule's next tick permits one retry.
  * Timers, boot recovery and bridge hellos do not confirm authentication.
  */
+import type { SubmissionEvidence } from "../agents/submission-evidence.js";
 import { DispatchSuspendedError } from "./dispatch/attempt-store.js";
 import {
   REAUTH_COMPLETED_PREFIX,
@@ -50,8 +51,6 @@ export interface ReauthPark {
   userCode?: string;
   /** The message offered a loopback callback. That URL is not `url`. */
   loopbackRejected?: boolean;
-  /** The agent refused session/prompt before any output, so the prompt was never delivered. */
-  promptRejected?: true;
 }
 
 export interface NegotiateReauthInput {
@@ -194,10 +193,32 @@ export function reauthWaitNotice(park: ReauthPark, context?: ReauthNoticeContext
   if (context?.scheduled) lines.push("Its next schedule tick will try this parked run once. If sign-in still fails, it waits for the following tick or a click.");
   lines.push(context
     ? `After signing in, use ‘Authentication is done — continue’. ${context.promptStarted === false
-      ? "The pending prompt has not been sent; it will be sent once."
+      ? "No tool ran. The request will be sent after sign-in."
       : "The original prompt will not be replayed."}`
     : "After signing in, use ‘Authentication is done — continue’. The parked attempt stays recorded.");
   return lines.join("\n");
+}
+
+type SendRecords = { generation: number; stdoutFallback?: unknown;
+  submissions?: Array<SubmissionEvidence & { generation: number }> };
+
+const signInFailed = (send: SubmissionEvidence): boolean => send.outcome === "failed"
+  && (send.failure?.kind === "auth_required" || send.failure?.kind === "auth_expired");
+
+/** True only when every recorded send proves no tool ran. Missing or unfinished
+ * records, lost output, and stdout fallback (no tool updates) count as work done. */
+function neverRanTool(attempt: SendRecords | null, previouslySubmitted: boolean): boolean {
+  const sends = attempt?.submissions;
+  if (!attempt || attempt.stdoutFallback || !sends?.length) return false;
+  if (previouslySubmitted && !sends.some(send => send.generation < attempt.generation)) return false;
+  return sends.every(send => !send.outputGap && (send.outcome === "not_sent"
+    || (signInFailed(send) && !send.observedUpdateTypes.some(type => type.startsWith("tool_call")))));
+}
+
+/** A continuation already failed on sign-in, so a tick must not add another. */
+export function continueFailedOnSignIn(attempt: { promptStarted?: boolean; submissions?: SubmissionEvidence[] } | null): boolean {
+  const sent = attempt?.submissions?.filter(send => send.outcome !== "not_sent") ?? [];
+  return attempt?.promptStarted === true && sent.length > 1 && signInFailed(sent.at(-1)!);
 }
 
 /**
@@ -206,15 +227,15 @@ export function reauthWaitNotice(park: ReauthPark, context?: ReauthNoticeContext
  * Null when the row could not be suspended.
  */
 export function parkReauthAttempt(
-  store: { markStalled(id: string, reason: string): boolean; unstartRejectedPrompt(id: string): boolean },
+  store: { get(id: string): SendRecords | null; markStalled(id: string, reason: string): boolean; unstartPrompt(id: string): boolean },
   attemptId: string,
   park: ReauthPark,
   previouslySubmitted = false,
 ): DispatchSuspendedError | null {
   const reason = reauthStalledReason(park);
   if (!store.markStalled(attemptId, reason)) return null;
-  // Accept then sends the pending prompt once instead of a bare continuation.
-  if (park.promptRejected && !previouslySubmitted) store.unstartRejectedPrompt(attemptId);
+  // A request that did no work is still pending: accept sends it whole, once.
+  if (neverRanTool(store.get(attemptId), previouslySubmitted)) store.unstartPrompt(attemptId);
   return DispatchSuspendedError.defect(attemptId, reason);
 }
 

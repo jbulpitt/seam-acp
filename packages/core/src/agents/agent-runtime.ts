@@ -345,16 +345,6 @@ function withTimeout<T = never>(ms: number, message: string): Promise<T> {
   });
 }
 
-/** The agent answered the first submission's session/prompt with auth_required
- * before any session/update or Claude SDK signal, so it never took the prompt. */
-function promptRejectedBeforeOutput(evidence: SubmissionEvidence, error: unknown): boolean {
-  return readErrorClassification(error)?.errorKind === "auth_required"
-    && evidence.phase !== "intent" && !evidence.retry
-    && evidence.observedUpdateTypes.length === 0
-    && evidence.providerMessage.observations === 0
-    && evidence.wrapperCommand.observations === 0;
-}
-
 function bridgeCloseCode(error: unknown): number | undefined {
   if (!error || typeof error !== "object") return undefined;
   const rec = error as { code?: unknown; closeCode?: unknown; cause?: unknown };
@@ -1656,7 +1646,7 @@ export class AgentRuntime {
         await this.emit({ kind: "notice", agent: this.profile.id, severity: "warning",
           title: "Paused — quota or balance exhausted", description: `${errorMessage(error)}\nRetry after the reset or top-up; no further automatic retries.` });
       }
-      const parked = this.reauthPark(error, lastErrorKind, promptRejectedBeforeOutput(receipt.submission, error));
+      const parked = this.reauthPark(error, lastErrorKind);
       if (parked) throw parked;
       throw error;
     } finally {
@@ -1720,7 +1710,7 @@ export class AgentRuntime {
    * 4001 all return null so the original error keeps its existing path.
    * A remote Claude process is not this machine's credential file.
    */
-  private reauthPark(error: unknown, lastErrorKind: string | undefined, promptRejected = false): ReauthParked | null {
+  private reauthPark(error: unknown, lastErrorKind: string | undefined): ReauthParked | null {
     const classified = readErrorClassification(error);
     const kind = classified?.errorKind ?? lastErrorKind;
     const message = error instanceof Error ? error.message : String(error);
@@ -1733,8 +1723,7 @@ export class AgentRuntime {
       claudeCredentials: this.credentialFactsFor(kind),
     });
     if (decision.action !== "park") return null;
-    return new ReauthParked(promptRejected
-      ? { ...decision, park: { ...decision.park, promptRejected: true } } : decision, error);
+    return new ReauthParked(decision, error);
   }
 
   private credentialFactsFor(kind: string | undefined): ClaudeCredentialFacts | undefined {
@@ -2391,6 +2380,15 @@ export class AgentRuntime {
       evidence.observedUpdateTypes.push(update.sessionUpdate);
       void this.publishSubmission(evidence);
     }
+    // Noted on arrival: resume-replay handling can drop the message carrying it.
+    const fallback = objectRecord(objectRecord(update._meta)?.[SEAM_AGY_STDOUT_FALLBACK_META]);
+    // Refuse only malformed/foreign telemetry. The answer and existing caveat
+    // still flow; neither prose nor an unrelated adapter can assert this fact.
+    if ((this.profile.harness === "agy" || this.profile.id === "agy") &&
+        (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
+        typeof fallback?.code === "string" && permitsAgyStdoutFallback(fallback.code)) {
+      void this.emit({ kind: "agy-stdout-fallback", code: fallback.code });
+    }
     // Process updates one at a time, in arrival order. See `sessionUpdates`.
     return this.sessionUpdates.run(() => this.handleSessionUpdateInner(update));
   }
@@ -2460,14 +2458,6 @@ export class AgentRuntime {
   private async dispatchSessionUpdate(update: SessionUpdate): Promise<void> {
     const failure = readSessionFailure(update);
     if (failure) this.logger.warn({ agentId: this.profile.id, ...failure }, "ACP session failure update");
-    const fallback = objectRecord(objectRecord(update._meta)?.[SEAM_AGY_STDOUT_FALLBACK_META]);
-    // Refuse only malformed/foreign telemetry. The answer and existing caveat
-    // still flow; neither prose nor an unrelated adapter can assert this fact.
-    if ((this.profile.harness === "agy" || this.profile.id === "agy") &&
-        (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
-        typeof fallback?.code === "string" && permitsAgyStdoutFallback(fallback.code)) {
-      await this.emit({ kind: "agy-stdout-fallback", code: fallback.code });
-    }
     switch (update.sessionUpdate) {
       case "notice": {
         const notice = {

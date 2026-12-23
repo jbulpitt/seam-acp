@@ -104,11 +104,14 @@ process.stdin.on("data", (chunk) => {
       if (process.env.FAKE_AGENT_AUTH_FAILURE && fs.existsSync(process.env.FAKE_AGENT_AUTH_FAILURE)) {
         fs.unlinkSync(process.env.FAKE_AGENT_AUTH_FAILURE);
         if (process.env.FAKE_AGENT_AUTH_OUTPUT_FIRST) update("partial work before the auth failure");
+        if (process.env.FAKE_AGENT_AUTH_TOOL_FIRST) send({ method: "session/update", params: {
+          sessionId: message.params.sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: "fixture-auth-tool", title: "Fixture tool" } } });
         send({ id: message.id, error: process.env.FAKE_AGENT_AUTH_ERROR ? JSON.parse(process.env.FAKE_AGENT_AUTH_ERROR)
           : { code: -32000, message: "Authentication required" } });
         continue;
       }
-      if (text.includes("continue")) {
+      if (text.includes("continue") && !process.env.FAKE_AGENT_FINAL_TEXT) {
         if (process.env.FAKE_AGENT_REQUIRE_MODE && currentModeId !== process.env.FAKE_AGENT_REQUIRE_MODE) {
           send({ id: message.id, error: { code: -32000, message: "Codex mode lost on resume" } });
           continue;
@@ -137,7 +140,7 @@ process.stdin.on("data", (chunk) => {
           const timer = setInterval(() => {
             if (!fs.existsSync(process.env.FAKE_AGENT_PROMPT_GATE)) return;
             clearInterval(timer);
-            update("ORIGINAL_FINISHED");
+            update(process.env.FAKE_AGENT_FINAL_TEXT ?? "ORIGINAL_FINISHED");
             send({ id: message.id, result: { stopReason: "end_turn" } });
           }, 20);
         }

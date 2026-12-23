@@ -15,7 +15,7 @@ import os from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { ActionCardManager } from "../../core/action-cards/manager.js";
-import { SessionActions, attachCompactedSession, fitTranscriptToWindow } from "../../core/session-actions.js";
+import { SessionActions, assertConversationFits, attachCompactedSession, fitTranscriptToWindow } from "../../core/session-actions.js";
 import { browserReplyFromInteraction, browserClick } from "./browser-reply.js";
 import type { BrowserReply, SessionBrowserFacade } from "../../core/session-browser.js";
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
@@ -212,6 +212,7 @@ import {
   isAwaitingReauth,
   parkReauthAttempt,
   ReauthParked,
+  continueFailedOnSignIn,
   reauthWaitNotice,
   reauthStalledReason,
   reauthWaitingSince,
@@ -3679,7 +3680,7 @@ export class Orchestrator {
       if (humanResume && priorHuman) {
         const staged = this.stagedRecovery.get(channel.id);
         this.stagedRecovery.delete(channel.id);
-        const render = staged ?? await this.processRestartRender(priorHuman);
+        const render = staged ?? await this.processRestartRender({ ...priorHuman, attachments: admission?.attachments });
         if (!staged && !priorHuman.stalledReason?.startsWith(REAUTH_CHECKING_TEXT)) {
           await this.postResumeNotice(channel.id, render.note, admission?.deliveryChannel);
         }
@@ -6662,6 +6663,7 @@ export class Orchestrator {
       startupRecovery: args.startupRecovery,
       sessionId: args.sessionId,
       location: args.location,
+      threadHost: this.router.runtimeLocation(args.sessionId),
       agentId: args.profile.id,
       cwd: args.cwd,
       ...(args.model ? { model: args.model } : {}),
@@ -6946,9 +6948,12 @@ export class Orchestrator {
 
   private async notifyBridgeOutputGap(gap: BridgeOutputGap): Promise<void> {
     const { bridgeId, slot, afterSeq, firstAvailableSeq, droppedFrames } = gap;
-    const attempt = (["active", "suspended"] as const).flatMap(state =>
-      this.store.turnAttempts.list(state)).find(row =>
+    const owners = (["active", "suspended"] as const).flatMap(state =>
+      this.store.turnAttempts.list(state)).filter(row =>
       row.remoteRecovery?.slot === slot && normalizeLocation(row.remoteRecovery.location) === bridgeId);
+    // Before any await: the frames after the gap have not been processed yet.
+    for (const owner of owners) this.store.turnAttempts.markOutputGap(owner.id);
+    const attempt = owners[0];
     // Live runtimes can receive replay before prompt ownership is delegated.
     const channel = attempt?.spec.target ?? this.store.listSessionsUncapped().find(record =>
       this.bridgeHub?.sessionBridgeId(record.id) === bridgeId
@@ -9909,7 +9914,7 @@ export class Orchestrator {
           : this.router.describeConfig(record).agent.value);
       await this.waitForTurnHost(spec.id, workerLocation, phase, undefined, undefined, readinessAgent);
       if (effectiveSession === "live") {
-        if (spec.interrupt?.fresh && !isResume) {
+        if (spec.interrupt?.fresh && !isResume && !previousAttempt?.acpSessionId) {
           await this.router.invalidate(record.id, {
             clearAcpSession: true,
             bindingChange: { source: "Orchestrator.interruptRedirect", cause: "operator requested fresh interrupt" },
@@ -10407,7 +10412,7 @@ export class Orchestrator {
               await this.emitClosedFence(target, fence, ++streamFenceCounter, {
                 turnOrigin: spec,
                 notice,
-                preferredRoot: isolatedWorkerCwd ?? this.effectiveCwd(record),
+                preferredRoot: isolatedWorkerCwd,
               });
               return true;
             },
@@ -10456,7 +10461,7 @@ export class Orchestrator {
             await this.emitClosedFence(target, fence, ++fenceCounter, {
               turnOrigin: spec,
               notice,
-              preferredRoot: isolatedWorkerCwd ?? this.effectiveCwd(record),
+              preferredRoot: isolatedWorkerCwd,
             });
             return true;
           },
@@ -11216,7 +11221,7 @@ export class Orchestrator {
         cwd,
         ...isolatedSpawn,
         strictModel: true,
-        ...(isResume && resumeSessionId ? { resumeSessionId } : {}),
+        ...(resumeSessionId ? { resumeSessionId } : {}),
         lifecycle,
         ...(outputTo ? { outputTo } : {}),
         ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),
@@ -12761,7 +12766,8 @@ export class Orchestrator {
     if (saved?.settled) return;
     if (saved && prior?.state === "cancelled") { await this.settleScheduleCancellation(saved); return; }
     if (prior?.state === "suspended" && isAwaitingReauth(prior.stalledReason)) {
-      if (!key.reauthTick || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
+      if (!key.reauthTick || continueFailedOnSignIn(prior)
+        || !acceptReauthWait(this.store.turnAttempts, prior.id, new Date(), "schedule-tick")) {
         this.patchScheduledStatus(row.id, reauthWaitingStatus(prior, row.timezone));
         return;
       }
@@ -12966,7 +12972,8 @@ export class Orchestrator {
           attempt.id
         );
       } else await this.postScheduledVisibleResult(target, row.id, row.name, result.output ?? "", row.outputType,
-        row.sessionMode === "isolated" ? this.isolatedScheduleIdentityFields(occurrence.execution) : [], occurrence.id);
+        row.sessionMode === "isolated" ? this.isolatedScheduleIdentityFields(occurrence.execution) : [], occurrence.id,
+        row.sessionMode === "isolated" ? occurrence.execution : undefined);
       this.store.turnAttempts.markDeliveryDone(attempt.id);
       this.patchScheduledStatus(row.id, this.scheduledOutcomeStatus(result));
     }
@@ -13233,7 +13240,8 @@ export class Orchestrator {
       );
     } else {
       this.patchScheduledStatus(id, "ok");
-      await this.postScheduledVisibleResult(target, id, row.name, result.text, row.outputType, identityFields, owned?.occurrence.id);
+      await this.postScheduledVisibleResult(target, id, row.name, result.text, row.outputType, identityFields,
+        owned?.occurrence.id, { location, cwd });
     }
     if (owned) this.store.turnAttempts.markDeliveryDone(owned.attempt.id);
     await this.maybeSpeakCapturedTurn(target, result, owned?.attempt.id);
@@ -13248,14 +13256,15 @@ export class Orchestrator {
     text: string,
     outputType: "card" | "messages",
     identityFields: StructuredPanel["fields"] = [],
-    occurrenceId?: string
+    occurrenceId?: string,
+    job?: { location: string; cwd: string }
   ): Promise<void> {
     const speech = text.trim()
       ? this.voiceConsole?.beginVisibleTurn(target.id, `scheduled:${scheduleId}:${Date.now()}`) ?? null
       : null;
     if (speech) this.voiceConsole?.acceptVisibleAgentText(speech, 1, text);
     try {
-      await this.postScheduledResult(target, name, text, outputType, identityFields, occurrenceId);
+      await this.postScheduledResult(target, name, text, outputType, identityFields, occurrenceId, job);
     } finally {
       if (occurrenceId) this.scheduledActivity?.phase(occurrenceId, "cleanup");
       if (speech) {
@@ -13422,10 +13431,11 @@ export class Orchestrator {
     text: string,
     outputType: "card" | "messages",
     identityFields: StructuredPanel["fields"] = [],
-    deliveryAttemptId?: string
+    deliveryAttemptId?: string,
+    job?: { location: string; cwd: string }
   ): Promise<void> {
     let prose = "";
-    await this.renderCapturedAgentText(channel, text, async (part) => { prose += part; });
+    await this.renderCapturedAgentText(channel, text, async (part) => { prose += part; }, undefined, undefined, job);
     if (prose.trim() || !text.trim()) {
       await this.postScheduledProse(channel, name, prose, outputType, identityFields, deliveryAttemptId);
     }
@@ -15579,6 +15589,7 @@ export class Orchestrator {
           alive?: boolean;
           attached?: boolean;
           outputAckedThrough?: number;
+          session?: { agentId: string };
         } | undefined;
     } catch (err) {
       this.deferRemoteRecoveryAdoption(attempt);
@@ -15625,6 +15636,7 @@ export class Orchestrator {
           undefined,
           binding.submissionId,
           binding.location,
+          snapshot.session?.agentId,
         );
       } else {
         const identity = parseExecutionIdentity(attempt.identity)!;
@@ -15683,7 +15695,6 @@ export class Orchestrator {
             await this.emitClosedFence(target, fence, fenceCounter, {
               turnOrigin: attempt.spec,
               notice,
-              preferredRoot: this.effectiveCwd(recoveryRecord!),
             });
             return true;
           },
@@ -16210,7 +16221,7 @@ export class Orchestrator {
           if (this.slotHasTurnOwner(location, row.slot)) continue;
           const record = this.router.retainedSlotSession(location, row);
           if (record) {
-            this.router.rebindRetainedSlot(record, row);
+            this.router.rebindRetainedSlot(record, row, location);
             continue;
           }
           if (record === undefined) {
@@ -16267,7 +16278,7 @@ export class Orchestrator {
         || !["succeeded", "exhausted"].includes(row.recovery.phase)
         || this.slotHasTurnOwner(location, row.slot)) continue;
       const record = this.router.retainedSlotSession(location, row);
-      if (record) { this.router.rebindRetainedSlot(record, row); continue; }
+      if (record) { this.router.rebindRetainedSlot(record, row, location); continue; }
       if (record === undefined) continue;
       this.logger.info({ location, slot: row.slot, sessionId }, "retiring an unowned session writer before load");
       const stopped = await this.stopLingeringSlot(location, row.slot, () => {
@@ -17893,8 +17904,10 @@ export class Orchestrator {
 
   private async compactSessionFromThread(
     channelRef: { platform: string; id: string },
-    record: SessionRecord
+    opened: SessionRecord
   ): Promise<{ newSessionId: string; summary: string }> {
+    // A card's copy of the record can predate a settings change.
+    const record = this.store.get(opened.id) ?? opened;
     const compactBinding = this.router.describeConfig(record);
     const compactAgentId = compactBinding.agent.value;
     const compactLocation = compactBinding.location.value;
@@ -17984,9 +17997,11 @@ export class Orchestrator {
       ...(compactBinding.effort.value ? { effort: compactBinding.effort.value } : {}),
       summary: summaryText,
     });
+    assertConversationFits(this.router, this.store.get(record.id) ?? record,
+      { agent: compactAgentId, location: compactLocation, cwd }, newSessionId);
     await this.router.invalidate(record.id);
     this.store.upsert({
-      ...record,
+      ...(this.store.get(record.id) ?? record),
       acpSessionId: newSessionId,
       updatedUtc: new Date().toISOString(),
     }, { source: "Orchestrator.compactSessionFromThread", cause: "attach compacted provider session" });
@@ -19624,12 +19639,13 @@ export class Orchestrator {
     postProse: (text: string) => Promise<void>,
     turnOrigin?: DispatchSpec,
     delivery?: DeliveryNonceOptions,
+    job?: { location: string; cwd: string },
   ): Promise<void> {
     text = agentChoiceOutput(text, turnOrigin);
     const parts = this.capturedAgentTextParts(text);
     let counter = 0;
     for (const part of parts) {
-      if ("fence" in part) await this.emitClosedFence(channel, part.fence, ++counter, { notice: part.notice, turnOrigin, delivery });
+      if ("fence" in part) await this.emitClosedFence(channel, part.fence, ++counter, { notice: part.notice, turnOrigin, delivery, job });
       else if (part.text.trim()) await postProse(part.text);
     }
     if (!text.trim()) await postProse(text);
@@ -19640,7 +19656,8 @@ export class Orchestrator {
     channel: ChannelRef,
     fence: CompletedFence,
     counter: number,
-    opts: { notice?: string; preferredRoot?: string | null; turnOrigin?: DispatchSpec; delivery?: DeliveryNonceOptions } = {}
+    opts: { notice?: string; preferredRoot?: string | null; turnOrigin?: DispatchSpec; delivery?: DeliveryNonceOptions;
+      job?: { location: string; cwd: string } } = {}
   ): Promise<void> {
     // Explicit file-attach signal: a fence tagged `seam-attach` whose body is a
     // workspace file path. Upload the real file (resolved against the thread's
@@ -19716,7 +19733,8 @@ export class Orchestrator {
   private async emitAttachFence(
     channel: ChannelRef,
     fence: CompletedFence,
-    opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions }
+    opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions; turnOrigin?: DispatchSpec;
+      job?: { location: string; cwd: string } }
   ): Promise<void> {
     const note = opts.notice ? `\n\n${opts.notice}` : "";
     if (!this.adapter.sendFile) {
@@ -19732,11 +19750,16 @@ export class Orchestrator {
     const reqPath = (fence.content.split("\n").find((l) => l.trim()) ?? "").trim();
     if (!reqPath) return;
     const record = this.store.getByChannel(channel.platform, channel.id);
-    if (record && this.bridgeHub) {
+    // The attempt records where its reply runs. An isolated worker has its own host and folder; a live
+    // reply keeps its thread's host and the folder it started in.
+    const ran = opts.turnOrigin && parseExecutionIdentity(this.store.turnAttempts.get(opts.turnOrigin.id)?.identity ?? "");
+    const job = opts.job ?? (ran?.session === "isolated" ? ran : undefined);
+    const preferredRoot = opts.preferredRoot ?? ran?.cwd;
+    if (this.bridgeHub && (job || record)) {
       try {
-        const cwd = opts.preferredRoot ?? this.effectiveCwd(record);
-        const bridgeId = this.bridgeHub.sessionBridgeId(record.id)
-          ?? this.router.describeConfig(record).location.value;
+        const cwd = job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
+        const bridgeId = job ? normalizeLocation(job.location)
+          : this.bridgeHub.sessionBridgeId(record!.id) ?? this.router.describeConfig(record!).location.value;
         let ferried: { bytes: Buffer; filename: string; size: number } | null = null;
         if (this.config.ATTACH_ALLOW_ANY_PATH && this.bridgeHub.muxFor(bridgeId)) {
           // The operator allowed any readable path; the host's user permissions are the limit.
@@ -19746,7 +19769,8 @@ export class Orchestrator {
           );
           ferried = { bytes: Buffer.from(file.bytesBase64, "base64"), filename: file.filename, size: file.size };
         } else {
-          ferried = await this.bridgeHub.readAttachmentForSession(record.id, cwd, reqPath);
+          ferried = await (job ? this.bridgeHub.readAttachmentOn(bridgeId, cwd, reqPath)
+            : this.bridgeHub.readAttachmentForSession(record!.id, cwd, reqPath));
         }
         if (ferried) {
           const MAX = 25 * 1024 * 1024;
@@ -19764,7 +19788,7 @@ export class Orchestrator {
           return;
         }
       } catch (err) {
-        this.logger.warn({ err, reqPath, session: record.id }, "remote seam-attach ferry failed");
+        this.logger.warn({ err, reqPath, session: record?.id }, "remote seam-attach ferry failed");
         const cause = err instanceof Error ? err.message : String(err);
         await this.adapter
           .sendMessage(channel, `_(couldn't read \`${reqPath}\` from the host: ${cause})_${note}`)
@@ -19773,7 +19797,7 @@ export class Orchestrator {
       }
     }
     const resolved = await this.resolveAllowedHostFile(reqPath, {
-      preferredRoot: opts.preferredRoot ?? null,
+      preferredRoot: preferredRoot || null,
     });
     if (!resolved) {
       await this.adapter
@@ -20661,7 +20685,7 @@ export class Orchestrator {
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,
-        scheduled: attempt?.source === "schedule",
+        scheduled: attempt?.source === "schedule" && !continueFailedOnSignIn(attempt),
         sharedSession: attempt ? !this.store.turnAttempts.canConfirmReauth(attempt.id) : false,
       };
       if (existing) {

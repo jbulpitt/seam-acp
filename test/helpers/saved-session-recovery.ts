@@ -31,6 +31,8 @@ export async function savedSessionHost(options: {
   loadGate?: boolean;
   newGate?: boolean;
   promptGate?: boolean;
+  /** What a gated prompt says once released. */
+  finalText?: string;
   sessionGone?: boolean;
   legacy?: boolean;
   oldAuthDisarm?: boolean;
@@ -38,6 +40,8 @@ export async function savedSessionHost(options: {
   authExpired?: boolean;
   /** Emit one session/update before the auth rejection. */
   authOutputFirst?: boolean;
+  /** Run one tool before the auth rejection. */
+  authToolFirst?: boolean;
   connectionFailure?: boolean;
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
@@ -124,11 +128,13 @@ export async function savedSessionHost(options: {
       ...(options.loadGate ? { FAKE_AGENT_LOAD_GATE: path.join(root, "load.release") } : {}),
       ...(options.newGate ? { FAKE_AGENT_NEW_GATE: path.join(root, "new.release") } : {}),
       ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
+      ...(options.finalText ? { FAKE_AGENT_FINAL_TEXT: options.finalText } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",
         data: classifyClaudeError(new Error("Failed to authenticate: OAuth session expired and could not be refreshed"), "codex") }) } : {}),
       ...(options.authOutputFirst ? { FAKE_AGENT_AUTH_OUTPUT_FIRST: "1" } : {}),
+      ...(options.authToolFirst ? { FAKE_AGENT_AUTH_TOOL_FIRST: "1" } : {}),
       ...(options.connectionFailure ? { FAKE_AGENT_CONNECTION_FAILURE: connectionFailure } : {}),
       ...(options.writerLock ? { FAKE_AGENT_WRITER_LOCK: path.join(root, "session.writer") } : {}),
       ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}) },

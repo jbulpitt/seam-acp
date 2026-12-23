@@ -5,6 +5,7 @@ import path from "node:path";
 import { createServer } from "node:http";
 import { BridgeHub } from "../packages/core/src/core/bridge-hub.js";
 import { planIsolatedBridgeSpawn } from "../packages/core/src/core/location-bind.js";
+import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { pino } from "pino";
 import type { AgentAdapter } from "@seam/adapters";
 import { PresetsFileSchema, type ChannelPreset, type Config, type ThreadPreset } from "../packages/core/src/config.js";
@@ -572,6 +573,27 @@ describe("saved settings during an active reply", () => {
       expect((await h.hub!.readAttachmentForSession(h.record.id, dir, "proof.txt"))?.bytes.toString()).toBe("attachment from other");
       const nextTurn = next.prompt("next request"); (next as any).finishPrompt();
       expect(await nextTurn).toMatchObject({ stopReason: "end_turn" });
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it("gives a running reply and an isolated job on the saved host their own attachments (#1278)", async () => {
+    const h = await fixture("claude", true), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    try {
+      expect((await applySet(h, setRequest({ agent: "claude@other" }))).ok).toBe(true);
+      const channel = { platform: "discord", id: threadId }, sent: string[] = [];
+      const orch = Object.assign(Object.create(Orchestrator.prototype), {
+        bridgeHub: h.hub, router: h.router, store, logger, config: { ATTACH_ALLOW_ANY_PATH: false },
+        effectiveCwd: () => dir, deliveryForChannel: () => ({ channel }),
+        adapter: { sendMessage: async () => {},
+          sendFile: async (_channel: unknown, file: { data: Buffer }) => { sent.push(file.data.toString()); } },
+      });
+      orch.launchForLocation({ profile: profiles[0], location: "other", cwd: dir, sessionId: h.record.id });
+      expect(h.hub!.sessionBridgeId(h.record.id)).toBe("local");
+      await orch.emitAttachFence(channel, { content: "proof.txt" }, {});
+      await orch.postScheduledResult(channel, "job", "```seam-attach\nproof.txt\n```", "messages", [], undefined,
+        { location: "other", cwd: dir });
+      expect(sent).toEqual(["attachment from local", "attachment from other"]);
     } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
   });
 

@@ -119,7 +119,7 @@ async function runToGapAndFinish(f: Fixture, personFirst = false) {
 async function finishFromGap(f: Fixture, personFirst = false) {
   await vi.waitFor(() => expect(f.events).toContain("report:between"));
   await new Promise(resolve => setTimeout(resolve, 500));
-  // A queue-mode message has already had its turn here (#1387).
+  // A queued or interrupting message has already had its turn here (#1387, #1388).
   expect(f.events.includes("start:waiting")).toBe(personFirst);
   f.gap.resolve();
   await vi.waitFor(() => expect(f.events).toContain("end:waiting"), { timeout: 5_000 });
@@ -175,7 +175,7 @@ describe("a directive ahead of a report-back (#1347)", () => {
     await vi.waitFor(() => expect(f.host.channelQueues.has(f.h.channel.id)).toBe(false));
   }, 15_000);
 
-  it("cancels a running directive for a new message, then runs the report-back and the message", async () => {
+  it("cancels a running directive for a new message, then runs the message and the report-back", async () => {
     const results: Record<string, { cancelled?: boolean }> = {};
     const f = await fixture("interrupt", results);
     const running = f.held.URGENT_one = deferred();
@@ -194,12 +194,12 @@ describe("a directive ahead of a report-back (#1347)", () => {
     });
     await f.h.message("waiting-message", "WAITING");
 
-    await finishFromGap(f);
+    await finishFromGap(f, true);
     await Promise.all([...held, urgent.tick]);
     await f.h.watcher.drain();
 
     expect(turns(f)).toEqual([
-      "start:URGENT_one", "end:URGENT_one", "start:report", "end:report", "start:waiting", "end:waiting",
+      "start:URGENT_one", "end:URGENT_one", "start:waiting", "end:waiting", "start:report", "end:report",
     ]);
     expect(f.h.router.abortTurn).toHaveBeenCalledOnce();
     expect(f.h.store.turnAttempts.get("urgent")?.state).toBe("cancelled");

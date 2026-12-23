@@ -1109,6 +1109,9 @@ export function configDisabledFeatures(config: Pick<Config,
 export const PARTICIPANT_CONFIG_REFUSAL =
   "🔒 That's an admin setting, so I can't change it from here — ask your seam-acp admin and they can set it up for you. You can keep chatting in this thread normally.";
 
+/** Stands for a contributor nobody can identify. It is always restricted and never an admin. */
+export const UNKNOWN_AUTHOR_ID = "unknown";
+
 /**
  * THE participant check (#74). Admin > participant > operator: an id in both
  * sets is NOT restricted. Unset participant (or admin) sets are treated as
@@ -1119,6 +1122,7 @@ export function isRestrictedParticipant(
   participantIds: ReadonlySet<string> | undefined,
   adminIds: ReadonlySet<string> | undefined
 ): boolean {
+  if (userId === UNKNOWN_AUTHOR_ID) return true;
   return Boolean(participantIds?.has(userId) && !adminIds?.has(userId));
 }
 

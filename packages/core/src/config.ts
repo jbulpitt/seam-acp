@@ -507,18 +507,14 @@ const Schema = z.object({
     }),
 
   /**
-   * Mid-turn reply routing (#63). Decides what a bare Discord message typed while
-   * a turn is ALREADY active on that thread does:
-   *   - "abort" (default): force-abort the running turn and start a fresh one —
-   *     today's "the user is the priority interrupt" behavior. Chosen as the
-   *     default so this ships DARK: no behavior change until an operator flips it.
-   *   - "inbox": route the message into that session's durable inbox (#61)
-   *     COOPERATIVELY — the running agent reads it at its next `poll_inbox`, no
-   *     cancel, no second turn. This is the June plan's default (option (a) in
-   *     #63); gated so it can be proven behind the flag before becoming default.
-   * The explicit `/seam steer … now:true` preemptive path is independent of this.
+   * What an ordinary message does while its thread is busy, unless the thread
+   * has its own "Messages while busy" setting:
+   *   - "queue" (default): wait for the current work, then run.
+   *   - "abort": cancel the running turn and start a fresh one.
+   *   - "inbox": leave it for the running agent to read at its next `poll_inbox`.
+   * `/seam steer … now:true` and `/seam interrupt` are independent of this.
    */
-  SEAM_MIDTURN_REPLY_MODE: z.enum(["abort", "inbox"]).default("abort"),
+  SEAM_MIDTURN_REPLY_MODE: z.enum(["queue", "abort", "inbox"]).default("queue"),
 
   /**
    * Inbox-awareness preamble (#61). When true, a human chat turn's
@@ -1113,6 +1109,9 @@ export function configDisabledFeatures(config: Pick<Config,
 export const PARTICIPANT_CONFIG_REFUSAL =
   "🔒 That's an admin setting, so I can't change it from here — ask your seam-acp admin and they can set it up for you. You can keep chatting in this thread normally.";
 
+/** Stands for a contributor nobody can identify. It is always restricted and never an admin. */
+export const UNKNOWN_AUTHOR_ID = "unknown";
+
 /**
  * THE participant check (#74). Admin > participant > operator: an id in both
  * sets is NOT restricted. Unset participant (or admin) sets are treated as
@@ -1123,6 +1122,7 @@ export function isRestrictedParticipant(
   participantIds: ReadonlySet<string> | undefined,
   adminIds: ReadonlySet<string> | undefined
 ): boolean {
+  if (userId === UNKNOWN_AUTHOR_ID) return true;
   return Boolean(participantIds?.has(userId) && !adminIds?.has(userId));
 }
 

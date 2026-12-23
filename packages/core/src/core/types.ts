@@ -17,6 +17,11 @@ export function parseSimpleCardGif(v: unknown): boolean | undefined {
   return undefined;
 }
 
+/** A busy thread's behavior when it has no setting of its own. */
+export function defaultMessagesWhileBusy(mode: "queue" | "abort" | "inbox" | undefined): "interrupt" | "queue" | "inbox" {
+  return !mode || mode === "abort" ? "interrupt" : mode;
+}
+
 /**
  * Per-session, agent-specific settings. Stored as JSON in `sessions.config_json`.
  * Mostly mirrors the C# `SessionConfigState`, generalized for multi-agent use.

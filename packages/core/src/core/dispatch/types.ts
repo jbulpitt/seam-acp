@@ -11,6 +11,7 @@
  */
 import { z } from "zod";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { access, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { DelegationKind } from "../types.js";
 import { parseDispatchWorker } from "../location.js";
@@ -455,6 +456,22 @@ export function parseDispatchSpec(id: string, raw: string): DispatchSpec {
     ...(d.resume !== undefined ? { resume: d.resume } : {}),
     createdUtc: d.createdUtc ?? new Date().toISOString(),
   };
+}
+
+/**
+ * The fields on which a queued copy of a job differs from its saved row. The
+ * row holds the producer's object and a queued file is read through the parser,
+ * so the row is read the same way first: key order, defaults and omitted false
+ * values are not differences. `createdUtc` (stamped when a file omits it) and
+ * `resume` (set from the row) don't change what runs.
+ */
+export function dispatchSpecConflicts(saved: DispatchSpec, queued: DispatchSpec): string[] {
+  let parsed = saved;
+  try { parsed = parseDispatchSpec(saved.id, JSON.stringify(saved)); }
+  catch { /* A row the parser rejects is compared as it is. */ }
+  const fields = new Set([...Object.keys(parsed), ...Object.keys(queued)] as Array<keyof DispatchSpec>);
+  return [...fields].filter(field => field !== "createdUtc" && field !== "resume" &&
+    !isDeepStrictEqual(parsed[field], queued[field]));
 }
 
 /** The standing instruction appended to a `watchFeedback` handoff's worker

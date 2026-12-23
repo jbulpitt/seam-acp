@@ -144,6 +144,27 @@ describe("adoption replay binding", () => {
     child.detach();
   });
 
+  it("lets a turn that finished during a failed replay end", async () => {
+    const ws = new FakeWs();
+    const mux = makeMux({ id: "b1" });
+    mux.attach(ws as never);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const child = mux.adopt(12, { allowAppTraffic: true });
+    const results: unknown[] = [];
+    const errors: Error[] = [];
+    child.on("remoteRecoveryResult", result => results.push(result));
+    child.on("error", error => errors.push(error));
+    await flush();
+    const recoveryResult = { version: 1, submissionId: "submission", acpSessionId: "acp", status: "completed",
+      text: "done", stopReason: "end_turn", finishedUtc: new Date().toISOString() };
+    ws.deliver({ slot: 12, seq: 1, type: "recovery_result", recoveryResult });
+    ws.fail(ws.cmds("replayOutput")[0]!, "fixture replay failure");
+    await flush();
+    expect(results).toEqual([recoveryResult]);
+    expect(errors).toEqual([]);
+    child.detach();
+  });
+
   it("reports the real replay error to the still-owned binding", async () => {
     const ws = new FakeWs();
     const mux = makeMux({ id: "b1" });

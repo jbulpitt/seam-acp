@@ -318,6 +318,16 @@ describe("adoption preserves recorded stream delivery", () => {
       expect(h.files).toEqual(["/synthetic/shot.png", "unsent.pdf"]);
     });
 
+    it("sends a file again when the unseen part of the reply attaches it on purpose", async () => {
+      const h = await adopted();
+      h.text(`first version${attach("report.pdf")}`);
+      await drain();
+      h.complete(`before restart\n\nfirst version${attach("report.pdf")}corrected version${attach("report.pdf")}`);
+      await h.run;
+      expect(h.visible.map(text => text.trim())).toEqual(["before restart", "first version", "corrected version"]);
+      expect(h.files).toEqual(["report.pdf", "report.pdf"]);
+    });
+
     it("repeats text but not a sent file when the streamed text cannot be placed in the result", async () => {
       const h = await adopted();
       h.text(`found it${attach("report.pdf")}`);

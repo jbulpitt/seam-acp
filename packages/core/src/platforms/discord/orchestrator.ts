@@ -15914,7 +15914,7 @@ export class Orchestrator {
         const start = adoptedText ? result.text.indexOf(adoptedText, through) : through;
         if (start >= 0) through = start + adoptedText.length;
         const unseen = result.text.slice(through);
-        catchingUp = unseen.length > 0;
+        catchingUp = start < 0;
         if (unseen) adoptedRenderer.feed(!adoptedText && recordedChunks.length === 0 && binding.modelFallbackNotice
           ? `${binding.modelFallbackNotice}\n\n${unseen}` : unseen);
         collectOnly = true;

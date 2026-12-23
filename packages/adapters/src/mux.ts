@@ -982,8 +982,11 @@ export function makeMux(opts: {
         if (through) void sendCmd("ackOutput", { slot, throughSeq: through }).catch(() => {});
       }).catch((error) => {
         if (slots.get(slot) !== entry || entry.killed) return;
+        // A finished turn needs no replay; the error would make it continue.
+        const finished = entry.heldFrames?.some(frame => frame.type === "recovery_result"
+          && isRemoteRecoveryResult(frame.recoveryResult));
         releaseHeldFrames(slot, entry);
-        if (child.listenerCount("error") > 0) child.emit("error", error);
+        if (!finished && child.listenerCount("error") > 0) child.emit("error", error);
         else console.error(`[mux:${opts.id}] replayOutput failed for slot ${slot}:`, error);
       });
     });

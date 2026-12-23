@@ -814,6 +814,9 @@ export function modelSelectionConfirmationPanel(
 // Discord's hard limit per message is 2000 chars; 1900 leaves headroom
 // for the optional `_(notice)_` paragraph and a tiny safety margin.
 const ORCH_INLINE_FENCE_MAX = 1900;
+/** How long a reply waits in place for an attached file's host, and how long the file waits in all. */
+const ATTACH_INLINE_WAIT_MS = 30_000;
+const ATTACH_WAIT_MS = 15 * 60_000;
 
 /** Resolved leaf access; group/command retain the full slash path. */
 export type SlashGateOptions = {
@@ -866,6 +869,11 @@ export class Orchestrator {
   private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
+  private readonly restartAbort = new AbortController();
+  /** Per thread, the files still waiting for their host, in order. */
+  private readonly lateAttaches = new Map<string, Promise<void>>();
+  /** Replies being redelivered at boot, which must not wait for a host: running turns re-attach after them. */
+  private readonly redeliveredAtBoot = new WeakSet<DispatchSpec>();
   /** Raw text of each streaming reply, so a restart can hand over what was never posted. */
   private readonly turnText = new Map<string, { chunks: string[]; links: string[]; seq?: number }>();
   private turnTextSettled?: () => void;
@@ -3501,6 +3509,8 @@ export class Orchestrator {
    */
   closeAdmission(): void {
     this.stopIntake();
+    // Before anything drains: a file waiting for its host would hold the drain open.
+    this.restartAbort?.abort(new Error("Seam restarted while waiting for the host to reconnect; ask for the file again"));
     if (this.gatewayClosed) return;
     this.gatewayClosed = true;
     this.logger.info(
@@ -17431,6 +17441,7 @@ export class Orchestrator {
         }
         if (occurrence.settled && this.store.turnAttempts.isDeliveryDispositionTerminal(attempt.id)) continue;
         this.store.scheduledOccurrences.settle(attempt.id);
+        this.redeliveredAtBoot.add(attempt.spec);
         try {
           await this.deliverScheduledCompletion(occurrence, attempt);
         } catch (err) {
@@ -17457,6 +17468,7 @@ export class Orchestrator {
       if (!row || row.channelRef !== a.spec.target) continue;
       const channel = this.inboundMessage(row).channel;
       if (await this.checkResumePreconditions(channel) !== "ok") continue;
+      this.redeliveredAtBoot.add(a.spec);
       try {
         const resolution = await this.recoverRecordedDelivery(a, channel);
         if (resolution === "deferred") continue;
@@ -20414,10 +20426,10 @@ export class Orchestrator {
         .catch(() => {});
       return;
     }
-    const sendFile = (file: Parameters<NonNullable<ChatAdapter["sendFile"]>>[1]) => {
-      const target = this.deliveryForChannel(channel, opts.delivery?.inboundMessageId).channel;
-      return opts.delivery ? this.adapter.sendFile!(target, file, opts.delivery) : this.adapter.sendFile!(target, file);
-    };
+    // Resolved now: a file posted after a wait still belongs to this reply.
+    const target = this.deliveryForChannel(channel, opts.delivery?.inboundMessageId).channel;
+    const sendFile = (file: Parameters<NonNullable<ChatAdapter["sendFile"]>>[1]) =>
+      opts.delivery ? this.adapter.sendFile!(target, file, opts.delivery) : this.adapter.sendFile!(target, file);
     const reqPath = (fence.content.split("\n").find((l) => l.trim()) ?? "").trim();
     if (!reqPath) return;
     const record = this.store.getByChannel(channel.platform, channel.id);
@@ -20427,46 +20439,93 @@ export class Orchestrator {
     const job = opts.job ?? (ran?.session === "isolated" ? ran : undefined);
     const preferredRoot = opts.preferredRoot ?? ran?.cwd;
     if (this.bridgeHub && (job || record)) {
-      try {
-        const cwd = job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
-        const bridgeId = job ? normalizeLocation(job.location)
-          : this.bridgeHub.sessionBridgeId(record!.id) ?? this.router.describeConfig(record!).location.value;
-        let ferried: { bytes: Buffer; filename: string; size: number } | null = null;
-        if (this.config.ATTACH_ALLOW_ANY_PATH && this.bridgeHub.muxFor(bridgeId)) {
-          // The operator allowed any readable path; the host's user permissions are the limit.
-          const file = await this.bridgeHub.readHostFile(
-            bridgeId,
-            path.isAbsolute(reqPath) ? reqPath : path.resolve(cwd, reqPath)
-          );
-          ferried = { bytes: Buffer.from(file.bytesBase64, "base64"), filename: file.filename, size: file.size };
-        } else {
-          ferried = await (job ? this.bridgeHub.readAttachmentOn(bridgeId, cwd, reqPath)
-            : this.bridgeHub.readAttachmentForSession(record!.id, cwd, reqPath));
-        }
-        if (ferried) {
-          const MAX = 25 * 1024 * 1024;
-          if (ferried.size > MAX) {
-            await this.adapter
-              .sendMessage(channel, `_(Can't attach \`${ferried.filename}\` — ${ferried.size} B exceeds the 25 MB limit.)_${note}`)
-              .catch(() => {});
-            return;
-          }
-          await sendFile({
-            data: ferried.bytes,
-            filename: ferried.filename,
-            mimeType: mimeTypeForFilename(ferried.filename),
-          });
-          return;
-        }
-      } catch (err) {
+      const hub = this.bridgeHub;
+      let host = "";
+      const failed = async (err: unknown): Promise<void> => {
         this.logger.warn({ err, reqPath, session: record?.id }, "remote seam-attach ferry failed");
         const cause = err instanceof Error ? err.message : String(err);
         await this.adapter
           .sendMessage(channel, `_(couldn't read \`${reqPath}\` from the host: ${cause})_${note}`)
           .catch(() => opts.onUnsent?.());
+      };
+      /** "local" leaves the path to this controller's own disk. */
+      let deliver: (waitMs: number) => Promise<"done" | "local" | "away">;
+      try {
+        const cwd = job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
+        const bound = job ? undefined : hub.sessionBridgeId(record!.id);
+        host = job ? normalizeLocation(job.location) : bound ?? this.router.describeConfig(record!).location.value;
+        const read = async (): Promise<{ bytes: Buffer; filename: string; size: number } | null> => {
+          if (this.config.ATTACH_ALLOW_ANY_PATH && hub.muxFor(host)) {
+            // The operator allowed any readable path; the host's user permissions are the limit.
+            const file = await hub.readHostFile(host, path.isAbsolute(reqPath) ? reqPath : path.resolve(cwd, reqPath));
+            return { bytes: Buffer.from(file.bytesBase64, "base64"), filename: file.filename, size: file.size };
+          }
+          // A remote session this controller has not bound yet still reads from its own host.
+          return job || (!bound && !isLocalLocation(host))
+            ? hub.readAttachmentOn(host, cwd, reqPath)
+            : hub.readAttachmentForSession(record!.id, cwd, reqPath);
+        };
+        // The local host's disk is this one, so only an any-path read has to go through its bridge.
+        const needsBridge = !isLocalLocation(host) || Boolean(this.config.ATTACH_ALLOW_ANY_PATH);
+        deliver = async waitMs => {
+          try {
+            const found = await this.readFromHost(host, needsBridge, read, waitMs);
+            if (found === "away") return "away";
+            const ferried = found.file;
+            if (!ferried) return "local";
+            const MAX = 25 * 1024 * 1024;
+            if (ferried.size > MAX) {
+              await this.adapter
+                .sendMessage(channel, `_(Can't attach \`${ferried.filename}\` — ${ferried.size} B exceeds the 25 MB limit.)_${note}`)
+                .catch(() => {});
+              return "done";
+            }
+            await sendFile({
+              data: ferried.bytes,
+              filename: ferried.filename,
+              mimeType: mimeTypeForFilename(ferried.filename),
+            });
+          } catch (err) {
+            await failed(err);
+          }
+          return "done";
+        };
+      } catch (err) {
+        return failed(err);
+      }
+      // Behind a file still waiting in this thread, this one goes to the back of that line.
+      const ahead = this.lateAttaches?.get(channel.id);
+      const atBoot = opts.turnOrigin !== undefined && this.redeliveredAtBoot?.has(opts.turnOrigin);
+      const outcome = ahead ? "away" : await deliver(atBoot ? 0 : ATTACH_INLINE_WAIT_MS);
+      if (outcome === "done") return;
+      if (outcome === "away") {
+        const where = this.parkedHostLabel(host);
+        if (!ahead || !hub.isBridgeReady(host)) await this.adapter
+          .sendMessage(channel, `_(\`${reqPath}\` will be posted here when **${where}** reconnects.)_${note}`)
+          .catch(err => this.logger.warn({ err, reqPath }, "seam-attach waiting notice failed to post"));
+        const until = Date.now() + ATTACH_WAIT_MS - ATTACH_INLINE_WAIT_MS;
+        const next: Promise<void> = (this.lateAttaches.get(channel.id) ?? Promise.resolve()).then(async () => {
+          const late = await deliver(Math.max(0, until - Date.now()));
+          if (late === "done") return;
+          if (late === "local" && isLocalLocation(host)) return this.attachFromDisk(channel, reqPath, preferredRoot, sendFile, opts);
+          await failed(new Error(late === "away"
+            ? `**${where}** did not reconnect within ${ATTACH_WAIT_MS / 60_000} minutes`
+            : `**${where}** returned no file`));
+        }).finally(() => {
+          if (this.lateAttaches.get(channel.id) === next) this.lateAttaches.delete(channel.id);
+        });
+        this.lateAttaches.set(channel.id, next);
+        this.trackContinuation(next);
         return;
       }
     }
+    await this.attachFromDisk(channel, reqPath, preferredRoot, sendFile, opts);
+  }
+
+  private async attachFromDisk(channel: ChannelRef, reqPath: string, preferredRoot: string | null | undefined,
+    sendFile: (file: Parameters<NonNullable<ChatAdapter["sendFile"]>>[1]) => Promise<unknown>,
+    opts: { notice?: string; onUnsent?: () => void }): Promise<void> {
+    const note = opts.notice ? `\n\n${opts.notice}` : "";
     const resolved = await this.resolveAllowedHostFile(reqPath, {
       preferredRoot: preferredRoot || null,
     });
@@ -20503,6 +20562,29 @@ export class Orchestrator {
       await this.adapter
         .sendMessage(channel, `_(Failed to read \`${reqPath}\` for attachment.)_${note}`)
         .catch(() => opts.onUnsent?.());
+    }
+  }
+
+  /** Read from a host, waiting while its bridge is away. "away" once `waitMs` has passed. */
+  private async readFromHost<T>(host: string, needsBridge: boolean, read: () => Promise<T | null>,
+    waitMs: number): Promise<{ file: T | null } | "away"> {
+    const hub = this.bridgeHub!;
+    const deadline = Date.now() + waitMs;
+    const known = isLocalLocation(host) || Boolean(this.config.bridgePresets?.has(host));
+    for (;;) {
+      try {
+        const file = await read();
+        if (file || !needsBridge || !known || hub.isBridgeReady(host)) return { file };
+      } catch (err) {
+        if (!known || (!(err instanceof BridgeUnreachableError) && hub.isBridgeReady(host))) throw err;
+        this.logger.warn({ err, host }, "seam-attach: the host's bridge is away; waiting for it");
+      }
+      if (Date.now() >= deadline) return "away";
+      // A closing socket can still count as ready, so pause before asking again.
+      await new Promise(resolve => setTimeout(resolve, Math.min(1_000, Math.max(0, deadline - Date.now()))));
+      const result = await waitUntilBridgeReady(hub, host,
+        { deadlineMs: deadline - Date.now(), signal: this.restartAbort?.signal });
+      if (result === "timeout") return "away";
     }
   }
 

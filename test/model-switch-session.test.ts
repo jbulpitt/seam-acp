@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { pino } from "pino";
 import { catalogContentChecksum, makeAgyProfile, makeClaudeProfile, makeCodexProfile,
   type AdapterCatalogCandidate } from "@seam/adapters";
+import { upgradeCatalogCandidate } from "../packages/adapters/src/model-catalog.js";
 import { ModelCatalogService } from "../packages/core/src/core/model-catalog/service.js";
 import { ModelCatalogStore } from "../packages/core/src/core/model-catalog/store.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
@@ -66,6 +67,13 @@ describe("each adapter names how a model change applies (#1342)", () => {
       const binding = { agentId, location: "local" };
       const catalog = new ModelCatalogService({ store, logger, bindings: () => [binding], fetch: async () => old });
       expect(catalog.model(binding, "two")?.applicationMode).toBe(mode);
+    });
+
+  it.each(["anthropic", "claude-compatible", "vertex", "google-antigravity", "google-cloud"])(
+    "older %s rows read as reload", async provider => {
+      const old = older(await claude());
+      const row = upgradeCatalogCandidate({ ...old, scope: { ...old.scope, provider } });
+      expect(modes(row!)).toEqual(["reload"]);
     });
 
   it("a fetch from an older bridge reads as reload", async () => {

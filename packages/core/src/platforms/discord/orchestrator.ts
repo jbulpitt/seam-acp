@@ -10296,8 +10296,10 @@ export class Orchestrator {
         throw DispatchSuspendedError.shutdown(spec.id, "restart cutoff reached before the turn started");
       }
       if (effectiveSession === "live" && !isResume && !spec.interrupt && queueFence) {
+        // A directive borrows this queue position; only this dispatch may release it.
+        const borrowed = { ...queueFence, release: undefined };
         await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
-          (next, resume) => this.dispatchInjectTurn(next, resume, queueFence));
+          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed));
       }
       const readinessAgent = spec.agentId
         ?? (spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef)?.agentId ?? spec.preset

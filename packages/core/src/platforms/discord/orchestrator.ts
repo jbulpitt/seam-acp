@@ -22,6 +22,8 @@ import type { RequestPermissionRequest, RequestPermissionResponse } from "@agent
 import {
   DispatchSuspendedError,
   inboundAttemptId,
+  OPERATOR_SESSION_REPLACED_REASON,
+  runningIdentity,
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
@@ -211,6 +213,7 @@ import {
   acceptReauthWait,
   isAwaitingReauth,
   parkReauthAttempt,
+  signInPark,
   ReauthParked,
   continueFailedOnSignIn,
   reauthWaitNotice,
@@ -1246,6 +1249,14 @@ export class Orchestrator {
         this.logger.warn({ err, attemptId: id }, "parked-turn card retirement failed")));
       this.trackContinuation(this.actionCards.finishAttempt(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "permission cleanup after turn failed")));
+      // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
+      const gone = this.store.turnAttempts.get(id);
+      if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
+        this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
+          `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
+          "Send the request again if you still want it.").catch(err =>
+          this.logger.warn({ err, attemptId: id }, "replaced parked-turn notice failed")));
+      }
       // Prompted turns finalize after output; early settlements have no live finalizer.
       this.trackContinuation(Promise.resolve().then(async () => {
         const attempt = this.store.turnAttempts.get(id);
@@ -7129,6 +7140,12 @@ export class Orchestrator {
         const classification = readErrorClassification(err);
         if (classification?.errorKind === "session_gone") {
           const lostSessionId = resumeSessionId ?? record.acpSessionId;
+          const held = this.store.turnAttempts.get(attemptId);
+          // A rebuild's history lives in that session; the parked notice carries this to the thread.
+          if (held?.spec.kind === "migrate_self" && held.spec.rebuild && !held.promptStarted) {
+            throw new Error(`The rebuilt session \`${lostSessionId}\` no longer exists, so the manifest was not run ` +
+              "without its history. Cancel this turn and send migrate_self with rebuild again", { cause: err });
+          }
           const resolution = resolveError({ ...classification,
             viableOptions: [{ id: "fresh-context", rung: 4 }] }, DEFAULT_ERROR_RULES);
           this.logger.warn({ err, session: record.id, lostSessionId, resolution },
@@ -10202,10 +10219,19 @@ export class Orchestrator {
         },
         mayDeleteSession: () => outcomeOwned || this.store.turnAttempts.get(spec.id)?.state === "cancelled",
       } : undefined;
-      if (spec.kind === "migrate_self") {
+      // A bound attempt has already switched: this is its manifest resuming.
+      if (spec.kind === "migrate_self" && !previousAttempt?.acpSessionId) {
         if (!spec.migration || !this.selfMigrationHandler) {
           throw new Error("dispatch: self migration is not wired");
         }
+        // Sign-in can clear, so keep the manifest parked for it instead of failing the dispatch.
+        const parkForSignIn = async (cause: unknown, detail: string): Promise<void> => {
+          const park = signInPark(cause, spec.migration!.agent);
+          const parked = park && parkReauthAttempt(this.store.turnAttempts, spec.id, park);
+          if (!parked) return;
+          await this.postReauthCard(spec.target, spec.id, park, detail);
+          throw parked;
+        };
         const prior = this.store.get(record.id) ?? record;
         const snapshot: SessionRecord = { ...prior };
         let migrated: ExecuteSelfMigrationOutcome;
@@ -10215,6 +10241,7 @@ export class Orchestrator {
           migrated = { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
         if (!migrated.ok) {
+          await parkForSignIn(migrated.cause, migrated.error);
           await this.adapter.sendMessage(
             target,
             `⚠️ Migration failed; continuing on the prior agent/model. ${migrated.error}`
@@ -10224,6 +10251,7 @@ export class Orchestrator {
           throw new Error(migrated.error);
         }
         record = migrated.record;
+        let rebuiltNote = "";
         if (spec.rebuild === true) {
           try {
             const rebuilt = await this.reconstructSessionFromDiscord({
@@ -10237,18 +10265,15 @@ export class Orchestrator {
               attachIntent: "attach",
             });
             record = this.store.get(record.id) ?? record;
-            await this.adapter.sendMessage(
-              target,
-              `🔀 Migrated to ${migrated.agent} / ${migrated.model} — rebuilt from Discord (` +
-                `\`${rebuilt.destination.agentId}\` · \`${rebuilt.destination.model}\` · ` +
-                `window ${rebuilt.destination.contextWindow}) — continuing`
-            ).catch((err) =>
-              this.logger.warn({ err, dispatch: spec.id }, "self migration rebuild notice failed")
-            );
+            rebuiltNote = ` — rebuilt from Discord (\`${rebuilt.destination.agentId}\` · ` +
+              `\`${rebuilt.destination.model}\` · window ${rebuilt.destination.contextWindow})`;
           } catch (err) {
-            const emsg = err instanceof Error ? err.message : String(err);
             await this.router.invalidate(snapshot.id, { clearStartFailure: true }).catch(() => {});
+            const restored = migrated.restoreOverlay?.();
+            const emsg = `${err instanceof Error ? err.message : String(err)}${
+              restored && !restored.ok ? ` Overlay rollback failed: ${restored.error}` : ""}`;
             this.store.upsert(snapshot, { source: "Orchestrator.executeDispatch", cause: `migration rebuild rollback: ${emsg}` });
+            await parkForSignIn(err, emsg);
             await this.adapter.sendMessage(
               target,
               `⚠️ Migration failed; continuing on the prior agent/model. ${emsg}`
@@ -10257,14 +10282,15 @@ export class Orchestrator {
             );
             throw new Error(emsg);
           }
-        } else {
-          await this.adapter.sendMessage(
-            target,
-            `🔀 Migrated to ${migrated.agent} / ${migrated.model} — continuing`
-          ).catch((err) =>
-            this.logger.warn({ err, dispatch: spec.id }, "self migration notice failed")
-          );
         }
+        // Recorded before the notice, so a restart during that send cannot repeat the switch.
+        if (attempt && record.acpSessionId) this.store.turnAttempts.bind(attempt, record.acpSessionId);
+        await this.adapter.sendMessage(
+          target,
+          `🔀 Migrated to ${migrated.agent} / ${migrated.model}${rebuiltNote} — continuing`
+        ).catch((err) =>
+          this.logger.warn({ err, dispatch: spec.id }, "self migration notice failed")
+        );
       }
       // Isolated: do not mark `running` here — wait for newSession() so the
       // status transition carries the ACP session id (#75). Live: the thread's
@@ -16051,12 +16077,12 @@ export class Orchestrator {
   private async confirmProvenSignins(completedId?: string): Promise<void> {
     if (this.restartCutoff) return;
     const completed = completedId ? this.store.turnAttempts.get(completedId) : undefined;
-    const completedIdentity = completed && parseExecutionIdentity(completed.identity);
+    const completedIdentity = completed && parseExecutionIdentity(runningIdentity(completed));
     if (completedId && (completed?.state !== "completed" || !completedIdentity)) return;
     for (const held of this.store.turnAttempts.list("suspended")) {
       if (!isAwaitingReauth(held.stalledReason)) continue;
       const heldIdentity = parseExecutionIdentity(held.identity);
-      if (completedIdentity && (completedIdentity.agent !== heldIdentity?.agent
+      if (completedIdentity && (completedIdentity.agent !== (held.spec.migration?.agent ?? heldIdentity?.agent)
         || completedIdentity.location !== heldIdentity?.location)) continue;
       const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
       if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
@@ -20684,7 +20710,7 @@ export class Orchestrator {
       const resolved = this.router.describeConfig(record);
       const location = attempt?.spec.location ?? resolved.location.value;
       const context = {
-        agentId: attempt?.spec.agentId ?? resolved.agent.value,
+        agentId: attempt?.spec.agentId ?? attempt?.spec.migration?.agent ?? resolved.agent.value,
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,

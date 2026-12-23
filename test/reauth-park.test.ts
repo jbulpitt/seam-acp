@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RequestError } from "@agentclientprotocol/sdk";
-import { classifyClaudeError, type AgentAdapter } from "@seam/adapters";
+import { attachErrorClassification, classifyClaudeError, type AgentAdapter } from "@seam/adapters";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
@@ -18,7 +18,7 @@ import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { pino } from "pino";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
-import { REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
+import { acceptReauthWait, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
 import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import type { ChoiceInteraction } from "../packages/core/src/platforms/chat-adapter.js";
@@ -118,7 +118,7 @@ function harness(facts: () => { refreshTokenExpiresAt: number | null } | undefin
     for (const panel of (orch as unknown as { attemptStatusPanels: Map<string, { stop(): void }> }).attemptStatusPanels.values()) panel.stop();
   });
   const watcher = new DispatchWatcher({ dataDir: dir, logger: logger as never,
-    attempts: store.turnAttempts, onDispatch: spec => orch.dispatchInjectTurn(spec), pollMs: 1_000_000 });
+    attempts: store.turnAttempts, onDispatch: (spec, operatorResume) => orch.dispatchInjectTurn(spec, operatorResume), pollMs: 1_000_000 });
   orch.setDispatchWatcher(watcher);
   cleanups.push(() => watcher.stop());
   return { dir, store, orch, runtime, prompt, messages, record, described, cards, edits, choiceEdits, observations, watcher,
@@ -519,6 +519,209 @@ describe("#454 prompt park", () => {
     expect(after.state).toBe("suspended");
     expect(after.stalledReason?.startsWith("reauth-waiting:")).toBe(true);
     expect(after.promptStarted).toBe(true);
+    h.store.close();
+  });
+});
+
+/** A claude thread whose migrate_self moves it to codex; the manifest runs on the harness runtime. */
+function migration(h: ReturnType<typeof harness>, options: { rebuild?: boolean; signInFailsFirst?: boolean } = {}) {
+  const binding = { source: "test", cause: "migrate_self" };
+  const bindSession = (acpSessionId: string) => {
+    h.record.acpSessionId = acpSessionId;
+    h.store.upsert(h.record, binding);
+  };
+  bindSession("old-acp");
+  const signInError = () => {
+    const error = new Error("Authentication required");
+    attachErrorClassification(error, { agentId: "codex", errorKind: "auth_required" });
+    return error;
+  };
+  let failures = options.signInFailsFirst ? 1 : 0;
+  const restoreOverlay = vi.fn((): { ok: boolean; error?: string } => {
+    h.described.agent.value = "claude";
+    return { ok: true };
+  });
+  const migrate = vi.fn(async () => {
+    // The real step refuses to run over a switch that already happened.
+    if (h.described.agent.value !== "claude") {
+      return { ok: false as const, error: "Calling session changed after migration was staged" };
+    }
+    if (!options.rebuild && failures-- > 0) {
+      return { ok: false as const, error: "Authentication required", cause: signInError() };
+    }
+    h.described.agent.value = "codex";
+    bindSession("fixture-acp");
+    return { ok: true as const, record: { ...h.record }, agent: "codex", model: "fixture-model",
+      effort: "auto", newSessionId: "fixture-acp", warnings: [], restoreOverlay };
+  });
+  const rebuild = vi.fn(async () => {
+    if (failures-- > 0) throw signInError();
+    return { newSessionId: "fixture-acp", destination: { agentId: "codex", model: "fixture-model", contextWindow: 1000 } };
+  });
+  h.orch.setSelfMigrationHandler(migrate as never);
+  Object.assign(h.orch, { reconstructSessionFromDiscord: rebuild });
+  const spec: DispatchSpec = {
+    id: "migrate-parked", target: h.record.channelRef, prompt: "MANIFEST-ONCE", session: "live",
+    kind: "migrate_self", createdUtc: h.record.createdUtc, stream: false,
+    ...(options.rebuild ? { rebuild: true } : {}),
+    migration: { agent: "codex", model: "fixture-model", previousAgent: "claude",
+      previousModel: "fixture-model", previousSessionId: "old-acp" },
+  };
+  return { spec, migrate, rebuild, restoreOverlay };
+}
+
+async function runContinuation(h: ReturnType<typeof harness>) {
+  await h.watcher.start(); await h.watcher.drain(); h.watcher.stop();
+}
+
+/** The bound session is gone at resume; a fresh one is `fresh-acp`. */
+function loseSavedSession(h: ReturnType<typeof harness>) {
+  const router = (h.orch as unknown as { router: { getOrStartRuntime(
+    record: { acpSessionId: string }, recovery?: unknown): Promise<AgentRuntime> } }).router;
+  router.getOrStartRuntime = async (record, recovery) => {
+    if (recovery || record.acpSessionId) {
+      const gone = RequestError.resourceNotFound("1f0c2b3a-4d5e-4f60-8a9b-0c1d2e3f4a5b");
+      attachErrorClassification(gone, classifyClaudeError(gone));
+      throw gone;
+    }
+    record.acpSessionId = "fresh-acp";
+    h.store.upsert(record as never, { source: "test", cause: "fresh session" });
+    Object.assign(h.runtime, { sessionId: "fresh-acp",
+      sessionInfo: { sessionId: "fresh-acp", availableModels: [], currentModelId: "fixture-model" } });
+    return h.runtime;
+  };
+}
+
+describe("#1298 migrate_self parked on sign-in", () => {
+  const parked = { reason: expect.stringContaining("reauth-waiting:") };
+  const manifests = (h: ReturnType<typeof harness>) => JSON.stringify(h.prompt.mock.calls).match(/MANIFEST-ONCE/g)?.length ?? 0;
+
+  it.each([false, true])("resumes by button after the switch without migrating again (rebuild=%s)", async rebuild => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h, { rebuild });
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    resumeOutcome(h, false);
+    await clickReauth(h);
+    await runContinuation(h);
+    expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "completed", acpSessionId: "fixture-acp" });
+    expect(m.migrate).toHaveBeenCalledTimes(1);
+    expect(m.rebuild).toHaveBeenCalledTimes(rebuild ? 1 : 0);
+    // The refused first send plus the one that ran; nothing ran a tool, so it is sent whole.
+    expect(manifests(h)).toBe(2);
+    expect(h.messages.filter(text => text === "RESUMED-ONCE")).toHaveLength(1);
+    expect(h.messages.filter(text => text.includes("Migration failed"))).toEqual([]);
+    h.store.close();
+  });
+
+  it("resumes by operator after the switch without migrating again", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h);
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    // What a sign-in confirmation records; Resume stays refused while the row still waits.
+    acceptReauthWait(h.store.turnAttempts, m.spec.id);
+    resumeOutcome(h, false);
+    await h.orch.resumeTurnManually(m.spec.id);
+    await runContinuation(h);
+    expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "completed" });
+    expect(m.migrate).toHaveBeenCalledTimes(1);
+    expect(manifests(h)).toBe(2);
+    expect(h.messages.filter(text => text === "RESUMED-ONCE")).toHaveLength(1);
+    h.store.close();
+  });
+
+  it.each([false, true])("parks when sign-in fails before the switch, then migrates once (rebuild=%s)", async rebuild => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h, { rebuild, signInFailsFirst: true });
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    const held = h.store.turnAttempts.get(m.spec.id)!;
+    expect(held).toMatchObject({ state: "suspended", promptStarted: false });
+    expect(held.acpSessionId).toBeFalsy();
+    expect(m.restoreOverlay).toHaveBeenCalledTimes(rebuild ? 1 : 0);
+    expect(manifests(h)).toBe(0);
+    expect(h.messages.some(text => text.includes("Codex on "))).toBe(true);
+    expect(h.messages.filter(text => text.includes("Migration failed"))).toEqual([]);
+    resumeOutcome(h, false);
+    await clickReauth(h);
+    await runContinuation(h);
+    expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "completed", acpSessionId: "fixture-acp" });
+    expect(m.migrate).toHaveBeenCalledTimes(2);
+    expect(m.rebuild).toHaveBeenCalledTimes(rebuild ? 2 : 0);
+    expect(manifests(h)).toBe(1);
+    h.store.close();
+  });
+
+  it.each([false, true])("records the switch before announcing it (rebuild=%s)", async rebuild => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h, { rebuild });
+    const { adapter } = h.orch as unknown as { adapter: { sendMessage(c: unknown, t: string): Promise<unknown> } };
+    const send = adapter.sendMessage.bind(adapter);
+    const boundAtNotice: unknown[] = [];
+    adapter.sendMessage = async (channel, text) => {
+      if (text.startsWith("🔀 Migrated")) boundAtNotice.push(h.store.turnAttempts.get(m.spec.id)?.acpSessionId);
+      return send(channel, text);
+    };
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    expect(boundAtNotice).toEqual(["fixture-acp"]);
+    h.store.close();
+  });
+
+  it("runs an undelivered manifest on a fresh session when the saved one is gone", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h);
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    loseSavedSession(h);
+    resumeOutcome(h, false);
+    await clickReauth(h);
+    await runContinuation(h);
+    expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "completed", acpSessionId: "fresh-acp" });
+    expect(m.migrate).toHaveBeenCalledTimes(1);
+    expect(manifests(h)).toBe(2);
+    expect(h.messages.filter(text => text === "RESUMED-ONCE")).toHaveLength(1);
+    expect(h.messages.some(text => text.includes("no longer exists"))).toBe(true);
+    h.store.close();
+  });
+
+  it("does not run a rebuild manifest without its history", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h, { rebuild: true });
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    loseSavedSession(h);
+    // As the live controller wires it, so a refusal is recorded and posted.
+    Object.assign(h.watcher, { onRetained: (spec: DispatchSpec, err: never) => h.orch.observeRetainedDispatch(spec, err) });
+    await clickReauth(h);
+    await runContinuation(h);
+    expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "suspended", acpSessionId: "fixture-acp",
+      stalledReason: expect.stringContaining("not run without its history") });
+    expect(manifests(h)).toBe(1);
+    h.store.close();
+  });
+
+  it.each([false, true])("shows a failed rollback on the sign-in card (rebuild=%s)", async rebuild => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h, { rebuild, signInFailsFirst: true });
+    const failed = "Overlay rollback failed: fixture disk full";
+    if (rebuild) m.restoreOverlay.mockReturnValueOnce({ ok: false, error: "fixture disk full" });
+    else {
+      // The real switch appends a failed rollback to its own error text.
+      const cause = new Error("Authentication required");
+      attachErrorClassification(cause, { agentId: "codex", errorKind: "auth_required" });
+      m.migrate.mockResolvedValueOnce({ ok: false, error: `Authentication required ${failed}`, cause });
+    }
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    expect(h.messages.some(text => text.includes("Cause: ") && text.includes(failed))).toBe(true);
+    h.store.close();
+  });
+
+  it("tells the thread once when a replaced session cancels a parked turn", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const spec: DispatchSpec = { id: "parked-then-switched", target: h.record.channelRef, prompt: "ORIGINAL-ONCE",
+      session: "live", kind: "handoff", createdUtc: h.record.createdUtc, stream: false };
+    await expect(h.orch.dispatchInjectTurn(spec)).rejects.toMatchObject(parked);
+    const replace = () => h.store.turnAttempts.settleOperatorSessionReplacement(h.record.channelRef, "fixture-acp");
+    expect(replace()).toEqual([spec.id]);
+    expect(replace()).toEqual([]);
+    await settleContinuations(h);
+    expect(h.messages.filter(text => text.includes("Cancelled the parked turn"))).toHaveLength(1);
     h.store.close();
   });
 });

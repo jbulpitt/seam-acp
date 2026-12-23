@@ -15,7 +15,7 @@ import {
 import type { Logger } from "../lib/logger.js";
 import type { SessionStore, SessionBindingChange } from "./session-store.js";
 import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCardStyle } from "./types.js";
-import { defaultSessionConfig, resolvePermissionMode } from "./types.js";
+import { defaultMessagesWhileBusy, defaultSessionConfig, resolvePermissionMode } from "./types.js";
 import { makeSessionId } from "./session-store.js";
 import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
 import type { ChannelPreset, ThreadPreset } from "../config.js";
@@ -385,7 +385,7 @@ export class SessionRouter {
   private readonly turnStalenessBoundMs: number;
   private readonly runtimeIdleSweepMs: number;
   private readonly sessionLoadTimeoutMs: number | undefined;
-  private readonly midturnReplyMode: "abort" | "inbox";
+  private readonly midturnReplyMode: "queue" | "abort" | "inbox";
   private idleReaperTimer?: ReturnType<typeof setInterval>;
   private idleSweepInFlight = false;
 
@@ -425,7 +425,7 @@ export class SessionRouter {
     runtimeIdleSweepMs?: number;
     /** Test/embedding override forwarded to AgentRuntime. */
     sessionLoadTimeoutMs?: number;
-    midturnReplyMode?: "abort" | "inbox";
+    midturnReplyMode?: "queue" | "abort" | "inbox";
     /** #442: silence past this means a `busy` belief is stale. Derived from
      *  TURN_TIMEOUT_SECONDS by the caller; 0 disables the staleness verdict. */
     turnStalenessBoundMs?: number;
@@ -491,6 +491,13 @@ export class SessionRouter {
    */
   setAskUser(fn: AskUserFn): void {
     this.askUser = fn;
+  }
+
+  private sessionReplaced?: (channel: { platform: string; id: string }) => void;
+
+  /** Called after an operator's replacement has retired a session that had work recorded on it. */
+  onSessionReplaced(listener: (channel: { platform: string; id: string }) => void): void {
+    this.sessionReplaced = listener;
   }
 
   setElicitationHandlers(handlers: {
@@ -801,7 +808,7 @@ export class SessionRouter {
       fastModeDescriptor: this.getProfile(agent.value, location.value)?.fastMode,
       messagesWhileBusy: cfg.messagesWhileBusy
         ? { value: cfg.messagesWhileBusy, source: "session config" }
-        : { value: this.midturnReplyMode === "inbox" ? "inbox" : "interrupt", source: "default" },
+        : { value: defaultMessagesWhileBusy(this.midturnReplyMode), source: "default" },
       ...(effortIgnoredNote ? { effortIgnoredNote } : {}),
     };
   }
@@ -1135,8 +1142,9 @@ export class SessionRouter {
     // others) reconnect HTTP MCP with the header from session/new. A later
     // start reuses it (reuseToken). Revoke only when the session row is gone.
     const outgoing = this.store.get(sessionId);
+    let settled: string[] = [];
     if (opts?.operatorIntent === "replace-session" && outgoing?.acpSessionId) {
-      const settled = this.store.turnAttempts.settleOperatorSessionReplacement(
+      settled = this.store.turnAttempts.settleOperatorSessionReplacement(
         outgoing.channelRef,
         outgoing.acpSessionId
       );
@@ -1182,6 +1190,7 @@ export class SessionRouter {
     if (opts?.clearStartFailure) {
       this.lastStartFailure.delete(sessionId);
     }
+    if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef });
   }
 
   /** Cleanly abort the active turn for a session without terminating the agent process. */

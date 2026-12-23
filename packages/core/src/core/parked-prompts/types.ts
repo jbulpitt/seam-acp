@@ -1,4 +1,5 @@
 import type { ChannelRef } from "../../platforms/chat-adapter.js";
+import type { TurnAuthor } from "../turn-authors.js";
 
 /**
  * One parked user-message batch — at most one per bound session.
@@ -26,6 +27,8 @@ export interface ParkedAttachment {
   /** Contribution storage survives a concurrent claim of its previous batch. */
   storageId?: string;
   voiceSourceUrl?: string;
+  /** Contributor of this file; absent means the row's author. */
+  authorName?: string;
 }
 
 export interface ParkedPrompt {
@@ -41,6 +44,8 @@ export interface ParkedPrompt {
   prompt: string;
   authorId: string;
   authorName: string | null;
+  /** Everyone who has added to this batch. Absent on rows saved before it was recorded. */
+  authors?: TurnAuthor[];
   /** Discord message id of the parked notice, so replace/cancel can edit it. */
   noticeMessageId: string | null;
   attachments: ParkedAttachment[];

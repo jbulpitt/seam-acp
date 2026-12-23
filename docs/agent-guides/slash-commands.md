@@ -142,19 +142,25 @@ without interrupting active work. Contributions keep arrival order, separated
 by a blank line, `---`, and a blank line. An idle, ready session runs it once;
 new contributions after its claim form the next batch. Attachments are retained,
 including distinct files sharing a filename.
+A queued file is limited to 25 MB; one that cannot be kept is named in the
+thread and in the prompt, and the text is queued anyway. A batch from several
+people runs under the most restricted contributor's limits, and any of them may
+answer its questions.
 
-In the thread config editor, **Messages while busy** defaults to **Interrupt**.
-Choose **Queue** to add ordinary busy-session messages to that same batch;
-ordinary messages also append while a batch is already waiting. Idle messages
-run normally. Changing this setting keeps ACP context, active work and pending
+In the thread config editor, **Messages while busy** defaults to **Queue**:
+ordinary busy-session messages join that same batch. Choose **Interrupt** to
+replace the running turn instead. In Queue, ordinary messages also append while a batch is already waiting. Idle messages
+run normally. A turn waiting for a person (sign-in, or Resume/Cancel) is not
+busy: a new message replaces it, and a waiting batch still runs. Changing this setting keeps ACP context, active work and pending
 text. The named field `queue-mode:on|off|default` on `/seam config set` uses
 that same setting: `on` queues, `off` interrupts, and `default` clears the
 thread override. It combines with other named fields; channel scope refuses it.
 `/seam new queue-mode:on` saves the settings as soon as the thread is created,
 before adding its member. A short gap remains between Discord creating the
 thread and saving the settings. Replies and `/seam config show` report the mode.
-With no thread override, an explicitly configured global cooperative inbox mode
-still applies.
+With no thread override, the deployment's `SEAM_MIDTURN_REPLY_MODE` applies:
+`queue` (default), `abort` for Interrupt, or `inbox`. If the agent is waiting on a
+question, a queued message closes that question so the turn can end.
 
 The waiting batch card also has **Interrupt** and **Cancel**. Interrupt uses
 that batch's existing text and attachments as the replacement; there is no new
@@ -170,8 +176,7 @@ batch, cancels active work using the normal preemptive path, then runs the
 replacement in the same session. It works in either mode, runs immediately
 when idle, and retains the replacement durably if the host is offline.
 Schedules, wakes, handoffs and cooperative inbox items keep their independent
-lifecycles. In default Interrupt mode, ordinary messages keep their existing
-preemptive behavior.
+lifecycles. In Interrupt mode, ordinary messages replace the running turn.
 
 **Workflows:** `/seam workflows` acknowledges before reading the inventory or
 cancelling an item. The default inventory is this thread, newest first;

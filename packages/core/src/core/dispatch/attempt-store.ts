@@ -160,7 +160,12 @@ export interface StreamHandoff {
   text?: string;
   /** Chunks of `text` that Seam wrote for resource links. */
   links?: string[];
+  /** Last output frame behind `text`. */
+  seq?: number | null;
 }
+
+// A turn started before the handoff existed has none yet.
+const STREAM_HANDOFF = `COALESCE(stream_handoff_json, '{"from":0,"fences":[]}')`;
 
 /** Not a worker failure. Callers must retain the logical job and emit nothing
  * onward. Also fences obsolete callbacks after a replacement/cancel winner. */
@@ -931,27 +936,29 @@ export class TurnAttemptStore {
   }
 
   /** Raw agent text read so far, saved by a stopping controller for the next one. */
-  saveStreamText(id: string, submissionId: string, text: string, links: string[]): void {
-    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_set(stream_handoff_json,
-      '$.submissionId', ?, '$.text', ?, '$.links', json(?)) WHERE id=? AND stream_handoff_json IS NOT NULL`)
-      .run(submissionId, text, JSON.stringify(links), id);
+  saveStreamText(id: string, submissionId: string, text: string, links: string[], seq?: number): void {
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_set(${STREAM_HANDOFF},
+      '$.submissionId', ?, '$.text', ?, '$.links', json(?), '$.seq', ?) WHERE id=?`)
+      .run(submissionId, text, JSON.stringify(links), seq ?? null, id);
   }
 
   /** A fence or file already sent; `after` is the number of text parts recorded before it. */
   recordPostedFence(id: string, key: string): void {
-    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_insert(stream_handoff_json, '$.fences[#]',
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_insert(${STREAM_HANDOFF}, '$.fences[#]',
       json_object('after', COALESCE(json_array_length(delivery_payload_json, '$.texts'), 0), 'key', ?))
-      WHERE id=? AND stream_handoff_json IS NOT NULL`).run(key, id);
+      WHERE id=?`).run(key, id);
   }
 
-  /** Read the handoff. The saved text is used once; a later crash falls back to the final result. */
-  takeStreamHandoff(id: string): StreamHandoff | undefined {
+  streamHandoff(id: string): StreamHandoff | undefined {
     const row = this.db.prepare("SELECT stream_handoff_json AS json FROM turn_attempts WHERE id=?")
       .get(id) as { json: string | null } | undefined;
-    if (!row?.json) return undefined;
-    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_remove(stream_handoff_json, '$.text')
-      WHERE id=?`).run(id);
-    return JSON.parse(row.json) as StreamHandoff;
+    return row?.json ? JSON.parse(row.json) as StreamHandoff : undefined;
+  }
+
+  /** Saved text is used once; a later crash falls back to the final result. */
+  dropStreamText(id: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_remove(stream_handoff_json, '$.text', '$.seq')
+      WHERE id=? AND stream_handoff_json IS NOT NULL`).run(id);
   }
 
   /** Successful sends advance only the contiguous delivered prefix. */

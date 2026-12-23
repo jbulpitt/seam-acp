@@ -1270,6 +1270,8 @@ describe("#1326 a streamed reply across a controller restart", () => {
       if (delivery?.nonce) nonces.add(delivery.nonce);
       return { channel, id: `sent-${visible.length}` };
     });
+    h.adapter.findMessageByNonce.mockImplementation((async (channel: any, nonce: string) => nonces.has(nonce)
+      ? { status: "found", message: { channel, id: "found" } } : { status: "absent" }) as any);
     const files: string[] = [];
     vi.spyOn(Orchestrator.prototype as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
       files.push(fence.content.trim());
@@ -1280,17 +1282,21 @@ describe("#1326 a streamed reply across a controller restart", () => {
     h.store.turnAttempts.recordRemoteRecovery(h.store.turnAttempts.get("inbound-1")!, { version: 1,
       location: "remote-one", slot: 6, submissionId: "submission-6", acpSessionId: "recorded-acp",
       delegatedUtc: new Date().toISOString() });
-    const holdOutput = vi.fn();
-    const adopted = Object.assign(new EventEmitter(), { kill: vi.fn(), detach: vi.fn() });
-    const hub = { muxFor: () => ({ holdOutput, adopt: vi.fn(() => adopted),
+    const holdOutput = vi.fn((_slot: number): number | undefined => undefined);
+    // A fresh child per adoption, so a replaced controller never hears the result.
+    let adopted = new EventEmitter();
+    const adopt = vi.fn((_slot: number, _options: { allowAppTraffic: boolean; afterSeq?: number }) =>
+      adopted = Object.assign(new EventEmitter(), { kill: vi.fn(), detach: vi.fn() }));
+    const hub = { muxFor: () => ({ holdOutput, adopt,
       sendCmd: vi.fn(async () => ({ health: [{ slot: 6, alive: true, outputAckedThrough: 41,
         recovery: { version: 1, owner: "bridge", submissionId: "submission-6", acpSessionId: "recorded-acp",
           rung: 1, phase: "executing", retry: 0, budget: 3, remaining: 3, disposition: "none",
           updatedUtc: new Date().toISOString() } }] })) }), slotHealthFor: () => [] };
     h.orch.setBridgeHub(hub as any);
     let host = h.orch;
-    const stop = async (readAfterCutoff: string[] = []) => {
+    const stop = async (readAfterCutoff: string[] = [], atShutdown?: () => void) => {
       host.suspendForRestart();
+      atShutdown?.();
       for (const text of readAfterCutoff) await (host === h.orch ? h.emit(text) : h.emitRecovery({ kind: "agent-text", text }));
       if (host === h.orch) { h.release(); await first.catch(() => {}); }
       await drain();
@@ -1313,9 +1319,9 @@ describe("#1326 a streamed reply across a controller restart", () => {
       expect(parts.map(count)).toEqual(parts.map(() => 1));
       expect(parts.map(part => posted.indexOf(part))).toEqual(parts.map(part => posted.indexOf(part)).sort((a, b) => a - b));
     };
-    return { h, visible, files, holdOutput, stop, reattach, live, finish, post, count, inOrder,
+    return { h, visible, files, holdOutput, adopt, stop, reattach, live, finish, post, count, inOrder,
       /** The same stop with nothing saved, as after a crash. */
-      crash: async () => { await stop(); h.store.turnAttempts.takeStreamHandoff("inbound-1"); await reattach(); } };
+      crash: async () => { await stop(); h.store.turnAttempts.dropStreamText("inbound-1"); await reattach(); } };
   }
 
   it.each(["one restart", "two restarts"])("posts text read before and after the cutoff once, in order (%s)", async restarts => {
@@ -1378,6 +1384,8 @@ describe("#1326 a streamed reply across a controller restart", () => {
     await t.finish(`intro\n\n${code}${attach("report.pdf")}lost prose\n\nresumed\n\n`);
     expect(t.files).toEqual(["report.pdf"]);
     expect(["intro", "const shown", "lost prose", "resumed"].map(t.count)).toEqual([1, 1, 1, 1]);
+    // The late text is its own message, not joined to what was still buffered.
+    expect(t.visible.find(text => text.includes("lost prose"))).not.toContain("resumed");
   });
 
   it("posts a block and file that only the lost text held", async () => {
@@ -1398,5 +1406,102 @@ describe("#1326 a streamed reply across a controller restart", () => {
     await t.live({ kind: "agent-text", text: "repeated" });
     await t.finish("intro\n\nlost one\n\nrepeated\n\nlost two\n\nrepeated");
     expect(["intro", "lost one", "lost two", "repeated"].map(t.count)).toEqual([1, 1, 1, 2]);
+  });
+
+  it.each([false, true])("protects a second restart after one before any reply text (started before the upgrade: %s)", async beforeUpgrade => {
+    const t = await streaming();
+    await t.stop();
+    if (beforeUpgrade) (t.h.store as any).db.prepare("UPDATE turn_attempts SET stream_handoff_json=NULL").run();
+    await t.reattach();
+    await t.live({ kind: "agent-text", text: "alpha live\n\n" });
+    t.holdOutput.mockClear();
+    await t.stop(["bravo after cutoff\n\n"]);
+    expect(t.holdOutput).toHaveBeenCalledWith(6);
+    await t.reattach();
+    await t.live({ kind: "agent-text", text: "charlie live\n\n" });
+    await t.live(toolStart);
+    const parts = ["alpha live", "bravo after cutoff", "charlie live"];
+    t.inOrder(parts);
+    await t.finish(parts.map(part => `${part}\n\n`).join(""));
+    t.inOrder(parts);
+  });
+
+  it("does not replay what was saved when the cutoff's acknowledgement is lost", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.h.emit("bravo buffered\n\n");
+    // Read through frame 50; the bridge only got the ack for 41.
+    t.holdOutput.mockReturnValue(50);
+    await t.stop();
+    await t.reattach();
+    expect(t.adopt).toHaveBeenLastCalledWith(6, { allowAppTraffic: true, afterSeq: 50 });
+    const afterSeq = t.adopt.mock.calls.at(-1)![1].afterSeq!;
+    const retained = [{ seq: 50, text: "bravo buffered\n\n" }, { seq: 60, text: "charlie live\n\n" }];
+    for (const frame of retained.filter(frame => frame.seq > afterSeq)) {
+      await t.live({ kind: "agent-text", text: frame.text });
+    }
+    await t.finish("intro\n\nbravo buffered\n\ncharlie live\n\n");
+    t.inOrder(["intro", "bravo buffered", "charlie live"]);
+  });
+
+  it("sends a part that was cut off mid-send once, late", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    let fail!: (err: Error) => void;
+    t.h.adapter.sendMessage.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    await t.h.emit("bravo in flight\n\n");
+    const sending = t.h.event(toolStart).catch(() => {});
+    await vi.waitFor(() => expect(fail).toBeDefined());
+    await t.stop([], () => fail(new Error("adapter closed")));
+    await sending;
+    await t.reattach();
+    await t.live({ kind: "agent-text", text: "charlie live\n\n" });
+    await t.finish("intro\n\nbravo in flight\n\ncharlie live\n\n");
+    expect(["intro", "bravo in flight", "charlie live"].map(t.count)).toEqual([1, 1, 1]);
+  });
+
+  it("keeps one code block when the restart lands inside it", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.h.emit("```ts\nconst one = 1;\n");
+    await t.stop(["const two = 2;\n"]);
+    await t.reattach();
+    await t.live({ kind: "agent-text", text: "const three = 3;\n```\n\nafter the block\n\n" });
+    await t.live(toolStart);
+    await t.finish("intro\n\n```ts\nconst one = 1;\nconst two = 2;\nconst three = 3;\n```\n\nafter the block\n\n");
+    expect(t.visible.filter(text => text.includes("const one"))).toEqual([expect.stringContaining("const three")]);
+    t.inOrder(["intro", "const one", "const two", "const three", "after the block"]);
+  });
+
+  it("does not repost a part that holds the agent's own link", async () => {
+    const t = await streaming();
+    const linked = "see 🔗 [docs](https://example.test/docs)\n\n";
+    await t.post(linked);
+    await t.crash();
+    await t.live({ kind: "agent-text", text: "after\n\n" });
+    await t.finish(`${linked}after\n\n`);
+    expect(["example.test", "after"].map(t.count)).toEqual([1, 1]);
+  });
+
+  it("does not send a replayed file again when the text is posted from the result", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.h.emit(attach("report.pdf"));
+    await t.crash();
+    await t.live({ kind: "agent-text", text: `${attach("report.pdf")}not in the result` });
+    await t.finish(`intro\n\n${attach("report.pdf")}something else\n\n`);
+    expect(t.files).toEqual(["report.pdf"]);
+  });
+
+  it("does not repost around a compaction notice", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.stop();
+    await t.reattach();
+    await t.live({ kind: "agent-text", text: "before compaction\n\n" });
+    await t.live({ kind: "agent-state", state: "Compacting memory…" });
+    await t.live({ kind: "agent-text", text: "after compaction\n\n" });
+    await t.finish("intro\n\nbefore compaction\n\nCompacting...after compaction\n\n");
+    expect(["intro", "before compaction", "after compaction", "Compacting"].map(t.count)).toEqual([1, 1, 1, 0]);
   });
 });

@@ -682,8 +682,13 @@ const withoutInlineLinks = (text: string): string => text.replace(/🔗 \[[^\]]*
 function coveredThrough(text: string, parts: readonly string[]): number {
   let through = 0;
   for (const part of parts) {
-    const at = text.indexOf(part, through);
-    if (at >= 0) through = at + part.length;
+    // Seam's own link text is posted but is not in the result; the agent's own link is.
+    for (const match of [part, withoutInlineLinks(part)]) {
+      const at = text.indexOf(match, through);
+      if (at < 0) continue;
+      through = at + match.length;
+      break;
+    }
   }
   return through;
 }
@@ -859,7 +864,7 @@ export class Orchestrator {
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
   /** Raw text of each streaming reply, so a restart can hand over what was never posted. */
-  private readonly turnText = new Map<string, { chunks: string[]; links: string[] }>();
+  private readonly turnText = new Map<string, { chunks: string[]; links: string[]; seq?: number }>();
   private turnTextSettled?: () => void;
   private reauthProofBootChecked = false;
   private readonly dispatchAcquisitions = new Set<DispatchAcquisitionPhase>();
@@ -871,7 +876,7 @@ export class Orchestrator {
     // Before anything detaches: leave the rest on the bridge, and save what was read.
     for (const [id, heard] of this.turnText) {
       const recovery = this.store.turnAttempts.get(id)?.remoteRecovery;
-      if (recovery) this.bridgeHub?.muxFor(recovery.location)?.holdOutput?.(recovery.slot);
+      if (recovery) heard.seq = this.bridgeHub?.muxFor(recovery.location)?.holdOutput?.(recovery.slot);
       this.saveStreamText(id, heard);
     }
     this.actionCards.detach();
@@ -15957,6 +15962,7 @@ export class Orchestrator {
       return true;
     }
 
+    const handoff = this.store.turnAttempts.streamHandoff(attempt.id);
     let child;
     let recoveryRuntime: AgentRuntime | undefined;
     let recoveryRecord: SessionRecord | undefined;
@@ -15971,11 +15977,13 @@ export class Orchestrator {
           this.router.releaseRecoveryRuntime(recoveryRecord.id, cached);
         }
       }
+      const acked = Number.isSafeInteger(snapshot.outputAckedThrough) ? snapshot.outputAckedThrough : undefined;
+      // The last ack may not have arrived; never replay what is in the saved text.
+      const read = handoff?.submissionId === binding.submissionId ? handoff.seq ?? 0 : 0;
+      const afterSeq = read ? Math.max(acked ?? 0, read) : acked;
       child = mux.adopt(binding.slot, {
         allowAppTraffic: true,
-        ...(Number.isSafeInteger(snapshot.outputAckedThrough)
-          ? { afterSeq: snapshot.outputAckedThrough }
-          : {}),
+        ...(afterSeq !== undefined ? { afterSeq } : {}),
       });
       if (recoveryRecord) {
         recoveryRuntime = this.router.adoptRecoveryRuntime(
@@ -16018,7 +16026,7 @@ export class Orchestrator {
     const recordedStream = attempt.deliveryPayload?.kind === "messages" && attempt.deliveryPayload.stream
       ? attempt.deliveryPayload : undefined;
     const adoptedChunks: string[] = [...(recordedStream?.texts ?? [])];
-    const handoff = this.store.turnAttempts.takeStreamHandoff(attempt.id);
+    if (handoff?.text !== undefined) this.store.turnAttempts.dropStreamText(attempt.id);
     // This prompt's parts; a continued turn also carries an earlier prompt's.
     const recordedChunks = adoptedChunks.slice(handoff?.from ?? 0);
     // What the stopping controller read, and which of it that controller never posted.
@@ -16061,6 +16069,7 @@ export class Orchestrator {
             const posted = alreadyPosted.indexOf(fenceKey(fence));
             if (posted >= 0) {
               alreadyPosted.splice(posted, 1);
+              if (fence.lang === ATTACH_FENCE_LANG) attachedFiles.add(fence.content.trim());
               return true;
             }
             // Recorded among the text around it, so the whole reply goes out in order.
@@ -16084,8 +16093,9 @@ export class Orchestrator {
         }
       );
       const renderer = adoptedRenderer;
+      // Also with nothing saved, so a later restart hands over what this controller reads.
+      if (heard || (!openingHeld && !this.turnText.has(attempt.id))) this.trackStreamText(attempt.id, heard);
       if (heard) {
-        this.trackStreamText(attempt.id, heard);
         // Ahead of the replay. The result has no link text, so it is matched without it.
         adoptedText = heard.links.reduce((text, link) => text.replace(link, ""), unsent);
         renderer.feed(unsent && adoptedChunks.length === 0 && binding.modelFallbackNotice
@@ -16207,17 +16217,21 @@ export class Orchestrator {
       }
       if (adoptedRenderer) {
         await adoptedRenderer.whenIdle();
-        const covered = coveredThrough(result.text, recordedChunks.map(withoutInlineLinks));
+        // The runtime shows a compaction notice as state, not text, but the result keeps it.
+        const reply = adoptedText && !result.text.includes(adoptedText)
+          ? result.text.replace(/Compacting\.\.\./g, "") : result.text;
+        const covered = coveredThrough(reply, recordedChunks);
         // The text rendered since the restart ends the reply, so match its last occurrence.
-        const start = adoptedText ? result.text.lastIndexOf(adoptedText) : covered;
+        const start = adoptedText ? reply.lastIndexOf(adoptedText) : covered;
         // Read before the restart and never posted. Late is better than lost.
-        const gap = openingHeld || start <= covered ? "" : result.text.slice(covered, start);
+        const gap = openingHeld || start <= covered ? "" : reply.slice(covered, start);
         const through = start < 0 ? covered : Math.max(covered, start + adoptedText.length);
-        const unseen = openingHeld ? withHeldText(result.text) : result.text.slice(through);
+        const unseen = openingHeld ? withHeldText(result.text) : reply.slice(through);
         catchingUp = start < 0;
         if (gap.trim()) {
           this.logger.warn({ thread: target.id, turn: attempt.id, chars: gap.length },
             "posting text the reply skipped at the restart");
+          await adoptedRenderer.breakOff();
           adoptedRenderer.feed(gap);
         }
         if (unseen) adoptedRenderer.feed(!adoptedText && adoptedChunks.length === 0 && binding.modelFallbackNotice
@@ -16985,7 +16999,8 @@ export class Orchestrator {
     return file;
   }
 
-  private trackStreamText(attemptId: string, heard = { chunks: [] as string[], links: [] as string[] }): void {
+  private trackStreamText(attemptId: string,
+    heard: { chunks: string[]; links: string[] } = { chunks: [], links: [] }): void {
     this.turnTextSettled ??= this.store.turnAttempts.onSettled(id => this.turnText.delete(id));
     this.turnText.set(attemptId, heard);
   }
@@ -16999,10 +17014,10 @@ export class Orchestrator {
     if (this.restartCutoff) this.saveStreamText(attemptId, heard);
   }
 
-  private saveStreamText(attemptId: string, heard: { chunks: string[]; links: string[] }): void {
+  private saveStreamText(attemptId: string, heard: { chunks: string[]; links: string[]; seq?: number }): void {
     const recovery = this.store.turnAttempts.get(attemptId)?.remoteRecovery;
     if (recovery && heard.chunks.length) this.store.turnAttempts.saveStreamText(attemptId,
-      recovery.submissionId, heard.chunks.join(""), heard.links);
+      recovery.submissionId, heard.chunks.join(""), heard.links, heard.seq);
   }
 
   private async sendStreamAttemptText(attempt: TurnAttempt, channel: ChannelRef, text: string, index: number): Promise<void> {

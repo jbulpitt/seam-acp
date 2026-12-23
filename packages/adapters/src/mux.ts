@@ -390,11 +390,12 @@ export function makeMux(opts: {
 
   /** Slots this controller has stopped reading; the next one replays them. */
   const heldSlots = new Set<number>();
-  function holdOutput(slot: number): void {
+  function holdOutput(slot: number): number | undefined {
     heldSlots.add(slot);
     // Ack now, so the replay starts right after what was read.
     const through = outputCursor.get(slot);
     if (through) void sendCmd("ackOutput", { slot, throughSeq: through }).catch(() => {});
+    return through;
   }
 
   function applySlotFrame(msg: MuxMsg): void {

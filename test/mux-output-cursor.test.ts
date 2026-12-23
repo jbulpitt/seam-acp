@@ -636,7 +636,7 @@ describe("held output (#1326)", () => {
     ws.reply(ws.cmds("replayOutput")[0]!, { frames: [] });
     await flush();
     ws.deliver({ slot: 12, seq: 1, type: "data", data: "one\n" });
-    mux.holdOutput(12);
+    expect(mux.holdOutput(12)).toBe(1);
     ws.deliver({ slot: 12, seq: 2, type: "data", data: "two\n" });
     await flush();
     expect(read).toEqual(["one\n"]);

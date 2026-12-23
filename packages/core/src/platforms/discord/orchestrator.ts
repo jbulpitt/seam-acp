@@ -4748,9 +4748,10 @@ export class Orchestrator {
       const nowMs = Date.now();
       const lastTurnMs = Date.parse(record.updatedUtc ?? "");
       // An agent reads its command only at the start of the prompt, so it goes without the preamble;
-      // the next ordinary message carries it again. Only one person's typed (admitted) message is a command,
-      // and not a restricted participant's: some commands change things for everyone on the host.
-      const agentCommand = Boolean(admission) && !msg.authors && unrestricted
+      // the next ordinary message carries it again. Only one person's typed (admitted) message without
+      // attachments is a command: agents lose either the command or the file. Never a restricted
+      // participant's: some commands change things for everyone on the host.
+      const agentCommand = admission?.attachments.length === 0 && !msg.authors && unrestricted
         && msg.text.startsWith("/") && activeRuntime.advertisesCommand(msg.text);
       let promptText = humanResume || agentCommand ? msg.text : withHarnessPreamble(msg.text, extraRules, speaker, {
         inboxAwareness: this.config.SEAM_INBOX_PREAMBLE_ENABLED,

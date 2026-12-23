@@ -21,6 +21,7 @@ async function host() {
 function thread(h: Host, router = h.makeRouter()) {
   const orch = h.makeOrchestrator(router, {
     sendPanel: async (channel: unknown) => ({ channel, id: "fixture-card" }),
+    downloadAttachment: async () => { throw new Error("fixture download failure"); },
   });
   const channel = { platform: "discord", id: h.record.channelRef };
   const prompts = async () => (await h.requests().catch(() => []))
@@ -86,6 +87,20 @@ describe("an agent's own slash command (#1382)", () => {
     } finally { await h.close(); }
   }, 40_000);
 
+  it("is not a message with an attachment, even one that fails to download", async () => {
+    const h = await host();
+    try {
+      const { send } = thread(h);
+      for (const attachment of [
+        { filename: "shot.png", contentType: "image/png", size: 4, url: "data:image/png;base64,dGVzdA==" },
+        { filename: "notes.txt", contentType: "text/plain", size: 4, url: "fixture:notes" },
+      ]) {
+        const [first] = await send("/review", { attachments: [attachment] });
+        expect(first!.text, attachment.filename).toMatch(/^<seam-harness>[\s\S]*<\/seam-harness>\n\n\/review/);
+      }
+    } finally { await h.close(); }
+  }, 40_000);
+
   it("is only a typed message: a preset's opening turn keeps the preamble", async () => {
     const h = await host();
     try {
@@ -109,6 +124,26 @@ describe("an agent's own slash command (#1382)", () => {
       expect(await typist(h)("/review")).toEqual([{ type: "text", text: "/review" }]);
       // Adopted, not reloaded: the agent did not send its list again.
       expect((await h.requests()).filter(row => row.method === "session/load")).toHaveLength(1);
+    } finally { await h.close(); }
+  }, 40_000);
+
+  it("does not give a later session the list of an earlier one", async () => {
+    const h = await host();
+    try {
+      const previous = h.makeRouter();
+      const before = thread(h, previous);
+      await before.send("warm up");
+      await previous.invalidate(h.record.id, { clearAcpSession: true,
+        bindingChange: { source: "test", cause: "session reset" } });
+      // The new session advertises nothing, so the saved list is still the first session's.
+      await before.send("warm up the new session");
+      await vi.waitFor(() => expect(h.commands.some(frame => frame.action === "ackOutput")).toBe(true),
+        { timeout: 5_000 });
+      await previous.disposeAll();
+      const saved = h.store.get(h.record.id)!;
+      expect(saved.acpSessionId).not.toBe(SAVED_SESSION);
+      expect(JSON.parse(saved.configJson!).advertisedCommands.sessionId).toBe(SAVED_SESSION);
+      expect(await typist(h)("/review")).toEqual(withPreamble("/review"));
     } finally { await h.close(); }
   }, 40_000);
 

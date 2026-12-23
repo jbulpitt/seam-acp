@@ -135,6 +135,32 @@ describe("tts_attach final Discord response delivery", () => {
     expect(d.messages).toHaveLength(3);
   });
 
+  it("attaches to the last text message when the reply ends in a file, and sends the file once", async () => {
+    const f = fixture(); const receipt = await f.speech.prepare(f.attempt, { text: "One clip" }); const d = delivery(f);
+    for (const text of ["Written lesson", "```seam-attach\nlesson.pdf\n```"]) f.store.prepareStreamDelivery(f.attempt, channel.id, text);
+    f.complete();
+    const sendFile = d.host.emitAttachFence = vi.fn(async () => {});
+    d.append.mockRejectedValueOnce(new Error("connection lost"));
+    await expect(d.host.recoverRecordedDelivery(f.store.get(f.attempt.id)!, channel, true)).rejects.toThrow("connection lost");
+    expect(await d.host.recoverRecordedDelivery(f.store.get(f.attempt.id)!, channel)).toBe("delivered");
+    expect(d.messages.map(row => [row.text, row.files])).toEqual([["Written lesson", [receipt.filename]]]);
+    expect(sendFile).toHaveBeenCalledOnce();
+  });
+
+  it("posts the audio once as its own message when the reply is only a file", async () => {
+    const f = fixture(); const receipt = await f.speech.prepare(f.attempt, { text: "One clip" }); const d = delivery(f);
+    f.store.prepareStreamDelivery(f.attempt, channel.id, "```seam-attach\nlesson.pdf\n```");
+    f.complete();
+    const sendFile = d.host.emitAttachFence = vi.fn(async () => {});
+    const upload = d.adapter.sendFile.getMockImplementation()!;
+    d.adapter.sendFile.mockImplementationOnce(async (...args) => { await upload(...args); throw new Error("connection lost after Discord accepted it"); });
+    await expect(d.host.recoverRecordedDelivery(f.store.get(f.attempt.id)!, channel, true)).rejects.toThrow("connection lost");
+    expect(await d.host.recoverRecordedDelivery(f.store.get(f.attempt.id)!, channel)).toBe("delivered");
+    expect(d.messages).toEqual([{ id: "message-0", text: "", nonce: deliveryNonce(`reply-audio-${f.attempt.id}`), files: [receipt.filename] }]);
+    expect(sendFile).toHaveBeenCalledOnce(); expect(d.append).not.toHaveBeenCalled();
+    expect(f.store.get(f.attempt.id)!.replyAudio?.state).toBe("delivered"); expect(f.store.isDeliveryProven(f.attempt.id)).toBe(true);
+  });
+
   it("supports ordinary playable audio-only completion without a placeholder or voice-message flag", async () => {
     const f = fixture(); const receipt = await f.speech.prepare(f.attempt, { text: "Audio only" }); f.complete(f.attempt, ""); const d = delivery(f);
     await d.host.sendTerminalAttemptDelivery(f.attempt.id, channel, { kind: "message", text: "" });

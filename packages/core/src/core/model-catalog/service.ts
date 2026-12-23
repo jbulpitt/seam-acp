@@ -528,7 +528,7 @@ export class ModelCatalogService {
       // the bridge, and a remote host is not a trust boundary we defer past.
       // Normalization returns the sanitized, canonically ordered candidate that
       // is what actually gets checksummed and persisted.
-      const candidate = normalizeCatalogCandidate(fetched);
+      const candidate = normalizeCatalogCandidate(upgradeCatalogCandidate(fetched) ?? fetched);
       const known = this.lookup(binding).snapshot?.candidate;
       if (candidate.scope.provider === "google-antigravity"
         && known?.scope.fingerprint === candidate.scope.fingerprint) {

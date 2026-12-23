@@ -10,7 +10,7 @@ import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { controllerMetadataAdapter } from "../packages/core/src/agents/controller-metadata.js";
 
 const logger = { warn() {}, info() {}, error() {}, debug() {}, child() { return this; } };
-const catalog = adapters.manifestCatalogSource({ provider: "fixture", defaultModel: "default", adapterVersion: 4,
+const catalog = adapters.manifestCatalogSource({ provider: "fixture", defaultModel: "default", adapterVersion: 4, applicationMode: "freshSession",
   models: () => [{ modelId: "default", name: "Fixture" }] });
 const meta = (fields: Record<string, unknown> = {}): AgentClientMetadata => ({
   displayName: "Fixture", defaultModel: "default", sessionManagement: null, ...fields,

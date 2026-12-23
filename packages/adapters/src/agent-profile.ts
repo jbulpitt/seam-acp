@@ -10,8 +10,9 @@ import type { CodexUsageData } from "./profiles/codex-session-manager.js";
 /**
  * Adapter contract version advertised by in-process local agents via
  * `describe()`. Bumped when the §4 surface itself changes (not per agent).
+ * 5: every catalog names how a model change applies.
  */
-export const AGENT_ADAPTER_VERSION = 4;
+export const AGENT_ADAPTER_VERSION = 5;
 
 /** How an agent exposes reasoning effort. See `AgentAdapter.effort`. */
 export type EffortMechanism =

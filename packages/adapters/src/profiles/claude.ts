@@ -410,6 +410,8 @@ export function makeClaudeProfile(opts: {
             ...common,
             defaultModel: resolveClaudeDefaultModel(models, opts.defaultModel),
             models: () => models,
+            // A resumed session takes the model it is started with.
+            applicationMode: "reload",
             source: apiModels
               ? "anthropic-models-api"
               : "claude-acp-live+verified-overlay",
@@ -437,6 +439,7 @@ export function makeClaudeProfile(opts: {
             ...(catalogEffort.configId ? { configId: catalogEffort.configId } : {}),
             choices: catalogEffort.levels,
           },
+          applicationMode: "reload",
         }).fetch();
         candidate.cliVersion = await readCliVersion(cli);
         return candidate;

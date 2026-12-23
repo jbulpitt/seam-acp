@@ -111,7 +111,7 @@ export interface AgentModelAvailability {
   priceCategory?: string | null;
   catalogProvider?: string;
   modelDefault?: boolean;
-  applicationMode?: CatalogApplicationMode;
+  applicationMode: CatalogApplicationMode;
   executionBindings?: CatalogSelectionBinding[];
 }
 

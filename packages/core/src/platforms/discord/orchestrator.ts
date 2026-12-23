@@ -16393,6 +16393,8 @@ export class Orchestrator {
         const payload = this.store.turnAttempts.get(current.id)?.deliveryPayload;
         delivery = texts.length > 0 ? { kind: "messages", texts,
           ...(payload?.kind === "messages" && payload.stream ? { stream: payload.stream } : {}) } : null;
+        // A reply of only blocks or files leaves no receipt, so the audio is posted as its own.
+        if (!delivery && this.preparedReplyAudio(current.id)) delivery = { kind: "message", text: "" };
       }
       await this.finishRemoteRecoveryCompletion(current, completed, delivery);
     };

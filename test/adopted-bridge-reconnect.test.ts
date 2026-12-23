@@ -8,6 +8,7 @@ import { pino } from "pino";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
 import type { BridgeSlotHealth } from "../packages/adapters/src/mux.js";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
+import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
@@ -34,6 +35,8 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   options: { armed?: boolean; queue?: boolean; disconnected?: boolean; adoptionUnavailable?: boolean;
     attached?: boolean; terminalResult?: "completed" | "failed"; activityAgeMs?: number;
     watchdogSeconds?: number; hangProbe?: () => unknown;
+    /** Update types the previous controller had already read. */
+    observed?: string[];
     stream?: { texts: string[]; delivered: number; visible?: number } } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-adopt-reconnect-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -71,6 +74,8 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   store.turnAttempts.startPrompt(attempt);
   store.turnAttempts.recordRemoteRecovery(attempt, { version: 1, location: "remote",
     slot: 6, submissionId: "submission", acpSessionId: "acp", delegatedUtc: now });
+  if (options.observed) store.turnAttempts.recordSubmission(attempt, { ...newSubmissionEvidence("acp"),
+    id: "submission", observedUpdateTypes: options.observed });
   if (options.stream) (store as any).db.prepare(`UPDATE turn_attempts SET delivery_nonce=?, delivery_channel=?,
     delivery_payload_json=?, delivery_started_utc=? WHERE id=?`).run(deliveryNonce(attempt.id), "thread",
     JSON.stringify({ kind: "messages", texts: options.stream.texts, stream: { delivered: options.stream.delivered } }),
@@ -337,6 +342,55 @@ describe("adoption preserves recorded stream delivery", () => {
       await h.run;
       expect(h.visible.join("\n")).toContain("missed middle");
       expect(h.files).toEqual(["report.pdf"]);
+    });
+  });
+
+  describe("when the previous controller read text it never recorded (#1326)", () => {
+    const read = ["tool_call", "agent_message_chunk"];
+
+    it.each(["inbound", "schedule", "dispatch"] as const)("posts a %s reply's opening once, before the rest", async source => {
+      const h = await setup(source, "full", { observed: read });
+      await drain();
+      h.text("after restart\n\n");
+      h.update({ sessionUpdate: "tool_call", toolCallId: "flush", title: "read", kind: "read" });
+      await drain();
+      expect(h.visible).toEqual([]);
+      h.complete("opening\n\nafter restart\n\nfinal");
+      await h.run;
+      expect(h.visible).toEqual(["opening\n\nafter restart\n\nfinal"]);
+      expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+    });
+
+    it("still sends a linked file, which the result does not contain", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      const files: string[] = [];
+      vi.spyOn(h.orch as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+        files.push(fence.content.trim());
+      });
+      await drain();
+      h.update({ sessionUpdate: "tool_call", toolCallId: "image", title: "View image", kind: "read",
+        content: [{ type: "content", content: { type: "resource_link", name: "shot", uri: "/synthetic/shot.png" } }] });
+      h.text("after restart");
+      await drain();
+      h.complete("opening\n\nafter restart");
+      await h.run;
+      expect(files).toEqual(["/synthetic/shot.png"]);
+      expect(h.visible.map(text => text.trim())).toEqual(["opening\n\nafter restart"]);
+    });
+
+    it.each([
+      ["no text had been read", { observed: ["tool_call"] }, []],
+      ["the text read was recorded", { observed: read, stream: { texts: ["opening"], delivered: 1 } }, ["opening"]],
+    ] as const)("keeps streaming when %s", async (_name, options, before) => {
+      const h = await setup("dispatch", "full", options as any);
+      await drain();
+      h.text("after restart\n\n");
+      h.update({ sessionUpdate: "tool_call", toolCallId: "flush", title: "read", kind: "read" });
+      await drain();
+      expect(h.visible).toEqual([...before, "after restart"]);
+      h.complete([...before, "after restart\n\n"].join("\n\n"));
+      await h.run;
+      expect(h.visible).toEqual([...before, "after restart"]);
     });
   });
 

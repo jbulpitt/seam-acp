@@ -115,7 +115,8 @@ export type AgentEvent =
   | { kind: "agy-stdout-fallback"; code: string }
   | { kind: "recovery"; message: string }
   | { kind: "cwd-fallback"; requested: string; used: string }
-  | { kind: "agent-text"; text: string; messageId?: string }
+  /** `fromLink`: Seam wrote this text for a resource link; the agent's own reply does not contain it. */
+  | { kind: "agent-text"; text: string; messageId?: string; fromLink?: true }
   | { kind: "agent-thought"; text: string }
   | {
       kind: "tool-start";
@@ -2647,6 +2648,7 @@ export class AgentRuntime {
       await this.emit({
         kind: "agent-text",
         text,
+        fromLink: true,
         ...(extra.messageId ? { messageId: extra.messageId } : {}),
       });
     }

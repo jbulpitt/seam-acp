@@ -35,6 +35,7 @@ import { formatCatalogEvidence } from "../catalog-evidence-render.js";
 import type { Logger } from "../../lib/logger.js";
 import type { McpRegistry } from "../../plugins/mcp-registry.js";
 import { raceDeadline, type DeadlineClock } from "../../lib/shutdown-budget.js";
+import { keepIdleConnections, releaseIdleConnections } from "../../lib/http-keep-alive.js";
 import type { SessionRecord } from "../types.js";
 import {
   bridgeOwnedRetryInProgress,
@@ -1934,6 +1935,7 @@ export class SeamMcpServer {
   async start(): Promise<void> {
     if (this.server) return;
     const server = http.createServer((req, res) => void this.handle(req, res));
+    keepIdleConnections(server);
     this.server = server;
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -1960,6 +1962,7 @@ export class SeamMcpServer {
   closeAdmission(): void {
     if (!this.admissionOpen) return;
     this.admissionOpen = false;
+    if (this.server) releaseIdleConnections(this.server);
     this.logger.info({ inFlight: this.inFlight.size }, "seam-mcp admission closed");
   }
 

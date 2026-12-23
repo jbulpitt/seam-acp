@@ -161,6 +161,7 @@ describe("a queued slash command (#1389)", () => {
   }, 20_000);
 
   const STARTING = "The earlier message is just starting. This one runs next.";
+  const ACCEPTED = "Interrupt accepted — your waiting messages go next.";
   /** Holds the next turn while its agent is starting. */
   function holdStart(h: Fixture) {
     const start = deferred(), starting = deferred();
@@ -181,8 +182,7 @@ describe("a queued slash command (#1389)", () => {
     await vi.waitFor(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
     const running = picked ? h.watcher.tick() : undefined;
     if (picked) await starting.promise;
-    await vi.waitFor(() => expect(card(h)).toMatch(/^⏳ /));
-    expect(await h.click(h.batchCard(), "Interrupt", presser)).toEqual([STARTING]);
+    expect(await h.click(await redrawn(h), "Interrupt", presser)).toEqual([STARTING]);
     expect(h.batchCard().batch.prompt).toBe("/review");
     start.resolve();
     await running;
@@ -202,6 +202,111 @@ describe("a queued slash command (#1389)", () => {
     start.resolve();
     await settle(h, 3);
     expect(turns(h).slice(1)).toEqual([joined("one"), joined("two")]);
+  }, 20_000);
+
+  /** The card is redrawn after the press is acknowledged; wait for the buttons of what is left. */
+  async function redrawn(h: Fixture) {
+    await vi.waitFor(() => expect(JSON.stringify(h.batchCard().panel.actions)).toContain(h.batchCard().batch.id));
+    return h.batchCard();
+  }
+  /** Holds the turn whose prompt ends with `words`, after its prompt has been sent. */
+  function holdPrompt(h: Fixture, words: string) {
+    const hold = deferred(), held = deferred();
+    const prompt = h.runtime.prompt.getMockImplementation()!;
+    h.runtime.prompt.mockImplementation(async text => {
+      if (text.endsWith(words)) { held.resolve(); await hold.promise; }
+      return prompt(text);
+    });
+    return { hold, held };
+  }
+
+  type Window = (h: Fixture) => Promise<{ release: ReturnType<typeof deferred>; reached: ReturnType<typeof deferred> }>;
+  /** The two places a button-released message waits before its prompt is sent. */
+  const windows: Array<[string, Window]> = [
+    // Nothing is recorded for its turn yet.
+    ["the interrupted turn is still ending", async h => {
+      const release = deferred(), reached = deferred();
+      const prompt = h.runtime.prompt.getMockImplementation()!;
+      h.runtime.prompt.mockImplementation(async text => {
+        const result = await prompt(text);
+        if (text.endsWith("ACTIVE")) { reached.resolve(); await release.promise; }
+        return result;
+      });
+      await busy(h);
+      return { release, reached };
+    }],
+    ["its agent is starting", async h => {
+      await busy(h);
+      const { start, starting } = holdStart(h);
+      return { release: start, reached: starting };
+    }],
+  ];
+
+  it.each(windows)("keeps the released message when Interrupt is pressed twice while %s", async (_when, holdAt) => {
+    const h = await fixture("discord");
+    const { release, reached } = await holdAt(h);
+    await h.message("a", "one");
+    await h.message("b", "/review");
+    expect(await h.click(h.batchCard(), "Interrupt")).toEqual([ACCEPTED]);
+    await reached.promise;
+    expect(await h.click(await redrawn(h), "Interrupt")).toEqual([STARTING]);
+    expect(h.batchCard().batch.prompt).toBe("/review");
+    release.resolve();
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("one"), "/review"]);
+  }, 20_000);
+
+  it.each(windows)("keeps a button-released message when a newer card is pressed while %s", async (_when, holdAt) => {
+    const h = await fixture("discord");
+    const { release, reached } = await holdAt(h);
+    await h.message("a", "one");
+    await h.click(h.batchCard(), "Interrupt");
+    await reached.promise;
+    await h.message("b", "two");
+    expect(await h.click(h.batchCard(), "Interrupt", "43")).toEqual([STARTING]);
+    release.resolve();
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("one"), joined("two")]);
+  }, 20_000);
+
+  it("interrupts again once the button-released message has started", async () => {
+    const h = await fixture("discord");
+    await busy(h);
+    await h.message("a", "one");
+    await h.message("b", "/review");
+    const { hold, held } = holdPrompt(h, "one");
+    await h.click(h.batchCard(), "Interrupt");
+    await held.promise;
+    expect(await h.click(await redrawn(h), "Interrupt")).toEqual([ACCEPTED]);
+    hold.resolve();
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("one"), "/review"]);
+  }, 20_000);
+
+  it.each([
+    // A start Seam does not retry; other errors get a bounded backoff first.
+    ["its agent did not start", (h: Fixture) =>
+      h.router.getOrStartRuntime.mockRejectedValueOnce(new Error("cwd does not exist"))],
+    ["it failed before it was claimed", (h: Fixture) => vi.spyOn(h.store.turnAttempts, "registerOwner")
+      .mockImplementationOnce(() => { throw new Error("no claim"); })],
+  ])("interrupts again after a button-released message failed because %s", async (_why, fail) => {
+    const h = await fixture("discord");
+    await busy(h);
+    await h.message("a", "one");
+    fail(h);
+    await h.click(h.batchCard(), "Interrupt");
+    await vi.waitFor(() => expect(h.host.isChannelBusy(h.channel)).toBe(false));
+    const { hold, held } = holdPrompt(h, "later");
+    await h.command("q1", "queue", "later");
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
+    const running = h.watcher.tick();
+    await held.promise;
+    await h.message("b", "two");
+    expect(await h.click(h.batchCard(), "Interrupt")).toEqual([ACCEPTED]);
+    hold.resolve();
+    await running;
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("later"), joined("two")]);
   }, 20_000);
 
   it("is not sent again when its cut-off turn resumes", async () => {

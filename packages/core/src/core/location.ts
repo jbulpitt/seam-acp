@@ -13,6 +13,7 @@
  */
 import type { AgentAdapter } from "@seam/adapters";
 import type { BridgeHostConfig } from "../config.js";
+import type { ExecutionIdentity } from "./dispatch/execution-identity.js";
 
 export const LOCAL_LOCATION = "local";
 export const LOCAL_HOST_EMOJI = "🏠";
@@ -355,7 +356,7 @@ export function getAgentLocationDeny(): readonly AgentLocationDeny[] {
 export function installAgentLocationDeny<R>(
   router: {
     getProfile: (id: string, location?: string, retained?: boolean) => unknown;
-    planRuntimeSpawn: (record: R, retained?: boolean) => { agentId: string; location: string };
+    planRuntimeSpawn: (record: R, retained?: boolean, started?: ExecutionIdentity) => { agentId: string; location: string };
     unregisteredAgentMessage: (agentId: string, fallback: string) => string;
     unregisteredAgentSessionMessage: (agentId: string, fallback: string) => string;
   },
@@ -368,8 +369,8 @@ export function installAgentLocationDeny<R>(
     return origGet(id, location, retained);
   };
   const origPlan = router.planRuntimeSpawn.bind(router);
-  router.planRuntimeSpawn = (record, retained) => {
-    const plan = origPlan(record, retained);
+  router.planRuntimeSpawn = (record, retained, started) => {
+    const plan = origPlan(record, retained, started);
     assertAgentLocationAllowed(plan.agentId, plan.location, deny);
     return plan;
   };

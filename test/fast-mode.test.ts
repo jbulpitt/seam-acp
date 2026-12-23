@@ -1185,6 +1185,9 @@ function saveHarness(opts: {
         return { ok: true, message: "ok", auditId: "a1" };
       },
       applyChannelOverlay: () => ({ ok: true, message: "ok", auditId: "a2" }),
+      // Save snapshots the overlay so a failed write can be undone.
+      readThreadPresetEntry: () => undefined,
+      restoreThreadPresetEntry: () => ({ ok: true }),
     },
     configEditor: { delete: () => {} },
     identityEffects: { flush: async () => {} },

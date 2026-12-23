@@ -348,7 +348,9 @@ async function restartFixture(finalText?: string) {
   };
   const save = (agentId: string, selected: string, acpSessionId: string, effort: string | null = "low") =>
     h.store.upsert({ ...h.store.get(h.record.id)!, agentId, acpSessionId,
-      configJson: JSON.stringify({ model: selected, ...(effort ? { reasoningEffort: effort } : {}) }) });
+      configJson: JSON.stringify({ model: selected, ...(effort ? { reasoningEffort: effort } : {}) }) },
+    // Without a binding, upsert keeps the stored session id.
+    { source: "test", cause: "saved selection" });
   let original: Promise<unknown> | undefined;
 
   /** Claim the attempt, then `switchBeforeStart`, then prompt: the order dispatch uses. */
@@ -375,6 +377,9 @@ async function restartFixture(finalText?: string) {
     void original.catch(() => {});
     await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
     const submissionId = h.store.turnAttempts.get(attempt.id)!.remoteRecovery!.submissionId;
+    // The load's history replay is acknowledged within 2s, long before a real restart.
+    await vi.waitFor(async () => expect((await h.slots.listSlots()).health
+      .find(row => row.slot === slot)?.outputAckedThrough ?? 0).toBeGreaterThan(0), { timeout: 5_000 });
     await previous.disposeAll();
     h.store.turnAttempts.suspend(attempt.id, "original-controller");
     h.reconnectController(true);

@@ -37,6 +37,9 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
 });
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const f of cleanups.splice(0).reverse()) f(); vi.clearAllMocks(); vi.restoreAllMocks(); });
+/** Sends of the request itself. A sign-in "continue" only quotes it (#1213). */
+const unquotedSends = (prompt: { mock: { calls: unknown[][] } }) =>
+  JSON.stringify(prompt.mock.calls).match(/(?<!> )ORIGINAL DISPOSABLE SCHEDULE/g)?.length ?? 0;
 function setup(mode: "live" | "isolated" = "isolated", agentId = "codex", platform = "discord") {
   transport.prompt.mockReset();
   transport.delete.mockResolvedValue(undefined);
@@ -441,7 +444,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(transport.load).toHaveBeenCalledWith("new-disposable-session");
     expect(transport.prompt).toHaveBeenCalledTimes(2);
     expect(transport.prompt.mock.calls[1]![0]).toContain("continue");
-    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+    expect(unquotedSends(transport.prompt)).toBe(1);
     expect(h.store.getScheduled(h.row.id)?.lastStatus).toBe("ok");
   });
 
@@ -490,7 +493,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(transport.load).toHaveBeenCalledWith(binding.acpSessionId);
     expect(transport.prompt).toHaveBeenCalledTimes(2);
     expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
-    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+    expect(unquotedSends(transport.prompt)).toBe(1);
   });
 
   it.each(["unbound", "immediate", "delayed"] as const)("a sign-in click preserves job model/folder through %s handback", async mode => {
@@ -541,7 +544,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(transport.load).toHaveBeenCalledWith(binding.acpSessionId);
     expect(transport.prompt).toHaveBeenCalledTimes(2);
     expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
-    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+    expect(unquotedSends(transport.prompt)).toBe(1);
   });
 
   it.each([false, true])("confirms sign-in while the scheduled continuation is blocked; fails again=%s", async failsAgain => {
@@ -587,7 +590,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       expect(h.store.getScheduled(h.row.id)?.lastStatus).toContain(failsAgain ? "waiting for provider sign-in since" : "ok");
       expect(transport.prompt).toHaveBeenCalledTimes(2);
       expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
-      expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+      expect(unquotedSends(transport.prompt)).toBe(1);
     } finally { release(); await click; await orch["settleTrackedContinuations"](); }
   });
 
@@ -668,7 +671,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     expect(transport.load).toHaveBeenCalledWith(binding.acpSessionId);
     expect(transport.prompt).toHaveBeenCalledTimes(2);
     expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
-    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+    expect(unquotedSends(transport.prompt)).toBe(1);
     for (let tick = 0; tick < 3; tick++) await orch.reconcileRemoteRecoveries();
     await orch["settleTrackedContinuations"]();
     expect(transport.prompt).toHaveBeenCalledTimes(2);
@@ -730,7 +733,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       expect(transport.loadOptions.mock.calls.at(-1)![0]).toMatchObject({ cwd: h.row.cwd, model: h.row.model });
       expect(transport.prompt).toHaveBeenCalledTimes(2);
       expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
-      expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+      expect(unquotedSends(transport.prompt)).toBe(1);
       expect(h.store.scheduledOccurrences.get(first.id)?.settled).toBe(true);
     } finally { manager.stop(); orch.suspendForRestart(); vi.useRealTimers(); }
   });
@@ -768,7 +771,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       await orch.reconcileRemoteRecoveries();
       expect(transport.prompt).toHaveBeenCalledTimes(5);
       expect(transport.prompt.mock.calls[4]![0]).toMatch(/^continue\n/);
-      expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+      expect(unquotedSends(transport.prompt)).toBe(1);
       expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
         acpSessionId: "live-session" });
       expect(h.store.scheduledOccurrences.get(first.id)?.settled).toBe(true);
@@ -808,7 +811,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       expect(transport.prompt).toHaveBeenCalledTimes(3);
       expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "suspended", generation: held.generation,
         stalledReason: held.stalledReason, acpSessionId: held.acpSessionId });
-      expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+      expect(unquotedSends(transport.prompt)).toBe(1);
     } finally { vi.useRealTimers(); }
   });
 
@@ -863,7 +866,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
       acpSessionId: "new-disposable-session" });
     expect(transport.fresh).toHaveBeenCalledOnce();
     expect(transport.load).toHaveBeenCalledOnce();
-    expect(JSON.stringify(transport.prompt.mock.calls).match(/ORIGINAL DISPOSABLE SCHEDULE/g)).toHaveLength(1);
+    expect(unquotedSends(transport.prompt)).toBe(1);
   });
 
   it("retains the exact live schedule suspension from runtime binding", async () => {

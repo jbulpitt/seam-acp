@@ -66,7 +66,7 @@ export const OPERATOR_SESSION_REPLACED_REASON =
 
 /** A bound migrate_self has switched, so it runs as its migration target, not as claimed.
  * `effort` covers a target that names none. */
-function runningIdentity(a: TurnAttempt, effort?: string): string {
+export function runningIdentity(a: TurnAttempt, effort?: string): string {
   const moved = a.acpSessionId ? a.spec.migration : undefined;
   const claimed = moved && parseExecutionIdentity(a.identity);
   if (!moved || !claimed) return a.identity;
@@ -658,7 +658,7 @@ export class TurnAttemptStore {
       ORDER BY updated_utc DESC`)
       .all(...(proofId ? [held.stalledUtc, proofId] : [held.stalledUtc])) as TurnAttemptRow[];
     for (const row of rows) {
-      const proof = this.decode(row), identity = parseExecutionIdentity(proof.identity);
+      const proof = this.decode(row), identity = parseExecutionIdentity(runningIdentity(proof));
       if (proof.id === held.id || proof.outcome?.error || proof.outcome?.workerError
         || identity?.agent !== agent || identity?.location !== target.location) continue;
       if (proof.submissions?.some(entry => entry.generation === proof.generation
@@ -760,11 +760,13 @@ export class TurnAttemptStore {
     return DispatchSuspendedError.superseded(a.id, `attempt is ${row.state}, no longer active`);
   }
 
+  /** A migrate_self manifest that never ran may move to a fresh session. */
   bind(a: TurnAttempt, sessionId: string): void {
     if (!sessionId) throw new Error("cannot bind an empty ACP session");
     const n = this.db.prepare(`UPDATE turn_attempts SET acp_session_id=?, updated_utc=?
       WHERE id=? AND generation=? AND owner_boot=? AND state='active'
-      AND (acp_session_id IS NULL OR acp_session_id=?)`)
+      AND (acp_session_id IS NULL OR acp_session_id=?
+        OR (prompt_started=0 AND json_extract(spec_json, '$.kind')='migrate_self'))`)
       .run(sessionId, new Date().toISOString(), a.id, a.generation, a.ownerBoot, sessionId).changes;
     if (n !== 1) {
       // The extra WHERE term is a session-id conflict, and that is a different

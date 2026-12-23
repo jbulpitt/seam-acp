@@ -81,6 +81,11 @@ describe("#440 journal corpus — Claude", () => {
       data: { uri: missingSessionId, errorKind: "session_gone", agentId: "claude-office" } });
   });
 
+  it("classifies claude-agent-acp 0.119's missing session, named only in the data", () => {
+    const error = new RequestError(-32002, "Resource not found", { sessionId: missingSessionId });
+    expectKind(classifyClaudeError(error), "session_gone", "claude");
+  });
+
   it.each([
     { name: "wrong code", code: -32603, message: `Resource not found: ${missingSessionId}` },
     { name: "string code", code: "-32002", message: `Resource not found: ${missingSessionId}` },

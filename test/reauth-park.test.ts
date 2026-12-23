@@ -571,6 +571,25 @@ async function runContinuation(h: ReturnType<typeof harness>) {
   await h.watcher.start(); await h.watcher.drain(); h.watcher.stop();
 }
 
+/** The bound session is gone at resume; a fresh one is `fresh-acp`. Error shape: claude-agent-acp 0.119. */
+function loseSavedSession(h: ReturnType<typeof harness>) {
+  const router = (h.orch as unknown as { router: { getOrStartRuntime(
+    record: { acpSessionId: string }, recovery?: unknown): Promise<AgentRuntime> } }).router;
+  router.getOrStartRuntime = async (record, recovery) => {
+    if (recovery || record.acpSessionId) {
+      const gone = new RequestError(-32002, "Resource not found",
+        { sessionId: "1f0c2b3a-4d5e-4f60-8a9b-0c1d2e3f4a5b" });
+      attachErrorClassification(gone, classifyClaudeError(gone));
+      throw gone;
+    }
+    record.acpSessionId = "fresh-acp";
+    h.store.upsert(record as never, { source: "test", cause: "fresh session" });
+    Object.assign(h.runtime, { sessionId: "fresh-acp",
+      sessionInfo: { sessionId: "fresh-acp", availableModels: [], currentModelId: "fixture-model" } });
+    return h.runtime;
+  };
+}
+
 describe("#1298 migrate_self parked on sign-in", () => {
   const parked = { reason: expect.stringContaining("reauth-waiting:") };
   const manifests = (h: ReturnType<typeof harness>) => JSON.stringify(h.prompt.mock.calls).match(/MANIFEST-ONCE/g)?.length ?? 0;
@@ -625,6 +644,52 @@ describe("#1298 migrate_self parked on sign-in", () => {
     expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "completed", acpSessionId: "fixture-acp" });
     expect(m.migrate).toHaveBeenCalledTimes(2);
     expect(m.rebuild).toHaveBeenCalledTimes(rebuild ? 2 : 0);
+    expect(manifests(h)).toBe(1);
+    h.store.close();
+  });
+
+  it.each([false, true])("records the switch before announcing it (rebuild=%s)", async rebuild => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h, { rebuild });
+    const { adapter } = h.orch as unknown as { adapter: { sendMessage(c: unknown, t: string): Promise<unknown> } };
+    const send = adapter.sendMessage.bind(adapter);
+    const boundAtNotice: unknown[] = [];
+    adapter.sendMessage = async (channel, text) => {
+      if (text.startsWith("🔀 Migrated")) boundAtNotice.push(h.store.turnAttempts.get(m.spec.id)?.acpSessionId);
+      return send(channel, text);
+    };
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    expect(boundAtNotice).toEqual(["fixture-acp"]);
+    h.store.close();
+  });
+
+  it("runs an undelivered manifest on a fresh session when the saved one is gone", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h);
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    loseSavedSession(h);
+    resumeOutcome(h, false);
+    await clickReauth(h);
+    await runContinuation(h);
+    expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "completed", acpSessionId: "fresh-acp" });
+    expect(m.migrate).toHaveBeenCalledTimes(1);
+    expect(manifests(h)).toBe(2);
+    expect(h.messages.filter(text => text === "RESUMED-ONCE")).toHaveLength(1);
+    expect(h.messages.some(text => text.includes("no longer exists"))).toBe(true);
+    h.store.close();
+  });
+
+  it("does not run a rebuild manifest without its history", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h, { rebuild: true });
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    loseSavedSession(h);
+    // As the live controller wires it, so a refusal is recorded and posted.
+    Object.assign(h.watcher, { onRetained: (spec: DispatchSpec, err: never) => h.orch.observeRetainedDispatch(spec, err) });
+    await clickReauth(h);
+    await runContinuation(h);
+    expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "suspended", acpSessionId: "fixture-acp",
+      stalledReason: expect.stringContaining("not run without its history") });
     expect(manifests(h)).toBe(1);
     h.store.close();
   });

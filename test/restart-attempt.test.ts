@@ -297,6 +297,16 @@ describe("#250 durable attempt winner", () => {
     expect(provenDead({ ...owner!, host: "different-synthetic-host" })).toBe(false);
   });
 
+  it("lets a migrate_self move to another session only while its manifest has not run", () => {
+    const attempts = database().open().turnAttempts;
+    attempts.registerOwner("boot-A");
+    const a = attempts.claim({ ...spec, kind: "migrate_self" }, identity, "boot-A");
+    attempts.bind(a, "lost");
+    attempts.bind(a, "fresh"); attempts.startPrompt(a);
+    expect(() => attempts.bind(a, "other-session")).toThrow("attempt is already bound to a different ACP session");
+    expect(attempts.get(spec.id)?.acpSessionId).toBe("fresh");
+  });
+
   it("refuses a different ACP session after an adapter upgrade with the recorded cause", () => {
     simulateRetiredOwnerProcess();
     const attempts = database().open().turnAttempts;

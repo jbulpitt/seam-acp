@@ -40,6 +40,8 @@ export interface SessionConfigState {
   mode?: string;
   /** Runtime-advertised Codex modes survive controller adoption. */
   codexModes?: { sessionId: string; availableModes: ReadonlyArray<{ id: string; name: string }>; currentModeId?: string };
+  /** Slash command names the agent advertised; an adopted session is not told again. */
+  advertisedCommands?: { sessionId: string; names: string[] };
   /** Actual ACP initialize capabilities, bound to the acquired session. */
   acpPromptCapabilities?: { sessionId: string; capabilities: import("@agentclientprotocol/sdk").PromptCapabilities | null };
   /** Reasoning effort for models that support it ("low" | "medium" | "high"). */

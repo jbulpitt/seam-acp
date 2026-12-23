@@ -520,3 +520,28 @@ describe("#626 auth_contention waits out Claude's stale refresh lock", () => {
     expect(h.writes).toHaveLength(1);
   });
 });
+
+describe("#1365 text either side of a tool call", () => {
+  const update = (value: unknown) => line({ jsonrpc: "2.0", method: "session/update",
+    params: { sessionId: "same-session", update: value } });
+  const say = (text: string) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const tool = update({ sessionUpdate: "tool_call", toolCallId: "call", title: "run" });
+
+  it.each([
+    ["has none", [say("Calling it."), tool, say("Done.")], "Calling it.\n\nDone."],
+    ["has one newline", [say("Calling it.\n"), tool, say("Done.")], "Calling it.\n\nDone."],
+    ["already has one", [say("Calling it.\n"), tool, say("\n## Done")], "Calling it.\n\n## Done"],
+    ["split by the provider", [say("Half a sen"), say("tence.")], "Half a sentence."],
+    ["starts with the tool", [tool, say("Done.")], "Done."],
+  ])("when the text %s", (_name, frames, reply) => {
+    const h = harness();
+    h.recovery.arm(4, { submissionId: "tool-break", acpSessionId: "same-session", continuation: "continue" });
+    h.recovery.observeInput(4, line({ id: 17, method: "session/prompt", params: { sessionId: "same-session" } }));
+    const forwarded = frames.map(frame => h.recovery.observeOutput(4, frame).forward).join("");
+    h.recovery.observeOutput(4, line({ id: 17, result: { stopReason: "end_turn" } }));
+    const heard = forwarded.trim().split("\n").map(row => JSON.parse(row).params.update)
+      .filter(row => row.sessionUpdate === "agent_message_chunk").map(row => row.content.text).join("");
+    expect(heard).toBe(reply);
+    expect(h.results[0]!.text).toBe(reply);
+  });
+});

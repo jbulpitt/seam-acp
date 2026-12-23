@@ -3,7 +3,7 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import type { DispatchResult, DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity, parseExecutionIdentity } from "./execution-identity.js";
+import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
 import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
@@ -63,6 +63,16 @@ export const UNSTARTED_SUPERSEDED_REASON =
  * that any output was delivered. */
 export const OPERATOR_SESSION_REPLACED_REASON =
   "cancelled because an operator replaced the bound ACP session";
+
+/** A bound migrate_self has switched, so it runs as its migration target, not as claimed.
+ * `effort` covers a target that names none. */
+function runningIdentity(a: TurnAttempt, effort?: string): string {
+  const moved = a.acpSessionId ? a.spec.migration : undefined;
+  const claimed = moved && parseExecutionIdentity(a.identity);
+  if (!moved || !claimed) return a.identity;
+  return executionIdentity({ ...claimed, agent: moved.agent, model: moved.model,
+    effort: (!moved.inheritSelection && moved.effort) || effort });
+}
 
 export interface SettledUnstartedAttempt {
   target: string;
@@ -406,7 +416,7 @@ export class TurnAttemptStore {
         // the field. The previous opaque digest also folded in rotating
         // credentials and provider env values, so an unrelated token refresh
         // stranded the attempt permanently (#302).
-        const drift = compareExecutionIdentity(old.identity, identity, {
+        const drift = compareExecutionIdentity(runningIdentity(old, parseExecutionIdentity(identity)?.effort), identity, {
           promptStarted: old.promptStarted,
           acpSessionId: old.acpSessionId,
         });
@@ -640,7 +650,8 @@ export class TurnAttemptStore {
     if (held.automaticReauthProof || !isAwaitingReauth(held.stalledReason) || !held.stalledUtc) return null;
     const parkedUtc = held.stalledUtc;
     const target = parseExecutionIdentity(held.identity);
-    if (!target?.agent || !target.location) return null;
+    const agent = held.spec.migration?.agent ?? target?.agent;
+    if (!agent || !target?.location) return null;
     const rows = this.db.prepare(`SELECT * FROM turn_attempts WHERE state='completed'
       AND prompt_started=1 AND json_extract(outcome_json, '$.status')='completed'
       AND json_extract(outcome_json, '$.finishedUtc') > ? ${proofId ? "AND id=?" : ""}
@@ -649,7 +660,7 @@ export class TurnAttemptStore {
     for (const row of rows) {
       const proof = this.decode(row), identity = parseExecutionIdentity(proof.identity);
       if (proof.id === held.id || proof.outcome?.error || proof.outcome?.workerError
-        || identity?.agent !== target.agent || identity?.location !== target.location) continue;
+        || identity?.agent !== agent || identity?.location !== target.location) continue;
       if (proof.submissions?.some(entry => entry.generation === proof.generation
         && entry.outcome === "completed" && entry.rpcInvokedUtc && entry.rpcInvokedUtc > parkedUtc
         && entry.providerMessage?.state === "accepted" && entry.providerMessage.observations > 0
@@ -679,7 +690,7 @@ export class TurnAttemptStore {
     const current = this.get(id);
     const binding = current?.remoteRecovery;
     if (!current?.promptStarted) return true;
-    const identity = parseExecutionIdentity(current.identity);
+    const identity = parseExecutionIdentity(runningIdentity(current));
     if (!current.acpSessionId) return true;
     // Intent time is recorded at submission, unlike later settlement/reconciliation.
     const firstSubmission = (attempt: TurnAttempt): number | undefined => {
@@ -693,7 +704,7 @@ export class TurnAttemptStore {
       .all(current.acpSessionId, id) as TurnAttemptRow[];
     return !peers.some(row => {
       const peer = this.decode(row);
-      const other = parseExecutionIdentity(peer.identity);
+      const other = parseExecutionIdentity(runningIdentity(peer));
       const peerBinding = peer.remoteRecovery;
       const sameSession = identity && other
         ? other.agent === identity.agent && other.location === identity.location

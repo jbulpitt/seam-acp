@@ -10,6 +10,7 @@
  * A sign-in confirmation or the schedule's next tick permits one retry.
  * Timers, boot recovery and bridge hellos do not confirm authentication.
  */
+import { readErrorClassification } from "@seam/adapters";
 import type { SubmissionEvidence } from "../agents/submission-evidence.js";
 import { DispatchSuspendedError } from "./dispatch/attempt-store.js";
 import {
@@ -123,6 +124,14 @@ export class ReauthParked extends Error {
       (this as { data?: unknown }).data = (cause as { data?: unknown }).data;
     }
   }
+}
+
+/** The park for a sign-in failure: raised as one by a prompt, only classified by session/new. */
+export function signInPark(cause: unknown, agentId: string): ReauthPark | null {
+  if (cause instanceof ReauthParked) return cause.park;
+  const decision = negotiateReauth({ errorKind: readErrorClassification(cause)?.errorKind, agentId,
+    message: cause instanceof Error ? cause.message : String(cause) });
+  return decision.action === "park" ? decision.park : null;
 }
 
 export function reauthWaitingSince(attempt: { stalledReason?: string | null; stalledUtc?: string | null; updatedUtc: string }): string {

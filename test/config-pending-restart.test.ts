@@ -653,10 +653,11 @@ it("starts a fresh conversation in a folder saved mid-reply when AGY refuses the
 }, 35_000);
 
 /** One turn that ends normally. `delegated` links its slot to an attempt, as a chat turn's is. */
-async function finishedTurn(delegated: boolean) {
+async function finishedTurn(delegated: boolean, model: string | null = "old") {
   const f = await restartFixture();
   const { h } = f;
-  f.save("codex", "old", SAVED_SESSION);
+  f.save("codex", model ?? "old", SAVED_SESSION);
+  if (!model) h.store.upsert({ ...h.store.get(h.record.id)!, configJson: "{}" });
   const previous = f.makeRouter();
   const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
   const slot = runtime.getSlot()!;
@@ -756,6 +757,63 @@ it("records a model applied to the running process", async () => {
     f.save("codex", "new", SAVED_SESSION);
     await f.previous.applySavedRuntimeSelection(h.store.get(h.record.id)!, before);
     expect(h.store.processStarts.get("fixture", f.slot, SAVED_SESSION)).toMatchObject({ model: "new" });
+  } finally { await f.close(); }
+}, 35_000);
+
+
+/** The catalog's default model, changeable as a redeploy would change it. */
+function changeableDefault(f: Awaited<ReturnType<typeof restartFixture>>) {
+  const spy = vi.mocked(f.catalog.model);
+  const fixtureModel = spy.getMockImplementation()!;
+  let id = "old";
+  spy.mockImplementation((binding, requested) => fixtureModel(binding, requested === "default" ? id : requested));
+  return (next: string) => { id = next; };
+}
+
+it.each([true, false])(
+  "keeps an idle process's conversation when only the default model changes (delegated: %s)", async delegated => {
+    const f = await finishedTurn(delegated, null);
+    const { h } = f;
+    try {
+      await f.finish();
+      changeableDefault(f)("new");
+      const cold = await f.restart();
+      expect((await cold.getOrStartRuntime(h.store.get(h.record.id)!)).getSlot()).toBe(f.slot);
+      expect(h.store.get(h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
+    } finally { await f.close(); }
+  }, 35_000);
+
+
+// Without the row is the check #1288 makes from the attempt alone.
+it.each(["with", "without"])(
+  "keeps a running reply's conversation when only the default model changes (%s a start record)", async record => {
+    const f = await restartFixture();
+    const { h } = f;
+    try {
+      h.store.upsert({ ...h.record, configJson: "{}" });
+      const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked");
+      if (record === "without") (h.store as any).db.prepare("DELETE FROM agent_process_starts").run();
+      changeableDefault(f)("new");
+      const cold = f.makeRouter();
+      const retained = f.attach(cold, turn);
+      expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+      await f.finish(cold, retained, turn);
+      expect(h.store.get(h.record.id)?.acpSessionId).toBe(turn.session);
+    } finally { await f.close(); }
+  }, 35_000);
+
+
+it("applies an override cleared before a restart", async () => {
+  const f = await finishedTurn(false, "new");
+  const { h } = f;
+  try {
+    await f.finish();
+    h.store.upsert({ ...h.store.get(h.record.id)!, configJson: "{}" });
+    const cold = await f.restart();
+    await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+    const spawn = h.commands.filter(row => row.type === "rpc" && row.method === "spawn").at(-1)!.params;
+    expect(spawn.model).toBe("old");
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("replacement-conversation");
   } finally { await f.close(); }
 }, 35_000);
 

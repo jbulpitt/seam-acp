@@ -47,7 +47,7 @@ import type { ModelMetadataStore } from "./model-metadata/store.js";
 import { matchesContextBudget, validContextUsage } from "./context-budget.js";
 import { acquireWithModelFallback, matchingModelAcquisition } from "./model-acquisition.js";
 import { executionIdentity, parseExecutionIdentity } from "./dispatch/execution-identity.js";
-import type { ProcessStart } from "./process-start-store.js";
+import type { ChoosableField, ProcessStart } from "./process-start-store.js";
 
 export class DefaultAgentUnavailableError extends Error {
   constructor(message: string) {
@@ -1012,8 +1012,8 @@ export class SessionRouter {
     }
     if (opts?.cwdChanged) {
       // A restart drops the queue; the process row keeps what this folder save chose.
-      const process = this.runningProcess(sessionId);
-      if (process) this.store.processStarts?.setFolderChoice(process.location, process.slot,
+      const running = this.runningProcess(sessionId);
+      if (running) this.store.processStarts?.setFolderChoice(running.location, running.slot,
         this.pendingRuntimeTransitions.get(sessionId)!.keepSessionOnCwdChange!);
     }
   }
@@ -1027,10 +1027,11 @@ export class SessionRouter {
 
   /** The running process now has the saved model and effort. */
   noteLiveSelection(record: SessionRecord): void {
-    const process = this.runningProcess(record.id);
-    if (!process) return;
+    const running = this.runningProcess(record.id);
+    if (!running) return;
     const now = this.describeConfig(record);
-    this.store.processStarts?.setSelection(process.location, process.slot, now.model.value, now.effort.value ?? "");
+    this.store.processStarts?.setSelection(running.location, running.slot, now.model.value, now.effort.value ?? "",
+      chosenFields(now));
   }
 
   /** Apply committed settings after the target's FIFO becomes idle, before reuse or rebuild. */
@@ -1563,16 +1564,21 @@ export class SessionRouter {
       Date.parse(record.updatedUtc), retained,
       capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined);
     const current = this.describeConfig(record);
+    // A changed default is nobody's choice: compare only a value set now or when the process started.
+    const differs = (field: ChoosableField, was: string) => was !== (current[field].value ?? "")
+      && (current[field].source !== "default" || !!started?.chosen?.includes(field));
     const startedCwd = started?.cwd || current.cwd.value;
-    const cwdChanged = startedCwd !== current.cwd.value;
-    if (started && (cwdChanged || started.agent !== current.agent.value || started.location !== current.location.value
-      || started.model !== current.model.value || started.effort !== (current.effort.value ?? ""))) {
+    const cwdChanged = differs("cwd", startedCwd);
+    const modelChanged = !!started && differs("model", started.model);
+    const effortChanged = !!started && differs("effort", started.effort);
+    if (started && (cwdChanged || modelChanged || effortChanged
+      || started.agent !== current.agent.value || started.location !== current.location.value)) {
       const before = { ...current,
-        cwd: { ...current.cwd, value: startedCwd },
+        cwd: cwdChanged ? { ...current.cwd, value: startedCwd } : current.cwd,
         agent: { ...current.agent, value: started.agent },
         location: { ...current.location, value: started.location },
-        model: { ...current.model, value: started.model },
-        effort: { ...current.effort, value: started.effort || null },
+        model: modelChanged ? { ...current.model, value: started.model } : current.model,
+        effort: effortChanged ? { ...current.effort, value: started.effort || null } : current.effort,
       };
       this.queueRuntimeTransition(record.id, async keepSessionOnCwdChange => {
         const saved = this.store.get(record.id) ?? record;
@@ -1905,7 +1911,7 @@ export class SessionRouter {
       const slot = runtime.getSlot?.();
       if (slot !== undefined) this.store.processStarts?.record(slot, sessionId, {
         agent: plan.agentId, location: plan.location, model: requested.model.value,
-        effort: requested.effort.value ?? "", cwd: requested.cwd.value });
+        effort: requested.effort.value ?? "", cwd: requested.cwd.value, chosen: chosenFields(requested) });
     } catch (error) {
       await runtime.dispose();
       throw error;
@@ -2076,6 +2082,10 @@ export class SessionRouter {
     this.retirements.set(sessionId, retirement);
     return retirement;
   }
+}
+
+function chosenFields(described: ConfigDescription): ChoosableField[] {
+  return (["model", "effort", "cwd"] as const).filter(field => described[field].source !== "default");
 }
 
 export function normalizeRole(value: unknown): string | null {

@@ -8614,13 +8614,15 @@ export class Orchestrator {
    */
   async fireParked(
     parked: ParkedPrompt,
-    consume = () => this.store.deleteParked(parked.id)
+    consume = () => this.store.deleteParked(parked.id),
+    /** The caller holds the thread's queue position and will run this next. */
+    holdingQueue = false
   ): Promise<void> {
     const latest = this.store.getParkedByChannel(parked.platform, parked.channelRef);
     if (!latest || latest.id !== parked.id) return;
     parked = latest;
     // Leave the row cancellable while the thread is busy.
-    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
+    if (!holdingQueue && this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
       this.logger.info(
         { id: parked.id, channel: parked.channelRef },
         "parked: thread still busy; not firing"
@@ -8728,7 +8730,7 @@ export class Orchestrator {
     }
     // Cancellation or replacement during attachment transfer must still win.
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
-    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
+    if (!holdingQueue && this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
       this.logger.info(
         { id: parked.id, channel: parked.channelRef },
         "parked: thread became busy before enqueue; not firing"
@@ -8756,6 +8758,8 @@ export class Orchestrator {
       authors,
       ...(responder === UNKNOWN_AUTHOR_ID ? {} : { responderUserId: responder }),
       session: "live",
+      // A person typed it: the thread's next turn, ahead of waiting dispatches.
+      interrupt: { fresh: false },
       kind: "parked",
       correlationId: parked.id,
       createdUtc: new Date().toISOString(),
@@ -8763,7 +8767,7 @@ export class Orchestrator {
     const admitted = this.store.admitParkedBatch(parked, spec, consume);
     if (!admitted) {
       const updated = this.store.getParked(parked.id);
-      if (updated) await this.fireParked(updated, consume);
+      if (updated) await this.fireParked(updated, consume, holdingQueue);
       return;
     }
     try { await enqueueDispatchSpec(this.config.DATA_DIR, admitted); }
@@ -8875,6 +8879,17 @@ export class Orchestrator {
       await this.fireParked(parked);
     } catch (err) {
       this.logger.error({ id: parked.id, err, channel: channelRef }, "tryFireParked failed");
+    }
+  }
+
+  /** Admit the thread's waiting message for the caller, which holds its queue position. */
+  private async admitWaitingMessage(channel: ChannelRef): Promise<void> {
+    const parked = this.store.getParkedByChannel(channel.platform, channel.id);
+    if (!parked || this.intakeStopped || !this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) return;
+    try {
+      await this.fireParked(parked, undefined, true);
+    } catch (err) {
+      this.logger.error({ id: parked.id, err, channel: channel.id }, "waiting message could not be started");
     }
   }
 
@@ -10340,11 +10355,13 @@ export class Orchestrator {
         }
       };
       assertBeforeCutoff();
-      if (effectiveSession === "live" && !isResume && !spec.interrupt && queueFence) {
-        // A directive borrows this queue position; only this dispatch may release it.
+      if (effectiveSession === "live" && !isResume && spec.kind !== "parked" && queueFence) {
+        // A person's waiting message, then a directive, borrows this queue position;
+        // only this dispatch may release it.
         const borrowed = { ...queueFence, release: undefined };
         await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
-          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff);
+          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff,
+          { refill: () => this.admitWaitingMessage(bindingTarget), personOnly: Boolean(spec.interrupt) });
       }
       const readinessAgent = spec.agentId
         ?? (spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef)?.agentId ?? spec.preset

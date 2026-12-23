@@ -142,6 +142,12 @@ export interface DispatchWatcherStartOpts {
   waitForInitialDispatches?: boolean;
 }
 
+/** Waiting jobs: a person's message first, then a directive, then the rest; oldest first within each. */
+function lineOrder(a: DispatchSpec, b: DispatchSpec): number {
+  const rank = (s: DispatchSpec) => s.kind === "parked" ? 0 : s.interrupt ? 1 : 2;
+  return rank(a) - rank(b) || (a.createdUtc ?? "").localeCompare(b.createdUtc ?? "");
+}
+
 /** Single production composition point for execution, retained observability,
  * and boot recovery. Tests use this same factory so deleting any wire is a
  * behavioral regression, not an untested index.ts assembly detail. */
@@ -534,12 +540,7 @@ export class DispatchWatcher {
         }
       })
     );
-    claimed.sort(
-      (a, b) =>
-        Number(Boolean(b.spec.interrupt)) - Number(Boolean(a.spec.interrupt)) ||
-        (a.spec.createdUtc ?? "").localeCompare(b.spec.createdUtc ?? "") ||
-        a.id.localeCompare(b.id)
-    );
+    claimed.sort((a, b) => lineOrder(a.spec, b.spec) || a.id.localeCompare(b.id));
 
     const jobs = claimed.map(({ id, spec, owner }) =>
       this.runSpec(id, spec, owner)
@@ -635,13 +636,16 @@ export class DispatchWatcher {
   }
 
   /** Promote pending next-turn work inside the caller's already-owned live queue position.
-   * `assertOpen` throws once a restart has cut the caller off. */
+   * `assertOpen` throws once a restart has cut the caller off. `refill` admits
+   * what has since become next-turn work; `personOnly` leaves directives. */
   async runNextPending(target: string, execute: DispatchWatcherOpts["onDispatch"],
-    assertOpen: () => void): Promise<void> {
+    assertOpen: () => void, opts: { refill?: () => Promise<void>; personOnly?: boolean } = {}): Promise<void> {
     for (;;) {
+      await opts.refill?.();
       const attempt = this.attempts.list("pending")
-        .filter(attempt => attempt.source === "dispatch" && this.targetKey(attempt.spec) === target && attempt.spec.interrupt)
-        .sort((a, b) => a.spec.createdUtc.localeCompare(b.spec.createdUtc) || a.id.localeCompare(b.id))[0];
+        .filter(attempt => attempt.source === "dispatch" && this.targetKey(attempt.spec) === target && attempt.spec.interrupt
+          && (!opts.personOnly || attempt.spec.kind === "parked"))
+        .sort((a, b) => lineOrder(a.spec, b.spec) || a.id.localeCompare(b.id))[0];
       const claimed = !attempt || this.inFlight.has(attempt.id) ? null
         : await this.claimSpec(attempt.id, Symbol(attempt.id), this.fenceSequence, this.globalEpoch);
       try {

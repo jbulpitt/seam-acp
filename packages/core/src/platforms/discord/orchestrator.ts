@@ -2137,6 +2137,17 @@ export class Orchestrator {
   /** Messages whose setup failed in this process. Their rows wait for the next boot, so nothing is running them. */
   private readonly failedSetups = new Set<string>();
 
+  /** Released messages whose turn has not begun: a queued job, or an Interrupt press's own admission. */
+  private hasUnstartedRelease(platform: string, channelRef: string): boolean {
+    return this.store.hasUnstartedUserBatch(platform, channelRef)
+      || this.store.listInboundNonterminal(channelRef).some(row => {
+        if (row.platform !== platform || row.commandResult || !row.messageId.startsWith("batch_")
+          || this.failedSetups?.has(row.messageId)) return false;
+        const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
+        return !attempt || (!attempt.promptStarted && (attempt.state === "pending" || attempt.state === "active"));
+      });
+  }
+
   /** Work that is running, or that Seam will finish by itself. Anything else unfinished waits for a person. */
   private hasWorkInProgress(channel: ChannelRef): boolean {
     if (this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform))
@@ -8398,8 +8409,8 @@ export class Orchestrator {
       return;
     }
     // Interrupting now would drop released messages that have not started yet.
-    if (action.action === "interrupt" && this.store.hasUnstartedUserBatch(batch.platform, batch.channelRef)) {
-      await evt.replyEphemeral("Your earlier message is just starting. This one runs next.");
+    if (action.action === "interrupt" && this.hasUnstartedRelease(batch.platform, batch.channelRef)) {
+      await evt.replyEphemeral("The earlier message is just starting. This one runs next.");
       return;
     }
     // Whoever presses the button joins the contributors, so it can only narrow the limits.

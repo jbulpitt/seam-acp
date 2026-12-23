@@ -158,7 +158,8 @@ describe("a queued slash command (#1389)", () => {
     await settle(h, 2);
   }, 20_000);
 
-  const STARTING = "Your earlier message is just starting. This one runs next.";
+  const STARTING = "The earlier message is just starting. This one runs next.";
+  const ACCEPTED = "Interrupt accepted — your waiting messages go next.";
   /** Holds the next turn while its agent is starting. */
   function holdStart(h: Fixture) {
     const start = deferred(), starting = deferred();
@@ -200,6 +201,89 @@ describe("a queued slash command (#1389)", () => {
     start.resolve();
     await settle(h, 3);
     expect(turns(h).slice(1)).toEqual([joined("one"), joined("two")]);
+  }, 20_000);
+
+  /** The card is redrawn after the press is acknowledged; wait for the buttons of what is left. */
+  async function redrawn(h: Fixture) {
+    await vi.waitFor(() => expect(JSON.stringify(h.batchCard().panel.actions)).toContain(h.batchCard().batch.id));
+    return h.batchCard();
+  }
+  /** Holds the turn whose prompt ends with `words`, after its prompt has been sent. */
+  function holdPrompt(h: Fixture, words: string) {
+    const hold = deferred(), held = deferred();
+    const prompt = h.runtime.prompt.getMockImplementation()!;
+    h.runtime.prompt.mockImplementation(async text => {
+      if (text.endsWith(words)) { held.resolve(); await hold.promise; }
+      return prompt(text);
+    });
+    return { hold, held };
+  }
+
+  it("keeps the released message when Interrupt is pressed twice", async () => {
+    const h = await fixture("discord");
+    await busy(h);
+    await h.message("a", "one");
+    await h.message("b", "/review");
+    const { start, starting } = holdStart(h);
+    expect(await h.click(h.batchCard(), "Interrupt")).toEqual([ACCEPTED]);
+    await starting.promise;
+    expect(await h.click(await redrawn(h), "Interrupt")).toEqual([STARTING]);
+    expect(h.batchCard().batch.prompt).toBe("/review");
+    start.resolve();
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("one"), "/review"]);
+  }, 20_000);
+
+  it("keeps a button-released message when Interrupt is pressed on a newer card", async () => {
+    const h = await fixture("discord");
+    await busy(h);
+    await h.message("a", "one");
+    const { start, starting } = holdStart(h);
+    await h.click(h.batchCard(), "Interrupt");
+    await starting.promise;
+    await h.message("b", "two");
+    expect(await h.click(h.batchCard(), "Interrupt", "43")).toEqual([STARTING]);
+    start.resolve();
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("one"), joined("two")]);
+  }, 20_000);
+
+  it("interrupts again once the button-released message has started", async () => {
+    const h = await fixture("discord");
+    await busy(h);
+    await h.message("a", "one");
+    await h.message("b", "/review");
+    const { hold, held } = holdPrompt(h, "one");
+    await h.click(h.batchCard(), "Interrupt");
+    await held.promise;
+    expect(await h.click(await redrawn(h), "Interrupt")).toEqual([ACCEPTED]);
+    hold.resolve();
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("one"), "/review"]);
+  }, 20_000);
+
+  it.each([
+    ["its agent did not start", (h: Fixture) => h.router.getOrStartRuntime.mockRejectedValueOnce(new Error("no agent"))],
+    ["it failed before it was claimed", (h: Fixture) => vi.spyOn(h.store.turnAttempts, "registerOwner")
+      .mockImplementationOnce(() => { throw new Error("no claim"); })],
+  ])("interrupts again after a button-released message failed because %s", async (_why, fail) => {
+    const h = await fixture("discord");
+    await busy(h);
+    await h.message("a", "one");
+    fail(h);
+    await h.click(h.batchCard(), "Interrupt");
+    await vi.waitFor(() => expect(h.host.isChannelBusy(h.channel)).toBe(false));
+    const { hold, held } = holdPrompt(h, "later");
+    await h.command("q1", "queue", "later");
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
+    const running = h.watcher.tick();
+    await held.promise;
+    await h.message("b", "two");
+    expect(await h.click(h.batchCard(), "Interrupt")).toEqual([ACCEPTED]);
+    hold.resolve();
+    await running;
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("later"), joined("two")]);
   }, 20_000);
 
   it("is not sent again when its cut-off turn resumes", async () => {

@@ -105,6 +105,45 @@ describe("adoption replay binding", () => {
     replacement.detach();
   });
 
+  it("delivers each frame once and in order when live output overtakes the replay (#1313)", async () => {
+    const ws = new FakeWs();
+    const mux = makeMux({ id: "b1" });
+    mux.attach(ws as never);
+    const child = mux.adopt(12, { allowAppTraffic: true });
+    const chunks: string[] = [];
+    child.stdout.on("data", chunk => chunks.push(chunk.toString()));
+    await flush();
+    // Sent before the bridge handled the replay request, so the replay has it too.
+    ws.deliver({ slot: 12, seq: 2, type: "data", data: "second\n" });
+    ws.reply(ws.cmds("replayOutput")[0]!, { frames: [
+      { seq: 1, type: "data", data: "first\n" }, { seq: 2, type: "data", data: "second\n" },
+    ] });
+    // ws emits this in the same tick, before the reply's promise callback runs.
+    ws.deliver({ slot: 12, seq: 3, type: "data", data: "third\n" });
+    await flush();
+    expect(chunks.join("")).toBe("first\nsecond\nthird\n");
+    expect(ws.cmds("ackOutput").at(-1)?.payload).toEqual({ slot: 12, throughSeq: 3 });
+    child.detach();
+  });
+
+  it("keeps live output that arrived before a failed replay", async () => {
+    const ws = new FakeWs();
+    const mux = makeMux({ id: "b1" });
+    mux.attach(ws as never);
+    const child = mux.adopt(12, { allowAppTraffic: true });
+    const chunks: string[] = [];
+    const errors: Error[] = [];
+    child.stdout.on("data", chunk => chunks.push(chunk.toString()));
+    child.on("error", error => errors.push(error));
+    await flush();
+    ws.deliver({ slot: 12, seq: 1, type: "data", data: "live\n" });
+    ws.fail(ws.cmds("replayOutput")[0]!, "fixture replay failure");
+    await flush();
+    expect(chunks.join("")).toBe("live\n");
+    expect(errors.map(error => error.message)).toEqual(["fixture replay failure"]);
+    child.detach();
+  });
+
   it("reports the real replay error to the still-owned binding", async () => {
     const ws = new FakeWs();
     const mux = makeMux({ id: "b1" });

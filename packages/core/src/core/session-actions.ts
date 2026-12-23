@@ -282,16 +282,18 @@ export class SessionActions {
     const startCwd = router.describeConfig(store.get(record.id) ?? record).cwd.value;
     return this.summarize(sessionId, "import", targetCwd, async (summary) => {
       const newSessionId = await this.seedThread(targetCwd, summary);
-      assertConversationFits(router, store.get(record.id) ?? record,
-        { agent: binding.agentId, location: binding.location, cwd: startCwd }, newSessionId);
-      await router.invalidate(record.id);
-      const current = store.get(record.id) ?? record;
-      const importedCfg = store.readConfig(current);
-      importedCfg.sessionCwdExplicit = true;
-      store.upsert({
-        ...current, repoPath: targetCwd, acpSessionId: newSessionId,
-        configJson: store.writeConfig(importedCfg), updatedUtc: new Date().toISOString(),
-      }, { source: "SessionActions.import", cause: "attach imported provider session" });
+      await this.deps.services.afterTurns(record, newSessionId, async () => {
+        assertConversationFits(router, store.get(record.id) ?? record,
+          { agent: binding.agentId, location: binding.location, cwd: startCwd }, newSessionId);
+        await router.invalidate(record.id);
+        const current = store.get(record.id) ?? record;
+        const importedCfg = store.readConfig(current);
+        importedCfg.sessionCwdExplicit = true;
+        store.upsert({
+          ...current, repoPath: targetCwd, acpSessionId: newSessionId,
+          configJson: store.writeConfig(importedCfg), updatedUtc: new Date().toISOString(),
+        }, { source: "SessionActions.import", cause: "attach imported provider session" });
+      });
       await complete(newSessionId);
     }, failed, compactionModel);
   }

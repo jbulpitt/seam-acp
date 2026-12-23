@@ -42,6 +42,12 @@ const routes: Array<[string, (t: Turn) => Promise<unknown>]> = [
   ["the compact tool", t => t.orch.compactThread(t.record())],
   ["Compact from Thread", t => browser(t).compactFromThread(t.channel)],
   ["the session browser's Compact", t => browser(t).compact(t.record().acpSessionId, t.record().acpSessionId)],
+  ["the session browser's Import", t => {
+    const actions = browser(t);
+    actions.summarize = async (_id: string, _kind: string, _cwd: string, complete: (summary: string) => Promise<void>) =>
+      complete("SUMMARY");
+    return actions.import(t.record().acpSessionId, t.h.root, "default", async () => {});
+  }],
 ];
 
 /** Starts the compaction and lets it run as far as it can while the turn is still going. */
@@ -94,8 +100,26 @@ describe("a compaction that finishes during a message's turn (#1398)", () => {
       (t.orch as any).restartCutoff = true;
       await t.h.releasePrompt();
 
-      await expect(compaction.done).rejects.toThrow("Seam restarted before `compacted` was attached");
+      await expect(compaction.done).rejects.toThrow(
+        "Seam restarted before `compacted` was attached. Run `/seam info sessions` to attach it.");
       expect(t.record().acpSessionId).toBe(saved);
+    } finally { await t.h.close(); }
+  }, 40_000);
+
+  it("keeps the compact tool's dispatch pending through a restart and says it runs again", async () => {
+    const t = await duringTypedTurn();
+    try {
+      const spec = { id: "compact-1", target: t.h.record.channelRef, kind: "compact" as const,
+        session: "live" as const, prompt: "compact", createdUtc: new Date().toISOString() };
+      t.h.store.turnAttempts.admit(spec);
+      const compaction = await startCompaction(t, () => t.orch.dispatchInjectTurn(spec));
+
+      (t.orch as any).restartCutoff = true;
+      await t.h.releasePrompt();
+
+      await expect(compaction.done).rejects.toThrow(
+        "Seam restarted before `compacted` was attached. The compaction runs again after the restart.");
+      expect(t.h.store.turnAttempts.get(spec.id)!.state).toBe("pending");
     } finally { await t.h.close(); }
   }, 40_000);
 });

@@ -988,7 +988,7 @@ export class Orchestrator {
    *  Unset for injected turns (dispatch / isolated / wake / watch). */
   private readonly currentAuthorIds = new Map<string, string>();
   /** Who may answer the current turn's questions, for turns that record their contributors. */
-  private readonly turnAnswerers = new Map<string, { owner: string; ids: string[] }>();
+  private readonly turnAnswerers = new Map<string, { ids: string[] }>();
   /** In-memory pending multi-select picks (#94). Keyed by `${choiceId}:${userId}`
    *  → option indices. Reset on process restart is fine. */
   private readonly choicePending = new Map<string, number[]>();
@@ -4307,9 +4307,9 @@ export class Orchestrator {
     // Available during session/new as well as session/prompt so request-scoped
     // elicitation during agent setup can still be safely attributed. The
     // existing finally below clears it even if runtime startup fails.
-    this.turnAnswerers.delete(record.channelRef);
-    if (msg.authors) this.setTurnAuthors(record.channelRef, msg.messageId ?? "", msg.authors);
-    else if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
+    this.resetTurnAuthors(record.channelRef);
+    const turnAuthors = msg.authors ?? (msg.authorId ? [{ id: msg.authorId, name: msg.authorName ?? null }] : undefined);
+    const authorsEntry = turnAuthors ? this.setTurnAuthors(record.channelRef, turnAuthors) : undefined;
     const waitForHost = async (): Promise<void> => {
       const action = status.action;
       await this.waitForTurnHost(liveMarkerId, described.location.value, undefined, async () => {
@@ -4681,11 +4681,6 @@ export class Orchestrator {
         this.config.SPEAKER_IDENTITY_ENABLED && authorId && authorId !== UNKNOWN_AUTHOR_ID && !shared
           ? { id: authorId, name: msg.authorName ?? "" }
           : undefined;
-      // The config gate uses this optional speaker ID, not author attribution.
-      if (!msg.authors) {
-        if (speaker) this.currentSpeakerIds.set(record.channelRef, speaker.id);
-        if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
-      }
       const secretFiles = await listThreadSecrets(this.config.DATA_DIR, channel.id).catch(() => []);
       const extraRules = [...riders, ...secretHarnessRules(secretFiles), ...(shared ? [sharedTurnRule(msg.authors!)] : [])];
       // Give the preamble current identity instead of stale conversation history.
@@ -5104,7 +5099,7 @@ export class Orchestrator {
       // next message starts now while the card and bookkeeping finish (#661).
       // Channel-keyed turn state is cleared first so it can't clobber the next turn's.
       if (result !== "timeout" && !result.cancelled && this.queueFenceCurrent(queueFence)) {
-        this.clearTurnAuthors(record.channelRef);
+        this.clearTurnAuthors(record.channelRef, authorsEntry);
         queueReleased = true;
         queueFence?.release?.();
       }
@@ -5221,7 +5216,7 @@ export class Orchestrator {
         cancelFlushTimer();
         if (pendingRefresh) clearTimeout(pendingRefresh);
         await settleAttemptCard();
-        this.clearTurnAuthors(record.channelRef);
+        this.clearTurnAuthors(record.channelRef, authorsEntry);
         if (voiceConsoleSpeech) {
           await this.voiceConsole?.cancelVisibleTurn(voiceConsoleSpeech).catch(() => {});
           if (this.voiceConsoleSpeechByChannel.get(channel.id) === voiceConsoleSpeech) {
@@ -5253,7 +5248,7 @@ export class Orchestrator {
         // config_propose on a later dispatched/scheduled turn (no human speaker).
         // Once released, the next turn may already own these channel keys.
         if (!queueReleased) {
-          this.clearTurnAuthors(record.channelRef);
+          this.clearTurnAuthors(record.channelRef, authorsEntry);
         }
         if (status.state === "Failed" && humanAttempt) freezeStatusCard();
         else void refresh(true);
@@ -5349,16 +5344,24 @@ export class Orchestrator {
     return spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
   }
 
-  /** The turn runs under its most limited contributor, and any contributor may answer it. */
-  private setTurnAuthors(channelRef: string, owner: string, authors: readonly TurnAuthor[]): void {
+  /** The turn runs under its most limited contributor, and any contributor may answer it.
+   *  Returns the turn's entry, which its cleanup hands back to clearTurnAuthors. */
+  private setTurnAuthors(channelRef: string, authors: readonly TurnAuthor[]): { ids: string[] } {
     const id = this.limitingAuthor(authors);
     this.currentAuthorIds.set(channelRef, id);
     if (this.speaks(id)) this.currentSpeakerIds.set(channelRef, id);
     else this.currentSpeakerIds.delete(channelRef);
-    this.turnAnswerers.set(channelRef, { owner, ids: knownAuthorIds(authors) });
+    const entry = { ids: knownAuthorIds(authors) };
+    this.turnAnswerers.set(channelRef, entry);
+    return entry;
   }
 
-  private clearTurnAuthors(channelRef: string): void {
+  /** A turn that ends late must not clear the people of the turn that replaced it. */
+  private clearTurnAuthors(channelRef: string, entry: { ids: string[] } | undefined): void {
+    if (entry && this.turnAnswerers.get(channelRef) === entry) this.resetTurnAuthors(channelRef);
+  }
+
+  private resetTurnAuthors(channelRef: string): void {
     this.currentSpeakerIds.delete(channelRef);
     this.currentAuthorIds.delete(channelRef);
     this.turnAnswerers.delete(channelRef);
@@ -10826,7 +10829,7 @@ export class Orchestrator {
       let result: InjectTurnResult | undefined;
       // Tools look authors up by the session's current home, which can move while a batch waits.
       const authorsRef = (this.store.get(record.id) ?? record).channelRef;
-      if (isLiveDispatch && authors) this.setTurnAuthors(authorsRef, spec.id, authors);
+      const authorsEntry = isLiveDispatch && authors ? this.setTurnAuthors(authorsRef, authors) : undefined;
       try {
         result = await this.injectTurn(record, promptForExecution, {
           session: effectiveSession,
@@ -10934,7 +10937,7 @@ export class Orchestrator {
         // The turn is over — no more `schedule_wake` calls can nest under it.
         if (isWake) this.activeWakeDepth.delete(spec.target);
         // Cleared before the queue releases, so the next turn cannot run as these authors.
-        if (this.turnAnswerers.get(authorsRef)?.owner === spec.id) this.clearTurnAuthors(authorsRef);
+        this.clearTurnAuthors(authorsRef, authorsEntry);
         // No longer interruptible — the turn has ended.
         if (isLiveDispatch && this.activeLiveDispatch.get(this.queueChannelRef(spec.target, spec.targetPlatform)) === spec.id) {
           this.activeLiveDispatch.delete(this.queueChannelRef(spec.target, spec.targetPlatform));
@@ -20311,7 +20314,7 @@ export class Orchestrator {
     if (record.id.startsWith("dispatch:")) {
       return this.store.turnAttempts.get(record.id.slice("dispatch:".length))?.spec;
     }
-    const active = this.activeLiveDispatch.get(record.channelRef);
+    const active = this.activeLiveDispatch.get(this.queueChannelRef(record.channelRef, record.platform));
     if (active) return this.store.turnAttempts.get(active)?.spec;
     // Adopted bridge turns keep their origin in the frozen attempt.
     return this.reattachedTurn(record.channelRef)?.spec;
@@ -20322,7 +20325,7 @@ export class Orchestrator {
       throw new Error("tts_attach requires a turn with a bound ACP session.");
     }
     const explicit = caller.sessionId.startsWith("dispatch:") ? caller.sessionId.slice("dispatch:".length)
-      : this.activeLiveDispatch.get(caller.threadId);
+      : this.activeLiveDispatch.get(this.queueChannelRef(caller.threadId, caller.platform));
     const matches = explicit ? [this.store.turnAttempts.get(explicit)].filter((a): a is TurnAttempt => Boolean(a))
       : [...this.store.turnAttempts.list("active"), ...this.store.turnAttempts.list("suspended")].filter(a =>
         a.spec.target === caller.threadId && a.acpSessionId === caller.acpSessionId && a.promptStarted);
@@ -20342,7 +20345,7 @@ export class Orchestrator {
     const current = this.store.get(caller.id);
     // Refuse responder inheritance from a replaced session; dispatch still works.
     if (!current || current.acpSessionId !== caller.acpSessionId) return undefined;
-    const active = this.activeLiveDispatch.get(caller.channelRef);
+    const active = this.activeLiveDispatch.get(this.queueChannelRef(caller.channelRef, caller.platform));
     if (active) {
       const attempt = this.store.turnAttempts.get(active);
       return attempt?.state === "active" && attempt.acpSessionId === caller.acpSessionId

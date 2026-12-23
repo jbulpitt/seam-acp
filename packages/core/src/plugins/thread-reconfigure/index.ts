@@ -87,8 +87,14 @@ export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
   const idLeaf = (name: string) => new SlashCommandSubcommandBuilder().setName(name).setDescription(name === "apply" ? "Apply an exact preview" : "Read the complete preview/result")
     .addStringOption(o => o.setName("id").setDescription("Preview ID").setRequired(true));
   const pageLeaf = idLeaf("page").addStringOption(o => o.setName("page").setDescription("Page number (starts at 1)"));
-  const properties = Object.fromEntries(keys.map(k => [k, { type: "string" }]));
-  const result = (plan: SavedPlan, index = 0) => ({ content: [{ type: "text" as const, text: `${pages(plan)[index] ?? "No such page"}\nPreview ID ${plan.id}; ${pages(plan).length} pages. Use thread_reconfiguration_page for every page.` }], structuredContent: { id: plan.id, pages: pages(plan).length, page: index + 1 } });
+  const properties = { ...Object.fromEntries(keys.map(k => [k, { type: "string" }])),
+    targetEffort: { type: "string", description: "Reasoning effort for every match; auto uses the model default. Omitted: a model change keeps each thread's effort if the new model supports it." } };
+  const result = (plan: SavedPlan, index = 0) => {
+    const all = pages(plan);
+    const text = `${all[index] ?? "No such page"}\nPreview ID ${plan.id}; ${all.length} pages. Use thread_reconfiguration_page for every page.`;
+    // Some clients show only structuredContent when present, so the rows go there too.
+    return { content: [{ type: "text" as const, text }], structuredContent: { id: plan.id, pages: all.length, page: index + 1, text } };
+  };
   return { id: "thread-reconfigure", apiVersion: 1, builtin: true, internal: true,
     activate: context => { file = context.storage?.path("previews.json"); if (file && fs.existsSync(file)) for (const plan of JSON.parse(fs.readFileSync(file, "utf8")) as SavedPlan[]) plans.set(plan.id, plan); },
     contributions: {

@@ -13,6 +13,7 @@ import { BridgeHub } from "../packages/core/src/core/bridge-hub.js";
 import { hashBridgeToken } from "../packages/core/src/core/bridge-pairing.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
+import { CONFIG_SET_FIELD_NAMES, type ConfigSetRequest } from "../packages/core/src/core/config-apply-plan.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/adapter.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
@@ -123,6 +124,28 @@ async function fixture(location: "local" | "remote") {
 }
 
 describe("Google Chat repo commands after late bridge attachment", () => {
+  it.each(["local", "remote"] as const)("replaces an earlier typed session repo through the real %s Chat command", async location => {
+    const h = await fixture(location);
+    const plan = h.orch.getConfigApplyPlan();
+    const request: ConfigSetRequest = { json: null, rebuild: false, supplied: ["repo"],
+      values: { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(field => [field, null])), repo: h.oldCwd } as ConfigSetRequest["values"] };
+    const actor = { id: "users/42", name: "Tester" };
+    const prepared = await plan.prepareConfigSet(h.record, channel, request);
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) throw new Error(prepared.message);
+    expect((await plan.applyPreparedConfigSet(h.record, channel, request, prepared.prepared, actor,
+      { retireRuntime: true, applyName: true })).ok).toBe(true);
+    expect(h.store.readConfig(h.store.get(h.record.id)!).sessionCwdExplicit).toBe(true);
+    await h.run("seam-acp");
+    expect(h.messages.at(-1)?.text).toContain(`Repo set to \`${h.nextCwd}\``);
+    const current = h.store.get(h.record.id)!;
+    expect(current.repoPath).toBeNull();
+    expect(h.store.readConfig(current).sessionCwdExplicit).toBeUndefined();
+    expect(h.router.describeConfig(current).cwd.value).toBe(h.nextCwd);
+    expect(h.router.planRuntimeSpawn(current)).toMatchObject({ cwd: h.nextCwd, location });
+    expect(h.admitted).not.toHaveBeenCalled();
+  });
+
   it.each(["local", "remote"] as const)("lists %s repos from the connected bridge, just like Discord's picker", async location => {
     const h = await fixture(location);
     const discordRepos = await (h.orch as any).listHostWorkspacePaths(undefined, location);

@@ -281,8 +281,10 @@ Each thread keeps its host. Effort alone also keeps each thread's agent and
 model. The existing single-thread selection rules validate effort against each
 resulting agent/model; unsupported tiers fail that row with the requested tier
 and cause, without substituting another tier. `auto` uses the model's default.
-Omitting effort preserves the existing model/agent selection behavior, including
-incidental effort changes. Preview pages show every matched row's proposed
+When effort is omitted, a model change keeps each thread's effort if the catalog
+lists it for the new model; otherwise the row names the effort that will be used
+instead. MCP results repeat the page text in `structuredContent.text`, because
+some clients show only the structured part. Preview pages show every matched row's proposed
 identity, before/requested effort, Fast changes, context consequence and skip reason.
 Apply uses that exact preview ID and rechecks each target; it never adds new
 matches. Busy/archived/detached targets are skipped, quiet active targets have no

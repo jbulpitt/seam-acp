@@ -1,5 +1,5 @@
 import { testSessionRouter, testSessionStore } from "./helpers/session-fixture.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
@@ -197,6 +197,16 @@ describe("Premium Compact (Discord) AGY executor boundary", () => {
     expect(t.seedCalls).toHaveLength(1);
     expect(t.seedCalls[0].profile.id).toBe("cloud-project");
     expect(result.analysisExecutor.id).toBe("cloud-project");
+  });
+
+  it("looks up Cloud analysis effort in the execution host's catalog", async () => {
+    const t = makePolicyOrch({ destId: "cloud-project", destModel: "gemini-4-neon-high",
+      destEffort: "default", cloud: true, location: "cloud-host" });
+    const lookup = vi.spyOn((t.orch as any).modelCatalog, "model");
+    await t.orch.compactThread(t.record, { source: "discord" });
+    const analysed = lookup.mock.calls.filter(([, model]) => model === DISCORD_COMPACTION_MODEL);
+    expect(analysed.length).toBeGreaterThan(0);
+    expect(analysed.every(([binding]) => (binding as { location: string }).location === "cloud-host")).toBe(true);
   });
 
   it.each(DESTINATIONS)(

@@ -18,8 +18,8 @@ import { visualConfig } from "./plugin-card-visuals-fixture.js";
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.restoreAllMocks(); });
 
-describe("Discord thread reconstruction uses one bridge path", () => {
-  it.each(["local", "remote-645"])("sends the transcript inline on %s, then seeds the replacement session there", async location => {
+// Saved config says fixture-model/low; `preset` says preset-model/high.
+async function fixture(location: string, preset?: "thread" | "channel") {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "seam-thread-compact-"));
     cleanups.push(() => fs.rmSync(cwd, { recursive: true, force: true }));
     fs.writeFileSync(path.join(cwd, "compact.md"), "Summarize the entire conversation.");
@@ -28,14 +28,21 @@ describe("Discord thread reconstruction uses one bridge path", () => {
     const logger = pino({ level: "silent" }) as any;
     const prompts: Array<{ sessionId: string; prompt: Array<{ text?: string }> }> = [];
     const launches: any[] = [];
+    const calls: Array<{ method: "new" | "load" | "set"; sessionId: string; value?: unknown }> = [];
+    const options = (current: string) => [{
+      id: "model", name: "Model", type: "select" as const, currentValue: current,
+      options: ["fixture-model", "preset-model"].map(value => ({ value, name: value })),
+    }];
     let sequence = 0;
     const profile = {
       id: "claude", displayName: "Claude fixture", defaultModel: "fixture-model",
-      staticModels: [{ modelId: "fixture-model", name: "Fixture", contextLimit: 200_000 }],
-      effort: { mechanism: "meta", levels: ["low"] },
+      staticModels: [{ modelId: "fixture-model", name: "Fixture", contextLimit: 200_000 },
+        { modelId: "preset-model", name: "Preset", contextLimit: 100_000 }],
+      effort: { mechanism: "meta", levels: ["low", "high"] },
+      newSessionMeta: (_model?: string, effort?: string) => effort ? { fixtureEffort: effort } : {},
       spawn() { throw new Error("controller profile spawn must never run"); },
       sessionManager: {
-        listSessions: async () => [], getTranscript: async () => "",
+        listSessions: async () => [], getTranscript: async () => "human: retain this context",
         cloneSession: async () => {}, deleteSession: async () => {},
       },
     } as unknown as AgentAdapter;
@@ -49,10 +56,18 @@ describe("Discord thread reconstruction uses one bridge path", () => {
       const sessionId = `compact-${++sequence}`;
       agent({ name: "thread-compaction-fixture" })
         .onRequest(methods.agent.initialize, () => ({ protocolVersion: PROTOCOL_VERSION, agentCapabilities: { loadSession: true } }))
-        .onRequest(methods.agent.session.new, () => ({ sessionId, configOptions: [{
-          id: "model", name: "Model", type: "select" as const, currentValue: "fixture-model",
-          options: [{ value: "fixture-model", name: "Fixture" }],
-        }] }))
+        .onRequest(methods.agent.session.new, ({ params }) => {
+          calls.push({ method: "new", sessionId, value: (params._meta as any)?.fixtureEffort });
+          return { sessionId, configOptions: options("fixture-model") };
+        })
+        .onRequest(methods.agent.session.load, ({ params }) => {
+          calls.push({ method: "load", sessionId: params.sessionId, value: (params._meta as any)?.fixtureEffort });
+          return { configOptions: options("fixture-model") };
+        })
+        .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
+          calls.push({ method: "set", sessionId: params.sessionId, value: params.value });
+          return { configOptions: options(String(params.value)) };
+        })
         .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
           prompts.push(params as any);
           await client.notify(methods.client.session.update, {
@@ -66,17 +81,21 @@ describe("Discord thread reconstruction uses one bridge path", () => {
         .connect(ndJsonStream(Writable.toWeb(child.stdout) as WritableStream<Uint8Array>, Readable.toWeb(child.stdin) as ReadableStream<Uint8Array>));
       return child as any;
     });
-    const threadPresets = new Map([["thread", { location }]]);
+    const pin = { model: { value: "preset-model" }, effort: { value: "high" } };
+    const threadPresets = new Map([["thread", { location, ...(preset === "thread" ? pin : {}) }]]);
+    const channelPresets = new Map(preset === "channel" ? [["parent", pin]] : []);
     const catalog = fixtureModelCatalog([profile]);
     const router = new SessionRouter({
       store, logger, profiles: [profile], modelCatalog: catalog, defaultAgentId: profile.id,
-      defaultModel: profile.defaultModel, defaultCwd: cwd, threadPresets,
+      defaultModel: profile.defaultModel, defaultCwd: cwd, threadPresets, channelPresets,
       seamMcp: wiring,
     });
     const record = router.ensureSessionRecord({
       platform: "discord", channelRef: "thread", parentRef: "parent", cwd,
     });
-    store.upsert({ ...record, acpSessionId: "original-preserved" }, { source: "fixture", cause: "set provider binding for test" });
+    store.upsert({ ...record, acpSessionId: "original-preserved",
+      configJson: JSON.stringify({ model: "fixture-model", reasoningEffort: "low" }) },
+      { source: "fixture", cause: "set provider binding for test" });
     const hub = localBridgeHub([profile], cwd, wiring);
     const localGet = hub.get.bind(hub);
     hub.get = () => localGet("local");
@@ -84,13 +103,19 @@ describe("Discord thread reconstruction uses one bridge path", () => {
     const orch = new Orchestrator({
       store, router, logger, modelCatalog: catalog, renderer: discordRenderer,
       config: { ...visualConfig, DATA_DIR: cwd, REPOS_ROOT: cwd, TURN_TIMEOUT_SECONDS: 15,
-        REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets, bridgePresets: new Map() } as any,
+        REPO_EMOJIS: new Map(), channelPresets, threadPresets, bridgePresets: new Map() } as any,
       adapter: { fetchThreadMessages: async () => [
         { authorIsBot: false, authorName: "Jesse", text: "retain this human context" },
         { authorIsBot: true, text: "retain this agent context" },
       ] } as any,
     });
     orch.setBridgeHub(hub);
+    return { cwd, store, router, orch, record, prompts, launches, calls };
+}
+
+describe("Discord thread reconstruction uses one bridge path", () => {
+  it.each(["local", "remote-645"])("sends the transcript inline on %s, then seeds the replacement session there", async location => {
+    const { cwd, store, orch, record, prompts, launches } = await fixture(location);
     const result = await (orch as any).compactSessionFromThread({ platform: "discord", id: "thread" }, store.get(record.id));
     expect(result).toEqual({ newSessionId: "compact-2", summary: "fixture summary" });
     expect(prompts).toHaveLength(2);
@@ -102,4 +127,32 @@ describe("Discord thread reconstruction uses one bridge path", () => {
     expect(launches.every(params => params.agentId === "claude" && params.cwd === cwd)).toBe(true);
     expect(store.get(record.id)?.acpSessionId).toBe("compact-2");
   }, 15_000);
+});
+
+describe.each(["thread", "channel"] as const)("seeding under a %s preset that differs from the saved config", preset => {
+  it.each(["Compact from Thread", "Compact", "Import"] as const)(
+    "%s seeds on the preset model and effort, and the next message loads that session", async action => {
+      const { cwd, store, router, orch, record, calls } = await fixture("local", preset);
+      const profile = router.getProfile("claude", "local")!;
+      const actions = (orch as any).makeSessionActions(store.get(record.id), profile, profile.sessionManager,
+        { agentId: "claude", location: "local" }, cwd);
+      // Only the seeding step is under test; the analysis pipeline has its own coverage.
+      (orch as any).buildDefaultCompactionSeed = async () => ({ seed: "SEED", keptTurns: 1, summarizedTurns: 0, pinnedCount: 0 });
+
+      if (action === "Compact from Thread") await actions.compactFromThread({ platform: "discord", id: "thread" });
+      else if (action === "Compact") await actions.compact("original-preserved", "original-preserved");
+      else await actions.import("original-preserved", cwd, "fixture-model", async () => {});
+
+      const seeded = store.get(record.id)!.acpSessionId;
+      expect(seeded).not.toBe("original-preserved");
+      const forSeeded = () => calls.filter(call => call.sessionId === seeded).map(call => [call.method, call.value]);
+      expect(forSeeded()).toEqual([["new", "high"], ["set", "preset-model"]]);
+
+      const sessionsCreated = calls.filter(call => call.method === "new").length;
+      const runtime = await router.getOrStartRuntime(store.get(record.id)!);
+      expect(runtime.getSessionInfo()?.sessionId).toBe(seeded);
+      expect(forSeeded().slice(2)).toEqual([["load", "high"], ["set", "preset-model"]]);
+      expect(calls.filter(call => call.method === "new")).toHaveLength(sessionsCreated);
+      await router.disposeAll();
+    }, 15_000);
 });

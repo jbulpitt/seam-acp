@@ -1156,15 +1156,6 @@ export class SessionRouter {
       }
     }
 
-    try {
-      await this.stopInvalidatedRuntime(sessionId, opts);
-    } finally {
-      // The turns are already settled, so report that even when stopping the old agent fails.
-      if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef });
-    }
-  }
-
-  private async stopInvalidatedRuntime(sessionId: string, opts?: SessionInvalidationOptions): Promise<void> {
     const retiring = this.retirements.get(sessionId);
     if (retiring) await retiring;
 
@@ -1199,6 +1190,7 @@ export class SessionRouter {
     if (opts?.clearStartFailure) {
       this.lastStartFailure.delete(sessionId);
     }
+    if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef });
   }
 
   /** Cleanly abort the active turn for a session without terminating the agent process. */

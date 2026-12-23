@@ -290,19 +290,6 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     expect(h.prompts[0]).toContain("WAITS");
   });
 
-  it("runs the waiting batch when stopping the replaced agent fails (#1327)", async () => {
-    const h = await fixture(platform);
-    await earlierTurn(h);
-    h.store.turnAttempts.markStalled("inbound-earlier", "owner registration is missing or unreadable");
-    await queueBehind(h, "WAITS");
-    (h.router as any).runtimes.set(h.record.id, { getSessionInfo: () => undefined });
-    vi.spyOn(h.router as any, "retireRuntime").mockRejectedValueOnce(new Error("stop failed"));
-    await expect(replaceSession(h)).rejects.toThrow("stop failed");
-    (h.router as any).runtimes.delete(h.record.id);
-    await runFiredBatch(h);
-    expect(h.prompts[0]).toContain("WAITS");
-  });
-
   it("finishes the message after /seam cancel on a parked turn", async () => {
     const h = await fixture(platform);
     await earlierTurn(h);

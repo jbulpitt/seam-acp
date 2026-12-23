@@ -192,6 +192,7 @@ describe("Google Chat session Space priority interrupts", () => {
     h.store.turnAttempts.bindStatusCard(attempt, { channelId: reply.id, messageId: "old-card" });
     await writeLiveMarker(h.record.repoPath, { id: attempt.id, kind: "live", channelRef: root.id,
       sessionRecordId: h.record.id, inboundMessageId: "A", acpSessionId: "same-acp", startedUtc: now, promptStarted: true });
+    (h.store.turnAttempts as any).settledListeners.clear(); // A crashed process runs no follow-up.
     admit("B");
     expect(h.store.getInbound("A")?.state).toBe("completed");
     const restarted = h.make();

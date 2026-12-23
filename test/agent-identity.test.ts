@@ -107,7 +107,7 @@ describe("host-owned agent identity", () => {
 
   it("keeps cache-only identity unknown even when the catalog provider is known", async () => {
     const candidate = await manifestCatalogSource({ provider: "anthropic", defaultModel: "fixture",
-      models: () => [{ modelId: "fixture", name: "Fixture" }], adapterVersion: 4 }).fetch();
+      models: () => [{ modelId: "fixture", name: "Fixture" }], adapterVersion: 4, applicationMode: "reload" }).fetch();
     const profile = asRemoteCatalogAdapter("claude", candidate);
     expect(profile).toMatchObject({ harness: "unknown", provider: "unknown", account: { provenance: "unknown" } });
     expect(profile.catalog.scope()).toEqual(candidate.scope);

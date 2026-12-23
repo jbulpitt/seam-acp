@@ -201,6 +201,8 @@ interface SlotEntry {
   killed: boolean;
   /** When true, queue stdin even if the WS is open (rpc spawn not yet acked). */
   holdStdin: boolean;
+  /** Live frames that arrived before this adoption's replay was applied. */
+  heldFrames?: MuxMsg[];
 }
 
 /** Optional mux.spawn() argument. Local and remote agents share this path. */
@@ -383,6 +385,61 @@ export function makeMux(opts: {
     if (typeof frame.seq === "number") {
       outputCursor.set(slot, frame.seq);
       scheduleAck(slot);
+    }
+  }
+
+  /** Slots this controller has stopped reading; the next one replays them. */
+  const heldSlots = new Set<number>();
+  function holdOutput(slot: number): number | undefined {
+    heldSlots.add(slot);
+    // Ack now, so the replay starts right after what was read.
+    const through = outputCursor.get(slot);
+    if (through) void sendCmd("ackOutput", { slot, throughSeq: through }).catch(() => {});
+    return through;
+  }
+
+  function applySlotFrame(msg: MuxMsg): void {
+    if (msg.slot === undefined) return;
+    if (typeof msg.seq === "number" && heldSlots.has(msg.slot)) return;
+    const entry = slots.get(msg.slot);
+    if (!entry || entry.killed) return;
+    if (entry.heldFrames) {
+      entry.heldFrames.push(msg);
+      return;
+    }
+    if (typeof msg.seq === "number") scheduleAck(msg.slot);
+
+    if (msg.type === "data" && msg.data !== undefined) {
+      // #444: advance only on frames that carry one. An old bridge sends no
+      // `seq`, which leaves the cursor at 0 and simply means "never ask for
+      // replay" — today's behaviour exactly.
+      if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
+      entry.stdout.push(msg.data);
+    } else if (msg.type === "stderr" && msg.data !== undefined) {
+      if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
+      entry.fake.stderr.push(msg.data);
+    } else if (msg.type === "recovery" && isRemoteRecoverySnapshot(msg.recovery)) {
+      if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
+      opts.onRemoteRecovery?.(msg.slot, msg.recovery);
+      entry.fake.emit("remoteRecovery", msg.recovery);
+    } else if (msg.type === "recovery_result" && isRemoteRecoveryResult(msg.recoveryResult)) {
+      if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
+      entry.fake.emit("remoteRecoveryResult", msg.recoveryResult);
+    } else if (msg.type === "session" && msg.session) {
+      if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
+      entry.fake.emit("remoteSession", msg.session);
+    } else if (msg.type === "exit") {
+      applyRemoteExit(msg.slot, entry, msg);
+    }
+  }
+
+  /** Apply what arrived during the replay, minus the frames the replay already delivered. */
+  function releaseHeldFrames(slot: number, entry: SlotEntry): void {
+    const held = entry.heldFrames ?? [];
+    entry.heldFrames = undefined;
+    for (const frame of held) {
+      if (typeof frame.seq === "number" && frame.seq <= (outputCursor.get(slot) ?? 0)) continue;
+      applySlotFrame(frame);
     }
   }
 
@@ -653,7 +710,7 @@ export function makeMux(opts: {
                 gap?: { afterSeq: number; firstAvailableSeq: number; droppedFrames: number };
               }) => {
                 const live = slots.get(slot);
-                if (live !== entry || live.killed) return;
+                if (live !== entry || live.killed || heldSlots.has(slot)) return;
                 // The gap is reported BEFORE the frames it precedes, so a
                 // consumer sees the discontinuity in the right order rather
                 // than discovering it after acting on what followed.
@@ -745,33 +802,7 @@ export function makeMux(opts: {
         return;
       }
 
-      if (msg.slot === undefined) return;
-      const entry = slots.get(msg.slot);
-      if (!entry || entry.killed) return;
-      if (typeof msg.seq === "number") scheduleAck(msg.slot);
-
-      if (msg.type === "data" && msg.data !== undefined) {
-        // #444: advance only on frames that carry one. An old bridge sends no
-        // `seq`, which leaves the cursor at 0 and simply means "never ask for
-        // replay" — today's behaviour exactly.
-        if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
-        entry.stdout.push(msg.data);
-      } else if (msg.type === "stderr" && msg.data !== undefined) {
-        if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
-        entry.fake.stderr.push(msg.data);
-      } else if (msg.type === "recovery" && isRemoteRecoverySnapshot(msg.recovery)) {
-        if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
-        opts.onRemoteRecovery?.(msg.slot, msg.recovery);
-        entry.fake.emit("remoteRecovery", msg.recovery);
-      } else if (msg.type === "recovery_result" && isRemoteRecoveryResult(msg.recoveryResult)) {
-        if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
-        entry.fake.emit("remoteRecoveryResult", msg.recoveryResult);
-      } else if (msg.type === "session" && msg.session) {
-        if (typeof msg.seq === "number") outputCursor.set(msg.slot, msg.seq);
-        entry.fake.emit("remoteSession", msg.session);
-      } else if (msg.type === "exit") {
-        applyRemoteExit(msg.slot, entry, msg);
-      }
+      applySlotFrame(msg);
     });
 
     // #427: a dead socket must fail its in-flight RPCs NOW, with a reason that
@@ -914,6 +945,8 @@ export function makeMux(opts: {
       ? options.afterSeq!
       : 0;
     if (afterSeq > 0) outputCursor.set(slot, afterSeq);
+    // A live frame can overtake the replay, which would repeat or reorder output.
+    entry.heldFrames = [];
     // Replay begins after this function returns, so the caller can attach its
     // result listener first. A missing/old bridge refuses this adoption only.
     queueMicrotask(() => {
@@ -934,7 +967,7 @@ export function makeMux(opts: {
       }) => {
         const live = slots.get(slot);
         // A detached replay cannot affect a later binding of this slot.
-        if (live !== entry || live.killed) return;
+        if (live !== entry || live.killed || heldSlots.has(slot)) return;
         if (reply?.gap) opts.onOutputGap?.(slot, reply.gap);
         const sessionFrame = reply?.frames?.findLast(frame => frame.type === "session" && frame.session);
         for (const frame of reply?.frames ?? []) {
@@ -955,11 +988,16 @@ export function makeMux(opts: {
             applyRemoteExit(slot, live, frame);
           }
         }
+        releaseHeldFrames(slot, entry);
         const through = outputCursor.get(slot);
         if (through) void sendCmd("ackOutput", { slot, throughSeq: through }).catch(() => {});
       }).catch((error) => {
         if (slots.get(slot) !== entry || entry.killed) return;
-        if (child.listenerCount("error") > 0) child.emit("error", error);
+        // A finished turn needs no replay; the error would make it continue.
+        const finished = entry.heldFrames?.some(frame => frame.type === "recovery_result"
+          && isRemoteRecoveryResult(frame.recoveryResult));
+        releaseHeldFrames(slot, entry);
+        if (!finished && child.listenerCount("error") > 0) child.emit("error", error);
         else console.error(`[mux:${opts.id}] replayOutput failed for slot ${slot}:`, error);
       });
     });
@@ -1074,5 +1112,5 @@ export function makeMux(opts: {
     return entry?.fake === child && !entry.killed && entry.holdStdin;
   }
 
-  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn };
+  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn, holdOutput };
 }

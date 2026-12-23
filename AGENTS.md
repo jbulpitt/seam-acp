@@ -65,8 +65,9 @@ hand-editing runtime state.
 - **Reconfigure or reset another thread's session** (not just message it):
   `configure_thread(thread, { agent?, model?, effort?, role?, disableThreadPrefix?, fastMode?, rebuild? })`
   changes its agent / model / effort / naming role and reports what actually
-  reset (agent switch always resets; model switches follow the adapter-owned
-  catalog's live/reload/fresh-session rule; effort never resets);
+  reset (agent switch always resets; a model switch keeps the conversation on
+  Copilot, Claude and Antigravity, and starts fresh on Codex, Ollama Cloud,
+  Grok and Claude with Fast on; effort never resets);
   `rebuild: true` then performs deterministic Discord reconstruction in the
   target thread and may be used without another config change;
   `reset_thread_session(thread)` clears its context

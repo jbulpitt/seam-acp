@@ -8,6 +8,7 @@ import { pino } from "pino";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
 import type { BridgeSlotHealth } from "../packages/adapters/src/mux.js";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
+import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
@@ -34,6 +35,8 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   options: { armed?: boolean; queue?: boolean; disconnected?: boolean; adoptionUnavailable?: boolean;
     attached?: boolean; terminalResult?: "completed" | "failed"; activityAgeMs?: number;
     watchdogSeconds?: number; hangProbe?: () => unknown;
+    /** Update types the previous controller had already read. */
+    observed?: string[];
     stream?: { texts: string[]; delivered: number; visible?: number } } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-adopt-reconnect-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -71,6 +74,8 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   store.turnAttempts.startPrompt(attempt);
   store.turnAttempts.recordRemoteRecovery(attempt, { version: 1, location: "remote",
     slot: 6, submissionId: "submission", acpSessionId: "acp", delegatedUtc: now });
+  if (options.observed) store.turnAttempts.recordSubmission(attempt, { ...newSubmissionEvidence("acp"),
+    id: "submission", observedUpdateTypes: options.observed });
   if (options.stream) (store as any).db.prepare(`UPDATE turn_attempts SET delivery_nonce=?, delivery_channel=?,
     delivery_payload_json=?, delivery_started_utc=? WHERE id=?`).run(deliveryNonce(attempt.id), "thread",
     JSON.stringify({ kind: "messages", texts: options.stream.texts, stream: { delivered: options.stream.delivered } }),
@@ -217,10 +222,11 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
       params: { sessionId: "acp", update } }) + "\n" }, live);
   const text = (content: string, live = true) => update({ sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: content } }, live);
-  const complete = (output: string) => frame({ type: "recovery_result", recoveryResult: {
-    version: 1, submissionId: "submission", acpSessionId: "acp", status: "completed",
+  const complete = (output: string, failure?: { error: string; errorKind: string }) => frame({ type: "recovery_result", recoveryResult: {
+    version: 1, submissionId: "submission", acpSessionId: "acp", status: failure ? "failed" : "completed", ...failure,
     text: output, stopReason: "end_turn", finishedUtc: new Date().toISOString(),
   } });
+  const exit = () => frame({ type: "exit", code: 1, signal: null });
   const reconnect = async () => {
     socket.readyState = 3;
     socket.emit("close");
@@ -229,7 +235,7 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
     socket.deliver({ type: "hello", instanceId: "second", capabilities: { durableSlots: true } });
     await drain();
   };
-  return { orch, store, run, ready, noticeDelivered, adapter, visible, commands, text, update, complete, reconnect,
+  return { orch, store, run, ready, noticeDelivered, adapter, visible, commands, text, update, complete, exit, reconnect,
     queueDone: () => (orch as any).channelQueues.get("thread") as Promise<void> | undefined,
     reopenStore: () => {
       store.close();
@@ -276,6 +282,229 @@ describe("adoption preserves recorded stream delivery", () => {
     expect(h.adapter.sendMessage.mock.calls.map(call => call[2]?.nonce)).toEqual([
       deliveryChunkNonce(deliveryNonce("inbound-1"), 1), deliveryChunkNonce(deliveryNonce("inbound-1"), 2),
     ]);
+  });
+
+  describe("with attachments", () => {
+    const attach = (file: string) => `\n\n\`\`\`seam-attach\n${file}\n\`\`\`\n\n`;
+    /** What Codex sends for each image it looks at. */
+    const viewImage = (uri: string) => ({ sessionUpdate: "tool_call", toolCallId: uri, title: "View image", kind: "read",
+      content: [{ type: "content", content: { type: "resource_link", name: uri, uri } }] });
+    const adopted = async () => {
+      const h = await setup("dispatch", "full", { stream: { texts: ["before restart"], delivered: 1 } });
+      const files: string[] = [];
+      vi.spyOn(h.orch as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+        files.push(fence.content.trim());
+      });
+      await drain();
+      return { ...h, files };
+    };
+
+    it("posts the reply and its file once after the agent viewed an image (#1313)", async () => {
+      const h = await adopted();
+      h.text("first finding\n\n");
+      h.update(viewImage("/synthetic/shot.png"));
+      const final = `final answer${attach("report.pdf")}`;
+      h.text(final);
+      await drain();
+      h.complete(`before restart\n\nfirst finding\n\n${final}`);
+      await h.run;
+      expect(h.visible.map(text => text.trim())).toEqual(["before restart", "first finding", "final answer"]);
+      expect(h.files).toEqual(["/synthetic/shot.png", "report.pdf"]);
+      expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+    });
+
+    it("still posts text and a file that never streamed after an image was viewed", async () => {
+      const h = await adopted();
+      h.text("seen after restart\n\n");
+      h.update(viewImage("/synthetic/shot.png"));
+      await drain();
+      h.complete(`before restart\n\nseen after restart\n\nnever streamed${attach("unsent.pdf")}`);
+      await h.run;
+      expect(h.visible.map(text => text.trim())).toEqual(["before restart", "seen after restart", "never streamed"]);
+      expect(h.files).toEqual(["/synthetic/shot.png", "unsent.pdf"]);
+    });
+
+    it("sends a file again when the unseen part of the reply attaches it on purpose", async () => {
+      const h = await adopted();
+      h.text(`first version${attach("report.pdf")}`);
+      await drain();
+      h.complete(`before restart\n\nfirst version${attach("report.pdf")}corrected version${attach("report.pdf")}`);
+      await h.run;
+      expect(h.visible.map(text => text.trim())).toEqual(["before restart", "first version", "corrected version"]);
+      expect(h.files).toEqual(["report.pdf", "report.pdf"]);
+    });
+
+    it("repeats text but not a sent file when the streamed text cannot be placed in the result", async () => {
+      const h = await adopted();
+      h.text(`found it${attach("report.pdf")}`);
+      h.text("done");
+      await drain();
+      h.complete(`before restart\n\nfound it${attach("report.pdf")}missed middle\n\ndone`);
+      await h.run;
+      expect(h.visible.join("\n")).toContain("missed middle");
+      expect(h.files).toEqual(["report.pdf"]);
+    });
+  });
+
+  describe("when the previous controller read text it never recorded (#1326)", () => {
+    const read = ["tool_call", "agent_message_chunk"];
+
+    it.each(["inbound", "schedule", "dispatch"] as const)("posts a %s reply's opening once, before the rest", async source => {
+      const h = await setup(source, "full", { observed: read });
+      await drain();
+      h.text("after restart\n\n");
+      h.update({ sessionUpdate: "tool_call", toolCallId: "flush", title: "read", kind: "read" });
+      await drain();
+      expect(h.visible).toEqual([]);
+      h.complete("opening\n\nafter restart\n\nfinal");
+      await h.run;
+      expect(h.visible).toEqual(["opening\n\nafter restart\n\nfinal"]);
+      expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+    });
+
+    it("still sends a linked file, which the result does not contain", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      const files: string[] = [];
+      vi.spyOn(h.orch as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+        files.push(fence.content.trim());
+      });
+      await drain();
+      h.update({ sessionUpdate: "tool_call", toolCallId: "image", title: "View image", kind: "read",
+        content: [{ type: "content", content: { type: "resource_link", name: "shot", uri: "/synthetic/shot.png" } }] });
+      h.text("after restart");
+      await drain();
+      h.complete("opening\n\nafter restart");
+      await h.run;
+      expect(files).toEqual(["/synthetic/shot.png"]);
+      expect(h.visible.map(text => text.trim())).toEqual(["opening\n\nafter restart"]);
+    });
+
+    it("sends code blocks and files in their place in the reply", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      vi.spyOn(h.orch as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+        h.visible.push(`file ${fence.content.trim()}`);
+      });
+      await drain();
+      const code = "x".repeat(1_900);
+      h.complete(`opening\n\n\`\`\`ts\n${code}\n\`\`\`\n\nmiddle\n\n\`\`\`seam-attach\nreport.pdf\n\`\`\`\n\nend`);
+      await h.run;
+      const order = ["opening", code.slice(0, 1_000), "middle", "file report.pdf", "end"]
+        .map(part => h.visible.findIndex(text => text.includes(part)));
+      expect(order).not.toContain(-1);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect(h.visible.filter(text => text.includes("report.pdf"))).toHaveLength(1);
+    });
+
+    it("posts streamed text that the completed result lacks, then the result", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      await drain();
+      h.text("before the host restarted");
+      await drain();
+      h.complete("after the host restarted");
+      await h.run;
+      expect(h.visible.join("\n")).toMatch(/^before the host restarted\s+after the host restarted$/);
+      expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+    });
+
+    it("posts streamed text once when the result has only its later part", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      await drain();
+      h.text("before the host restarted\n\n");
+      h.text("after the host restarted");
+      await drain();
+      h.complete("after the host restarted");
+      await h.run;
+      expect(h.visible.join("\n")).toBe("before the host restarted\n\nafter the host restarted");
+    });
+
+    it.each([
+      ["sends a delivered code block once while a later part keeps failing", false],
+      ["sends a code block again when its own send failed", true],
+    ])("%s", async (_name, blockFails) => {
+      const h = await setup("dispatch", "full", { observed: read });
+      const send = h.adapter.sendMessage.getMockImplementation()!;
+      let blocks = 0;
+      h.adapter.sendMessage.mockImplementation(async (...args) => {
+        const block = args[1].includes("const a = 1;");
+        if (block) blocks += 1;
+        if (args[1].includes("end of reply") || (block && blockFails)) throw new Error("Discord transport unavailable");
+        return send(...args);
+      });
+      await drain();
+      h.complete("opening\n\n```ts\nconst a = 1;\n```\n\nend of reply");
+      await h.run;
+      const recover = () => (h.orch as any).recoverRecordedDelivery(h.store.turnAttempts.get("inbound-1"),
+        { platform: "discord", id: "thread" });
+      expect(await recover()).toBe("deferred");
+      expect(blocks).toBe(blockFails ? 2 : 1);
+      h.adapter.sendMessage.mockImplementation(send);
+      expect(await recover()).toBe("delivered");
+      expect(h.visible.map(text => text.trim())).toEqual(["opening", "```ts\nconst a = 1;\n```", "end of reply"]);
+      expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+    });
+
+    it.each([
+      ["with the opening", "opening\n\nafter restart", "opening\n\nafter restart"],
+      ["without the streamed text", "", "after restart"],
+    ])("posts the text when the agent dies and its result comes %s", async (_name, partial, expected) => {
+      const h = await setup("dispatch", "full", { observed: read, queue: true });
+      vi.spyOn(h.orch, "resumeTurnManually").mockResolvedValue("Continuation requested");
+      await h.run;
+      await drain();
+      const next = (h.orch as any).queueOnChannel("thread", async () => { h.visible.push("next turn"); });
+      h.text("after restart");
+      await drain();
+      expect(h.visible).toEqual([]);
+      h.complete(partial, { error: "agent exited", errorKind: "connection_closed" });
+      await next;
+      const posted = h.visible.map(text => text.trim());
+      expect(posted.filter(text => text.includes("after restart"))).toEqual([expected]);
+      expect(posted.indexOf(expected)).toBeLessThan(posted.indexOf("next turn"));
+      expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ state: "suspended", deliveryPayload: null });
+    });
+
+    it.each(["slot exit", "lost slot", "cancel"])("posts the text before the turn is released on %s", async ending => {
+      const h = await setup("dispatch", "full", { observed: read, queue: true });
+      vi.spyOn(h.orch, "resumeTurnManually").mockResolvedValue("Continuation requested");
+      await h.run;
+      await drain();
+      const next = (h.orch as any).queueOnChannel("thread", async () => { h.visible.push("next turn"); });
+      h.text("after restart");
+      await drain();
+      if (ending === "slot exit") h.exit();
+      else if (ending === "lost slot") { h.loseSlot(); await h.orch.reconcileRemoteRecoveries(); }
+      else h.store.turnAttempts.cancel("inbound-1", "cancelled by operator");
+      await next;
+      expect(h.visible.map(text => text.trim())).toEqual(["after restart", "next turn"]);
+    });
+
+    it("leaves the text to the next re-attach when the controller stops", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      await drain();
+      h.text("after restart");
+      await drain();
+      h.orch.suspendForRestart();
+      await h.run;
+      await drain();
+      expect(h.visible).toEqual([]);
+      expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ state: "suspended", deliveryPayload: null,
+        remoteRecovery: { submissionId: "submission" } });
+    });
+
+    it.each([
+      ["no text had been read", { observed: ["tool_call"] }, []],
+      ["the text read was recorded", { observed: read, stream: { texts: ["opening"], delivered: 1 } }, ["opening"]],
+    ] as const)("keeps streaming when %s", async (_name, options, before) => {
+      const h = await setup("dispatch", "full", options as any);
+      await drain();
+      h.text("after restart\n\n");
+      h.update({ sessionUpdate: "tool_call", toolCallId: "flush", title: "read", kind: "read" });
+      await drain();
+      expect(h.visible).toEqual([...before, "after restart"]);
+      h.complete([...before, "after restart\n\n"].join("\n\n"));
+      await h.run;
+      expect(h.visible).toEqual([...before, "after restart"]);
+    });
   });
 
   it("does not mistake an acknowledged stdout cursor for Discord delivery", async () => {
@@ -359,15 +588,15 @@ describe("scheduled live adoption delivery", () => {
   });
 
   it("uses the adopted stream nonces without replaying pre-adoption scheduled text", async () => {
-    const h = await setup("schedule");
+    const h = await setup("schedule", "full", { stream: { texts: ["before adoption"], delivered: 1 } });
     await drain();
     h.text("adopted narration\n\n");
     h.update({ sessionUpdate: "tool_call", toolCallId: "flush", title: "read", kind: "read" });
     await drain();
-    expect(h.visible).toEqual(["adopted narration"]);
+    expect(h.visible).toEqual(["before adoption", "adopted narration"]);
     h.complete("before adoption\n\nadopted narration\n\nSEAM875_FINAL");
     await h.run;
-    expect(h.visible).toEqual(["adopted narration", "SEAM875_FINAL"]);
+    expect(h.visible).toEqual(["before adoption", "adopted narration", "SEAM875_FINAL"]);
     expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ deliveryDone: true,
       deliveryPayload: { kind: "messages", texts: h.visible } });
   });
@@ -437,7 +666,7 @@ describe("adopted delivery retry", () => {
       expect(h.visible).toEqual(["retained final answer"]);
       expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({
         state: "completed", generation: 1, acpSessionId: "acp", deliveryDone: true,
-        deliveryNonce: pending.deliveryNonce, deliveryPayload: pending.deliveryPayload, outcome: pending.outcome,
+        deliveryNonce: pending.deliveryNonce, deliveryPayload: { ...pending.deliveryPayload, stream: { delivered: 1 } }, outcome: pending.outcome,
       });
       if (source === "schedule") expect(h.store.scheduledOccurrences.get("inbound-1")?.settled).toBe(true);
       vi.setSystemTime(Date.now() + 60_000);
@@ -818,6 +1047,22 @@ describe("adopted turns across a bridge reconnect", () => {
     expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ state: "completed", deliveryDone: true });
   });
 
+  it.each([["42", 1], ["43", 0], [null, 0]] as const)("a re-attached message from %s publishes %i choice cards", async (authorId, cards) => {
+    const h = await setup();
+    await drain();
+    const sendChoiceCard = vi.fn(async (channel: unknown) => ({ channel, id: "choice" }));
+    Object.assign(h.adapter, { sendChoiceCard });
+    Object.assign((h.orch as any).config, { SEAM_CONFIG_ADMIN_USER_IDS: new Set(["42"]), SEAM_PARTICIPANT_USER_IDS: new Set(["43"]) });
+    if (authorId) h.store.admitInbound({ messageId: "1", platform: "discord", channelRef: "thread",
+      sessionRecordId: "discord:thread", authorId, text: "work", createdUtc: new Date().toISOString() });
+    const fence = '```seam-choice\n{"title":"Next","options":[{"label":"Continue","kind":"prompt","payload":"continue"}]}\n```';
+    h.text(fence);
+    h.complete(fence);
+    await h.run;
+    expect(sendChoiceCard).toHaveBeenCalledTimes(cards);
+    expect(h.visible.join("\n").includes("Restricted participants cannot publish")).toBe(cards === 0);
+  });
+
   it("still projects Done after an intermediate adopted card edit is rejected", async () => {
     const h = await setup();
     await drain();
@@ -873,7 +1118,7 @@ describe("adopted turns across a bridge reconnect", () => {
   });
 
   it("reconciles an unseen terminal suffix against the bridge result before recording delivery", async () => {
-    const h = await setup();
+    const h = await setup("inbound", "full", { stream: { texts: ["before adoption"], delivered: 1 } });
     await drain();
     h.text("adopted narration\n\n");
     h.update({ sessionUpdate: "tool_call", toolCallId: "tool", title: "read",
@@ -884,7 +1129,7 @@ describe("adopted turns across a bridge reconnect", () => {
     h.complete("before adoption\n\nadopted narration\n\n" + final);
     await h.run;
     expect(h.visible.filter(text => text.includes("adopted narration"))).toHaveLength(1);
-    expect(h.visible.join(" ")).not.toContain("before adoption");
+    expect(h.visible.filter(text => text.includes("before adoption"))).toHaveLength(1);
     expect(h.visible.join(" ")).toContain("unseen FINAL");
     expect(h.visible.join(" ")).toContain("END");
     expect(h.store.turnAttempts.get("inbound-1")?.deliveryPayload).toMatchObject({

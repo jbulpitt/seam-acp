@@ -10,7 +10,7 @@ import { DEFAULT_ERROR_RULES } from "../packages/core/src/core/error-resolution-
 
 const makeCopilot = adapters.makeCopilotProfile;
 const logger = { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn(), child() { return this; } };
-const catalog = adapters.manifestCatalogSource({ provider: "fixture", defaultModel: "fixture", adapterVersion: 4,
+const catalog = adapters.manifestCatalogSource({ provider: "fixture", defaultModel: "fixture", adapterVersion: 4, applicationMode: "freshSession",
   models: () => [{ modelId: "fixture", name: "Fixture" }] });
 const metadata = (extra: Record<string, unknown> = {}): AgentClientMetadata => ({
   displayName: "Fixture", defaultModel: "fixture", sessionManagement: null, ...extra,

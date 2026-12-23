@@ -410,6 +410,7 @@ export class ElicitationManager {
   private readonly adapter: ChatAdapter;
   private readonly logger: Logger;
   private readonly currentUserId: (channelRef: string) => string | undefined;
+  private readonly currentAnswerers: (channelRef: string) => readonly string[];
   private readonly now: () => number;
   private readonly waiters = new Map<string, Waiter>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -421,6 +422,8 @@ export class ElicitationManager {
     adapter: ChatAdapter;
     logger: Logger;
     currentUserId: (channelRef: string) => string | undefined;
+    /** Contributors to a shared turn; any of them may answer. */
+    currentAnswerers?: (channelRef: string) => readonly string[];
     owner?: (row: ElicitationRow, response?: CreateElicitationResponse) => Promise<ElicitationOwnerState | undefined>;
     now?: () => number;
   }) {
@@ -428,6 +431,7 @@ export class ElicitationManager {
     this.adapter = opts.adapter;
     this.logger = opts.logger.child({ comp: "elicitation" });
     this.currentUserId = opts.currentUserId;
+    this.currentAnswerers = opts.currentAnswerers ?? (() => []);
     this.owner = opts.owner;
     this.now = opts.now ?? Date.now;
   }
@@ -507,8 +511,10 @@ export class ElicitationManager {
       return old.requestId === undefined ? row.status === "open" : old.requestId === context.requestId
         && (!old.owner || !context.owner || old.owner.location === context.owner.location && old.owner.slot === context.owner.slot);
     });
-    const userId = previous?.authorizedUserId ?? this.currentUserId(record.channelRef);
+    const answerers = this.currentAnswerers(record.channelRef);
+    const userId = previous?.authorizedUserId ?? answerers[0] ?? this.currentUserId(record.channelRef);
     if (!userId) return { action: "decline" };
+    if (!previous && answerers.length > 1) Object.assign(identity, { answerers });
     const row: ElicitationRow = previous ?? {
       id: randomUUID(),
       sessionRecordId: record.id,
@@ -626,7 +632,7 @@ export class ElicitationManager {
       await event.replyEphemeral("That input request is no longer available.").catch(() => {});
       return;
     }
-    if (row.authorizedUserId !== event.userId) {
+    if (!this.answerersOf(row).includes(event.userId)) {
       await event.replyEphemeral("Only the person who started this turn can answer this request.").catch(() => {});
       return;
     }
@@ -935,7 +941,7 @@ export class ElicitationManager {
       fields: [] as Array<{ name: string; value: string; inline?: boolean }>,
       footer: terminal
         ? statusText[row.status] ?? "Settled"
-        : `Only <@${row.authorizedUserId}> can answer · expires in 15 minutes`,
+        : `Only ${this.answerersOf(row).map(id => `<@${id}>`).join(" or ")} can answer · expires in 15 minutes`,
     };
     if (terminal && row.terminalDetail) panel.fields.push({ name: "Status", value: row.terminalDetail });
     if (!request || (terminal && request.mode === "url")) {
@@ -1112,7 +1118,11 @@ export class ElicitationManager {
     return true;
   }
 
-  private requestIdentity(row: ElicitationRow): { requestId?: string | number | null; owner?: ElicitationOwner } {
+  private answerersOf(row: ElicitationRow): string[] {
+    return this.requestIdentity(row).answerers ?? [row.authorizedUserId];
+  }
+
+  private requestIdentity(row: ElicitationRow): { requestId?: string | number | null; owner?: ElicitationOwner; answerers?: string[] } {
     return parseStored(row.requestCorrelation, {});
   }
 

@@ -104,6 +104,8 @@ export interface InjectTurnOptions {
   /** Additional per-event handling, called after the primitive's own text
    *  capture and file routing. */
   onEvent?: AgentEventHandler;
+  /** Text still in the pipe at the restart cutoff, for the next controller. */
+  onCutoffText?: (event: { text: string; fromLink?: true }) => void;
 
   /** Extra bindings for this turn's child logger (e.g. `{ scheduled: "run" }`). */
   logContext?: Record<string, unknown>;
@@ -146,6 +148,9 @@ export interface InjectTurnOptions {
    * `running` transition. Absent ⇒ today's fresh session.
    */
   resumeSessionId?: string;
+
+  /** Live only: called once the agent is acquired; returns text to append to the prompt. */
+  stageFiles?: (host: string, waitForHost: () => Promise<void>) => Promise<string>;
 
   /** Explicit bridge-slot launch used by isolated turns. */
   spawnFn?: (

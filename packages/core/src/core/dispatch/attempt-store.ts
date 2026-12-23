@@ -3,7 +3,7 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import type { DispatchResult, DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity, parseExecutionIdentity } from "./execution-identity.js";
+import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
 import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
@@ -63,6 +63,16 @@ export const UNSTARTED_SUPERSEDED_REASON =
  * that any output was delivered. */
 export const OPERATOR_SESSION_REPLACED_REASON =
   "cancelled because an operator replaced the bound ACP session";
+
+/** A bound migrate_self has switched, so it runs as its migration target, not as claimed.
+ * `effort` covers a target that names none. */
+export function runningIdentity(a: TurnAttempt, effort?: string): string {
+  const moved = a.acpSessionId ? a.spec.migration : undefined;
+  const claimed = moved && parseExecutionIdentity(a.identity);
+  if (!moved || !claimed) return a.identity;
+  return executionIdentity({ ...claimed, agent: moved.agent, model: moved.model,
+    effort: (!moved.inheritSelection && moved.effort) || effort });
+}
 
 export interface SettledUnstartedAttempt {
   target: string;
@@ -142,6 +152,20 @@ export interface TurnAttempt {
  *                  quarantine and a human-facing notice.
  */
 export type SuspensionClass = "shutdown" | "superseded" | "retryable" | "defect";
+
+export interface StreamHandoff {
+  from: number;
+  fences: { after: number; key: string }[];
+  submissionId?: string;
+  text?: string;
+  /** Chunks of `text` that Seam wrote for resource links. */
+  links?: string[];
+  /** Last output frame behind `text`. */
+  seq?: number | null;
+}
+
+// A turn started before the handoff existed has none yet.
+const STREAM_HANDOFF = `COALESCE(stream_handoff_json, '{"from":0,"fences":[]}')`;
 
 /** Not a worker failure. Callers must retain the logical job and emit nothing
  * onward. Also fences obsolete callbacks after a replacement/cancel winner. */
@@ -264,6 +288,7 @@ export class TurnAttemptStore {
       "ALTER TABLE turn_attempts ADD COLUMN reply_audio_json TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN automatic_reauth_proof TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN resume_lookup_json TEXT",
+      "ALTER TABLE turn_attempts ADD COLUMN stream_handoff_json TEXT",
     ]) {
       try { db.exec(ddl); } catch (err) {
         if (!(err instanceof Error) || !err.message.includes("duplicate column name")) throw err;
@@ -406,7 +431,7 @@ export class TurnAttemptStore {
         // the field. The previous opaque digest also folded in rotating
         // credentials and provider env values, so an unrelated token refresh
         // stranded the attempt permanently (#302).
-        const drift = compareExecutionIdentity(old.identity, identity, {
+        const drift = compareExecutionIdentity(runningIdentity(old, parseExecutionIdentity(identity)?.effort), identity, {
           promptStarted: old.promptStarted,
           acpSessionId: old.acpSessionId,
         });
@@ -640,16 +665,17 @@ export class TurnAttemptStore {
     if (held.automaticReauthProof || !isAwaitingReauth(held.stalledReason) || !held.stalledUtc) return null;
     const parkedUtc = held.stalledUtc;
     const target = parseExecutionIdentity(held.identity);
-    if (!target?.agent || !target.location) return null;
+    const agent = held.spec.migration?.agent ?? target?.agent;
+    if (!agent || !target?.location) return null;
     const rows = this.db.prepare(`SELECT * FROM turn_attempts WHERE state='completed'
       AND prompt_started=1 AND json_extract(outcome_json, '$.status')='completed'
       AND json_extract(outcome_json, '$.finishedUtc') > ? ${proofId ? "AND id=?" : ""}
       ORDER BY updated_utc DESC`)
       .all(...(proofId ? [held.stalledUtc, proofId] : [held.stalledUtc])) as TurnAttemptRow[];
     for (const row of rows) {
-      const proof = this.decode(row), identity = parseExecutionIdentity(proof.identity);
+      const proof = this.decode(row), identity = parseExecutionIdentity(runningIdentity(proof));
       if (proof.id === held.id || proof.outcome?.error || proof.outcome?.workerError
-        || identity?.agent !== target.agent || identity?.location !== target.location) continue;
+        || identity?.agent !== agent || identity?.location !== target.location) continue;
       if (proof.submissions?.some(entry => entry.generation === proof.generation
         && entry.outcome === "completed" && entry.rpcInvokedUtc && entry.rpcInvokedUtc > parkedUtc
         && entry.providerMessage?.state === "accepted" && entry.providerMessage.observations > 0
@@ -679,7 +705,7 @@ export class TurnAttemptStore {
     const current = this.get(id);
     const binding = current?.remoteRecovery;
     if (!current?.promptStarted) return true;
-    const identity = parseExecutionIdentity(current.identity);
+    const identity = parseExecutionIdentity(runningIdentity(current));
     if (!current.acpSessionId) return true;
     // Intent time is recorded at submission, unlike later settlement/reconciliation.
     const firstSubmission = (attempt: TurnAttempt): number | undefined => {
@@ -693,7 +719,7 @@ export class TurnAttemptStore {
       .all(current.acpSessionId, id) as TurnAttemptRow[];
     return !peers.some(row => {
       const peer = this.decode(row);
-      const other = parseExecutionIdentity(peer.identity);
+      const other = parseExecutionIdentity(runningIdentity(peer));
       const peerBinding = peer.remoteRecovery;
       const sameSession = identity && other
         ? other.agent === identity.agent && other.location === identity.location
@@ -749,11 +775,13 @@ export class TurnAttemptStore {
     return DispatchSuspendedError.superseded(a.id, `attempt is ${row.state}, no longer active`);
   }
 
+  /** A migrate_self manifest that never ran may move to a fresh session. */
   bind(a: TurnAttempt, sessionId: string): void {
     if (!sessionId) throw new Error("cannot bind an empty ACP session");
     const n = this.db.prepare(`UPDATE turn_attempts SET acp_session_id=?, updated_utc=?
       WHERE id=? AND generation=? AND owner_boot=? AND state='active'
-      AND (acp_session_id IS NULL OR acp_session_id=?)`)
+      AND (acp_session_id IS NULL OR acp_session_id=?
+        OR (prompt_started=0 AND json_extract(spec_json, '$.kind')='migrate_self'))`)
       .run(sessionId, new Date().toISOString(), a.id, a.generation, a.ownerBoot, sessionId).changes;
     if (n !== 1) {
       // The extra WHERE term is a session-id conflict, and that is a different
@@ -899,6 +927,38 @@ export class TurnAttemptStore {
       .run(nonce, channel, JSON.stringify({ kind: "messages", texts, stream: { delivered } }),
         now, now, a.id, a.generation, a.ownerBoot);
     return { nonce: deliveryChunkNonce(nonce, index), index };
+  }
+
+  /** A new prompt: its streamed parts start at `from`. */
+  startStreamHandoff(id: string, from: number): void {
+    this.db.prepare("UPDATE turn_attempts SET stream_handoff_json=? WHERE id=?")
+      .run(JSON.stringify({ from, fences: [] }), id);
+  }
+
+  /** Raw agent text read so far, saved by a stopping controller for the next one. */
+  saveStreamText(id: string, submissionId: string, text: string, links: string[], seq?: number): void {
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_set(${STREAM_HANDOFF},
+      '$.submissionId', ?, '$.text', ?, '$.links', json(?), '$.seq', ?) WHERE id=?`)
+      .run(submissionId, text, JSON.stringify(links), seq ?? null, id);
+  }
+
+  /** A fence or file already sent; `after` is the number of text parts recorded before it. */
+  recordPostedFence(id: string, key: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_insert(${STREAM_HANDOFF}, '$.fences[#]',
+      json_object('after', COALESCE(json_array_length(delivery_payload_json, '$.texts'), 0), 'key', ?))
+      WHERE id=?`).run(key, id);
+  }
+
+  streamHandoff(id: string): StreamHandoff | undefined {
+    const row = this.db.prepare("SELECT stream_handoff_json AS json FROM turn_attempts WHERE id=?")
+      .get(id) as { json: string | null } | undefined;
+    return row?.json ? JSON.parse(row.json) as StreamHandoff : undefined;
+  }
+
+  /** Saved text is used once; a later crash falls back to the final result. */
+  dropStreamText(id: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_remove(stream_handoff_json, '$.text', '$.seq')
+      WHERE id=? AND stream_handoff_json IS NOT NULL`).run(id);
   }
 
   /** Successful sends advance only the contiguous delivered prefix. */

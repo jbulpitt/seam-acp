@@ -132,7 +132,7 @@ describe.each([false, true])("unlisted model path parity (warm catalog=%s)", war
     const cause = Object.assign(new Error(`Provider rejected model '${typed}': model does not exist (HTTP 400)`), { code: 400 });
     boundary.rejection = cause;
     if (route === "migrate_self") {
-      expect(await h.apply(route)).toEqual({ ok: false, error: cause.message });
+      expect(await h.apply(route)).toEqual({ ok: false, error: cause.message, cause: expect.any(Error) });
       expect(h.record()).toEqual(previous);
       expect(h.threadPresets.get(worker)).toEqual(h.previousPreset);
     } else {

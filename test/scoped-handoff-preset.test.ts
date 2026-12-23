@@ -30,7 +30,7 @@ async function fixture(opts: { cold?: boolean } = {}) {
     harness: "unknown", provider: "fixture", account: { provenance: "unknown" },
     effort: { mechanism: "configOption", configId: "effort", levels: ["low", "high"] },
     catalog: manifestCatalogSource({
-      provider: "fixture", defaultModel: "caller-model", adapterVersion: 4,
+      provider: "fixture", defaultModel: "caller-model", adapterVersion: 4, applicationMode: "freshSession",
       models: () => [{ modelId: "caller-model", name: "Caller model" }],
     }),
     spawn: () => { throw new Error("fixture uses controlled bridge RPC"); },

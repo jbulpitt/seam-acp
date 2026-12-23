@@ -663,10 +663,10 @@ describe.sequential("native AGY R1 capability contract", () => {
     });
     try {
       await staleRuntime.start();
-      await expect(staleRuntime.loadSession({
-        sessionId: staleSessionId,
-        cwd: r3Root,
-      })).rejects.toThrow("Invalid params");
+      // Loads so the model can be changed; a turn on the retired id is refused.
+      await staleRuntime.loadSession({ sessionId: staleSessionId, cwd: r3Root });
+      await expect(staleRuntime.prompt("capability-stale-model")).rejects.toThrow("Invalid params");
+      expect(readInvocations().some((entry) => entry.prompt === "capability-stale-model")).toBe(false);
       expect(fs.readFileSync(mappingFile, "utf8")).toBe(mappingBeforeStaleLoad);
       expect(settingsHash()).toBe(changedSettingsHash);
     } finally {

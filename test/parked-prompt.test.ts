@@ -370,7 +370,36 @@ describe("park while remote bridge offline (#88)", () => {
     expect(pending).toEqual([]);
   });
 
-  it("fire enqueues a live parked dispatch on the same host after writeAttachment", async () => {
+  it("firing a parked prompt does not rebind the session's host (#1299)", async () => {
+    const { orch } = makeOrch({ ready: true });
+    const markSessionBridge = vi.fn();
+    orch.setBridgeHub({
+      isBridgeReady: () => true,
+      onBridgeReady: () => () => {},
+      markSessionBridge,
+    } as any);
+    store.upsertParked({
+      id: "park-running",
+      platform: "discord",
+      channelRef: "thread-1",
+      parentRef: "channel-1",
+      location: "mac",
+      kind: "bridge_offline",
+      prompt: "go",
+      authorId: "u",
+      authorName: "Alex",
+      noticeMessageId: "notice-1",
+      attachments: [],
+      createdUtc: new Date().toISOString(),
+    });
+
+    await orch.fireParked(store.getParked("park-running")!);
+
+    // A running agent's host is bound by its runtime; firing leaves that alone.
+    expect(markSessionBridge).not.toHaveBeenCalled();
+  });
+
+  it("fire enqueues a live parked dispatch that carries its file, unwritten", async () => {
     const rpc = vi.fn(async () => ({ path: "/Users/alex/proj/.seam-attachments/note.txt" }));
     const { orch } = makeOrch({ ready: true, rpc });
     const parkedDir = path.join(dir, "parked-attachments", "park-fire");
@@ -391,21 +420,34 @@ describe("park while remote bridge offline (#88)", () => {
       createdUtc: new Date().toISOString(),
     });
     await orch.fireParked(store.getParked("park-fire")!);
-    expect(rpc).toHaveBeenCalledWith(
-      "mac",
-      "/repo",
-      "note.txt",
-      expect.any(Buffer)
-    );
+    expect(rpc).not.toHaveBeenCalled();
     const dirs = dispatchDirs(dir);
     const pending = await readdir(dirs.pending);
     expect(pending).toHaveLength(1);
     const spec = JSON.parse(fs.readFileSync(path.join(dirs.pending, pending[0]!), "utf8"));
     expect(spec.kind).toBe("parked");
     expect(spec.session).toBe("live");
-    expect(spec.location).toBe("mac");
-    expect(spec.prompt).toContain("use the note");
-    expect(spec.prompt).toContain("/Users/alex/proj/.seam-attachments/note.txt");
+    expect(spec.location).toBeUndefined();
+    expect(spec.prompt).toBe("use the note");
+    expect(spec.files).toEqual([{ filename: "note.txt", storageName: "note.txt", storageId: "park-fire" }]);
+    expect(fs.existsSync(path.join(parkedDir, "note.txt"))).toBe(true);
+  });
+
+  it("leaves the row waiting when a move to a connected host is rolled back before admission", async () => {
+    const { orch, edited } = makeOrch({ ready: true });
+    store.upsertParked({
+      id: "park-back", platform: "discord", channelRef: "thread-1", parentRef: "channel-1",
+      location: "office", kind: "bridge_offline", prompt: "run me", authorId: "u", authorName: "Alex",
+      noticeMessageId: "notice-1", attachments: [], createdUtc: new Date().toISOString(),
+    });
+    // The thread is on connected "mac" when the fire starts and back on offline "office" mid-fire.
+    vi.spyOn(orch as any, "editParkedNotice").mockImplementationOnce(async () => {
+      (orch as any).config.threadPresets.set("thread-1", { location: "office" });
+    });
+    await orch.fireParked(store.getParked("park-back")!);
+    expect(store.getParked("park-back")).not.toBeNull();
+    expect(store.turnAttempts.list("pending")).toEqual([]);
+    expect(edited.join(" ")).toContain("waiting for host **office**");
   });
 
   it("manager + ready event fires the parked row", async () => {
@@ -723,7 +765,7 @@ describe("/seam queue (#89)", () => {
     expect(spec.kind).toBe("parked");
     expect(spec.session).toBe("live");
     expect(spec.prompt).toBe("run me now");
-    expect(spec.location).toBe("mac");
+    expect(spec.location).toBeUndefined();
   });
 
   it("offline @bridge parks; does not start a runtime", async () => {

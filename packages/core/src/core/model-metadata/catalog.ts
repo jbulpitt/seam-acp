@@ -107,7 +107,7 @@ export function buildModelMetadataSnapshot(input: {
               catalog_fetched_at: entry.catalogFetchedAt,
               model_default: entry.modelDefault ?? false,
               aliases: [...(entry.aliases ?? [])],
-              application_mode: entry.applicationMode ?? "freshSession",
+              application_mode: entry.applicationMode,
               effort_choices: [...(entry.effortChoices ?? [])],
               effort_default: entry.effortDefault ?? "default",
               effort_mechanism: entry.effortMechanism ?? "none",

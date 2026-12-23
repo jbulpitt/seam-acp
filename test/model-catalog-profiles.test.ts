@@ -28,7 +28,7 @@ describe("production adapter catalog sources", () => {
           selectionDefault: "deliberate",
         },
       }],
-      adapterVersion: 91,
+      adapterVersion: 91, applicationMode: "freshSession",
     });
     const catalog = await source.fetch();
     validateCandidate(catalog);

@@ -22,17 +22,20 @@ import type { RequestPermissionRequest, RequestPermissionResponse } from "@agent
 import {
   DispatchSuspendedError,
   inboundAttemptId,
+  OPERATOR_SESSION_REPLACED_REASON,
+  runningIdentity,
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
 import { BootAcquisitionExhaustedError, DispatchAcquisitionPhase, isRetryableBootAcquisitionError, bootRecoveryBackoff, bootErrorClassification } from "../../core/dispatch/acquisition-phase.js";
-import { PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
+import { BridgeUnreachableError, PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
 import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
 import { projectAttemptCard } from "../../core/attempt-card-projection.js";
 import { MessageFlags, EmbedBuilder, ButtonBuilder, ActionRowBuilder, ButtonStyle, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, AttachmentBuilder, type ChatInputCommandInteraction, type AutocompleteInteraction, type MessageComponentInteraction, type ModalSubmitInteraction, type Message, type InteractionEditReplyOptions } from "discord.js";
 import type { Logger } from "../../lib/logger.js";
 import { raceDeadline, type DeadlineClock } from "../../lib/shutdown-budget.js";
 import type { Config } from "../../config.js";
+import { authorLabel, knownAuthorIds, limitingAuthorId, mergeAuthors, parkedAuthors, quoteLabels, sharedTurnRule, type TurnAuthor } from "../../core/turn-authors.js";
 import {
   resolveChannelPreset,
   areHostToolsEnabled,
@@ -46,6 +49,7 @@ import {
   resolveThreadTtsPace,
   resolveThreadTtsStyle,
   isRestrictedParticipant,
+  UNKNOWN_AUTHOR_ID,
   mayConfigureUserIds,
   PARTICIPANT_CONFIG_REFUSAL,
 } from "../../config.js";
@@ -60,6 +64,7 @@ import { getSlashCommandAccess, getSlashAcknowledgement, type SlashCommandAccess
 import type {
   ChatAdapter,
   ChannelRef,
+  DeliveryNonceLookup,
   DeliveryNonceOptions,
   ComponentEvent,
   ChoiceInteraction,
@@ -117,11 +122,12 @@ import type { WakeManager } from "../../core/wake/manager.js";
 import type { WakeEvent, WakeScheduleRequest } from "../../core/wake/types.js";
 import type { ParkedPromptManager } from "../../core/parked-prompts/manager.js";
 import { QUEUED_BATCH_COMPONENT, queuedBatchActions, parseQueuedBatchAction } from "../../core/parked-prompts/controls.js";
-import type { ParkedAttachment, ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
+import type { ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
   saveParkedAttachment,
   deleteParkedAttachmentDir,
+  listParkedAttachmentDirs,
   loadParkedAttachmentBytes,
 } from "../../core/parked-prompts/attachments.js";
 import type { InboxMessage } from "../../core/inbox/types.js";
@@ -211,6 +217,7 @@ import {
   acceptReauthWait,
   isAwaitingReauth,
   parkReauthAttempt,
+  signInPark,
   ReauthParked,
   continueFailedOnSignIn,
   reauthWaitNotice,
@@ -555,6 +562,7 @@ import {
   sweepExpiredSecrets,
 } from "../../core/thread-secrets.js";
 import {
+  defaultMessagesWhileBusy,
   defaultSessionConfig,
   type ActiveProject,
   type DelegationKind,
@@ -666,6 +674,24 @@ export class ChannelQueueFencedError extends Error {
 const LONG_JOB_CARD_EXPIRED_NOTE =
   "⏰ This session browser timed out while the job ran, so its buttons are gone — " +
   "run `/seam info sessions` again to act on the result.";
+
+const fenceKey = (fence: CompletedFence): string => `${fence.lang}\n${fence.content}`;
+const withoutInlineLinks = (text: string): string => text.replace(/🔗 \[[^\]]*\]\([^)]*\)/g, "");
+
+/** How far into `text` the posted parts reach, matched in order. A part not found is skipped. */
+function coveredThrough(text: string, parts: readonly string[]): number {
+  let through = 0;
+  for (const part of parts) {
+    // Seam's own link text is posted but is not in the result; the agent's own link is.
+    for (const match of [part, withoutInlineLinks(part)]) {
+      const at = text.indexOf(match, through);
+      if (at < 0) continue;
+      through = at + match.length;
+      break;
+    }
+  }
+  return through;
+}
 
 /** Flatten `**bold**` for a plain message, which has no embed. */
 function stripMarkdownEmphasis(text: string): string {
@@ -837,6 +863,9 @@ export class Orchestrator {
   private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
+  /** Raw text of each streaming reply, so a restart can hand over what was never posted. */
+  private readonly turnText = new Map<string, { chunks: string[]; links: string[]; seq?: number }>();
+  private turnTextSettled?: () => void;
   private reauthProofBootChecked = false;
   private readonly dispatchAcquisitions = new Set<DispatchAcquisitionPhase>();
 
@@ -844,6 +873,12 @@ export class Orchestrator {
    * Synchronous durable winner before teardown is allowed to reject prompts. */
   suspendForRestart(): void {
     this.restartCutoff = true;
+    // Before anything detaches: leave the rest on the bridge, and save what was read.
+    for (const [id, heard] of this.turnText) {
+      const recovery = this.store.turnAttempts.get(id)?.remoteRecovery;
+      if (recovery) heard.seq = this.bridgeHub?.muxFor(recovery.location)?.holdOutput?.(recovery.slot);
+      this.saveStreamText(id, heard);
+    }
     this.actionCards.detach();
     this.elicitations.detach();
     for (const panel of this.attemptStatusPanels.values()) panel.stop();
@@ -979,6 +1014,8 @@ export class Orchestrator {
    *  Always the message author id, independent of SPEAKER_IDENTITY_ENABLED.
    *  Unset for injected turns (dispatch / isolated / wake / watch). */
   private readonly currentAuthorIds = new Map<string, string>();
+  /** Who may answer the current turn's questions, for turns that record their contributors. */
+  private readonly turnAnswerers = new Map<string, { owner: string; ids: string[] }>();
   /** In-memory pending multi-select picks (#94). Keyed by `${choiceId}:${userId}`
    *  → option indices. Reset on process restart is fine. */
   private readonly choicePending = new Map<string, number[]>();
@@ -1052,7 +1089,11 @@ export class Orchestrator {
       store: this.store,
       adapter: this.adapter,
       logger: this.logger,
-      currentUserId: (channelRef) => this.currentAuthorIds.get(channelRef),
+      currentUserId: (channelRef) => {
+        const id = this.currentAuthorIds.get(channelRef);
+        return id === UNKNOWN_AUTHOR_ID ? undefined : id;
+      },
+      currentAnswerers: (channelRef) => this.turnAnswerers.get(channelRef)?.ids ?? [],
       owner: async (row, response) => {
         const record = this.store.get(row.sessionRecordId);
         if (!record || record.acpSessionId !== row.acpSessionId) return {
@@ -1240,12 +1281,29 @@ export class Orchestrator {
       },
     });
     this.store.turnAttempts.onSettled(id => {
+      this.trackContinuation(this.releaseParkedFiles(id).catch(err =>
+        this.logger.warn({ err, attemptId: id }, "parked file cleanup failed")));
       this.trackContinuation(this.confirmProvenSignins(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "completed-turn sign-in confirmation failed")));
       this.trackContinuation(this.retireParkedTurnCards(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "parked-turn card retirement failed")));
       this.trackContinuation(this.actionCards.finishAttempt(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "permission cleanup after turn failed")));
+      // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
+      const gone = this.store.turnAttempts.get(id);
+      if (gone?.state === "cancelled" && gone.source === "inbound") this.finishCancelledInbound(gone);
+      // Normally the queue link starts the next batch. After the watchdog dropped the link, only this does.
+      if (gone?.state === "completed" && gone.source === "inbound") {
+        this.trackContinuation(Promise.resolve()
+          .then(() => this.tryFireParked(gone.spec.target, this.platformForAttempt(gone)))
+          .catch(err => this.logger.warn({ err, attemptId: id }, "waiting batch after a completed turn failed")));
+      }
+      if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
+        this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
+          `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
+          "Send the request again if you still want it.").then(() => undefined, err =>
+          this.logger.warn({ err, attemptId: id }, "replaced parked-turn notice failed")));
+      }
       // Prompted turns finalize after output; early settlements have no live finalizer.
       this.trackContinuation(Promise.resolve().then(async () => {
         const attempt = this.store.turnAttempts.get(id);
@@ -1253,6 +1311,11 @@ export class Orchestrator {
         if (attempt && !attempt.promptStarted) await this.renderPersistedAttemptCard(attempt);
       }).catch(err => this.logger.warn({ err, attempt: id }, "terminal status-card settlement failed")));
     });
+
+    this.router.onSessionReplaced?.(channel => this.trackContinuation(
+      new Promise<void>(resolve => setImmediate(resolve))
+        .then(() => this.tryFireParked(channel.id, channel.platform))
+        .catch(err => this.logger.warn({ err, channelId: channel.id }, "waiting batch after session replacement failed"))));
 
     this.autocomplete.register("config", "tts", "voice", "canonical", (ctx) =>
       toAutocompleteChoices(geminiTtsVoiceChoices(ctx.focusedValue))
@@ -1268,7 +1331,7 @@ export class Orchestrator {
 
   /** Shared commit path for mutation writes and the raw preset-file watcher. */
   reloadPresets() {
-    return this.getConfigApplyPlan().reloadPresets(() => {
+    const reloaded = this.getConfigApplyPlan().reloadPresets(() => {
       const before = new Map(this.config.channelPresets);
       const result = reloadChannelPresets(this.config, this.config.CHANNEL_PRESETS_FILE, this.logger);
       if (result.ok) this.identityEffects.presetsCommitted(new Set(
@@ -1277,6 +1340,9 @@ export class Orchestrator {
       ));
       return result;
     });
+    // A thread moved off an offline host may have waiting work that can run now.
+    if (reloaded.ok) void this.parkedManager?.rehydrate();
+    return reloaded;
   }
 
   async loadPlugins(): Promise<void> { await Promise.all([this.identityEffects.ready, this.cardVisualsReady, this.scheduleUi.ready, this.configUi.ready, this.presetsUi.ready, this.sessionBrowserReady, this.threadReconfigureReady]); }
@@ -2043,7 +2109,75 @@ export class Orchestrator {
     const id = typeof channel === "string" ? channel : channel.id;
     const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
     if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
-    return this.store.listInboundNonterminal(id).some(row => row.platform === platform && !row.commandResult);
+    return this.store.listInboundNonterminal(id).some(row => {
+      if (row.platform !== platform || row.commandResult) return false;
+      const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
+      // A finished turn still owns the thread through its queue link until its answer is posted.
+      return attempt ? attempt.state !== "cancelled" && attempt.state !== "completed"
+        : !this.failedSetups?.has(row.messageId);
+    });
+  }
+
+  /** Messages whose setup failed in this process. Their rows wait for the next boot, so nothing is running them. */
+  private readonly failedSetups = new Set<string>();
+
+  /** Work that is running, or that Seam will finish by itself. Anything else unfinished waits for a person. */
+  private hasWorkInProgress(channel: ChannelRef): boolean {
+    if (this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform))
+      || this.store.hasUnstartedUserBatch(channel.platform, channel.id)) return true;
+    return this.store.listInboundNonterminal(channel.id).some(row => row.platform === channel.platform
+      && !row.commandResult && this.finishesUnaided(row));
+  }
+
+  private finishesUnaided(row: InboundAdmission): boolean {
+    const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
+    // Unclaimed: queued or awaiting boot recovery. A legacy `running` row is never replayed.
+    if (!attempt) return row.state === "pending" && !this.failedSetups?.has(row.messageId);
+    return this.attemptFinishesUnaided(attempt);
+  }
+
+  private attemptFinishesUnaided(attempt: TurnAttempt): boolean {
+    const reason: string | null = attempt.stalledReason;
+    if (attempt.state !== "suspended") return attempt.state !== "cancelled" && attempt.state !== "completed";
+    if (isAwaitingReauth(attempt.stalledReason)) return false;
+    // The bridge still holds it, even while disconnected or silent.
+    if (attempt.remoteRecovery) return true;
+    const lookup = attempt.resumeLookupFailure;
+    if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < 15 * 60_000;
+    return !reason || reason.startsWith(REAUTH_COMPLETED_PREFIX);
+  }
+
+  /** A cancelled turn frees its thread: close its admission and start what was waiting. */
+  private finishCancelledInbound(attempt: TurnAttempt): void {
+    this.store.settleInboundExecution(attempt.id.slice("inbound-".length));
+    const channel = { platform: this.platformForAttempt(attempt), id: attempt.spec.target };
+    // A running turn settles its own card. Read now, before a replacement joins the queue.
+    const running = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
+    this.trackContinuation((async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (!running && attempt.promptStarted) await this.renderPersistedAttemptCard(attempt);
+      // A session replacement is still in progress here; the router reports when it has finished.
+      if (attempt.outcome?.error !== OPERATOR_SESSION_REPLACED_REASON) await this.tryFireParked(channel.id, channel.platform);
+    })().catch(err => this.logger.warn({ err, attemptId: attempt.id }, "cancelled turn follow-up failed")));
+  }
+
+  /** A batch turn has no inbound row, so a newer message cancels it here, and only while it waits for a person. */
+  private cancelWaitingBatchTurns(channel: ChannelRef): void {
+    for (const attempt of this.store.turnAttempts.list("suspended")) {
+      if (attempt.source !== "inbound" && attempt.spec.kind === "parked" && attempt.spec.target === channel.id
+        && (attempt.spec.targetPlatform ?? PLATFORM) === channel.platform && !this.attemptFinishesUnaided(attempt)) {
+        this.store.turnAttempts.cancel(attempt.id);
+      }
+    }
+  }
+
+  /** A newer message replaces turns waiting for a person, as the interrupt path does, but keeps the waiting batch. */
+  private async supersedeWaitingTurns(channel: ChannelRef): Promise<void> {
+    for (const row of this.store.listInboundNonterminal(channel.id)) {
+      if (row.platform === channel.platform && !row.commandResult) this.store.supersedeInbound(row.messageId);
+    }
+    this.cancelWaitingBatchTurns(channel);
+    await this.tryFireParked(channel.id, channel.platform);
   }
 
   private queueEpoch(channelRef: string): number {
@@ -2527,7 +2661,7 @@ export class Orchestrator {
   messagesWhileBusy(channel: ChannelRef): "interrupt" | "queue" | "inbox" {
     const record = this.store.getByChannel(channel.platform, channel.id);
     const mode = record && this.store.readConfig(record).messagesWhileBusy;
-    return mode ?? (this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt");
+    return mode ?? defaultMessagesWhileBusy(this.config.SEAM_MIDTURN_REPLY_MODE);
   }
 
   setMessagesWhileBusy(channel: ChannelRef, mode: "interrupt" | "queue"): void {
@@ -2597,14 +2731,16 @@ export class Orchestrator {
       const accepted = this.store.admitUserInterrupt({ messageId: msg.messageId!, platform: msg.channel.platform,
         channelRef: channelId, parentRef: msg.channel.parentId, sessionRecordId: record.id,
         authorId: msg.authorId, authorName: msg.authorName, text: msg.text,
-        attachments: msg.attachments, deliveryChannel: msg.deliveryChannel, createdUtc: new Date().toISOString() }, batch);
+        attachments: msg.attachments, authors: msg.authors, deliveryChannel: msg.deliveryChannel,
+        createdUtc: new Date().toISOString() }, batch);
       if (batch && !accepted) throw new Error("This batch changed or is no longer waiting. No running turn was interrupted.");
       msg.onAdmitted?.();
       if (!accepted) return;
       admissionId = msg.messageId;
       if (accepted.parked) {
         await this.editParkedNotice(accepted.parked, "🚫 Cancelled — an explicit interrupt is replacing this batch.");
-        await this.cleanupParkedAttachments(accepted.parked);
+        await this.cleanupParkedAttachments(accepted.parked).catch((err) =>
+          this.logger.warn({ err, batch: accepted.parked!.id }, "interrupted batch file cleanup failed"));
       }
     }
 
@@ -2613,9 +2749,18 @@ export class Orchestrator {
     const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
       : this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt";
     if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" &&
-        ((busyMode === "queue" && waiting) || (!recovered && !preemptive && parkedPrompt && msg.messageId &&
-          /^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
+        // A turn waiting for a person is not something to queue behind.
+        ((busyMode === "queue" && waiting && (!!parkedPrompt || this.hasWorkInProgress(msg.channel))) ||
+          (!recovered && !preemptive && parkedPrompt && msg.messageId && /^\d+$/.test(msg.messageId) &&
+            this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
       await this.appendQueuedUserMessage(msg);
+      // The running turn may be waiting for this very answer. Close its question so the turn can end.
+      const asking = !msg.userMessageAction && preemptive && this.store.getByChannel(msg.channel.platform, channelId);
+      if (asking) await this.elicitations.cancelForSession(asking.id, "superseded", "Answered in a new message, which runs next.");
+      // Behind a turn that waits for a person the batch would never run.
+      if (!msg.userMessageAction && preemptive && busyMode === "queue" && !this.hasWorkInProgress(msg.channel)) {
+        await this.supersedeWaitingTurns(msg.channel);
+      }
       return;
     }
 
@@ -2710,6 +2855,8 @@ export class Orchestrator {
       }
       admissionId = msg.messageId;
     }
+
+    if (!recovered && admissionId && preemptive) this.cancelWaitingBatchTurns(msg.channel);
 
     // Same-session continuations observe this generation to detect interrupts.
     const queueRef = this.queueChannelRef(channelId, msg.channel.platform);
@@ -2945,6 +3092,7 @@ export class Orchestrator {
       },
       authorId: row.authorId,
       ...(row.authorName ? { authorName: row.authorName } : {}),
+      ...(row.authors ? { authors: row.authors } : {}),
       authorIsBot: false,
       text: row.text,
       ...(row.userMessageAction ? { userMessageAction: row.userMessageAction } : {}),
@@ -3368,6 +3516,23 @@ export class Orchestrator {
   /** Transcribe a message's voice notes, post the Heard: line, and return
    *  the text block the prompt carries (a fail-visible note on error). */
   private async transcribeVoiceNotes(msg: IncomingMessage, channel: ChannelRef): Promise<string | undefined> {
+    // Notes from several people are transcribed per speaker, so each keeps its own name.
+    if (msg.attachments?.some(a => a.speakerName)) {
+      const runs: Array<{ name: string | undefined; attachments: MessageAttachment[] }> = [];
+      for (const { speakerName, ...attachment } of msg.attachments) {
+        const name = speakerName ?? msg.authorName;
+        const last = runs[runs.length - 1];
+        if (last && last.name === name) last.attachments.push(attachment);
+        else runs.push({ name, attachments: [attachment] });
+      }
+      const prompts: string[] = [];
+      for (const run of runs) {
+        const prompt = await this.transcribeVoiceNotes(
+          { ...msg, authorName: run.name, attachments: run.attachments }, channel);
+        if (prompt) prompts.push(prompt);
+      }
+      return prompts.join("\n\n") || undefined;
+    }
     const speakerLabel = (msg.authorName && msg.authorName.trim()) || "user";
     try {
       const voiced = await applyVoiceNoteTranscriptions({
@@ -3565,15 +3730,34 @@ export class Orchestrator {
     try {
       await this.executeIncomingMessage(msg, queueFence, scheduledAttempt, operatorResume);
     } catch (err) {
-      const a = scheduledAttempt ? this.store.turnAttempts.get(scheduledAttempt.id)
+      let a = scheduledAttempt ? this.store.turnAttempts.get(scheduledAttempt.id)
         : msg.messageId ? this.store.turnAttempts.get(inboundAttemptId(msg.messageId)) : null;
+      // A refused resume needs a person; unmarked, it would read as work still coming.
+      if (!scheduledAttempt && a?.state === "suspended" && !a.remoteRecovery
+        && (!a.stalledReason || a.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))
+        && err instanceof DispatchSuspendedError && err.suspension === "defect") {
+        this.store.turnAttempts.markStalled(a.id, err.reason);
+        a = this.store.turnAttempts.get(a.id);
+      }
       if (a?.state === "suspended" && a.stalledUtc && !isAwaitingReauth(a.stalledReason)) {
         await this.notifyParkedTurn(a).catch(noticeErr => this.logger.warn({ err: noticeErr, attempt: a.id }, "parked-turn notice failed"));
       }
       // Only this current invocation can prove setup failed before an execution claim.
       // Missing attempt metadata alone is neither terminal-result nor replay proof.
       if (!a && !scheduledAttempt && msg.messageId && queueFence && this.queueFenceCurrent(queueFence)) {
-        this.store.releaseUnstartedInbound(msg.messageId, queueFence.epoch, new Date().toISOString());
+        if (this.store.releaseUnstartedInbound(msg.messageId, queueFence.epoch, new Date().toISOString())) {
+          this.failedSetups?.add(msg.messageId);
+          // A batch queued behind it runs now; replaying this one after a restart would run it out of order.
+          if (this.store.getParkedByChannel(msg.channel.platform, msg.channel.id)?.kind === "user_queue"
+            && !this.restartCutoff && !(err instanceof DispatchSuspendedError)) {
+            this.store.supersedeInbound(msg.messageId);
+            // Nothing else reports this failure. A Google Chat message is answered in its own topic.
+            await this.adapter.sendMessage(msg.deliveryChannel ?? msg.channel,
+              `⚠️ A message couldn't start: ${err instanceof Error ? err.message : String(err)}\n` +
+              "The messages queued after it run instead. Send it again if you still want it.")
+              .catch(noticeErr => this.logger.warn({ err: noticeErr, channel: msg.channel.id }, "replaced-message notice failed"));
+          }
+        }
       }
       // Setup can fail before the streaming finalizer; persist genuine unsubmitted
       // failures while leaving shutdown and strict-resume refusals nonterminal.
@@ -4005,6 +4189,10 @@ export class Orchestrator {
     const SOFT_MIN = 800;
     let humanStreamIndex = humanAttempt?.deliveryPayload?.kind === "messages"
       ? humanAttempt.deliveryPayload.texts.length : 0;
+    if (humanAttempt) {
+      this.store.turnAttempts.startStreamHandoff(humanAttempt.id, humanStreamIndex);
+      this.trackStreamText(humanAttempt.id);
+    }
     const drainBufferInner = async (
       force: boolean,
       allowUnsafeCut = false,
@@ -4149,7 +4337,9 @@ export class Orchestrator {
     // Available during session/new as well as session/prompt so request-scoped
     // elicitation during agent setup can still be safely attributed. The
     // existing finally below clears it even if runtime startup fails.
-    if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
+    this.turnAnswerers.delete(record.channelRef);
+    if (msg.authors) this.setTurnAuthors(record.channelRef, msg.messageId ?? "", msg.authors);
+    else if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
     const waitForHost = async (): Promise<void> => {
       const action = status.action;
       await this.waitForTurnHost(liveMarkerId, described.location.value, undefined, async () => {
@@ -4206,6 +4396,7 @@ export class Orchestrator {
         }).catch(() => {});
       }
       const eventHandler = async (event: Parameters<Parameters<typeof activeRuntime.onEvent>[0]>[0]) => {
+        if (event.kind === "agent-text" && humanAttempt) this.hearStreamText(humanAttempt.id, event);
         if (!this.queueFenceCurrent(queueFence)) {
           if (event.kind === "agent-text") outputLogger.warn({ chars: event.text.length,
             reason: "the channel queue was fenced to a newer epoch" }, "assistant text skipped");
@@ -4363,6 +4554,7 @@ export class Orchestrator {
                 await this.emitClosedFence(channel, seg.fence, fenceCounter, {
                   preferredRoot: effectiveCwd,
                 });
+                this.notePostedFence(humanAttempt?.id, seg.fence);
                 textSent = true;
                 typingDone = true;
               }
@@ -4387,6 +4579,7 @@ export class Orchestrator {
                   notice:
                     "_(fence exceeded the watchdog timeout and was closed early)_",
                 });
+                this.notePostedFence(humanAttempt?.id, snap);
                 textSent = true;
                 typingDone = true;
               }
@@ -4515,15 +4708,19 @@ export class Orchestrator {
         record.channelRef
       );
       // Supply optional speaker identity to the harness preamble.
+      const authorId = msg.authors ? this.limitingAuthor(msg.authors) : msg.authorId;
+      const shared = (msg.authors?.length ?? 0) > 1;
       const speaker =
-        this.config.SPEAKER_IDENTITY_ENABLED && msg.authorId
-          ? { id: msg.authorId, name: msg.authorName ?? "" }
+        this.config.SPEAKER_IDENTITY_ENABLED && authorId && authorId !== UNKNOWN_AUTHOR_ID && !shared
+          ? { id: authorId, name: msg.authorName ?? "" }
           : undefined;
       // The config gate uses this optional speaker ID, not author attribution.
-      if (speaker) this.currentSpeakerIds.set(record.channelRef, speaker.id);
-      if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
+      if (!msg.authors) {
+        if (speaker) this.currentSpeakerIds.set(record.channelRef, speaker.id);
+        if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
+      }
       const secretFiles = await listThreadSecrets(this.config.DATA_DIR, channel.id).catch(() => []);
-      const extraRules = [...riders, ...secretHarnessRules(secretFiles)];
+      const extraRules = [...riders, ...secretHarnessRules(secretFiles), ...(shared ? [sharedTurnRule(msg.authors!)] : [])];
       // Give the preamble current identity instead of stale conversation history.
       extraRules.push(
         `Runtime identity for this thread: agent=${described.agent.value}; ` +
@@ -4533,9 +4730,9 @@ export class Orchestrator {
       const seamMcp = sessionHasSeamMcp(this.router.reuseMcpServers(record.id));
       const seamFences = true; // live user-turn loop runs emitClosedFence
       const canAuthorChoice =
-        Boolean(msg.authorId) &&
+        Boolean(authorId) &&
         !isRestrictedParticipant(
-          msg.authorId,
+          authorId!,
           this.config.SEAM_PARTICIPANT_USER_IDS,
           this.config.SEAM_CONFIG_ADMIN_USER_IDS
         );
@@ -4940,8 +5137,7 @@ export class Orchestrator {
       // next message starts now while the card and bookkeeping finish (#661).
       // Channel-keyed turn state is cleared first so it can't clobber the next turn's.
       if (result !== "timeout" && !result.cancelled && this.queueFenceCurrent(queueFence)) {
-        this.currentSpeakerIds.delete(record.channelRef);
-        this.currentAuthorIds.delete(record.channelRef);
+        this.clearTurnAuthors(record.channelRef);
         queueReleased = true;
         queueFence?.release?.();
       }
@@ -5057,8 +5253,7 @@ export class Orchestrator {
         cancelFlushTimer();
         if (pendingRefresh) clearTimeout(pendingRefresh);
         await settleAttemptCard();
-        this.currentSpeakerIds.delete(record.channelRef);
-        this.currentAuthorIds.delete(record.channelRef);
+        this.clearTurnAuthors(record.channelRef);
         if (voiceConsoleSpeech) {
           await this.voiceConsole?.cancelVisibleTurn(voiceConsoleSpeech).catch(() => {});
           if (this.voiceConsoleSpeechByChannel.get(channel.id) === voiceConsoleSpeech) {
@@ -5090,8 +5285,7 @@ export class Orchestrator {
         // config_propose on a later dispatched/scheduled turn (no human speaker).
         // Once released, the next turn may already own these channel keys.
         if (!queueReleased) {
-          this.currentSpeakerIds.delete(record.channelRef);
-          this.currentAuthorIds.delete(record.channelRef);
+          this.clearTurnAuthors(record.channelRef);
         }
         if (status.state === "Failed" && humanAttempt) freezeStatusCard();
         else void refresh(true);
@@ -5142,6 +5336,35 @@ export class Orchestrator {
    */
   currentSpeaker(channelRef: string): string | undefined {
     return this.currentSpeakerIds.get(channelRef);
+  }
+
+  private limitingAuthor(authors: readonly TurnAuthor[]): string {
+    return limitingAuthorId(authors, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
+  }
+
+  /** A queued turn without recorded contributors fails closed. An ordinary message's are on its admission. */
+  private dispatchAuthors(spec: DispatchSpec): readonly TurnAuthor[] | undefined {
+    const row = spec.id.startsWith("inbound-") ? this.store.getInbound(spec.id.slice("inbound-".length)) : null;
+    if (row) return row.authors ?? [{ id: row.authorId, name: row.authorName ?? null }];
+    return spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
+  }
+
+  /** The turn runs under its most limited contributor, and any contributor may answer it. */
+  private setTurnAuthors(channelRef: string, owner: string, authors: readonly TurnAuthor[]): void {
+    const id = this.limitingAuthor(authors);
+    this.currentAuthorIds.set(channelRef, id);
+    // A restriction applies with speaker identity off too.
+    if (this.config.SPEAKER_IDENTITY_ENABLED || isRestrictedParticipant(
+      id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS)) {
+      this.currentSpeakerIds.set(channelRef, id);
+    } else this.currentSpeakerIds.delete(channelRef);
+    this.turnAnswerers.set(channelRef, { owner, ids: knownAuthorIds(authors) });
+  }
+
+  private clearTurnAuthors(channelRef: string): void {
+    this.currentSpeakerIds.delete(channelRef);
+    this.currentAuthorIds.delete(channelRef);
+    this.turnAnswerers.delete(channelRef);
   }
 
   // --- slash commands ---
@@ -5753,7 +5976,10 @@ export class Orchestrator {
     let budgetIdentity: ContextBudgetIdentity | undefined;
     let budgetRecord: SessionRecord | undefined;
     const handler: AgentEventHandler = async (event) => {
-      if (opts.lifecycle && !opts.lifecycle.isCurrent()) return;
+      if (opts.lifecycle && !opts.lifecycle.isCurrent()) {
+        if (this.restartCutoff && event.kind === "agent-text") opts.onCutoffText?.(event);
+        return;
+      }
       if (event.kind === "submission-evidence") {
         opts.lifecycle?.onSubmissionEvidence?.(event.evidence);
         return;
@@ -6080,6 +6306,11 @@ export class Orchestrator {
         }
       }
       rt.onEvent(handler);
+      if (opts.stageFiles) {
+        const host = this.router.runtimeLocation(record.id) ?? liveConfig.location.value;
+        await waitForHost(host);
+        prompt += await opts.stageFiles(host, () => waitForHost(host));
+      }
       const outcome = await runPrompt(rt);
       if (outcome === "timeout") {
         return settle({
@@ -7129,6 +7360,12 @@ export class Orchestrator {
         const classification = readErrorClassification(err);
         if (classification?.errorKind === "session_gone") {
           const lostSessionId = resumeSessionId ?? record.acpSessionId;
+          const held = this.store.turnAttempts.get(attemptId);
+          // A rebuild's history lives in that session; the parked notice carries this to the thread.
+          if (held?.spec.kind === "migrate_self" && held.spec.rebuild && !held.promptStarted) {
+            throw new Error(`The rebuilt session \`${lostSessionId}\` no longer exists, so the manifest was not run ` +
+              "without its history. Cancel this turn and send migrate_self with rebuild again", { cause: err });
+          }
           const resolution = resolveError({ ...classification,
             viableOptions: [{ id: "fresh-context", rung: 4 }] }, DEFAULT_ERROR_RULES);
           this.logger.warn({ err, session: record.id, lostSessionId, resolution },
@@ -7931,6 +8168,7 @@ export class Orchestrator {
       prompt: msg.text,
       authorId: msg.authorId,
       authorName: msg.authorName ?? null,
+      ...(msg.authors ? { authors: msg.authors } : {}),
       kind: "bridge_offline",
       attachments: msg.attachments,
       deliveryChannel: msg.deliveryChannel,
@@ -7945,24 +8183,17 @@ export class Orchestrator {
       ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
     const location = resolveThreadLocation(this.config, record.channelRef);
     const contributionId = randomUUID();
-    const attachments: ParkedAttachment[] = [];
+    const author = { id: msg.authorId, name: msg.authorName ?? null };
     try {
-      for (const a of msg.attachments ?? []) {
-        const bytes = a.platform && this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
-          const response = await fetch(a.url);
-          if (!response.ok) throw new Error(`download ${response.status} ${response.statusText}`);
-          return Buffer.from(await response.arrayBuffer());
-        })();
-        if (bytes.length > PARKED_ATTACH_MAX_BYTES) throw new Error(`${a.filename} exceeds the parked attachment limit (${PARKED_ATTACH_MAX_BYTES} bytes)`);
-        attachments.push(await saveParkedAttachment(this.config.DATA_DIR, contributionId, {
-          filename: a.filename, mime: a.contentType ?? "application/octet-stream", bytes, unique: true,
-          voiceSourceUrl: voiceNoteSourceUrl(a),
-        }));
-      }
+      // A file that cannot be kept is reported; the text is queued regardless.
+      const { kept: attachments, skipped } = await this.stageParkedAttachments(contributionId, msg.attachments, msg.authorName);
+      const note = skipped.length === 0 ? "" : `_Some attachments were not sent to the agent:_\n` +
+        skipped.map(r => `• \`${r.filename}\` — ${r.reason}`).join("\n");
       const now = new Date().toISOString();
       const result = this.store.appendParkedBatch({ id: contributionId, platform: msg.channel.platform,
         channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, location, kind: "user_queue",
-        prompt: msg.text, authorId: msg.authorId, authorName: msg.authorName ?? null, attachments,
+        prompt: [msg.text, note].filter(Boolean).join("\n\n"), authorId: author.id, authorName: author.name,
+        authors: msg.authors ?? [author], attachments,
         noticeMessageId: null, createdUtc: now, ...(msg.deliveryChannel ? { deliveryChannel: msg.deliveryChannel } : {}),
       }, { messageId: msg.messageId, platform: msg.channel.platform, channelRef: msg.channel.id,
         parentRef: msg.channel.parentId, sessionRecordId: record.id, authorId: msg.authorId,
@@ -7983,6 +8214,14 @@ export class Orchestrator {
         }
       }
       msg.onAdmitted?.();
+      // The batch answers in one place. Say so to someone who wrote somewhere else.
+      const here = msg.deliveryChannel ?? msg.channel;
+      const elsewhere = here.id !== (parked.deliveryChannel ?? msg.channel).id;
+      for (const text of [note, elsewhere ? "_📥 Added to the messages already waiting. The answer will appear " +
+        "where the first of them was sent, not here._" : ""].filter(Boolean)) {
+        await this.adapter.sendMessage(here, text).catch(err =>
+          this.logger.warn({ err, id: parked.id }, "queued-message notice failed to post"));
+      }
       this.onParkedChange?.();
       await this.tryFireParked(msg.channel.id, msg.channel.platform);
     } catch (error) {
@@ -8034,9 +8273,14 @@ export class Orchestrator {
       await evt.replyEphemeral("This batch changed or is no longer waiting. No current work was changed.");
       return;
     }
+    // Whoever presses the button joins the contributors, so it can only narrow the limits.
+    const written = parkedAuthors(batch);
+    const text = written.length === 1 && written[0]!.id !== evt.userId
+      ? `${authorLabel(written[0]!)}\n${quoteLabels(batch.prompt)}` : batch.prompt;
     const input = { messageId, channel: { platform: batch.platform, id: batch.channelRef,
       ...(batch.parentRef ? { parentId: batch.parentRef } : {}) },
-      authorId: evt.userId, authorName: evt.userName, authorIsBot: false, text: batch.prompt,
+      authorId: evt.userId, authorName: evt.userName, authorIsBot: false, text,
+      authors: mergeAuthors(written, [{ id: evt.userId, name: evt.userName ?? null }]),
       deliveryChannel: batch.deliveryChannel };
     if (action.action === "cancel") {
       const record = this.router.ensureSessionRecord({ platform: batch.platform, channelRef: batch.channelRef,
@@ -8058,6 +8302,7 @@ export class Orchestrator {
       const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, batch.id, file, true))!;
       return { filename: file.storageName ?? file.filename, contentType: file.mime, size: bytes.length,
         ...(file.voiceSourceUrl ? { voiceSourceUrl: file.voiceSourceUrl } : {}),
+        ...(file.authorName ?? batch.authorName ? { speakerName: (file.authorName ?? batch.authorName)! } : {}),
         url: `data:${file.mime};base64,${bytes.toString("base64")}` };
     }));
     await this.submitUserMessage({ ...input, attachments, userMessageAction: "interrupt" }, batch);
@@ -8065,8 +8310,35 @@ export class Orchestrator {
   }
 
   private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {
-    await Promise.all([...new Set([parked.id, ...parked.attachments.map(a => a.storageId ?? parked.id)])]
-      .map(id => deleteParkedAttachmentDir(this.config.DATA_DIR, id)));
+    await this.deleteUnheldParkedDirs([parked.id, ...parked.attachments.map(a => a.storageId ?? parked.id)]);
+  }
+
+  private async releaseParkedFiles(attemptId: string): Promise<void> {
+    const files = this.store.turnAttempts.get(attemptId)?.spec.files;
+    if (files) await this.deleteUnheldParkedDirs(files.map((f) => f.storageId));
+  }
+
+  /** Boot only, before intake opens. */
+  async sweepParkedFiles(): Promise<void> {
+    await this.deleteUnheldParkedDirs(await listParkedAttachmentDirs(this.config.DATA_DIR));
+  }
+
+  /** Parked files stay while a waiting row or an unfinished turn refers to them. */
+  private async deleteUnheldParkedDirs(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const held = new Set<string>();
+    for (const row of this.store.listParked()) {
+      held.add(row.id);
+      for (const a of row.attachments) held.add(a.storageId ?? row.id);
+    }
+    for (const state of ["pending", "active", "suspended"] as const) {
+      // An unreadable attempt may own files, so it stops the deletion.
+      for (const attempt of this.store.turnAttempts.list(state, (_id, err) => { throw err; })) {
+        for (const file of attempt.spec.files ?? []) held.add(file.storageId);
+      }
+    }
+    await Promise.all([...new Set(ids)].filter((id) => !held.has(id))
+      .map((id) => deleteParkedAttachmentDir(this.config.DATA_DIR, id)));
   }
 
   /**
@@ -8080,6 +8352,7 @@ export class Orchestrator {
     prompt: string;
     authorId: string;
     authorName: string | null;
+    authors?: TurnAuthor[];
     kind: ParkedKind;
     attachments?: ReadonlyArray<MessageAttachment>;
     busy?: boolean;
@@ -8088,17 +8361,17 @@ export class Orchestrator {
     const previous = this.store.getParkedByChannel(args.channel.platform, args.channel.id);
     if (previous) {
       await this.editParkedNotice(previous, `🚫 Cancelled — replaced by a newer parked prompt.`);
-      await this.cleanupParkedAttachments(previous).catch(() => {});
       this.store.deleteParked(previous.id);
+      await this.cleanupParkedAttachments(previous).catch(() => {});
     }
 
     const id = randomUUID();
-    const { kept, skipped } = await this.stageParkedAttachments(id, args.attachments);
+    const { kept, skipped } = await this.stageParkedAttachments(id, args.attachments, args.authorName);
     const body = this.parkedNoticeBody({
       kind: args.kind,
       location: args.location,
       busy: args.busy === true,
-      skipped,
+      skipped: skipped.map(r => `${r.filename} (${r.reason})`),
     });
 
     const row: ParkedPrompt = {
@@ -8112,6 +8385,7 @@ export class Orchestrator {
       prompt: args.prompt,
       authorId: args.authorId,
       authorName: args.authorName,
+      authors: args.authors ?? [{ id: args.authorId, name: args.authorName }],
       noticeMessageId: null,
       attachments: kept,
       createdUtc: new Date().toISOString(),
@@ -8139,14 +8413,17 @@ export class Orchestrator {
 
   private async stageParkedAttachments(
     parkedId: string,
-    attachments: ReadonlyArray<MessageAttachment> | undefined
-  ): Promise<{ kept: ParkedPrompt["attachments"]; skipped: string[] }> {
+    attachments: ReadonlyArray<MessageAttachment> | undefined,
+    authorName?: string | null
+  ): Promise<{ kept: ParkedPrompt["attachments"]; skipped: RejectedAttachment[] }> {
     const kept: ParkedPrompt["attachments"] = [];
-    const skipped: string[] = [];
+    const skipped: RejectedAttachment[] = [];
     if (!attachments || attachments.length === 0) return { kept, skipped };
+    // Parked files stay at 25 MB: a host write is one bridge message, which tops out at 100 MiB.
+    const tooLarge = (size: number) => `${size} B, over the 25 MB limit for queued files`;
     for (const a of attachments) {
       if (a.size > PARKED_ATTACH_MAX_BYTES) {
-        skipped.push(`${a.filename} (${a.size} B)`);
+        skipped.push({ filename: a.filename, reason: tooLarge(a.size) });
         continue;
       }
       try {
@@ -8156,7 +8433,7 @@ export class Orchestrator {
           return Buffer.from(await res.arrayBuffer());
         })();
         if (buf.length > PARKED_ATTACH_MAX_BYTES) {
-          skipped.push(`${a.filename} (${buf.length} B)`);
+          skipped.push({ filename: a.filename, reason: tooLarge(buf.length) });
           continue;
         }
         const saved = await saveParkedAttachment(this.config.DATA_DIR, parkedId, {
@@ -8166,10 +8443,11 @@ export class Orchestrator {
           unique: true,
           voiceSourceUrl: voiceNoteSourceUrl(a),
         });
-        kept.push(saved);
+        const from = a.speakerName ?? authorName;
+        kept.push({ ...saved, ...(from ? { authorName: from } : {}) });
       } catch (err) {
-        this.logger.warn({ err, filename: a.filename }, "parked attachment download failed; parking without file");
-        skipped.push(`${a.filename} (download failed)`);
+        this.logger.warn({ err, filename: a.filename }, "parked attachment could not be saved; parking without file");
+        skipped.push({ filename: a.filename, reason: `could not be queued: ${errorMessage(err)}` });
       }
     }
     return { kept, skipped };
@@ -8233,10 +8511,15 @@ export class Orchestrator {
     }
   }
 
+  /** A waiting message follows its thread's current host, like any next message. */
+  parkedHost(parked: Pick<ParkedPrompt, "channelRef">): string {
+    return resolveThreadLocation(this.config, parked.channelRef);
+  }
+
   /**
-   * ParkedPromptManager `onFire`: thread still postable, ferry staged files
-   * onto the host via `writeAttachment`, announce, then enqueue a live turn
-   * on the same host. Admission consumes the row, then releases staged files.
+   * ParkedPromptManager `onFire`: thread still postable, announce, then enqueue
+   * a live turn carrying the parked files. Admission consumes the row, then
+   * releases staged files.
    */
   async fireParked(
     parked: ParkedPrompt,
@@ -8295,65 +8578,42 @@ export class Orchestrator {
     }
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
-    const record = this.router.ensureSessionRecord({
+    // Creates the record with its parent channel, which the turn's spec does not carry.
+    this.router.ensureSessionRecord({
       platform: parked.platform,
       channelRef: parked.channelRef,
       ...(parked.parentRef ? { parentRef: parked.parentRef } : {}),
       cwd: this.config.REPOS_ROOT,
     });
-    // Same host as park time — never fall back to @local if the thread
-    // preset moved (D4 / #85). startRuntime still re-reads the preset;
-    // this pins the in-memory session→bridge map for the inject.
-    bindSessionLocation(this.bridgeHub, record.id, parked.location);
-    const cwd = this.effectiveCwd(record);
-    const pathLines: string[] = [];
+    const authors = parkedAuthors(parked);
+    const responder = this.limitingAuthor(authors);
+    const files: NonNullable<DispatchSpec["files"]> = [];
     const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
     for (const a of parked.attachments) {
-      const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a, !!parked.revision);
-      if (!bytes) {
-        pathLines.push(`- \`${a.filename}\` — could not be loaded from parked storage`);
-        continue;
-      }
-      if (isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })) {
+      const bytes = isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })
+        ? await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a) : null;
+      if (bytes) {
+        const from = a.authorName ?? parked.authorName;
         voiceNotes.push({ filename: a.filename, contentType: a.mime, size: bytes.length,
           ...(a.voiceSourceUrl ? { voiceSourceUrl: a.voiceSourceUrl } : {}),
+          ...(from ? { speakerName: from } : {}),
           url: `data:${a.mime};base64,${bytes.toString("base64")}` });
         continue;
       }
-      try {
-        if (!this.bridgeHub) throw new Error("bridge hub is not ready");
-        const result = await this.bridgeHub.writeAttachment(
-          parked.location,
-          cwd,
-          a.storageName ?? a.filename,
-          bytes
-        );
-        const written = result?.path;
-        pathLines.push(
-          written
-            ? `- \`${a.filename}\` → \`${written}\``
-            : `- \`${a.filename}\` — host did not return a path`
-        );
-      } catch (err) {
-        this.logger.warn({ err, filename: a.filename, id: parked.id }, "parked: writeAttachment failed");
-        if (parked.revision) throw err;
-        pathLines.push(`- \`${a.filename}\` — could not be transferred to the agent host`);
-      }
-    }
-    let prompt = parked.prompt;
-    if (pathLines.length > 0) {
-      const hint =
-        `\n\n_The following file${pathLines.length === 1 ? " was" : "s were"} ` +
-        `uploaded and saved to the agent's filesystem:_\n${pathLines.join("\n")}`;
-      prompt = prompt ? `${prompt}${hint}` : hint.trimStart();
+      // The turn reads and writes these; one it can't read suspends it with the cause.
+      files.push({ filename: a.filename, storageName: a.storageName ?? a.filename, storageId: a.storageId ?? parked.id,
+        ...(authors.length > 1 ? { authorName: a.authorName ?? parked.authorName ?? "unknown" } : {}) });
     }
 
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
     const queued = parked.kind === "user_queue";
+    const host = this.parkedHost(parked);
+    const hostLabel = this.parkedHostLabel(host);
+    const reconnected = host === parked.location;
     const runningText = queued
       ? "▶️ queued prompt"
-      : `▶️ Running parked prompt (host **${this.parkedHostLabel(parked.location)}** reconnected).`;
+      : `▶️ Running parked prompt (host **${hostLabel}**${reconnected ? " reconnected" : ""}).`;
     if (parked.noticeMessageId) {
       await this.editParkedNotice(parked, runningText);
     } else {
@@ -8363,7 +8623,7 @@ export class Orchestrator {
           queued ? "▶️ queued prompt" : "▶️ Running parked prompt",
           queued
             ? "Running the prompt that was waiting."
-            : `Host **${this.parkedHostLabel(parked.location)}** reconnected — running the prompt that was waiting.`,
+            : `Host **${hostLabel}**${reconnected ? " reconnected" : ""} — running the prompt that was waiting.`,
           PARKED_COLOR
         );
       } catch (err) {
@@ -8391,16 +8651,25 @@ export class Orchestrator {
       return;
     }
 
+    // A move rolled back while this ran leaves the row waiting for its own host.
+    const admitHost = this.parkedHost(parked);
+    if (!this.bridgeHub?.isBridgeReady(admitHost)) {
+      await this.editParkedNotice(parked, `📥 Queued — waiting for host **${this.parkedHostLabel(admitHost)}**.`);
+      return;
+    }
+
     const spec: DispatchSpec = {
       id: `parked-${parked.id}`,
       target: parked.channelRef,
       targetPlatform: parked.platform,
       ...(parked.deliveryChannel ? { deliveryChannel: parked.deliveryChannel } : {}),
-      prompt: prompt || (voiceNotes.length ? "_Queued voice note:_" : prompt),
+      prompt: parked.prompt || (voiceNotes.length ? "_Queued voice note:_" : files.length ? "_Queued file:_" : ""),
+      ...(files.length ? { files } : {}),
       ...(voiceNotes.length ? { voiceNotes: { speakerLabel: parked.authorName ?? "user", attachments: voiceNotes } } : {}),
+      authors,
+      ...(responder === UNKNOWN_AUTHOR_ID ? {} : { responderUserId: responder }),
       session: "live",
       kind: "parked",
-      location: parked.location,
       correlationId: parked.id,
       createdUtc: new Date().toISOString(),
     };
@@ -8414,10 +8683,49 @@ export class Orchestrator {
     catch (err) { this.logger.warn({ err, id: spec.id }, "trigger dispatch admitted; ingress publication failed"); }
     await this.cleanupParkedAttachments(parked).catch(() => {});
     this.logger.info(
-      { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: parked.location },
+      { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: host },
       "parked: fired (dispatch enqueued)"
     );
     this.onParkedChange?.();
+  }
+
+  /** A failed read or write keeps the turn unsent, with its cause, for Resume or Cancel. */
+  private async stageTurnFiles(spec: DispatchSpec, cwd: string, host: string, waitForHost: () => Promise<void>): Promise<string> {
+    const assertCurrent = this.runtimeAcquisitionFence(spec.id);
+    const lines: string[] = [];
+    for (const file of spec.files ?? []) {
+      let step = `read \`${file.filename}\` from parked storage`;
+      try {
+        const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, file.storageId, file, true))!;
+        step = `write \`${file.filename}\` to ${this.parkedHostLabel(host)}`;
+        const hub = this.bridgeHub;
+        if (!hub) throw new Error("bridge hub is not ready");
+        let written: { path: string } | undefined;
+        for (;;) {
+          try {
+            written = await hub.writeAttachment(host, cwd, file.storageName, bytes);
+            break;
+          } catch (err) {
+            if (!(err instanceof BridgeUnreachableError) && hub.isBridgeReady(host)) throw err;
+            // The link dropped mid-write. Writing again is safe, so wait for the host and repeat.
+            this.logger.warn({ err, id: spec.id, host }, "parked: file write interrupted; waiting for the host");
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+            assertCurrent();
+            await waitForHost();
+          }
+        }
+        if (!written?.path) throw new Error("host did not return a path");
+        const from = file.authorName ? ` (from ${sanitizeSpeakerName(file.authorName)})` : "";
+        lines.push(`- \`${file.filename}\` → \`${written.path}\`${from}`);
+      } catch (err) {
+        if (err instanceof DispatchSuspendedError) throw err;
+        this.logger.warn({ err, filename: file.filename, id: spec.id, host }, "parked: file staging failed");
+        throw DispatchSuspendedError.defect(spec.id,
+          `could not ${step}: ${err instanceof Error ? err.message : String(err)}`, err);
+      }
+    }
+    return `\n\n_The following file${lines.length === 1 ? " was" : "s were"} ` +
+      `uploaded and saved to the agent's filesystem:_\n${lines.join("\n")}`;
   }
 
   private parkedSupersededByNewerUser(parked: ParkedPrompt): boolean {
@@ -8442,7 +8750,16 @@ export class Orchestrator {
     const record = this.recordForChannel(channelRef, platform) ?? this.store.get(channelRef);
     channelRef = record?.channelRef ?? channelRef;
     platform = record?.platform ?? platform;
-    if (this.isChannelBusy({ platform, id: channelRef })) return;
+    if (this.isChannelBusy({ platform, id: channelRef })) {
+      const waiting = this.store.getParkedByChannel(platform, channelRef);
+      if (waiting?.kind === "user_queue" && !this.intakeStopped && !this.hasWorkInProgress({ platform, id: channelRef })) {
+        // In the other modes a new message discards this batch.
+        const queues = this.messagesWhileBusy({ platform, id: channelRef }) === "queue";
+        await this.editParkedNotice(waiting, "📥 Queued — the turn ahead needs you. Use its card"
+          + (queues ? ", or send another message to run this now." : " to continue or cancel it."));
+      }
+      return;
+    }
     // #174: once admission is closed, RETAIN the parked row instead of
     // deleting it and starting a turn. Firing here would admit a brand-new
     // channel turn after the quiesce snapshot; deleting without firing would
@@ -8461,7 +8778,7 @@ export class Orchestrator {
       );
       return;
     }
-    if (!this.bridgeHub?.isBridgeReady(parked.location)) {
+    if (!this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) {
       return;
     }
     try {
@@ -9997,6 +10314,12 @@ export class Orchestrator {
       Boolean(spec.watchFeedback && seamMcp)
     );
     const choiceRefusal = agentChoiceRefusal(spec);
+    const authors = this.dispatchAuthors(spec);
+    const authorId = authors && this.limitingAuthor(authors);
+    const restricted = !!authorId && isRestrictedParticipant(
+      authorId, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
+    const speaker = this.config.SPEAKER_IDENTITY_ENABLED && authors?.length === 1 && authorId !== UNKNOWN_AUTHOR_ID
+      ? { id: authors[0]!.id, name: authors[0]!.name ?? "" } : undefined;
     // #250: a dispatch resume stays quiet in the thread. The situation goes
     // to the model only. The note exists so a live resume can post the same
     // sentences; posting it here would be the intermediate restart message
@@ -10005,8 +10328,9 @@ export class Orchestrator {
       ? (await this.processRestartRender(previousAttempt!)).prompt
       : withHarnessPreamble(tasked, [
           ...resolveChannelPreset(this.config, record.parentRef ?? record.channelRef, record.channelRef).riders,
-          ...(choiceRefusal ? [choiceRefusal] : choiceAuthoringRules({ fence: true, mcp: seamMcp })),
-        ], undefined, {
+          ...(authors && authors.length > 1 ? [sharedTurnRule(authors)] : []),
+          ...(choiceRefusal ? [choiceRefusal] : choiceAuthoringRules({ fence: !restricted, mcp: seamMcp && !restricted })),
+        ], speaker, {
           seamMcp,
           hostTools: areHostToolsEnabled(this.config, record.parentRef ?? undefined),
           seamFences: true,
@@ -10201,10 +10525,19 @@ export class Orchestrator {
         },
         mayDeleteSession: () => outcomeOwned || this.store.turnAttempts.get(spec.id)?.state === "cancelled",
       } : undefined;
-      if (spec.kind === "migrate_self") {
+      // A bound attempt has already switched: this is its manifest resuming.
+      if (spec.kind === "migrate_self" && !previousAttempt?.acpSessionId) {
         if (!spec.migration || !this.selfMigrationHandler) {
           throw new Error("dispatch: self migration is not wired");
         }
+        // Sign-in can clear, so keep the manifest parked for it instead of failing the dispatch.
+        const parkForSignIn = async (cause: unknown, detail: string): Promise<void> => {
+          const park = signInPark(cause, spec.migration!.agent);
+          const parked = park && parkReauthAttempt(this.store.turnAttempts, spec.id, park);
+          if (!parked) return;
+          await this.postReauthCard(spec.target, spec.id, park, detail);
+          throw parked;
+        };
         const prior = this.store.get(record.id) ?? record;
         const snapshot: SessionRecord = { ...prior };
         let migrated: ExecuteSelfMigrationOutcome;
@@ -10214,6 +10547,7 @@ export class Orchestrator {
           migrated = { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
         if (!migrated.ok) {
+          await parkForSignIn(migrated.cause, migrated.error);
           await this.adapter.sendMessage(
             target,
             `⚠️ Migration failed; continuing on the prior agent/model. ${migrated.error}`
@@ -10223,6 +10557,7 @@ export class Orchestrator {
           throw new Error(migrated.error);
         }
         record = migrated.record;
+        let rebuiltNote = "";
         if (spec.rebuild === true) {
           try {
             const rebuilt = await this.reconstructSessionFromDiscord({
@@ -10236,18 +10571,15 @@ export class Orchestrator {
               attachIntent: "attach",
             });
             record = this.store.get(record.id) ?? record;
-            await this.adapter.sendMessage(
-              target,
-              `🔀 Migrated to ${migrated.agent} / ${migrated.model} — rebuilt from Discord (` +
-                `\`${rebuilt.destination.agentId}\` · \`${rebuilt.destination.model}\` · ` +
-                `window ${rebuilt.destination.contextWindow}) — continuing`
-            ).catch((err) =>
-              this.logger.warn({ err, dispatch: spec.id }, "self migration rebuild notice failed")
-            );
+            rebuiltNote = ` — rebuilt from Discord (\`${rebuilt.destination.agentId}\` · ` +
+              `\`${rebuilt.destination.model}\` · window ${rebuilt.destination.contextWindow})`;
           } catch (err) {
-            const emsg = err instanceof Error ? err.message : String(err);
             await this.router.invalidate(snapshot.id, { clearStartFailure: true }).catch(() => {});
+            const restored = migrated.restoreOverlay?.();
+            const emsg = `${err instanceof Error ? err.message : String(err)}${
+              restored && !restored.ok ? ` Overlay rollback failed: ${restored.error}` : ""}`;
             this.store.upsert(snapshot, { source: "Orchestrator.executeDispatch", cause: `migration rebuild rollback: ${emsg}` });
+            await parkForSignIn(err, emsg);
             await this.adapter.sendMessage(
               target,
               `⚠️ Migration failed; continuing on the prior agent/model. ${emsg}`
@@ -10256,14 +10588,15 @@ export class Orchestrator {
             );
             throw new Error(emsg);
           }
-        } else {
-          await this.adapter.sendMessage(
-            target,
-            `🔀 Migrated to ${migrated.agent} / ${migrated.model} — continuing`
-          ).catch((err) =>
-            this.logger.warn({ err, dispatch: spec.id }, "self migration notice failed")
-          );
         }
+        // Recorded before the notice, so a restart during that send cannot repeat the switch.
+        if (attempt && record.acpSessionId) this.store.turnAttempts.bind(attempt, record.acpSessionId);
+        await this.adapter.sendMessage(
+          target,
+          `🔀 Migrated to ${migrated.agent} / ${migrated.model}${rebuiltNote} — continuing`
+        ).catch((err) =>
+          this.logger.warn({ err, dispatch: spec.id }, "self migration notice failed")
+        );
       }
       // Isolated: do not mark `running` here — wait for newSession() so the
       // status transition carries the ACP session id (#75). Live: the thread's
@@ -10382,6 +10715,10 @@ export class Orchestrator {
       };
       if (streaming && style === "messages") {
         let streamIndex = attempt?.deliveryPayload?.kind === "messages" ? attempt.deliveryPayload.texts.length : 0;
+        if (attempt && effectiveSession === "live") {
+          this.store.turnAttempts.startStreamHandoff(attempt.id, streamIndex);
+          this.trackStreamText(attempt.id);
+        }
         msgRenderer = new StreamingMessageRenderer(
           async (text) => {
             if (!this.queueFenceCurrent(queueFence)) {
@@ -10414,6 +10751,7 @@ export class Orchestrator {
                 notice,
                 preferredRoot: isolatedWorkerCwd,
               });
+              this.notePostedFence(attempt?.id, fence);
               return true;
             },
           }
@@ -10495,6 +10833,9 @@ export class Orchestrator {
       let dispatchSpeechOrdinal = 0;
       if (dispatchSpeech) this.voiceConsoleSpeechByChannel.set(spec.target, dispatchSpeech);
       let result: InjectTurnResult | undefined;
+      // Tools look authors up by the session's current home, which can move while a batch waits.
+      const authorsRef = (this.store.get(record.id) ?? record).channelRef;
+      if (isLiveDispatch && authors) this.setTurnAuthors(authorsRef, spec.id, authors);
       try {
         result = await this.injectTurn(record, promptForExecution, {
           session: effectiveSession,
@@ -10506,6 +10847,11 @@ export class Orchestrator {
             : {}),
           ...(lifecycle ? { lifecycle } : {}),
           ...isolatedSpawn,
+          // A started turn already has its files' paths.
+          ...(!isResume && spec.files
+            ? { stageFiles: (host: string, waitForHost: () => Promise<void>) =>
+                this.stageTurnFiles(spec, this.effectiveCwd(record), host, waitForHost) }
+            : {}),
           outputTo: target,
           ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),
           timeoutMs: this.config.TURN_TIMEOUT_SECONDS * 1000,
@@ -10557,14 +10903,17 @@ export class Orchestrator {
                   event.text
                 );
               }
-              if (msgRenderer) msgRenderer.feed(event.text);
-              else if (cardRenderer) cardRenderer.feed(event.text);
+              if (msgRenderer) {
+                if (attempt) this.hearStreamText(attempt.id, event);
+                msgRenderer.feed(event.text);
+              } else if (cardRenderer) cardRenderer.feed(event.text);
             }
             if (statusPanel && (event.kind === "tool-start" || event.kind === "tool-update")) {
               toolSeen = true;
             }
             statusPanel?.handleEvent(event);
           },
+          onCutoffText: (event) => { if (attempt) this.hearStreamText(attempt.id, event); },
           // Drain trailing text that lands after the prompt RPC resolves, so the
           // done-file holds the whole answer rather than a truncated one.
           awaitIdle: true,
@@ -10596,6 +10945,8 @@ export class Orchestrator {
         }
         // The turn is over — no more `schedule_wake` calls can nest under it.
         if (isWake) this.activeWakeDepth.delete(spec.target);
+        // Cleared before the queue releases, so the next turn cannot run as these authors.
+        if (this.turnAnswerers.get(authorsRef)?.owner === spec.id) this.clearTurnAuthors(authorsRef);
         // No longer interruptible — the turn has ended.
         if (isLiveDispatch && this.activeLiveDispatch.get(this.queueChannelRef(spec.target, spec.targetPlatform)) === spec.id) {
           this.activeLiveDispatch.delete(this.queueChannelRef(spec.target, spec.targetPlatform));
@@ -15339,7 +15690,14 @@ export class Orchestrator {
     if (pre === "unreachable") { this.recordAutomaticResumeLookupFailure(current, lookupError); return; }
     this.store.turnAttempts.resolveResumeLookupFailure(current);
     this.resumeLookupRetries?.delete(id);
-    if (pre !== "ok") { await this.notifyParkedTurn(current); return; }
+    if (pre !== "ok") {
+      if (current.source === "inbound" && !current.remoteRecovery
+        && (!current.stalledReason || current.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))) {
+        this.store.turnAttempts.markStalled(id, `not resumed after a restart (${pre})`);
+      }
+      await this.notifyParkedTurn(this.store.turnAttempts.get(id) ?? current);
+      return;
+    }
     const refusal = await this.continueSuspendedTurn(id, false);
     if (refusal) this.logger.info({ attempt: id, refusal }, "lookup recovered; continuation remains suspended");
   }
@@ -15608,6 +15966,7 @@ export class Orchestrator {
       return true;
     }
 
+    const handoff = this.store.turnAttempts.streamHandoff(attempt.id);
     let child;
     let recoveryRuntime: AgentRuntime | undefined;
     let recoveryRecord: SessionRecord | undefined;
@@ -15622,11 +15981,13 @@ export class Orchestrator {
           this.router.releaseRecoveryRuntime(recoveryRecord.id, cached);
         }
       }
+      const acked = Number.isSafeInteger(snapshot.outputAckedThrough) ? snapshot.outputAckedThrough : undefined;
+      // The last ack may not have arrived; never replay what is in the saved text.
+      const read = handoff?.submissionId === binding.submissionId ? handoff.seq ?? 0 : 0;
+      const afterSeq = read ? Math.max(acked ?? 0, read) : acked;
       child = mux.adopt(binding.slot, {
         allowAppTraffic: true,
-        ...(Number.isSafeInteger(snapshot.outputAckedThrough)
-          ? { afterSeq: snapshot.outputAckedThrough }
-          : {}),
+        ...(afterSeq !== undefined ? { afterSeq } : {}),
       });
       if (recoveryRecord) {
         recoveryRuntime = this.router.adoptRecoveryRuntime(
@@ -15669,38 +16030,81 @@ export class Orchestrator {
     const recordedStream = attempt.deliveryPayload?.kind === "messages" && attempt.deliveryPayload.stream
       ? attempt.deliveryPayload : undefined;
     const adoptedChunks: string[] = [...(recordedStream?.texts ?? [])];
-    const recordedChunks = [...adoptedChunks];
+    if (handoff?.text !== undefined) this.store.turnAttempts.dropStreamText(attempt.id);
+    // This prompt's parts; a continued turn also carries an earlier prompt's.
+    const recordedChunks = adoptedChunks.slice(handoff?.from ?? 0);
+    // What the stopping controller read, and which of it that controller never posted.
+    const heard = handoff?.submissionId === binding.submissionId && handoff.text !== undefined
+      ? { chunks: [handoff.text], links: handoff.links ?? [] } : undefined;
+    const unsent = heard ? handoff!.text!.slice(coveredThrough(handoff!.text!, recordedChunks)) : "";
+    // Fences and files already sent after the last recorded part.
+    const alreadyPosted = (handoff?.fences ?? []).filter(f => f.after >= adoptedChunks.length).map(f => f.key);
+    // The previous controller read text but recorded none of it, so only the
+    // bridge's result still has the opening. Hold new text and post the whole reply from there.
+    const openingHeld = !heard && adoptedChunks.length === 0 && attempt.submissions?.some(entry =>
+      entry.id === binding.submissionId && entry.observedUpdateTypes.includes("agent_message_chunk"));
+    let heldText = "";
+    const withHeldText = (text: string): string => text.includes(heldText.trim()) ? text
+      : heldText.includes(text.trim()) ? heldText : `${heldText}\n\n${text}`;
     let adoptedText = "";
     let collectOnly = false;
+    let catchingUp = false;
+    const attachedFiles = new Set<string>();
     let adoptedRenderer: StreamingMessageRenderer | undefined;
     const adoptedPanel = this.attemptStatusPanel(attempt);
     if (adoptedPanel) this.attemptStatusPanels.set(attempt.id, adoptedPanel);
     if (recoveryRuntime && recoveryRecord) {
       let fenceCounter = 0;
+      const deliver = async (text: string): Promise<void> => {
+        if (collectOnly) this.store.turnAttempts.prepareStreamDelivery(attempt,
+          this.deliveryForChannel(target, attempt.source === "inbound" ? attempt.id.slice("inbound-".length) : undefined).channel.id, text, adoptedChunks.length);
+        else await this.sendStreamAttemptText(attempt, target, text, adoptedChunks.length);
+        const payload = this.store.turnAttempts.get(attempt.id)?.deliveryPayload;
+        if (payload?.kind === "messages") adoptedChunks.splice(0, adoptedChunks.length, ...payload.texts);
+        if (collectOnly) return;
+        const current = this.store.get(recoveryRecord!.id);
+        if (current) this.store.upsert({ ...current, updatedUtc: new Date().toISOString() });
+      };
       adoptedRenderer = new StreamingMessageRenderer(
-        async (text) => {
-          if (collectOnly) this.store.turnAttempts.prepareStreamDelivery(attempt,
-            this.deliveryForChannel(target, attempt.source === "inbound" ? attempt.id.slice("inbound-".length) : undefined).channel.id, text, adoptedChunks.length);
-          else await this.sendStreamAttemptText(attempt, target, text, adoptedChunks.length);
-          const payload = this.store.turnAttempts.get(attempt.id)?.deliveryPayload;
-          if (payload?.kind === "messages") adoptedChunks.splice(0, adoptedChunks.length, ...payload.texts);
-          if (collectOnly) return;
-          const current = this.store.get(recoveryRecord!.id);
-          if (current) this.store.upsert({ ...current, updatedUtc: new Date().toISOString() });
-        },
+        deliver,
         {
           logger: this.logger.child({ thread: target.id, turn: attempt.id }),
           handleFence: async (fence, notice) => {
+            const posted = alreadyPosted.indexOf(fenceKey(fence));
+            if (posted >= 0) {
+              alreadyPosted.splice(posted, 1);
+              if (fence.lang === ATTACH_FENCE_LANG) attachedFiles.add(fence.content.trim());
+              return true;
+            }
+            // Recorded among the text around it, so the whole reply goes out in order.
+            if (openingHeld && collectOnly) {
+              await deliver(`\`\`\`${fence.lang}\n${fence.content}\n\`\`\`${notice ? `\n${notice}` : ""}`);
+              return true;
+            }
+            if (fence.lang === ATTACH_FENCE_LANG) {
+              // Text may repeat when its place in the result is unknown; a file must not.
+              if (catchingUp && attachedFiles.has(fence.content.trim())) return true;
+              attachedFiles.add(fence.content.trim());
+            }
             fenceCounter += 1;
             await this.emitClosedFence(target, fence, fenceCounter, {
               turnOrigin: attempt.spec,
               notice,
             });
+            this.notePostedFence(attempt.id, fence);
             return true;
           },
         }
       );
       const renderer = adoptedRenderer;
+      // Also with nothing saved, so a later restart hands over what this controller reads.
+      if (heard || (!openingHeld && !this.turnText.has(attempt.id))) this.trackStreamText(attempt.id, heard);
+      if (heard) {
+        // Ahead of the replay. The result has no link text, so it is matched without it.
+        adoptedText = heard.links.reduce((text, link) => text.replace(link, ""), unsent);
+        renderer.feed(unsent && adoptedChunks.length === 0 && binding.modelFallbackNotice
+          ? `${binding.modelFallbackNotice}\n\n${unsent}` : unsent);
+      }
       recoveryRuntime.onEvent(async (event) => {
         adoptedPanel?.handleEvent(event);
         switch (event.kind) {
@@ -15708,7 +16112,12 @@ export class Orchestrator {
             if (event.severity === "error") await this.adapter.sendMessage(target, `❗ ${formatAgentNotice(event)}`);
             return;
           case "agent-text":
-            adoptedText += event.text;
+            this.hearStreamText(attempt.id, event);
+            // The bridge's result has no link text, so it would never match there.
+            if (!event.fromLink) {
+              if (openingHeld) { heldText += event.text; return; }
+              adoptedText += event.text;
+            }
             renderer.feed(event.text);
             return;
           case "tool-start":
@@ -15770,8 +16179,14 @@ export class Orchestrator {
       if (recoveryRuntime && !recoveryRecord) recoveryRuntime.releaseRecovery();
       this.remoteAdoptionFinishers.delete(attempt.id);
       if (!retained) child.detach();
-      if (cardSettlement) this.trackContinuation(cardSettlement.then(() => settle()));
-      else settle();
+      // No result will bring this text back. A stopping controller leaves it to the next re-attach.
+      const heldSettlement = heldText.trim() && !this.restartCutoff
+        ? this.awaitBoundedDispatchSettlement(attempt.id, "held-text", this.sendDeliveryPayload(target,
+            { kind: "message", text: heldText }, deliveryNonce(`held-${binding.submissionId}`), attempt.spec).then(() => {}))
+        : undefined;
+      if (cardSettlement || heldSettlement) {
+        this.trackContinuation(Promise.all([cardSettlement, heldSettlement]).then(() => settle()));
+      } else settle();
     };
     this.remoteAdoptionFinishers.set(attempt.id, finishAdoption);
     unsubscribeSettled = this.store.turnAttempts.onSettled(id => {
@@ -15791,6 +16206,7 @@ export class Orchestrator {
       if (result.status === "failed" && result.errorKind === "connection_closed") {
         // The agent process died mid-turn. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
+        if (adoptedRenderer && openingHeld) heldText = withHeldText(result.text);
         const cause = result.error || "the agent process exited before the turn finished";
         if (this.continueLostRemoteTurn(current, cause)) {
           void this.postResumeNotice(current.spec.target,
@@ -15805,16 +16221,24 @@ export class Orchestrator {
       }
       if (adoptedRenderer) {
         await adoptedRenderer.whenIdle();
-        let through = 0;
-        for (const text of recordedChunks) {
-          const start = result.text.indexOf(text, through);
-          if (start < 0) break;
-          through = start + text.length;
+        // The runtime shows a compaction notice as state, not text, but the result keeps it.
+        const plain = result.text.replace(/Compacting\.\.\./g, "");
+        const reply = !result.text.includes(adoptedText) && plain.includes(adoptedText) ? plain : result.text;
+        const covered = coveredThrough(reply, recordedChunks);
+        // The text rendered since the restart ends the reply, so match its last occurrence.
+        const start = adoptedText ? reply.lastIndexOf(adoptedText) : covered;
+        // Read before the restart and never posted. Late is better than lost.
+        const gap = openingHeld || start <= covered ? "" : reply.slice(covered, start);
+        const through = start < 0 ? covered : Math.max(covered, start + adoptedText.length);
+        const unseen = openingHeld ? withHeldText(result.text) : reply.slice(through);
+        catchingUp = start < 0;
+        if (gap.trim()) {
+          this.logger.warn({ thread: target.id, turn: attempt.id, chars: gap.length },
+            "posting text the reply skipped at the restart");
+          await adoptedRenderer.breakOff();
+          adoptedRenderer.feed(gap);
         }
-        const start = adoptedText ? result.text.indexOf(adoptedText, through) : through;
-        if (start >= 0) through = start + adoptedText.length;
-        const unseen = result.text.slice(through);
-        if (unseen) adoptedRenderer.feed(!adoptedText && recordedChunks.length === 0 && binding.modelFallbackNotice
+        if (unseen) adoptedRenderer.feed(!adoptedText && adoptedChunks.length === 0 && binding.modelFallbackNotice
           ? `${binding.modelFallbackNotice}\n\n${unseen}` : unseen);
         collectOnly = true;
         await adoptedRenderer.finalize();
@@ -15842,6 +16266,7 @@ export class Orchestrator {
         finishedUtc: result.finishedUtc,
       };
       if (!this.store.turnAttempts.adoptRemoteResult(current, result, outcome)) return;
+      heldText = "";
       const identity = parseExecutionIdentity(current.identity);
       if (identity) this.plugins.turnActivity.emit({ type: "turn-completed", turnId: current.id, timestampMs: Date.now(),
         binding: { agentId: identity.agent, location: identity.location, account: identity.agent, ...(recoveryRecord ? { sessionId: recoveryRecord.id } : {}) } });
@@ -16050,12 +16475,12 @@ export class Orchestrator {
   private async confirmProvenSignins(completedId?: string): Promise<void> {
     if (this.restartCutoff) return;
     const completed = completedId ? this.store.turnAttempts.get(completedId) : undefined;
-    const completedIdentity = completed && parseExecutionIdentity(completed.identity);
+    const completedIdentity = completed && parseExecutionIdentity(runningIdentity(completed));
     if (completedId && (completed?.state !== "completed" || !completedIdentity)) return;
     for (const held of this.store.turnAttempts.list("suspended")) {
       if (!isAwaitingReauth(held.stalledReason)) continue;
       const heldIdentity = parseExecutionIdentity(held.identity);
-      if (completedIdentity && (completedIdentity.agent !== heldIdentity?.agent
+      if (completedIdentity && (completedIdentity.agent !== (held.spec.migration?.agent ?? heldIdentity?.agent)
         || completedIdentity.location !== heldIdentity?.location)) continue;
       const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
       if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
@@ -16395,9 +16820,18 @@ export class Orchestrator {
           await this.adoptRemoteRecovery(a);
           continue;
         }
+        const reason: string | null = a.stalledReason;
         if (isAwaitingReauth(a.stalledReason)) continue;
-        if (a.state !== "suspended" || (a.promptStarted && !enabled)) continue;
-        if (await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel) !== "ok") continue;
+        if (a.state !== "suspended") continue;
+        const blocked = a.promptStarted && !enabled ? "automatic resume is off"
+          : await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel);
+        if (blocked !== "ok") {
+          // An unreachable thread is retried by the lookup timer; the rest need a person.
+          if (blocked !== "unreachable" && (!reason || reason.startsWith(REAUTH_COMPLETED_PREFIX))) {
+            this.store.turnAttempts.markStalled(a.id, `not resumed after a restart (${blocked})`);
+          }
+          continue;
+        }
       } else if (row.state !== "pending" || (row.preemptive && live.some(m => m.channelRef === row.channelRef))) {
         // Legacy ambiguous execution is inventory, not original-task replay.
         continue;
@@ -16469,8 +16903,10 @@ export class Orchestrator {
             await this.abandonDispatchSpec(spec, "bridge not ready (past max-age)");
             return;
           }
-          bindSessionLocation(this.bridgeHub, this.recordForChannel(spec.target, spec.targetPlatform)?.id
-            ?? makeSessionId(this.platformForDispatch(spec), spec.target), loc);
+          const sessionId = this.recordForChannel(spec.target, spec.targetPlatform)?.id
+            ?? makeSessionId(this.platformForDispatch(spec), spec.target);
+          // A running agent keeps the thread's entry on its own host.
+          bindSessionLocation(this.bridgeHub, sessionId, this.router.runtimeLocation(sessionId) ?? loc);
           const refusal = await this.requestDispatchContinuation(spec, false, onLookupFailure);
           if (refusal) await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
         })());
@@ -16512,7 +16948,8 @@ export class Orchestrator {
     channel: ChannelRef,
     payload: Exclude<DurableDeliveryPayload, { kind: "messages" }>,
     nonce: string,
-    turnOrigin?: DispatchSpec
+    turnOrigin?: DispatchSpec,
+    onUnsent?: () => void
   ): Promise<MessageRef | undefined> {
     const messageId = turnOrigin?.id.startsWith("inbound-") ? turnOrigin.id.slice("inbound-".length) : undefined;
     const admission = messageId ? this.store.getInbound(messageId) : null;
@@ -16523,7 +16960,7 @@ export class Orchestrator {
     if (payload.kind === "message") {
       await this.renderCapturedAgentText(authoring, payload.text, async (text) => {
         await this.adapter.sendMessage(channel, text, delivery);
-      }, turnOrigin, channel.platform === "google-chat" ? delivery : undefined);
+      }, turnOrigin, channel.platform === "google-chat" ? delivery : undefined, undefined, onUnsent);
       return;
     }
     if (payload.kind === "panel") {
@@ -16564,6 +17001,27 @@ export class Orchestrator {
       file = await this.sendDeliveryPart(channel, part.payload, part.nonce, turnOrigin);
     }
     return file;
+  }
+
+  private trackStreamText(attemptId: string,
+    heard: { chunks: string[]; links: string[] } = { chunks: [], links: [] }): void {
+    this.turnTextSettled ??= this.store.turnAttempts.onSettled(id => this.turnText.delete(id));
+    this.turnText.set(attemptId, heard);
+  }
+
+  private hearStreamText(attemptId: string, event: { text: string; fromLink?: true }): void {
+    const heard = this.turnText.get(attemptId);
+    if (!heard) return;
+    heard.chunks.push(event.text);
+    if (event.fromLink) heard.links.push(event.text);
+    // Text still in the pipe when the cutoff landed.
+    if (this.restartCutoff) this.saveStreamText(attemptId, heard);
+  }
+
+  private saveStreamText(attemptId: string, heard: { chunks: string[]; links: string[]; seq?: number }): void {
+    const recovery = this.store.turnAttempts.get(attemptId)?.remoteRecovery;
+    if (recovery && heard.chunks.length) this.store.turnAttempts.saveStreamText(attemptId,
+      recovery.submissionId, heard.chunks.join(""), heard.links, heard.seq);
   }
 
   private async sendStreamAttemptText(attempt: TurnAttempt, channel: ChannelRef, text: string, index: number): Promise<void> {
@@ -16650,10 +17108,26 @@ export class Orchestrator {
       let message = reference ?? (audio.messageId ? { channel, id: audio.messageId } : undefined);
       if (!message && attempt.deliveryPayload && attempt.deliveryNonce && attempt.deliveryStartedUtc) {
         const parts = await this.deliveryParts(attempt.deliveryPayload, attempt.deliveryNonce);
-        const last = parts.at(-1);
-        if (!last || !this.adapter.findMessageByNonce) throw new Error("The final reply has no nonce-backed attachment destination.");
-        const found = await this.adapter.findMessageByNonce(channel, last.nonce, Date.parse(attempt.deliveryStartedUtc) - 300_000);
-        if (found.status !== "found") throw new Error(found.status === "indeterminate" ? found.reason : "The final Discord reply was not found for its speech attachment.");
+        if (!parts.length || !this.adapter.findMessageByNonce) throw new Error("The final reply has no nonce-backed attachment destination.");
+        const sinceMs = Date.parse(attempt.deliveryStartedUtc) - 300_000;
+        let found: DeliveryNonceLookup = { status: "absent" };
+        // Code blocks and files have no nonce, so use the last text message.
+        for (const part of parts.reverse()) {
+          found = await this.adapter.findMessageByNonce(channel, part.nonce, sinceMs);
+          if (found.status !== "absent") break;
+        }
+        if (found.status === "absent") {
+          // A reply of only blocks or files has no text message, so the audio gets its own.
+          if (!this.adapter.sendFile) throw new Error("The final Discord reply was not found for its speech attachment.");
+          const nonce = deliveryNonce(`reply-audio-${attemptId}`);
+          found = await this.adapter.findMessageByNonce(channel, nonce, sinceMs);
+          if (found.status === "indeterminate") throw new Error(found.reason);
+          const posted = found.status === "found" ? found.message
+            : await this.adapter.sendFile(channel, { ...file, speech: true }, { nonce, enforceNonce: true });
+          this.store.turnAttempts.markReplyAudioDelivered(attemptId, audio.requestKey, posted.id);
+          return true;
+        }
+        if (found.status === "indeterminate") throw new Error(found.reason);
         message = found.message;
       }
       if (!message) throw new Error("Prepared speech has no recorded final Discord reply.");
@@ -16734,6 +17208,7 @@ export class Orchestrator {
       }
       if (observed.status === "found") {
         if (part.payload.kind === "file") file = observed.message;
+        this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
         continue;
       }
       if (observed.status === "indeterminate") {
@@ -16744,7 +17219,10 @@ export class Orchestrator {
       try {
         // The same enforced nonce closes the lookup/send race at Discord: if a
         // concurrent create won, Discord returns it rather than creating another.
-        file = await this.sendDeliveryPart(channel, part.payload, part.nonce, attempt.spec);
+        let unsent = false;
+        file = await this.sendDeliveryPart(channel, part.payload, part.nonce, attempt.spec, () => { unsent = true; });
+        // A block or file has no nonce to find, so a retry must start after it. An unsent one stops the count here.
+        if (!unsent) this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
       } catch (err) {
         if (propagateError) throw err;
         const permanent = permanentDiscordDeliveryCause(err);
@@ -19640,24 +20118,31 @@ export class Orchestrator {
     turnOrigin?: DispatchSpec,
     delivery?: DeliveryNonceOptions,
     job?: { location: string; cwd: string },
+    onUnsent?: () => void,
   ): Promise<void> {
     text = agentChoiceOutput(text, turnOrigin);
     const parts = this.capturedAgentTextParts(text);
     let counter = 0;
     for (const part of parts) {
-      if ("fence" in part) await this.emitClosedFence(channel, part.fence, ++counter, { notice: part.notice, turnOrigin, delivery, job });
+      if ("fence" in part) await this.emitClosedFence(channel, part.fence, ++counter, { notice: part.notice, turnOrigin, delivery, job, onUnsent });
       else if (part.text.trim()) await postProse(part.text);
     }
     if (!text.trim()) await postProse(text);
   }
 
   /** Render a fence through the shared directive and plugin paths. */
+  private notePostedFence(attemptId: string | undefined, fence: CompletedFence): void {
+    if (attemptId) this.store.turnAttempts.recordPostedFence(attemptId, fenceKey(fence));
+  }
+
   private async emitClosedFence(
     channel: ChannelRef,
     fence: CompletedFence,
     counter: number,
     opts: { notice?: string; preferredRoot?: string | null; turnOrigin?: DispatchSpec; delivery?: DeliveryNonceOptions;
-      job?: { location: string; cwd: string } } = {}
+      job?: { location: string; cwd: string };
+      /** Called when a failed send was only logged. */
+      onUnsent?: () => void } = {}
   ): Promise<void> {
     // Explicit file-attach signal: a fence tagged `seam-attach` whose body is a
     // workspace file path. Upload the real file (resolved against the thread's
@@ -19688,7 +20173,7 @@ export class Orchestrator {
     }
 
     if (fence.lang === CHOICE_FENCE_LANG) {
-      await this.emitChoiceFence(channel, fence, opts.turnOrigin);
+      await this.emitChoiceFence(channel, fence, opts.turnOrigin, opts.onUnsent);
       return;
     }
 
@@ -19706,7 +20191,7 @@ export class Orchestrator {
       ...(this.adapter.sendFile ? { sendFile: async (file: { data: Buffer; filename: string; mimeType: string }) => {
         await this.adapter.sendFile!(channel, file);
       } } : {}),
-      fallback: notice => this.emitFenceInline(channel, fence, { notice: notice ?? opts.notice }),
+      fallback: notice => this.emitFenceInline(channel, fence, { ...opts, notice: notice ?? opts.notice }),
     } })) return;
 
     // Inline-rendered total size = ```lang\n<content>\n``` plus optional
@@ -19734,7 +20219,7 @@ export class Orchestrator {
     channel: ChannelRef,
     fence: CompletedFence,
     opts: { notice?: string; preferredRoot?: string | null; delivery?: DeliveryNonceOptions; turnOrigin?: DispatchSpec;
-      job?: { location: string; cwd: string } }
+      job?: { location: string; cwd: string }; onUnsent?: () => void }
   ): Promise<void> {
     const note = opts.notice ? `\n\n${opts.notice}` : "";
     if (!this.adapter.sendFile) {
@@ -19792,7 +20277,7 @@ export class Orchestrator {
         const cause = err instanceof Error ? err.message : String(err);
         await this.adapter
           .sendMessage(channel, `_(couldn't read \`${reqPath}\` from the host: ${cause})_${note}`)
-          .catch(() => {});
+          .catch(() => opts.onUnsent?.());
         return;
       }
     }
@@ -19831,7 +20316,7 @@ export class Orchestrator {
       this.logger.warn({ err, realPath: resolved.realPath }, "seam-attach read/upload failed");
       await this.adapter
         .sendMessage(channel, `_(Failed to read \`${reqPath}\` for attachment.)_${note}`)
-        .catch(() => {});
+        .catch(() => opts.onUnsent?.());
     }
   }
 
@@ -20018,9 +20503,11 @@ export class Orchestrator {
       ...link };
   }
 
+  /** `origin` is the turn that wrote the card, when its output can post after the next turn starts. */
   async createChoice(
     record: SessionRecord,
-    specInput: unknown
+    specInput: unknown,
+    origin?: DispatchSpec
   ): Promise<
     | ({
         ok: true;
@@ -20031,9 +20518,10 @@ export class Orchestrator {
       } & MessageLink)
     | { ok: false; error: string }
   > {
-    const refusal = agentChoiceRefusal(this.choiceTurnOrigin(record));
+    const refusal = agentChoiceRefusal(origin ?? this.choiceTurnOrigin(record));
     if (refusal) return { ok: false, error: refusal };
-    const authorId = this.currentAuthorId(record.channelRef);
+    const authors = origin && this.dispatchAuthors(origin);
+    const authorId = origin ? authors && this.limitingAuthor(authors) : this.currentAuthorId(record.channelRef);
     if (
       isChoiceAuthoringRefused(
         authorId,
@@ -20398,7 +20886,8 @@ export class Orchestrator {
     }
   }
 
-  private async emitChoiceFence(channel: ChannelRef, fence: CompletedFence, turnOrigin?: DispatchSpec): Promise<void> {
+  private async emitChoiceFence(channel: ChannelRef, fence: CompletedFence, turnOrigin?: DispatchSpec,
+    onUnsent?: () => void): Promise<void> {
     const record = this.store.getByChannel(channel.platform, channel.id);
     const refusal = agentChoiceRefusal(turnOrigin ?? (record ? this.choiceTurnOrigin(record) : undefined));
     if (refusal) {
@@ -20423,9 +20912,9 @@ export class Orchestrator {
     // token stays in the tool result.
     const wantedIngress = Boolean(parsed.spec.ingress);
     const specForPublish = wantedIngress ? { ...parsed.spec, ingress: undefined } : parsed.spec;
-    const result = await this.createChoice(record, specForPublish);
+    const result = await this.createChoice(record, specForPublish, turnOrigin);
     if (!result.ok) {
-      await this.adapter.sendMessage(channel, `_(Choice card not published: ${result.error})_`).catch(() => {});
+      await this.adapter.sendMessage(channel, `_(Choice card not published: ${result.error})_`).catch(() => onUnsent?.());
       return;
     }
     this.logger.info({ choiceId: result.choiceId, channel: channel.id }, "choice: published via seam-choice fence");
@@ -20681,7 +21170,7 @@ export class Orchestrator {
       const resolved = this.router.describeConfig(record);
       const location = attempt?.spec.location ?? resolved.location.value;
       const context = {
-        agentId: attempt?.spec.agentId ?? resolved.agent.value,
+        agentId: attempt?.spec.agentId ?? attempt?.spec.migration?.agent ?? resolved.agent.value,
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,
@@ -21041,7 +21530,7 @@ export class Orchestrator {
   private async emitFenceInline(
     channel: ChannelRef,
     fence: CompletedFence,
-    opts: { notice?: string } = {}
+    opts: { notice?: string; onUnsent?: () => void } = {}
   ): Promise<void> {
     const body = `\`\`\`${fence.lang}\n${fence.content}\n\`\`\``;
     const text = opts.notice ? `${body}\n\n${opts.notice}` : body;
@@ -21049,6 +21538,7 @@ export class Orchestrator {
       await this.adapter.sendMessage(channel, text);
     } catch (err) {
       this.logger.warn({ err }, "fence inline send failed");
+      opts.onUnsent?.();
     }
   }
 
@@ -21061,7 +21551,7 @@ export class Orchestrator {
     channel: ChannelRef,
     fence: CompletedFence,
     counter: number,
-    opts: { notice?: string } = {}
+    opts: { notice?: string; onUnsent?: () => void } = {}
   ): Promise<void> {
     if (!this.adapter.sendFile) {
       await this.emitFenceInline(channel, fence, opts);
@@ -21099,6 +21589,7 @@ export class Orchestrator {
       }
     } catch (err) {
       this.logger.warn({ err, filename }, "fence upload failed");
+      opts.onUnsent?.();
     }
   }
 

@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import type { AgentAdapter } from "@seam/adapters";
+import { BridgeUnreachableError, type AgentAdapter } from "@seam/adapters";
 import { pino } from "pino";
 import { buildChannelPresetMaps, type Config } from "../packages/core/src/config.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
@@ -142,6 +142,31 @@ function setup(presets: Record<string, unknown> = {}) {
     record: () => store.getByChannel(channel.platform, channel.id)! };
 }
 
+/** A message with a file, parked while the thread's remote host is offline. */
+async function parkedWithFile() {
+  const h = setup({ threads: { "google-chat:dm.thread": { location: remote, cwd: { value: remoteCwd } } } });
+  const oldHost = { up: false };
+  h.hub.isBridgeReady = (location: string) => location === "local" || (oldHost.up && location === remote);
+  const manager = new ParkedPromptManager({ store: h.store, hub: h.hub, logger,
+    isChannelBusy: (id, platform) => h.orch.isChannelBusy({ platform, id }),
+    hostOf: parked => h.orch.parkedHost(parked),
+    onFire: (batch, consume) => h.orch.fireParked(batch, consume) });
+  h.orch.setParkedManager(manager);
+  const watcher = createRuntimeDispatchWatcher({ runtime: h.orch, attempts: h.store.turnAttempts,
+    dataDir: h.dir, logger, pollMs: 1_000_000 });
+  h.orch.setDispatchWatcher(watcher); await watcher.start(); manager.start();
+  cleanups.push(async () => { manager.stop(); await manager.drain(); watcher.stop(); await watcher.drain(); });
+  const withFile = { ...event(), message: { ...event().message, attachment: [{ contentName: "in.bin",
+    contentType: "application/octet-stream", attachmentDataRef: { resourceName: "spaces/dm/messages/M/attachments/A" } }] } };
+  await h.deliver(withFile);
+  expect(h.store.listParked()).toHaveLength(1);
+  expect(h.hub.writeAttachment).not.toHaveBeenCalled();
+  const fired = async () => { await manager.drain(); await watcher.tick(); };
+  const reconnect = () => { oldHost.up = true; h.setReady(true); };
+  const stored = () => readdirSync(path.join(h.dir, "parked-attachments"));
+  return { ...h, oldHost, reconnect, fired, manager, watcher, stored };
+}
+
 describe("Google Chat sessions use the existing host binding", () => {
   it("keeps a legacy thread's location and repo binding before ACP acquisition", async () => {
     const h = setup();
@@ -232,6 +257,107 @@ describe("Google Chat sessions use the existing host binding", () => {
     } finally {
       manager.stop(); await manager.drain(); watcher.stop(); await watcher.drain();
     }
+  });
+
+  it("writes a parked file on the thread's host, then drops the stored copy once the turn settles", async () => {
+    const h = await parkedWithFile();
+    expect(h.stored()).toHaveLength(1);
+    h.reconnect(); await h.fired();
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
+    expect(h.hub.writeAttachment).toHaveBeenCalledExactlyOnceWith(remote, remoteCwd,
+      expect.stringMatching(/in\.bin$/), Buffer.from("CHAT949_INCOMING_BYTES"));
+    expect(h.prompts[0]).toContain(`${remoteCwd}/.attachments/${h.hub.writeAttachment.mock.calls[0][2]}`);
+    expect(h.bindings.get(h.record().id)).toBe(remote);
+    expect(h.store.listParked()).toEqual([]);
+    await vi.waitFor(() => expect(h.stored()).toEqual([]));
+  });
+
+  it.each([false, true])("runs a waiting message, file included, on the thread's new host (old host back: %s)", async oldHostBack => {
+    const h = await parkedWithFile();
+    h.oldHost.up = oldHostBack;
+    await h.chat.receiveEvent(event("/agent codex@local", 3));
+    await h.fired();
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
+    expect(h.hub.writeAttachment).toHaveBeenCalledExactlyOnceWith("local", expect.any(String),
+      expect.stringMatching(/in\.bin$/), Buffer.from("CHAT949_INCOMING_BYTES"));
+    expect(h.prompts[0]).toContain(`${remoteCwd}/.attachments/${h.hub.writeAttachment.mock.calls[0][2]}`);
+    expect(h.bindings.get(h.record().id)).toBe("local");
+    expect(h.store.listParked()).toEqual([]);
+  });
+
+  it("keeps the turn unsent and shows the cause when a parked file cannot be written", async () => {
+    const h = await parkedWithFile();
+    h.hub.writeAttachment.mockRejectedValue(new Error("ENOSPC: no space left on device"));
+    h.reconnect(); await h.fired();
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("suspended")).toHaveLength(1));
+    await vi.waitFor(() => expect(h.request.mock.calls.some(([, req]) => String(JSON.stringify(req.data)).includes("ENOSPC"))).toBe(true));
+    expect(h.prompts).toEqual([]);
+    const [attempt] = h.store.turnAttempts.list("suspended");
+    expect(attempt!.spec.files).toEqual([
+      { filename: "in.bin", storageName: expect.stringMatching(/in\.bin$/), storageId: h.stored()[0] },
+    ]);
+    h.store.turnAttempts.cancel(attempt!.id);
+    await vi.waitFor(() => expect(h.stored()).toEqual([]));
+  });
+
+  it("suspends with the cause when a parked file cannot be read back", async () => {
+    const h = await parkedWithFile();
+    rmSync(path.join(h.dir, "parked-attachments", h.stored()[0]!), { recursive: true });
+    h.reconnect(); await h.fired();
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("suspended")).toHaveLength(1));
+    expect(h.store.turnAttempts.list("suspended")[0]?.stalledReason).toContain("from parked storage: ENOENT");
+    expect(h.hub.writeAttachment).not.toHaveBeenCalled();
+    expect(h.prompts).toEqual([]);
+  });
+
+  it("waits for the host and writes again when the link drops during the write", async () => {
+    const h = await parkedWithFile();
+    h.hub.writeAttachment.mockImplementationOnce(async () => {
+      h.oldHost.up = false;
+      throw new BridgeUnreachableError("bridge went away", true);
+    });
+    h.reconnect();
+    const running = h.fired();
+    await vi.waitFor(() => expect(h.hub.writeAttachment).toHaveBeenCalledTimes(1));
+    h.reconnect();
+    await running;
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1), { timeout: 5_000 });
+    expect(h.hub.writeAttachment).toHaveBeenCalledTimes(2);
+    expect(h.store.turnAttempts.list("suspended")).toEqual([]);
+  }, 15_000);
+
+  it("keeps parked files through a restart between admission and the write", async () => {
+    const h = await parkedWithFile();
+    h.watcher.stop(); await h.watcher.drain();
+    h.reconnect(); await h.manager.drain();
+    expect(h.store.turnAttempts.list("pending")).toHaveLength(1);
+    await h.orch.sweepParkedFiles();
+    expect(h.stored()).toHaveLength(1);
+    expect(h.hub.writeAttachment).not.toHaveBeenCalled();
+    const restarted = createRuntimeDispatchWatcher({ runtime: h.orch, attempts: h.store.turnAttempts,
+      dataDir: h.dir, logger, pollMs: 1_000_000 });
+    cleanups.push(async () => { restarted.stop(); await restarted.drain(); });
+    h.orch.setDispatchWatcher(restarted); await restarted.start(); await restarted.tick();
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
+    expect(h.hub.writeAttachment.mock.calls[0][3]).toEqual(Buffer.from("CHAT949_INCOMING_BYTES"));
+  });
+
+  it("keeps a suspended turn's parked files through the boot sweep", async () => {
+    const h = await parkedWithFile();
+    h.hub.writeAttachment.mockRejectedValue(new Error("ENOSPC: no space left on device"));
+    h.reconnect(); await h.fired();
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("suspended")).toHaveLength(1));
+    expect(h.store.listParked()).toEqual([]);
+    await h.orch.sweepParkedFiles();
+    expect(h.stored()).toHaveLength(1);
+  });
+
+  it("sweeps only the parked folders that no waiting row refers to", async () => {
+    const h = await parkedWithFile();
+    const waiting = h.stored();
+    mkdirSync(path.join(h.dir, "parked-attachments", "left-over"));
+    await h.orch.sweepParkedFiles();
+    expect(h.stored()).toEqual(waiting);
   });
 
   it("reports an unknown location immediately with its real bridge cause", async () => {

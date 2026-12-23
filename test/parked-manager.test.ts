@@ -33,8 +33,6 @@ function makeStore(initial: ParkedPrompt[]) {
   const deletes: string[] = [];
   const store = {
     listParked: () => [...rows.values()],
-    listParkedByLocation: (location: string) =>
-      [...rows.values()].filter((p) => p.location === location),
     deleteParked: (id: string) => {
       deletes.push(id);
       rows.delete(id);
@@ -155,6 +153,26 @@ describe("ParkedPromptManager (#88)", () => {
     expect(fired).toEqual(["a"]);
   });
 
+  it("delivers by the host the row would run on now, not the one it was parked for", async () => {
+    const { store } = makeStore([
+      makeParked({ id: "moved", channelRef: "t1", location: "office" }),
+      makeParked({ id: "left", channelRef: "t2", location: "mac" }),
+    ]);
+    const fired: string[] = [];
+    const m = new ParkedPromptManager({
+      store,
+      hub: makeHub({ ready: new Set(["mac"]) }),
+      hostOf: (p) => p.channelRef === "t1" ? "mac" : "office",
+      onFire: async (p, consume) => {
+        fired.push(p.id);
+        consume();
+      },
+      logger: silentLogger,
+    });
+    await m.fireLocation("mac");
+    expect(fired).toEqual(["moved"]);
+  });
+
   it("onBridgeReady delivers parked rows for that host", async () => {
     const { store } = makeStore([makeParked()]);
     let emit!: (id: string) => void;
@@ -234,9 +252,10 @@ describe("ParkedPromptManager (#88)", () => {
     const m = new ParkedPromptManager({
       store,
       hub: makeHub({ ready: new Set(["mac"]) }),
-      onFire: async () => {
+      onFire: async (_row, consume) => {
         started += 1;
         await gate;
+        consume();
       },
       logger: silentLogger,
     });
@@ -246,5 +265,31 @@ describe("ParkedPromptManager (#88)", () => {
     release();
     await first;
     expect(started).toBe(1);
+  });
+
+  it("delivers a row that arrives while a pass for its host is still running", async () => {
+    const { store, rows } = makeStore([makeParked()]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const fired: string[] = [];
+    const m = new ParkedPromptManager({
+      store,
+      hub: makeHub({ ready: new Set(["mac"]) }),
+      onFire: async (row, consume) => {
+        fired.push(row.id);
+        await gate;
+        consume();
+      },
+      logger: silentLogger,
+    });
+    const first = m.fireLocation("mac");
+    await new Promise((r) => setImmediate(r));
+    rows.set("park-2", makeParked({ id: "park-2", channelRef: "thread-2" }));
+    await m.fireLocation("mac");
+    release();
+    await first;
+    expect(fired).toEqual(["park-1", "park-2"]);
   });
 });

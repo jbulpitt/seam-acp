@@ -675,6 +675,24 @@ const LONG_JOB_CARD_EXPIRED_NOTE =
   "⏰ This session browser timed out while the job ran, so its buttons are gone — " +
   "run `/seam info sessions` again to act on the result.";
 
+const fenceKey = (fence: CompletedFence): string => `${fence.lang}\n${fence.content}`;
+const withoutInlineLinks = (text: string): string => text.replace(/🔗 \[[^\]]*\]\([^)]*\)/g, "");
+
+/** How far into `text` the posted parts reach, matched in order. A part not found is skipped. */
+function coveredThrough(text: string, parts: readonly string[]): number {
+  let through = 0;
+  for (const part of parts) {
+    // Seam's own link text is posted but is not in the result; the agent's own link is.
+    for (const match of [part, withoutInlineLinks(part)]) {
+      const at = text.indexOf(match, through);
+      if (at < 0) continue;
+      through = at + match.length;
+      break;
+    }
+  }
+  return through;
+}
+
 /** Flatten `**bold**` for a plain message, which has no embed. */
 function stripMarkdownEmphasis(text: string): string {
   return text.replace(/\*\*/g, "");
@@ -845,6 +863,9 @@ export class Orchestrator {
   private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
+  /** Raw text of each streaming reply, so a restart can hand over what was never posted. */
+  private readonly turnText = new Map<string, { chunks: string[]; links: string[]; seq?: number }>();
+  private turnTextSettled?: () => void;
   private reauthProofBootChecked = false;
   private readonly dispatchAcquisitions = new Set<DispatchAcquisitionPhase>();
 
@@ -852,6 +873,12 @@ export class Orchestrator {
    * Synchronous durable winner before teardown is allowed to reject prompts. */
   suspendForRestart(): void {
     this.restartCutoff = true;
+    // Before anything detaches: leave the rest on the bridge, and save what was read.
+    for (const [id, heard] of this.turnText) {
+      const recovery = this.store.turnAttempts.get(id)?.remoteRecovery;
+      if (recovery) heard.seq = this.bridgeHub?.muxFor(recovery.location)?.holdOutput?.(recovery.slot);
+      this.saveStreamText(id, heard);
+    }
     this.actionCards.detach();
     this.elicitations.detach();
     for (const panel of this.attemptStatusPanels.values()) panel.stop();
@@ -4163,6 +4190,10 @@ export class Orchestrator {
     const SOFT_MIN = 800;
     let humanStreamIndex = humanAttempt?.deliveryPayload?.kind === "messages"
       ? humanAttempt.deliveryPayload.texts.length : 0;
+    if (humanAttempt) {
+      this.store.turnAttempts.startStreamHandoff(humanAttempt.id, humanStreamIndex);
+      this.trackStreamText(humanAttempt.id);
+    }
     const drainBufferInner = async (
       force: boolean,
       allowUnsafeCut = false,
@@ -4366,6 +4397,7 @@ export class Orchestrator {
         }).catch(() => {});
       }
       const eventHandler = async (event: Parameters<Parameters<typeof activeRuntime.onEvent>[0]>[0]) => {
+        if (event.kind === "agent-text" && humanAttempt) this.hearStreamText(humanAttempt.id, event);
         if (!this.queueFenceCurrent(queueFence)) {
           if (event.kind === "agent-text") outputLogger.warn({ chars: event.text.length,
             reason: "the channel queue was fenced to a newer epoch" }, "assistant text skipped");
@@ -4523,6 +4555,7 @@ export class Orchestrator {
                 await this.emitClosedFence(channel, seg.fence, fenceCounter, {
                   preferredRoot: effectiveCwd,
                 });
+                this.notePostedFence(humanAttempt?.id, seg.fence);
                 textSent = true;
                 typingDone = true;
               }
@@ -4547,6 +4580,7 @@ export class Orchestrator {
                   notice:
                     "_(fence exceeded the watchdog timeout and was closed early)_",
                 });
+                this.notePostedFence(humanAttempt?.id, snap);
                 textSent = true;
                 typingDone = true;
               }
@@ -5991,7 +6025,10 @@ export class Orchestrator {
     let budgetIdentity: ContextBudgetIdentity | undefined;
     let budgetRecord: SessionRecord | undefined;
     const handler: AgentEventHandler = async (event) => {
-      if (opts.lifecycle && !opts.lifecycle.isCurrent()) return;
+      if (opts.lifecycle && !opts.lifecycle.isCurrent()) {
+        if (this.restartCutoff && event.kind === "agent-text") opts.onCutoffText?.(event);
+        return;
+      }
       if (event.kind === "submission-evidence") {
         opts.lifecycle?.onSubmissionEvidence?.(event.evidence);
         return;
@@ -10735,6 +10772,10 @@ export class Orchestrator {
       };
       if (streaming && style === "messages") {
         let streamIndex = attempt?.deliveryPayload?.kind === "messages" ? attempt.deliveryPayload.texts.length : 0;
+        if (attempt && effectiveSession === "live") {
+          this.store.turnAttempts.startStreamHandoff(attempt.id, streamIndex);
+          this.trackStreamText(attempt.id);
+        }
         msgRenderer = new StreamingMessageRenderer(
           async (text) => {
             if (!this.queueFenceCurrent(queueFence)) {
@@ -10767,6 +10808,7 @@ export class Orchestrator {
                 notice,
                 preferredRoot: isolatedWorkerCwd,
               });
+              this.notePostedFence(attempt?.id, fence);
               return true;
             },
           }
@@ -10918,14 +10960,17 @@ export class Orchestrator {
                   event.text
                 );
               }
-              if (msgRenderer) msgRenderer.feed(event.text);
-              else if (cardRenderer) cardRenderer.feed(event.text);
+              if (msgRenderer) {
+                if (attempt) this.hearStreamText(attempt.id, event);
+                msgRenderer.feed(event.text);
+              } else if (cardRenderer) cardRenderer.feed(event.text);
             }
             if (statusPanel && (event.kind === "tool-start" || event.kind === "tool-update")) {
               toolSeen = true;
             }
             statusPanel?.handleEvent(event);
           },
+          onCutoffText: (event) => { if (attempt) this.hearStreamText(attempt.id, event); },
           // Drain trailing text that lands after the prompt RPC resolves, so the
           // done-file holds the whole answer rather than a truncated one.
           awaitIdle: true,
@@ -15984,6 +16029,7 @@ export class Orchestrator {
       return true;
     }
 
+    const handoff = this.store.turnAttempts.streamHandoff(attempt.id);
     let child;
     let recoveryRuntime: AgentRuntime | undefined;
     let recoveryRecord: SessionRecord | undefined;
@@ -15998,11 +16044,13 @@ export class Orchestrator {
           this.router.releaseRecoveryRuntime(recoveryRecord.id, cached);
         }
       }
+      const acked = Number.isSafeInteger(snapshot.outputAckedThrough) ? snapshot.outputAckedThrough : undefined;
+      // The last ack may not have arrived; never replay what is in the saved text.
+      const read = handoff?.submissionId === binding.submissionId ? handoff.seq ?? 0 : 0;
+      const afterSeq = read ? Math.max(acked ?? 0, read) : acked;
       child = mux.adopt(binding.slot, {
         allowAppTraffic: true,
-        ...(Number.isSafeInteger(snapshot.outputAckedThrough)
-          ? { afterSeq: snapshot.outputAckedThrough }
-          : {}),
+        ...(afterSeq !== undefined ? { afterSeq } : {}),
       });
       if (recoveryRecord) {
         recoveryRuntime = this.router.adoptRecoveryRuntime(
@@ -16045,10 +16093,18 @@ export class Orchestrator {
     const recordedStream = attempt.deliveryPayload?.kind === "messages" && attempt.deliveryPayload.stream
       ? attempt.deliveryPayload : undefined;
     const adoptedChunks: string[] = [...(recordedStream?.texts ?? [])];
-    const recordedChunks = [...adoptedChunks];
+    if (handoff?.text !== undefined) this.store.turnAttempts.dropStreamText(attempt.id);
+    // This prompt's parts; a continued turn also carries an earlier prompt's.
+    const recordedChunks = adoptedChunks.slice(handoff?.from ?? 0);
+    // What the stopping controller read, and which of it that controller never posted.
+    const heard = handoff?.submissionId === binding.submissionId && handoff.text !== undefined
+      ? { chunks: [handoff.text], links: handoff.links ?? [] } : undefined;
+    const unsent = heard ? handoff!.text!.slice(coveredThrough(handoff!.text!, recordedChunks)) : "";
+    // Fences and files already sent after the last recorded part.
+    const alreadyPosted = (handoff?.fences ?? []).filter(f => f.after >= adoptedChunks.length).map(f => f.key);
     // The previous controller read text but recorded none of it, so only the
     // bridge's result still has the opening. Hold new text and post the whole reply from there.
-    const openingHeld = recordedChunks.length === 0 && attempt.submissions?.some(entry =>
+    const openingHeld = !heard && adoptedChunks.length === 0 && attempt.submissions?.some(entry =>
       entry.id === binding.submissionId && entry.observedUpdateTypes.includes("agent_message_chunk"));
     let heldText = "";
     const withHeldText = (text: string): string => text.includes(heldText.trim()) ? text
@@ -16077,6 +16133,12 @@ export class Orchestrator {
         {
           logger: this.logger.child({ thread: target.id, turn: attempt.id }),
           handleFence: async (fence, notice) => {
+            const posted = alreadyPosted.indexOf(fenceKey(fence));
+            if (posted >= 0) {
+              alreadyPosted.splice(posted, 1);
+              if (fence.lang === ATTACH_FENCE_LANG) attachedFiles.add(fence.content.trim());
+              return true;
+            }
             // Recorded among the text around it, so the whole reply goes out in order.
             if (openingHeld && collectOnly) {
               await deliver(`\`\`\`${fence.lang}\n${fence.content}\n\`\`\`${notice ? `\n${notice}` : ""}`);
@@ -16092,11 +16154,20 @@ export class Orchestrator {
               turnOrigin: attempt.spec,
               notice,
             });
+            this.notePostedFence(attempt.id, fence);
             return true;
           },
         }
       );
       const renderer = adoptedRenderer;
+      // Also with nothing saved, so a later restart hands over what this controller reads.
+      if (heard || (!openingHeld && !this.turnText.has(attempt.id))) this.trackStreamText(attempt.id, heard);
+      if (heard) {
+        // Ahead of the replay. The result has no link text, so it is matched without it.
+        adoptedText = heard.links.reduce((text, link) => text.replace(link, ""), unsent);
+        renderer.feed(unsent && adoptedChunks.length === 0 && binding.modelFallbackNotice
+          ? `${binding.modelFallbackNotice}\n\n${unsent}` : unsent);
+      }
       recoveryRuntime.onEvent(async (event) => {
         adoptedPanel?.handleEvent(event);
         switch (event.kind) {
@@ -16104,6 +16175,7 @@ export class Orchestrator {
             if (event.severity === "error") await this.adapter.sendMessage(target, `❗ ${formatAgentNotice(event)}`);
             return;
           case "agent-text":
+            this.hearStreamText(attempt.id, event);
             // The bridge's result has no link text, so it would never match there.
             if (!event.fromLink) {
               if (openingHeld) { heldText += event.text; return; }
@@ -16212,17 +16284,24 @@ export class Orchestrator {
       }
       if (adoptedRenderer) {
         await adoptedRenderer.whenIdle();
-        let through = 0;
-        for (const text of recordedChunks) {
-          const start = result.text.indexOf(text, through);
-          if (start < 0) break;
-          through = start + text.length;
-        }
-        const start = adoptedText ? result.text.indexOf(adoptedText, through) : through;
-        if (start >= 0) through = start + adoptedText.length;
-        const unseen = openingHeld ? withHeldText(result.text) : result.text.slice(through);
+        // The runtime shows a compaction notice as state, not text, but the result keeps it.
+        const plain = result.text.replace(/Compacting\.\.\./g, "");
+        const reply = !result.text.includes(adoptedText) && plain.includes(adoptedText) ? plain : result.text;
+        const covered = coveredThrough(reply, recordedChunks);
+        // The text rendered since the restart ends the reply, so match its last occurrence.
+        const start = adoptedText ? reply.lastIndexOf(adoptedText) : covered;
+        // Read before the restart and never posted. Late is better than lost.
+        const gap = openingHeld || start <= covered ? "" : reply.slice(covered, start);
+        const through = start < 0 ? covered : Math.max(covered, start + adoptedText.length);
+        const unseen = openingHeld ? withHeldText(result.text) : reply.slice(through);
         catchingUp = start < 0;
-        if (unseen) adoptedRenderer.feed(!adoptedText && recordedChunks.length === 0 && binding.modelFallbackNotice
+        if (gap.trim()) {
+          this.logger.warn({ thread: target.id, turn: attempt.id, chars: gap.length },
+            "posting text the reply skipped at the restart");
+          await adoptedRenderer.breakOff();
+          adoptedRenderer.feed(gap);
+        }
+        if (unseen) adoptedRenderer.feed(!adoptedText && adoptedChunks.length === 0 && binding.modelFallbackNotice
           ? `${binding.modelFallbackNotice}\n\n${unseen}` : unseen);
         collectOnly = true;
         await adoptedRenderer.finalize();
@@ -16985,6 +17064,27 @@ export class Orchestrator {
       file = await this.sendDeliveryPart(channel, part.payload, part.nonce, turnOrigin);
     }
     return file;
+  }
+
+  private trackStreamText(attemptId: string,
+    heard: { chunks: string[]; links: string[] } = { chunks: [], links: [] }): void {
+    this.turnTextSettled ??= this.store.turnAttempts.onSettled(id => this.turnText.delete(id));
+    this.turnText.set(attemptId, heard);
+  }
+
+  private hearStreamText(attemptId: string, event: { text: string; fromLink?: true }): void {
+    const heard = this.turnText.get(attemptId);
+    if (!heard) return;
+    heard.chunks.push(event.text);
+    if (event.fromLink) heard.links.push(event.text);
+    // Text still in the pipe when the cutoff landed.
+    if (this.restartCutoff) this.saveStreamText(attemptId, heard);
+  }
+
+  private saveStreamText(attemptId: string, heard: { chunks: string[]; links: string[]; seq?: number }): void {
+    const recovery = this.store.turnAttempts.get(attemptId)?.remoteRecovery;
+    if (recovery && heard.chunks.length) this.store.turnAttempts.saveStreamText(attemptId,
+      recovery.submissionId, heard.chunks.join(""), heard.links, heard.seq);
   }
 
   private async sendStreamAttemptText(attempt: TurnAttempt, channel: ChannelRef, text: string, index: number): Promise<void> {
@@ -20094,6 +20194,10 @@ export class Orchestrator {
   }
 
   /** Render a fence through the shared directive and plugin paths. */
+  private notePostedFence(attemptId: string | undefined, fence: CompletedFence): void {
+    if (attemptId) this.store.turnAttempts.recordPostedFence(attemptId, fenceKey(fence));
+  }
+
   private async emitClosedFence(
     channel: ChannelRef,
     fence: CompletedFence,

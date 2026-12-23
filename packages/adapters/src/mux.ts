@@ -388,8 +388,19 @@ export function makeMux(opts: {
     }
   }
 
+  /** Slots this controller has stopped reading; the next one replays them. */
+  const heldSlots = new Set<number>();
+  function holdOutput(slot: number): number | undefined {
+    heldSlots.add(slot);
+    // Ack now, so the replay starts right after what was read.
+    const through = outputCursor.get(slot);
+    if (through) void sendCmd("ackOutput", { slot, throughSeq: through }).catch(() => {});
+    return through;
+  }
+
   function applySlotFrame(msg: MuxMsg): void {
     if (msg.slot === undefined) return;
+    if (typeof msg.seq === "number" && heldSlots.has(msg.slot)) return;
     const entry = slots.get(msg.slot);
     if (!entry || entry.killed) return;
     if (entry.heldFrames) {
@@ -699,7 +710,7 @@ export function makeMux(opts: {
                 gap?: { afterSeq: number; firstAvailableSeq: number; droppedFrames: number };
               }) => {
                 const live = slots.get(slot);
-                if (live !== entry || live.killed) return;
+                if (live !== entry || live.killed || heldSlots.has(slot)) return;
                 // The gap is reported BEFORE the frames it precedes, so a
                 // consumer sees the discontinuity in the right order rather
                 // than discovering it after acting on what followed.
@@ -956,7 +967,7 @@ export function makeMux(opts: {
       }) => {
         const live = slots.get(slot);
         // A detached replay cannot affect a later binding of this slot.
-        if (live !== entry || live.killed) return;
+        if (live !== entry || live.killed || heldSlots.has(slot)) return;
         if (reply?.gap) opts.onOutputGap?.(slot, reply.gap);
         const sessionFrame = reply?.frames?.findLast(frame => frame.type === "session" && frame.session);
         for (const frame of reply?.frames ?? []) {
@@ -1101,5 +1112,5 @@ export function makeMux(opts: {
     return entry?.fake === child && !entry.killed && entry.holdStdin;
   }
 
-  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn };
+  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn, holdOutput };
 }

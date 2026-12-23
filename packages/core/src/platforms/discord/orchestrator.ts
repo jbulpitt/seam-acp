@@ -16967,12 +16967,13 @@ export class Orchestrator {
    * Recovery assumes one controller per DATA_DIR to avoid duplicate continuations. */
   async recoverInterruptedTurns(): Promise<void> {
     this.loadResumeLookupRetries();
-    // A pre-prompt Cancel may commit while its controller is exiting.
-    for (const attempt of this.store.turnAttempts.list("cancelled")) {
-      const state = attempt.statusCardState?.status.input.state;
-      if (attempt.source === "dispatch" && !attempt.promptStarted && (state === "Working" || state === "Waiting")) {
-        await this.renderPersistedAttemptCard(attempt);
-      }
+    // A controller can stop between a job finishing and its card's last edit.
+    // Not awaited: many edits are slow, and admission does not depend on them.
+    const unpainted = this.store.turnAttempts.listUnpaintedCards();
+    if (unpainted.length > 0) {
+      this.trackContinuation((async () => {
+        for (const attempt of unpainted) await this.renderPersistedAttemptCard(attempt);
+      })());
     }
     await this.recoverScheduledOutput();
     const enabled = this.config.SEAM_TURN_RESUME_ENABLED === true;

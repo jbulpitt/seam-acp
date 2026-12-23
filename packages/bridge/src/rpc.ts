@@ -186,9 +186,11 @@ async function dispatchAdapter(
           )
         : undefined;
     const transportedMcpServers = assertTransportableRemoteMcpServers(params.mcpServers);
-    const absentMcpServers = await absentLoopbackServers(transportedMcpServers);
-    if (absentMcpServers.length > 0) {
-      console.error(`[bridge] slot ${slot}: leaving out ${absentMcpServers.join(", ")}; nothing is listening at that loopback address on this host`);
+    const absent = await absentLoopbackServers(transportedMcpServers);
+    const absentMcpServers = absent.map((server) => server.name);
+    if (absent.length > 0) {
+      const left = absent.map((server) => `${server.name} at ${server.address}`).join(", ");
+      console.error(`[bridge] slot ${slot}: leaving out ${left}; nothing is listening there on this host`);
     }
     const availableMcpServers = transportedMcpServers.filter((server) => !absentMcpServers.includes(server.name));
     const projectMcpServers = readProjectMcpServers({

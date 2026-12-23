@@ -13,19 +13,20 @@ function refused(host: string, port: number): Promise<boolean> {
 }
 
 /**
- * Names of the loopback servers with nothing listening on this host: the controller
- * lists its own, and only some hosts run them. seam-mcp is addressed per host.
+ * The loopback servers with nothing listening on this host: the controller lists
+ * its own, and only some hosts run them. seam-mcp is addressed per host.
+ * `address` is host and port only; a full URL could carry a token.
  */
-export async function absentLoopbackServers(servers: readonly McpServer[]): Promise<string[]> {
-  const names = await Promise.all(servers.map(async (server) => {
+export async function absentLoopbackServers(servers: readonly McpServer[]): Promise<Array<{ name: string; address: string }>> {
+  const absent = await Promise.all(servers.map(async (server) => {
     if (server.name === "seam-mcp" || !("url" in server) || !URL.canParse(server.url)) return undefined;
     const url = new URL(server.url);
     const host = url.hostname.replace(/^\[|\]$/g, "");
     if (host !== "localhost" && host !== "::1" && !/^127(\.\d+){3}$/.test(host)) return undefined;
     const port = Number(url.port) || (url.protocol === "https:" ? 443 : 80);
-    return await refused(host, port) ? server.name : undefined;
+    return await refused(host, port) ? { name: server.name, address: `${url.hostname}:${port}` } : undefined;
   }));
-  return names.filter((name) => name !== undefined);
+  return absent.filter((server) => server !== undefined);
 }
 
 /** Enrich a complete ACP line in the child that retains its input across detach. */

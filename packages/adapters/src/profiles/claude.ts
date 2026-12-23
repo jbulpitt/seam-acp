@@ -24,6 +24,7 @@ import {
   resolveClaudeDefaultModel,
   type ClaudeCatalogProbe,
 } from "./claude-catalog.js";
+import { claudeProjectSlug } from "../claude-project-slug.js";
 import type { SessionSummary, SessionSummaryLine } from "../session-manager.js";
 import { CLAUDE_FAST_MODE } from "../fast-mode.js";
 import { redactProbeText } from "../probe-process.js";
@@ -128,36 +129,11 @@ export function claudeNoModelConfigError(agentId = "claude"): Error {
   return err;
 }
 
-/**
- * Resolve the Claude Code projects directory for a given cwd. Claude Code's
- * slug algorithm replaces both `/` and `.` with `-`, but our naive
- * `cwd.replace(/\//g, "-")` leaves dots intact. When the cwd contains a dot
- * (e.g. `.od`), the computed slug won't match the directory on disk.
- *
- * Fast path: if the computed slug exists, use it. Otherwise scan all project
- * dirs and match with a normalised comparison (dots→dashes, collapse runs).
- */
 async function resolveProjectDir(claudeDir: string, cwd: string): Promise<string> {
-  const slug = cwd.replace(/\//g, "-");
-  const computed = path.join(claudeDir, "projects", slug);
-  try {
-    await fsp.access(computed);
-    return computed;
-  } catch { /* try scan */ }
-
-  const projectsRoot = path.join(claudeDir, "projects");
-  let entries: string[];
-  try {
-    entries = await fsp.readdir(projectsRoot);
-  } catch {
-    return computed;
-  }
-
-  const norm = (s: string) =>
-    s.toLowerCase().replace(/\./g, "-").replace(/-+/g, "-");
-  const target = norm(slug);
-  const match = entries.find((e) => norm(e) === target);
-  return match ? path.join(projectsRoot, match) : computed;
+  // Claude Code names the folder after its process cwd, which has symlinks resolved.
+  const real = await fsp.realpath(cwd).catch(() => cwd);
+  const name = claudeProjectSlug(process.platform === "darwin" ? real.normalize("NFC") : real);
+  return path.join(claudeDir, "projects", name);
 }
 
 /**

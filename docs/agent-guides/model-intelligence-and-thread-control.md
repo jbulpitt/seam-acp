@@ -143,9 +143,17 @@ Discord reconstruction after any configuration change and is valid by itself.
   agent/model/effort, so a coordinator can verify the target without waking it.
   See "Reading a thread name" below.
 - **Reset is reported, not assumed.** Switching **agent** always starts a fresh
-  session (context lost). Each model's adapter-owned catalog entry declares
-  whether switching it is live, reloads the runtime while preserving context,
-  or requires a fresh session. Switching **effort** never resets the ACP
+  session (context lost). Switching only the **model** depends on the agent, as
+  declared in its catalog rows:
+  - Copilot applies it live; the conversation is kept.
+  - Claude and Antigravity restart the runtime and load the same session; the
+    conversation is kept. A change made during a reply applies to the next turn.
+    Claude with Fast mode on starts a fresh session instead.
+  - Codex, Ollama Cloud and Grok start a fresh session; context is lost. For
+    Codex and Ollama Cloud, a loaded session has not been shown to take a new
+    model.
+
+  Switching **effort** never resets the ACP
   session. Config-option agents update live; metadata/spawn-argument agents
   reload the runtime process with their ACP session and conversation context preserved.
   The result distinguishes `sessionReset` from `runtimeReloaded`.

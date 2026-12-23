@@ -457,7 +457,7 @@ describe("#236 honest default semantics", () => {
       provider: "architectural-outlier",
       defaultModel,
       models: () => models,
-      adapterVersion: 1,
+      adapterVersion: 1, applicationMode: "freshSession",
     });
 
   it("fails candidate construction instead of silently promoting row zero", async () => {
@@ -479,7 +479,7 @@ describe("#236 honest default semantics", () => {
         { modelId: "default", name: "Recommended" },
         { modelId: "quasar", name: "Quasar" },
       ],
-      adapterVersion: 1,
+      adapterVersion: 1, applicationMode: "freshSession",
     }).fetch();
     validateCandidate(built);
     const alias = built.models.find((m) => m.id === "default")!;
@@ -821,7 +821,7 @@ describe("#236 configured defaults resolve by id or declared alias, collision-sa
       provider: "architectural-outlier",
       defaultModel,
       models: () => models,
-      adapterVersion: 1,
+      adapterVersion: 1, applicationMode: "freshSession",
     }).fetch();
 
   it("resolves a default that names a row's DECLARED alias", async () => {

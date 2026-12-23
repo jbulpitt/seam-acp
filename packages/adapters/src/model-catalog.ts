@@ -196,6 +196,9 @@ export function decodeCatalogSelection(
   return null;
 }
 
+/** Claude and Antigravity, whose catalogs named no application mode before adapter version 5. */
+const OMITTED_MODE_PROVIDERS = new Set(["anthropic", "claude-compatible", "vertex", "google-antigravity", "google-cloud"]);
+
 /**
  * Normalize a durably stored candidate forward to the current schema version.
  *
@@ -205,6 +208,10 @@ export function decodeCatalogSelection(
  * snapshot written by a newer build that this build can still read must not be
  * corrupted by round-tripping through here.
  *
+ * Claude and Antigravity catalogs from before adapter version 5 say
+ * `freshSession` only because none was named (#1342); they read as `reload`.
+ * That covers rows stored by an older build and fetches from an older bridge.
+ *
  * Returns null when the snapshot is too old to understand, which the caller
  * treats as "ignore this row", never as "delete it".
  */
@@ -213,7 +220,9 @@ export function upgradeCatalogCandidate(candidate: AdapterCatalogCandidate): Ada
   if (!Number.isInteger(version)) return null;
   if (version < MODEL_CATALOG_MIN_SUPPORTED_SCHEMA_VERSION) return null;
   if (version > MODEL_CATALOG_SCHEMA_VERSION) return null;
-  return candidate;
+  if (candidate.adapterVersion >= 5 || !OMITTED_MODE_PROVIDERS.has(candidate.scope?.provider)) return candidate;
+  return { ...candidate, models: candidate.models.map((model) =>
+    model.applicationMode === "freshSession" ? { ...model, applicationMode: "reload" as const } : model) };
 }
 
 /**
@@ -423,7 +432,8 @@ export function manifestCatalogSource(opts: {
     selectionDefault?: string;
   };
   adapterVersion: number;
-  applicationMode?: CatalogApplicationMode;
+  /** How a model change reaches a session. Required: a default once reset Claude's and Antigravity's (#1342). */
+  applicationMode: CatalogApplicationMode;
   source?: string;
 }): AdapterCatalogSource {
   const scope = manifestCatalogScope(opts);
@@ -477,7 +487,7 @@ export function manifestCatalogSource(opts: {
           effort,
           pricingCategory: raw.pricingCategory ?? null,
           compatibility: raw.compatibility ?? null,
-          applicationMode: opts.applicationMode ?? "freshSession",
+          applicationMode: opts.applicationMode,
           bindings: choices.map((choice) => ({
             model: raw.modelId,
             effort: choice.id,

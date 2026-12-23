@@ -840,6 +840,8 @@ export function makeCodexProfile(opts: {
             defaultModel: live.defaultModel!,
             models: () => models,
             adapterVersion: AGENT_ADAPTER_VERSION,
+            // Not shown to take a new model on a loaded session.
+            applicationMode: "freshSession",
             source: "codex-acp-app-server",
           }).fetch();
           candidate.sourceVersion = runtimeVersion;
@@ -861,6 +863,8 @@ export function makeCodexProfile(opts: {
             choices: catalogEffort.levels,
           },
           adapterVersion: AGENT_ADAPTER_VERSION,
+          // Ollama Cloud and other providers on this harness, as above.
+          applicationMode: "freshSession",
           source: opts.staticModels?.length ? "validated-manifest" : "codex-model-cache",
         }).fetch();
         candidate.sourceVersion = snapshot.sourceVersion;

@@ -26,7 +26,7 @@ afterEach(() => { vi.restoreAllMocks(); for (const dir of dirs.splice(0)) fs.rmS
 async function candidate(limit?: number, identity = "account-a"): Promise<AdapterCatalogCandidate> {
   const source = manifestCatalogSource({ provider: "google-antigravity", backend: "agy-native-language-server-v1",
     credentialProfile: `antigravity-oauth:${identity}`, policy: "durable-test", defaultModel: "argon-high",
-    source: "agy-models", adapterVersion: 4,
+    source: "agy-models", adapterVersion: 4, applicationMode: "reload",
     models: () => [{ modelId: "argon-high", name: "Argon 4", ...(limit ? { contextLimit: limit } : {}) }],
   });
   const result = await source.fetch();

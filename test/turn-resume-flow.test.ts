@@ -607,6 +607,33 @@ describe("watcher recoverStale vs resumeEnabled", () => {
     expect(body.prompt).toBe("do the overnight git push");
   });
 
+  it.each([["remote-b", "remote-b"], [undefined, "remote-a"]])(
+    "a resumed handoff leaves a running agent's host on the thread (agent on %s, #1299)",
+    async (running, expected) => {
+    const spec = handoffSpec({ location: "remote-a", createdUtc: new Date().toISOString() });
+    await seedInterrupted(spec);
+    const { orch } = makeOrch({ enabled: true });
+    const markSessionBridge = vi.fn();
+    orch.setBridgeHub({
+      isBridgeReady: () => true,
+      onBridgeReady: () => () => {},
+      markSessionBridge,
+      defaultCwdForLocation: () => "/remote/workspace",
+      get: () => ({ mux: {} }),
+      mcpServersForBridgeSpawn: () => undefined,
+    } as any);
+    vi.spyOn((orch as any).router, "runtimeLocation").mockReturnValue(running);
+    (orch as any).dispatchWatcher = { listStaleRunning: async () => [spec] };
+    (orch as any).waitForResumeHost = async () => "ready";
+    (orch as any).dispatchContinuationRefusal = async () => undefined;
+    (orch as any).requestDispatchContinuation = vi.fn(async () => undefined);
+
+    await orch.recoverInterruptedTurns();
+
+    expect((orch as any).requestDispatchContinuation).toHaveBeenCalledOnce();
+    expect(markSessionBridge).toHaveBeenCalledWith("discord:thread-worker", expected);
+  });
+
   it.each(["codex", "grok"])(
     "waits for bridge readiness, then resumes recorded remote %s capability-first (#421)",
     async (agentId) => {

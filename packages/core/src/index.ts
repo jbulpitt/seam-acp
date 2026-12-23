@@ -1161,33 +1161,13 @@ async function main(): Promise<void> {
         if (!bridgeHub) throw new Error("bridge hub is not available");
         return bridgeHub.hostExec(input.host, input);
       },
-      hostPush: async (record, input) => {
+      hostPush: async (record, input, callerHost) => {
         if (!bridgeHub) throw new Error("bridge hub is not available");
-        const sourceHost = bridgeHub.sessionBridgeId(record.id);
-        if (!sourceHost) throw new Error("calling agent session has no bridge host");
-        const file = await bridgeHub.readHostFile(sourceHost, input.from);
-        const written = await bridgeHub.writeHostFile(input.host, input.to, file.bytesBase64);
-        if (written.size !== file.size) throw new Error("host push byte count mismatch");
-        return {
-          sourceHost,
-          targetHost: input.host,
-          bytes: written.size,
-          path: written.path,
-        };
+        return bridgeHub.hostPush(record.id, input, callerHost);
       },
-      hostPull: async (record, input) => {
+      hostPull: async (record, input, callerHost) => {
         if (!bridgeHub) throw new Error("bridge hub is not available");
-        const targetHost = bridgeHub.sessionBridgeId(record.id);
-        if (!targetHost) throw new Error("calling agent session has no bridge host");
-        const file = await bridgeHub.readHostFile(input.host, input.from);
-        const written = await bridgeHub.writeHostFile(targetHost, input.to, file.bytesBase64);
-        if (written.size !== file.size) throw new Error("host pull byte count mismatch");
-        return {
-          sourceHost: input.host,
-          targetHost,
-          bytes: written.size,
-          path: written.path,
-        };
+        return bridgeHub.hostPull(record.id, input, callerHost);
       },
       // #58 P2/P3: propose-then-confirm mutation. The orchestrator validates,
       // renders the confirm card, and applies only on a human click (D5),

@@ -8303,8 +8303,9 @@ export class Orchestrator {
     });
     // Same host as park time — never fall back to @local if the thread
     // preset moved (D4 / #85). startRuntime still re-reads the preset;
-    // this pins the in-memory session→bridge map for the inject.
-    bindSessionLocation(this.bridgeHub, record.id, parked.location);
+    // this pins the in-memory session→bridge map for the inject. A running
+    // agent keeps its own host.
+    bindSessionLocation(this.bridgeHub, record.id, this.router.runtimeLocation(record.id) ?? parked.location);
     const cwd = this.effectiveCwd(record);
     const pathLines: string[] = [];
     const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
@@ -16469,8 +16470,10 @@ export class Orchestrator {
             await this.abandonDispatchSpec(spec, "bridge not ready (past max-age)");
             return;
           }
-          bindSessionLocation(this.bridgeHub, this.recordForChannel(spec.target, spec.targetPlatform)?.id
-            ?? makeSessionId(this.platformForDispatch(spec), spec.target), loc);
+          const sessionId = this.recordForChannel(spec.target, spec.targetPlatform)?.id
+            ?? makeSessionId(this.platformForDispatch(spec), spec.target);
+          // A running agent keeps the thread's entry on its own host.
+          bindSessionLocation(this.bridgeHub, sessionId, this.router.runtimeLocation(sessionId) ?? loc);
           const refusal = await this.requestDispatchContinuation(spec, false, onLookupFailure);
           if (refusal) await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
         })());

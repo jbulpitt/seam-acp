@@ -22,7 +22,7 @@ import type { ThreadPreset } from "../packages/core/src/config.js";
 import type { ChoiceInteraction, IncomingMessage } from "../packages/core/src/platforms/chat-adapter.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
-import { localBridgeWiring } from "./local-bridge-fixture.js";
+import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
 import * as owners from "../packages/core/src/core/dispatch/process-owner.js";
 import { acceptReauthWait } from "../packages/core/src/core/reauth-negotiation.js";
 
@@ -129,6 +129,7 @@ interface Harness {
   orch: Orchestrator;
   calls: AcpCalls;
   adapter: { sendMessage: ReturnType<typeof vi.fn> };
+  connectHub(): void;
 }
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -141,12 +142,12 @@ function harness(location: "local" | "bridge-a", mode: AcpMode, logger = silent)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-302-runtime-"));
   const store = new SessionStore(path.join(dir, "seam.db"));
   const calls: AcpCalls = { authRequired: true, initialized: 0, loads: [], news: 0, prompts: [], rejectedPrompts: [], children: [] };
-  const agentId = mode === "codex-auth" ? "codex" : "claude";
+  const agentId = mode === "codex-auth" ? "codex" : mode === "agy-fallback-auth" ? "agy" : "claude";
   const profile = {
     id: agentId,
     ...(agentId === "codex" ? { classifyError: classifyCodexError } : {}),
     ...(mode.startsWith("claude-prompt-auth") ? { classifyError: classifyClaudeError } : {}),
-    ...(mode === "agy-fallback-auth" ? { harness: "agy", classifyError: classifyClaudeError } : {}),
+    ...(mode === "agy-fallback-auth" ? { classifyError: classifyClaudeError, catalog: { scope: () => undefined } } : {}),
     displayName: "Synthetic Claude",
     defaultModel: MODEL,
     staticModels: [{ modelId: MODEL, name: "Opus" }],
@@ -161,9 +162,10 @@ function harness(location: "local" | "bridge-a", mode: AcpMode, logger = silent)
   store.upsert({ id: `discord:${THREAD}`, platform: "discord", channelRef: THREAD, parentRef: PARENT,
     agentId, acpSessionId: RECORDED, repoPath: dir, configJson: JSON.stringify({ model: MODEL }),
     createdUtc: now, updatedUtc: now });
+  const wiring = localBridgeWiring(profile);
   const router = new SessionRouter({ logger: silent, store, profiles: [profile], modelCatalog: catalog,
     defaultAgentId: agentId, defaultModel: MODEL, defaultPermissionMode: "deny",
-    threadPresets, defaultCwd: dir, seamMcp: localBridgeWiring(profile),
+    threadPresets, defaultCwd: dir, seamMcp: wiring,
     ...(mode === "hang-load" || mode === "hang-load-once" ? { sessionLoadTimeoutMs: 25 } : {}) });
   (router as any).startFailureCooldownMs = 0;
   if (location !== "local") {
@@ -191,7 +193,9 @@ function harness(location: "local" | "bridge-a", mode: AcpMode, logger = silent)
       SEAM_DISPATCH_STATUS_PANEL: false, channelPresets: new Map(), threadPresets,
       bridgePresets: new Map(), REPO_EMOJIS: new Map() } as any });
   cleanups.push(async () => { await router.disposeAll(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  return { dir, store, router, orch, calls, adapter };
+  // Isolated jobs spawn through the hub, not the session router.
+  const connectHub = () => orch.setBridgeHub(localBridgeHub([profile], dir, wiring));
+  return { dir, store, router, orch, calls, adapter, connectHub };
 }
 
 function seedPromptedAttempt(h: Harness, promptStarted = true, providerIdentity?: string, attachmentsJson = "[]"): string {
@@ -201,7 +205,7 @@ function seedPromptedAttempt(h: Harness, promptStarted = true, providerIdentity?
   const record = h.store.get(`discord:${THREAD}`)!;
   h.store.admitInbound({ messageId: "msg-302", platform: "discord", channelRef: THREAD,
     parentRef: PARENT, sessionRecordId: record.id, authorId: "human", authorName: "Human",
-    text: ORIGINAL, attachmentsJson, createdUtc: new Date().toISOString(),
+    text: ORIGINAL, attachments: JSON.parse(attachmentsJson), createdUtc: new Date().toISOString(),
     expectedAcpSessionId: RECORDED, preemptive: false } as never);
   const described = h.router.describeConfig(record);
   const { lastContextUsage: _usage, ...identityConfig } = h.store.readConfig(record);
@@ -517,6 +521,7 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
 
   it("reloads a parked isolated ingest job's session and sends the request", async () => {
     const h = harness("local", "claude-prompt-auth");
+    h.connectHub();
     const spec = { id: "parked-ingest", target: "ingest:fixture", kind: "ingest" as const,
       session: "isolated" as const, agentId: "claude", location: "local", prompt: ORIGINAL,
       createdUtc: new Date().toISOString() };

@@ -198,7 +198,10 @@ describe("reauth card click", () => {
     expect(after.spec.prompt).toBe("ORIGINAL-BRIEF-DO-NOT-REPLAY");
     const story = recoveryStory(recoveryFactsFromAttempt(after));
     expect(story.prompt.startsWith("continue\n")).toBe(true);
-    expect(story.prompt).not.toContain("ORIGINAL-BRIEF-DO-NOT-REPLAY");
+    // A started prompt is only quoted back, so the model can finish it (#1213).
+    if (promptStarted) expect(story.prompt).toContain("The request:\n\n> ORIGINAL-BRIEF-DO-NOT-REPLAY");
+    else expect(story.prompt).not.toContain("ORIGINAL-BRIEF-DO-NOT-REPLAY");
+    expect(story.note).not.toContain("ORIGINAL-BRIEF-DO-NOT-REPLAY");
     expect(story.prompt).not.toContain(CODE);
     expect(replies.join("\n")).toContain(promptStarted
       ? "original prompt is not sent again" : "pending prompt will be sent once");

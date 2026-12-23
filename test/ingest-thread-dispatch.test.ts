@@ -1796,4 +1796,10 @@ describe("dispatched work keeps the limits of the turn that started it", () => {
     expect(await f.orch.createChoice(caller,
       { title: "Next", options: [{ label: "Go", kind: "prompt", payload: "go" }] })).toMatchObject({ ok: true });
   });
+
+  it("index.ts gives the MCP server both lookups", () => {
+    const source = fs.readFileSync(new URL("../packages/core/src/index.ts", import.meta.url), "utf8");
+    expect(source).toContain("restrictsWork: (caller) => orchestrator.restrictsWork(caller),");
+    expect(source).toContain("currentSpeakerId: (record) => orchestrator.speakerFor(record),");
+  });
 });

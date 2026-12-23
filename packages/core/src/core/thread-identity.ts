@@ -5,7 +5,7 @@ import type { Logger } from "../lib/logger.js";
 import type { SessionStore } from "./session-store.js";
 import type { SessionRouter } from "./session-router.js";
 import type { SessionRecord } from "./types.js";
-import { ThreadNamerConfigStore, type ThreadNamerRecord } from "../platforms/discord/thread-namer.js";
+import { ThreadNamerConfigStore, type NamePrefix, type ThreadNamerRecord } from "../platforms/discord/thread-namer.js";
 import { createThreadNamingPlugin } from "../plugins/thread-naming/index.js";
 import type { PluginHost } from "../plugins/host.js";
 import type { NamingThread, ThreadIdentity } from "../plugins/identity-registry.js";
@@ -13,12 +13,12 @@ import type { NamingThread, ThreadIdentity } from "../plugins/identity-registry.
 /** A rename normally lands in under a second; one Discord is holding takes minutes. */
 const RENAME_WAIT_MS = 3_000;
 
-/** A title Discord has not taken yet: the newest wanted name, and the prefix to store once it lands. */
-type Title = { name: string; sent: Promise<void>; stored?: { id: string; prefix: string | null } };
+/** A title Discord has not taken yet: the newest wanted name and its prefix. `sent` is false if refused. */
+type Title = { name: string; stored?: NamePrefix; sent: Promise<boolean> };
 
-function within(work: Promise<void>, ms: number): Promise<void> {
+function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(resolve, ms);
+    const timer = setTimeout(() => resolve(undefined), ms);
     void work.then(resolve, reject).finally(() => clearTimeout(timer));
   });
 }
@@ -26,14 +26,15 @@ function within(work: Promise<void>, ms: number): Promise<void> {
 /** Controller-only projection of successful commits into ordered plugin facts. */
 export function installThreadNaming(deps: {
   config: Config; store: SessionStore; router: SessionRouter; adapter: ChatAdapter; logger: Logger; plugins: PluginHost;
-}): { ready: Promise<void>; flush(sessionId?: string): Promise<void>; presetsCommitted(channels: ReadonlySet<string>): void; titlePending(sessionId: string): boolean } {
+}): { ready: Promise<void>; flush(sessionId?: string): Promise<void>; presetsCommitted(channels: ReadonlySet<string>): void; namePending(sessionId: string): boolean; nameRefused(sessionId: string): boolean } {
   const { store, router, adapter, plugins, logger } = deps;
   const known = new Map<string, ThreadIdentity>();
   const dirty = new Map<string, string>();
   let closed = false;
   const pending = new Map<string, Promise<void>>();
-  // By thread id. The stored prefix always matches the real title, so a restart loses nothing but the wait.
+  // By thread id. The stored prefix follows each title that lands, so the two stay in step across a restart.
   const titles = new Map<string, Title>();
+  const refused = new Set<string>();
   const prefixOf = (record: SessionRecord) => {
     const held = titles.get(record.channelRef)?.stored;
     return held ? held.prefix : record.namePrefix ?? null;
@@ -41,25 +42,31 @@ export function installThreadNaming(deps: {
   // One send per thread; names wanted meanwhile replace each other and only the newest follows.
   const send = async (threadId: string, title: Title) => {
     try {
-      let sent: string;
-      do {
-        sent = title.name;
-        await adapter.renameThread!({ platform: "discord", id: threadId }, sent);
-      } while (sent !== title.name);
-      if (title.stored && !closed) store.setNamePrefix(title.stored.id, title.stored.prefix);
+      for (;;) {
+        const { name, stored } = title;
+        const landed = await adapter.renameThread!({ platform: "discord", id: threadId }, name) !== false;
+        const newest = title.name === name;
+        const shown = newest ? title.stored : stored;
+        if (!landed) { if (shown?.prefix) refused.add(threadId); }
+        else {
+          refused.delete(threadId);
+          if (shown && !closed) store.setNamePrefix(shown.id, shown.prefix);
+        }
+        if (newest) return landed;
+      }
     } finally { titles.delete(threadId); }
   };
-  const rename = async (threadId: string, name: string) => {
+  const rename = async (threadId: string, name: string, stored?: NamePrefix) => {
     let title = titles.get(threadId);
-    if (title) title.name = name;
+    // Name and prefix change together, so a match never sees one without the other.
+    if (title) Object.assign(title, { name, stored });
     else {
-      title = { name, sent: Promise.resolve() };
+      title = { name, stored, sent: Promise.resolve(true) };
       titles.set(threadId, title);
       title.sent = send(threadId, title);
       title.sent.catch(err => logger.warn({ err, threadId }, "thread rename failed"));
     }
-    // Every caller waits the same, so prefixes are stored in the order the names were asked for.
-    await within(title.sent, RENAME_WAIT_MS);
+    return await within(title.sent, RENAME_WAIT_MS) === false ? "refused" as const : "recorded" as const;
   };
   const project = (record: SessionRecord): NamingThread => {
     const config = router.describeConfig(record);
@@ -88,13 +95,14 @@ export function installThreadNaming(deps: {
           if (!adapter.getThreadLiveState) throw new Error("thread liveness check is unavailable");
           return adapter.getThreadLiveState({ platform: "discord", id });
         },
-        renameThread: async (id, name) => {
+        renameThread: async (id, name, stored) => {
           if (!adapter.renameThread) throw new Error("This platform cannot rename threads.");
-          await rename(id, name);
+          return rename(id, name, stored);
         },
+        titlePending: id => titles.has(id),
         logger,
       },
-      internal: { rules, titlePending: threadId => titles.has(threadId), setNamePrefix: (id, prefix) => {
+      internal: { rules, setNamePrefix: (id, prefix) => {
         const title = titles.get(store.get(id)?.channelRef ?? "");
         if (title) title.stored = { id, prefix };
         else store.setNamePrefix(id, prefix);
@@ -128,7 +136,8 @@ export function installThreadNaming(deps: {
   };
   return {
     ready,
-    titlePending: sessionId => titles.has(store.get(sessionId)?.channelRef ?? ""),
+    namePending: sessionId => titles.get(store.get(sessionId)?.channelRef ?? "")?.stored?.prefix != null,
+    nameRefused: sessionId => refused.has(store.get(sessionId)?.channelRef ?? ""),
     async flush(sessionId) {
       await ready;
       const started = new Map<string, Promise<void>>();

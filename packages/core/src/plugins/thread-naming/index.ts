@@ -14,8 +14,6 @@ export interface ThreadNamingPorts {
   internal: {
     rules: Pick<ThreadNamerConfigStore, "get" | "save">;
     setNamePrefix(sessionId: string, prefix: string | null): void;
-    /** Discord is still holding this thread's rename. */
-    titlePending?(threadId: string): boolean;
     get(threadId: string): Parameters<ThreadNamer["applyThreadName"]>[0] | undefined;
     all(): Array<Parameters<ThreadNamer["applyThreadName"]>[0]>;
   };
@@ -69,14 +67,12 @@ export function createThreadNamingPlugin(ports: ThreadNamingPorts): Plugin {
 
       const results = await namer.recompactChannel(record.platform, record.parentRef, options);
       const count = (status: string) => results.filter(result => result.status === status).length;
-      const held = ports.internal.all().filter(row => row.parentRef === record.parentRef && ports.internal.titlePending?.(row.channelRef)).length;
-      await invocation.reply(`Recomputed ${results.length} channel thread(s): ${count("rebuilt")} rebuilt, ${count("renamed")} renamed, ${count("unchanged")} unchanged, ${count("unmanaged") + count("roleless") + count("opted_out")} left untouched, ${count("gone")} gone, ${count("failed")} failed.${held ? ` ${held} new title(s) will follow when Discord allows it.` : ""}`);
+      await invocation.reply(`Recomputed ${results.length} channel thread(s): ${count("rebuilt")} rebuilt, ${count("renamed")} renamed, ${count("unchanged")} unchanged, ${count("unmanaged") + count("roleless") + count("opted_out")} left untouched, ${count("gone")} gone, ${count("failed")} failed.${count("pending") ? ` ${count("pending")} will follow when Discord allows it.` : ""}`);
       return;
     }
 
     const result = await namer.applyThreadName(record, options);
-    await invocation.reply(result.name && ports.internal.titlePending?.(record.channelRef)
-      ? `The title will change to ${result.name} when Discord allows it.` : renameDetail(result));
+    await invocation.reply(renameDetail(result));
   };
   const slash: SlashContribution[] = [
     { command: "seamadmin", group,
@@ -127,10 +123,12 @@ export function createThreadNamingPlugin(ports: ThreadNamingPorts): Plugin {
           if (typeof name !== "string" || !name.trim()) throw new Error("name must be a non-empty string");
           const record = current(invocation.threadId);
           if (!record) throw new Error("the calling thread no longer exists");
-          await namer.renameBase(record, name.slice(0, 100));
           const title = name.slice(0, 100);
-          return { content: [{ type: "text", text: ports.internal.titlePending?.(record.channelRef)
-            ? `This thread's title will change to ${title} when Discord allows it.` : `Renamed this thread to ${title}.` }] };
+          const { status } = await namer.renameBase(record, title);
+          const text = status === "failed" ? "Discord refused the rename; this thread's title is unchanged."
+            : status === "pending" ? `This thread's title will change to ${title} when Discord allows it.`
+            : `Renamed this thread to ${title}.`;
+          return { content: [{ type: "text", text }] };
         },
       }],
       components: [{ namespace, types: ["button", "modal"], lifetime: "persistent", access: "mutating", authorization: "config-admin",
@@ -151,6 +149,8 @@ function renameDetail(result: ApplyThreadNameResult): string {
     case "unmanaged": return "Name left untouched because its exact stored prefix boundary is unavailable. Use migrate-legacy:true for explicit cleanup.";
     case "roleless": return "Name left untouched because this thread has no resolved role.";
     case "opted_out": return "Name left untouched because automatic naming is disabled.";
+    case "pending": return `The title will change to ${result.name} when Discord allows it.`;
+    case "failed": return "Discord refused the rename; the name is unchanged.";
     case "renamed": case "rebuilt": return `${result.status === "rebuilt" ? "Rebuilt" : "Renamed"} as ${result.name}.`;
     default: return "Name already matches.";
   }

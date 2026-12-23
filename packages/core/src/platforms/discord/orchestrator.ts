@@ -7549,12 +7549,14 @@ export class Orchestrator {
       id: target.channelRef,
       ...(target.parentRef ? { parentId: target.parentRef } : {}),
     };
-    const threadTitlePending = this.identityEffects.titlePending(target.id);
-    const threadIdentityUpdated = !threadTitlePending && outcome.threadIdentityUpdated !== false;
+    const threadTitlePending = this.identityEffects.namePending(target.id);
+    const refused = !threadTitlePending && this.identityEffects.nameRefused(target.id);
+    const threadIdentityUpdated = !threadTitlePending && !refused && outcome.threadIdentityUpdated !== false;
     const presentationWarnings: string[] = [];
 
     if (!threadIdentityUpdated && !threadTitlePending) {
-      presentationWarnings.push("thread name was left untouched because its exact stored prefix boundary is unavailable");
+      presentationWarnings.push(refused ? "Discord refused the thread rename"
+        : "thread name was left untouched because its exact stored prefix boundary is unavailable");
     }
 
     const displayField = (field: { before: string; after: string; changed: boolean }) =>

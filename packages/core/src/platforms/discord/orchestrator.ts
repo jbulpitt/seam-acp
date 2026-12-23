@@ -555,6 +555,7 @@ import {
   sweepExpiredSecrets,
 } from "../../core/thread-secrets.js";
 import {
+  defaultMessagesWhileBusy,
   defaultSessionConfig,
   type ActiveProject,
   type DelegationKind,
@@ -2527,7 +2528,7 @@ export class Orchestrator {
   messagesWhileBusy(channel: ChannelRef): "interrupt" | "queue" | "inbox" {
     const record = this.store.getByChannel(channel.platform, channel.id);
     const mode = record && this.store.readConfig(record).messagesWhileBusy;
-    return mode ?? (this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt");
+    return mode ?? defaultMessagesWhileBusy(this.config.SEAM_MIDTURN_REPLY_MODE);
   }
 
   setMessagesWhileBusy(channel: ChannelRef, mode: "interrupt" | "queue"): void {
@@ -2616,6 +2617,9 @@ export class Orchestrator {
         ((busyMode === "queue" && waiting) || (!recovered && !preemptive && parkedPrompt && msg.messageId &&
           /^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
       await this.appendQueuedUserMessage(msg);
+      // The running turn may be waiting for this very answer. Close its question so the turn can end.
+      const asking = !msg.userMessageAction && preemptive && this.store.getByChannel(msg.channel.platform, channelId);
+      if (asking) await this.elicitations.cancelForSession(asking.id, "superseded", "Answered in a new message, which runs next.");
       return;
     }
 

@@ -15,7 +15,7 @@ import {
 import type { Logger } from "../lib/logger.js";
 import type { SessionStore, SessionBindingChange } from "./session-store.js";
 import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCardStyle } from "./types.js";
-import { defaultSessionConfig, resolvePermissionMode } from "./types.js";
+import { defaultMessagesWhileBusy, defaultSessionConfig, resolvePermissionMode } from "./types.js";
 import { makeSessionId } from "./session-store.js";
 import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
 import type { ChannelPreset, ThreadPreset } from "../config.js";
@@ -385,7 +385,7 @@ export class SessionRouter {
   private readonly turnStalenessBoundMs: number;
   private readonly runtimeIdleSweepMs: number;
   private readonly sessionLoadTimeoutMs: number | undefined;
-  private readonly midturnReplyMode: "abort" | "inbox";
+  private readonly midturnReplyMode: "queue" | "abort" | "inbox";
   private idleReaperTimer?: ReturnType<typeof setInterval>;
   private idleSweepInFlight = false;
 
@@ -425,7 +425,7 @@ export class SessionRouter {
     runtimeIdleSweepMs?: number;
     /** Test/embedding override forwarded to AgentRuntime. */
     sessionLoadTimeoutMs?: number;
-    midturnReplyMode?: "abort" | "inbox";
+    midturnReplyMode?: "queue" | "abort" | "inbox";
     /** #442: silence past this means a `busy` belief is stale. Derived from
      *  TURN_TIMEOUT_SECONDS by the caller; 0 disables the staleness verdict. */
     turnStalenessBoundMs?: number;
@@ -801,7 +801,7 @@ export class SessionRouter {
       fastModeDescriptor: this.getProfile(agent.value, location.value)?.fastMode,
       messagesWhileBusy: cfg.messagesWhileBusy
         ? { value: cfg.messagesWhileBusy, source: "session config" }
-        : { value: this.midturnReplyMode === "inbox" ? "inbox" : "interrupt", source: "default" },
+        : { value: defaultMessagesWhileBusy(this.midturnReplyMode), source: "default" },
       ...(effortIgnoredNote ? { effortIgnoredNote } : {}),
     };
   }

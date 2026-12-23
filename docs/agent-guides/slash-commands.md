@@ -143,9 +143,9 @@ by a blank line, `---`, and a blank line. An idle, ready session runs it once;
 new contributions after its claim form the next batch. Attachments are retained,
 including distinct files sharing a filename.
 
-In the thread config editor, **Messages while busy** defaults to **Interrupt**.
-Choose **Queue** to add ordinary busy-session messages to that same batch;
-ordinary messages also append while a batch is already waiting. Idle messages
+In the thread config editor, **Messages while busy** defaults to **Queue**:
+ordinary busy-session messages join that same batch. Choose **Interrupt** to
+replace the running turn instead. In Queue, ordinary messages also append while a batch is already waiting. Idle messages
 run normally. Changing this setting keeps ACP context, active work and pending
 text. The named field `queue-mode:on|off|default` on `/seam config set` uses
 that same setting: `on` queues, `off` interrupts, and `default` clears the
@@ -153,8 +153,9 @@ thread override. It combines with other named fields; channel scope refuses it.
 `/seam new queue-mode:on` saves the settings as soon as the thread is created,
 before adding its member. A short gap remains between Discord creating the
 thread and saving the settings. Replies and `/seam config show` report the mode.
-With no thread override, an explicitly configured global cooperative inbox mode
-still applies.
+With no thread override, the deployment's `SEAM_MIDTURN_REPLY_MODE` applies:
+`queue` (default), `abort` for Interrupt, or `inbox`. If the agent is waiting on a
+question, a queued message closes that question so the turn can end.
 
 The waiting batch card also has **Interrupt** and **Cancel**. Interrupt uses
 that batch's existing text and attachments as the replacement; there is no new

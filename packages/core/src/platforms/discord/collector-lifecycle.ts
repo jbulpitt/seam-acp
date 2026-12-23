@@ -109,7 +109,7 @@ export function expiredCardView(text: string): CardView {
  * but a late writer that never asked the lifecycle at all.
  *
  * So the result is still shown — the operator paid for it — but on a settled
- * card it is shown inert, with a note saying where the controls went. Content
+ * card it is shown inert, with the caller's note if it gives one. Content
  * after a settle is fine; CONTROLS after a settle are the bug.
  */
 export function completionView(

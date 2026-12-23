@@ -14051,7 +14051,9 @@ export class Orchestrator {
     // delivered card. `dispose` stops the collector and blocks every later
     // settle without rendering anything, which leaves the render — and its
     // failure — visible to the fallback below.
-    if (opts.mode === "terminal" && !opts.lifecycle.settled) {
+    // Read before the dispose below: settling the card ourselves is not a timeout.
+    const timedOut = opts.lifecycle.settled;
+    if (opts.mode === "terminal" && !timedOut) {
       await opts.lifecycle.dispose(opts.reason ?? "job-complete");
     }
 
@@ -14059,7 +14061,7 @@ export class Orchestrator {
     let renderFailure: string | undefined;
     const noteRenderError = (err: unknown) => { renderFailure = err instanceof Error ? err.message : String(err); };
     const paint = async (view: CardView): Promise<boolean> => {
-      const shaped = completionView(view, { settled, expiredNote: LONG_JOB_CARD_EXPIRED_NOTE });
+      const shaped = completionView(view, { settled, expiredNote: timedOut ? LONG_JOB_CARD_EXPIRED_NOTE : "" });
       if (!settled) {
         // `refresh` is a no-op once the card has settled, so this cannot
         // resurrect controls even if expiry lands between the check and here.

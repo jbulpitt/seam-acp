@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { pino } from "pino";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
-import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { dispatchDirs, enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { userQueueFixture } from "./helpers/user-message-queue.js";
 
 const all: Awaited<ReturnType<typeof userQueueFixture>>[] = [];
@@ -32,7 +34,13 @@ async function typedTurnWithReports(h: Fixture) {
   await reportsWaiting(h);
   await wait(() => expect((h.host as any).inspectChannelQueue(h.channel.id).queued).toBe(2));
 }
-const ran = (h: Fixture) => h.prompts.map(text => [...REPORTS, "REPLACEMENT", "SECOND", "ACTIVE"].find(name => text.includes(name)));
+// Waiting reports can share one prompt (#1383), so list every name in the order sent.
+const ran = (h: Fixture) => h.prompts.flatMap(text =>
+  text.match(/\b(REPORT_\d|OPENING|ACTIVE|REPLACEMENT|SECOND|WAITING_MESSAGE|DIRECTIVE)\b/g) ?? []);
+/** A `send(interrupt: true)` directive, left for the next turn to pick up. */
+const directive = (h: Fixture, prompt: string) => enqueueDispatchSpec(h.dir, { id: "directive", target: h.channel.id,
+  targetPlatform: h.channel.platform, prompt, session: "live", kind: "handoff", interrupt: { fresh: false },
+  createdUtc: "2026-01-01T00:00:09.000Z" }, h.store.turnAttempts);
 const state = (h: Fixture) => REPORTS.map(id => h.store.turnAttempts.get(id)?.state);
 async function allRanAfter(h: Fixture, before: string[]) {
   await wait(() => expect(state(h)).toEqual(["completed", "completed", "completed"]));
@@ -227,6 +235,65 @@ describe.each(["discord", "google-chat"])("%s interrupt leaves waiting reports i
     await h.message("next", "REPLACEMENT");
     await allRanAfter(h, ["ACTIVE", "REPLACEMENT"]);
     expect(h.store.turnAttempts.get("continued")?.state).toBe("cancelled");
+  });
+
+  it("and starts the message only after the abort has returned", async () => {
+    const h = await fixture(platform);
+    await dispatch(h, "running", "ACTIVE", 0);
+    void h.watcher.tick(); await h.began.promise;
+    await reportsWaiting(h, 1);
+    const abort = h.router.abortTurn.getMockImplementation()!;
+    let started: number | undefined;
+    h.router.abortTurn.mockImplementationOnce(async (...args: Parameters<typeof abort>) => {
+      const result = await abort(...args);
+      // The real abort polls the session; here the next report has had time to take the thread.
+      await new Promise(resolve => setTimeout(resolve, 100));
+      started = h.prompts.length;
+      return result;
+    });
+    await h.message("next", "REPLACEMENT");
+    await allRanAfter(h, ["ACTIVE", "REPLACEMENT"]);
+    expect(started).toBe(1);
+  });
+
+  it("and runs the interrupting message, then the waiting one, then a directive", async () => {
+    const h = await fixture(platform);
+    await dispatch(h, "running", "ACTIVE", 0);
+    void h.watcher.tick(); await h.began.promise;
+    await reportsWaiting(h, 1);
+    await directive(h, "DIRECTIVE");
+    const abort = h.router.abortTurn.getMockImplementation()!;
+    h.router.abortTurn.mockImplementationOnce(async (...args: Parameters<typeof abort>) => {
+      await h.command("q", "queue", "WAITING_MESSAGE");
+      return abort(...args);
+    });
+    await h.message("next", "REPLACEMENT");
+    await allRanAfter(h, ["ACTIVE", "REPLACEMENT", "WAITING_MESSAGE", "DIRECTIVE"]);
+  });
+
+  it("and keeps them when it interrupts a turn running in a report's place", async () => {
+    const h = await fixture(platform);
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    const prompt = h.runtime.prompt.getMockImplementation()!;
+    h.runtime.prompt.mockImplementation(async (text: string) => {
+      if (!text.includes("OPENING")) return prompt(text);
+      h.prompts.push(text);
+      await held;
+      return { stopReason: "end_turn" };
+    });
+    await h.message("opening", "OPENING");
+    await wait(() => expect(h.prompts).toHaveLength(1));
+    await reportsWaiting(h);
+    await wait(() => expect((h.host as any).inspectChannelQueue(h.channel.id).queued).toBe(2));
+    await directive(h, "DIRECTIVE ACTIVE");
+    finish(); await h.began.promise;
+    await h.message("next", "REPLACEMENT");
+    await allRanAfter(h, ["OPENING", "DIRECTIVE", "ACTIVE", "REPLACEMENT"]);
+    expect(h.store.turnAttempts.get("directive")?.state).toBe("cancelled");
+    // A report whose claim was revoked would finish without its result being published.
+    await wait(() => expect(REPORTS.filter(id => existsSync(path.join(dispatchDirs(h.dir).done, `${id}.json`))))
+      .toEqual(REPORTS));
   });
 
   it("but /seam cancel still cancels them", async () => {

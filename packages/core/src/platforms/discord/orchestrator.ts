@@ -188,10 +188,7 @@ import {
   type AttachOutcome,
 } from "../../core/session-attach.js";
 import { renderCatalogEvidenceLines } from "../../core/catalog-evidence-render.js";
-import {
-  DispatchWatcher,
-  type DispatchTargetFence,
-} from "../../core/dispatch/watcher.js";
+import { DispatchWatcher } from "../../core/dispatch/watcher.js";
 import {
   CONTINUE_PROMPT,
   TURN_RESUME_MAX_AGE_SECONDS,
@@ -991,8 +988,8 @@ export class Orchestrator {
   private readonly activeWakeDepth = new Map<string, number>();
   /** The live dispatch currently executing on each target, for explicit operator cancellation. */
   private readonly activeLiveDispatch = new Map<string, string>();
-  /** Messages that aborted a turn and have not reached their place in the queue yet. */
-  private readonly interruptingMessages = new Set<string>();
+  /** Messages that aborted a turn and have not reached their place in the queue yet, each with its abort. */
+  private readonly interruptingMessages = new Map<string, Promise<unknown>>();
   /** The live turn each thread's recovery adoption holds the queue for, by queue ref. */
   private readonly adoptedTurns = new Map<string, string>();
   /** Exact Voice Console artifact currently inside the ordinary user-turn
@@ -2881,23 +2878,6 @@ export class Orchestrator {
     const queueRef = this.queueChannelRef(channelId, msg.channel.platform);
     if (preemptive) this.channelGenerations.set(queueRef, (this.channelGenerations.get(queueRef) ?? 0) + 1);
 
-    let interruptedDispatchFence: DispatchTargetFence | undefined;
-    const resumeQueuedDispatches = async (): Promise<void> => {
-      const fence = interruptedDispatchFence;
-      if (!fence || !this.dispatchWatcher) return;
-      interruptedDispatchFence = undefined;
-      try {
-        await this.dispatchWatcher.recoverTarget(fence);
-      } catch (err) {
-        this.logger.warn({ err, channelId }, "queued dispatch recovery after user interrupt failed");
-      } finally {
-        this.dispatchWatcher.releaseTargetFence(fence);
-        void this.dispatchWatcher.tick().catch((err) =>
-          this.logger.warn({ err, channelId }, "queued dispatch tick after user interrupt failed")
-        );
-      }
-    };
-
     if (preemptive && this.channelQueues.has(this.queueChannelRef(channelId, msg.channel.platform))) {
       const channel = msg.channel;
       record ??= this.router.ensureSessionRecord({
@@ -2916,41 +2896,27 @@ export class Orchestrator {
         );
       } else {
         this.logger.info({ channelId, sessionId: record.id }, "new message arrived while turn active; aborting running turn");
-        if (admissionId) this.interruptingMessages.add(admissionId);
-        // Fence only to hold back the dispatches behind a running one. A dispatch already
-        // queued behind a typed or adopted turn keeps its claim and runs this message first.
-        if (this.activeLiveDispatch.has(queueRef) && !this.adoptedTurns.has(queueRef)) {
-          interruptedDispatchFence = this.dispatchWatcher?.fenceTarget(queueRef);
-        }
-        try {
+        const sessionId = record.id;
+        const aborting = (async () => {
           // Clear the superseded turn's marker before abort so a crash cannot replay it.
           await this.clearTurnMarkersForChannel(channelId, "cancelled", {
             cancelLiveOnly: true, platform: msg.channel.platform,
           });
           // Escalate to a force-kill if the turn ignores the graceful cancel, so
           // a hung turn can't block the new message behind it forever.
-          await this.router.abortTurn(record.id, { force: true });
-        } catch (err) {
-          await resumeQueuedDispatches();
-          throw err;
-        }
+          await this.router.abortTurn(sessionId, { force: true });
+        })();
+        // A dispatch that reaches the queue first runs this message before itself.
+        if (admissionId) this.interruptingMessages.set(admissionId, aborting.catch(() => {}));
+        await aborting;
       }
     }
 
     if (msg.userMessageAction === "interrupt" && admissionId) this.store.markInboundInterruptApplied(admissionId);
 
     // Park offline bridges after interruption, before runtime acquisition.
-    // Recover fenced dispatches on exit so interrupted work is not stranded.
-    let parked = false;
-    try {
-      parked = await this.tryParkForOfflineBridge(msg, admissionId);
-    } catch (err) {
-      await resumeQueuedDispatches();
-      throw err;
-    }
-    if (parked) {
+    if (await this.tryParkForOfflineBridge(msg, admissionId)) {
       releaseInterruptAdmission?.();
-      await resumeQueuedDispatches();
       return;
     }
 
@@ -2980,7 +2946,6 @@ export class Orchestrator {
       }
     });
     releaseInterruptAdmission?.();
-    await resumeQueuedDispatches();
     await turn;
   }
 
@@ -10372,24 +10337,31 @@ export class Orchestrator {
         }
       };
       assertBeforeCutoff();
-      // A message that interrupted while this dispatch waited goes first, in this queue position.
       if (effectiveSession === "live" && queueFence) {
+        // What goes ahead borrows this queue position; only this dispatch may release it.
         const borrowed = { ...queueFence, release: undefined };
-        const interrupting = () => this.store.listInboundNonterminal(spec.target)
-          .find(r => r.state === "pending" && this.interruptingMessages.has(r.messageId));
-        for (let row = interrupting(); row; row = interrupting()) {
-          this.interruptingMessages.delete(row.messageId);
-          await this.startRecoveredInbound(row, false, borrowed);
-          assertBeforeCutoff();
-        }
-      }
-      if (effectiveSession === "live" && !isResume && spec.kind !== "parked" && queueFence) {
-        // A person's waiting message, then a directive, borrows this queue position;
-        // only this dispatch may release it.
-        const borrowed = { ...queueFence, release: undefined };
-        await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
-          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff,
-          { refill: () => this.admitWaitingMessage(bindingTarget), personOnly: Boolean(spec.interrupt) });
+        // First a message that interrupted a turn, then a waiting message, then a directive.
+        const runInterrupting = async () => {
+          const next = () => this.store.listInboundNonterminal(spec.target)
+            .find(r => r.state === "pending" && this.interruptingMessages.has(r.messageId));
+          for (let row = next(); row; row = next()) {
+            // Until the abort returns, it would take a new turn for the old one and kill it.
+            await this.interruptingMessages.get(row.messageId);
+            this.interruptingMessages.delete(row.messageId);
+            await this.startRecoveredInbound(row, false, borrowed);
+            assertBeforeCutoff();
+          }
+        };
+        // A resumed turn or a waiting message lets only an interrupting message go first.
+        if (isResume || spec.kind === "parked") await runInterrupting();
+        else await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
+          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff, {
+            refill: async () => {
+              await runInterrupting();
+              await this.admitWaitingMessage(bindingTarget);
+            },
+            personOnly: Boolean(spec.interrupt),
+          });
       }
       const readinessAgent = spec.agentId
         ?? (spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef)?.agentId ?? spec.preset

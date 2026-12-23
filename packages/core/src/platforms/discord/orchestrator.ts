@@ -26,7 +26,7 @@ import {
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
 import { BootAcquisitionExhaustedError, DispatchAcquisitionPhase, isRetryableBootAcquisitionError, bootRecoveryBackoff, bootErrorClassification } from "../../core/dispatch/acquisition-phase.js";
-import { PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
+import { BridgeUnreachableError, PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
 import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
 import { projectAttemptCard } from "../../core/attempt-card-projection.js";
 import { MessageFlags, EmbedBuilder, ButtonBuilder, ActionRowBuilder, ButtonStyle, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, AttachmentBuilder, type ChatInputCommandInteraction, type AutocompleteInteraction, type MessageComponentInteraction, type ModalSubmitInteraction, type Message, type InteractionEditReplyOptions } from "discord.js";
@@ -122,6 +122,7 @@ import {
   PARKED_ATTACH_MAX_BYTES,
   saveParkedAttachment,
   deleteParkedAttachmentDir,
+  listParkedAttachmentDirs,
   loadParkedAttachmentBytes,
 } from "../../core/parked-prompts/attachments.js";
 import type { InboxMessage } from "../../core/inbox/types.js";
@@ -1240,6 +1241,8 @@ export class Orchestrator {
       },
     });
     this.store.turnAttempts.onSettled(id => {
+      this.trackContinuation(this.releaseParkedFiles(id).catch(err =>
+        this.logger.warn({ err, attemptId: id }, "parked file cleanup failed")));
       this.trackContinuation(this.confirmProvenSignins(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "completed-turn sign-in confirmation failed")));
       this.trackContinuation(this.retireParkedTurnCards(id).catch(err =>
@@ -6086,7 +6089,7 @@ export class Orchestrator {
       if (opts.stageFiles) {
         const host = this.router.runtimeLocation(record.id) ?? liveConfig.location.value;
         await waitForHost(host);
-        prompt += await opts.stageFiles(host);
+        prompt += await opts.stageFiles(host, () => waitForHost(host));
       }
       const outcome = await runPrompt(rt);
       if (outcome === "timeout") {
@@ -8073,8 +8076,35 @@ export class Orchestrator {
   }
 
   private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {
-    await Promise.all([...new Set([parked.id, ...parked.attachments.map(a => a.storageId ?? parked.id)])]
-      .map(id => deleteParkedAttachmentDir(this.config.DATA_DIR, id)));
+    await this.deleteUnheldParkedDirs([parked.id, ...parked.attachments.map(a => a.storageId ?? parked.id)]);
+  }
+
+  private async releaseParkedFiles(attemptId: string): Promise<void> {
+    const files = this.store.turnAttempts.get(attemptId)?.spec.files;
+    if (files) await this.deleteUnheldParkedDirs(files.map((f) => f.storageId));
+  }
+
+  /** Boot only, before intake opens. */
+  async sweepParkedFiles(): Promise<void> {
+    await this.deleteUnheldParkedDirs(await listParkedAttachmentDirs(this.config.DATA_DIR));
+  }
+
+  /** Parked files stay while a waiting row or an unfinished turn refers to them. */
+  private async deleteUnheldParkedDirs(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const held = new Set<string>();
+    for (const row of this.store.listParked()) {
+      held.add(row.id);
+      for (const a of row.attachments) held.add(a.storageId ?? row.id);
+    }
+    for (const state of ["pending", "active", "suspended"] as const) {
+      // An unreadable attempt may own files, so it stops the deletion.
+      for (const attempt of this.store.turnAttempts.list(state, (_id, err) => { throw err; })) {
+        for (const file of attempt.spec.files ?? []) held.add(file.storageId);
+      }
+    }
+    await Promise.all([...new Set(ids)].filter((id) => !held.has(id))
+      .map((id) => deleteParkedAttachmentDir(this.config.DATA_DIR, id)));
   }
 
   /**
@@ -8096,8 +8126,8 @@ export class Orchestrator {
     const previous = this.store.getParkedByChannel(args.channel.platform, args.channel.id);
     if (previous) {
       await this.editParkedNotice(previous, `🚫 Cancelled — replaced by a newer parked prompt.`);
-      await this.cleanupParkedAttachments(previous).catch(() => {});
       this.store.deleteParked(previous.id);
+      await this.cleanupParkedAttachments(previous).catch(() => {});
     }
 
     const id = randomUUID();
@@ -8315,29 +8345,19 @@ export class Orchestrator {
       ...(parked.parentRef ? { parentRef: parked.parentRef } : {}),
       cwd: this.config.REPOS_ROOT,
     });
-    const pathLines: string[] = [];
     const files: NonNullable<DispatchSpec["files"]> = [];
     const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
     for (const a of parked.attachments) {
-      const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a, !!parked.revision);
-      if (!bytes) {
-        pathLines.push(`- \`${a.filename}\` — could not be loaded from parked storage`);
-        continue;
-      }
-      if (isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })) {
+      const bytes = isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })
+        ? await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a) : null;
+      if (bytes) {
         voiceNotes.push({ filename: a.filename, contentType: a.mime, size: bytes.length,
           ...(a.voiceSourceUrl ? { voiceSourceUrl: a.voiceSourceUrl } : {}),
           url: `data:${a.mime};base64,${bytes.toString("base64")}` });
         continue;
       }
-      files.push({ filename: a.filename, storageName: a.storageName ?? a.filename, data: bytes.toString("base64") });
-    }
-    let prompt = parked.prompt;
-    if (pathLines.length > 0) {
-      const hint =
-        `\n\n_The following file${pathLines.length === 1 ? " was" : "s were"} ` +
-        `uploaded and saved to the agent's filesystem:_\n${pathLines.join("\n")}`;
-      prompt = prompt ? `${prompt}${hint}` : hint.trimStart();
+      // The turn reads and writes these; one it can't read suspends it with the cause.
+      files.push({ filename: a.filename, storageName: a.storageName ?? a.filename, storageId: a.storageId ?? parked.id });
     }
 
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
@@ -8386,12 +8406,19 @@ export class Orchestrator {
       return;
     }
 
+    // A move rolled back while this ran leaves the row waiting for its own host.
+    const admitHost = this.parkedHost(parked);
+    if (!this.bridgeHub?.isBridgeReady(admitHost)) {
+      await this.editParkedNotice(parked, `📥 Queued — waiting for host **${this.parkedHostLabel(admitHost)}**.`);
+      return;
+    }
+
     const spec: DispatchSpec = {
       id: `parked-${parked.id}`,
       target: parked.channelRef,
       targetPlatform: parked.platform,
       ...(parked.deliveryChannel ? { deliveryChannel: parked.deliveryChannel } : {}),
-      prompt: prompt || (voiceNotes.length ? "_Queued voice note:_" : files.length ? "_Queued file:_" : prompt),
+      prompt: parked.prompt || (voiceNotes.length ? "_Queued voice note:_" : files.length ? "_Queued file:_" : ""),
       ...(files.length ? { files } : {}),
       ...(voiceNotes.length ? { voiceNotes: { speakerLabel: parked.authorName ?? "user", attachments: voiceNotes } } : {}),
       session: "live",
@@ -8415,19 +8442,38 @@ export class Orchestrator {
     this.onParkedChange?.();
   }
 
-  /** A failed write keeps the turn unsent, with its cause, for Resume or Cancel. */
-  private async stageTurnFiles(spec: DispatchSpec, cwd: string, host: string): Promise<string> {
+  /** A failed read or write keeps the turn unsent, with its cause, for Resume or Cancel. */
+  private async stageTurnFiles(spec: DispatchSpec, cwd: string, host: string, waitForHost: () => Promise<void>): Promise<string> {
+    const assertCurrent = this.runtimeAcquisitionFence(spec.id);
     const lines: string[] = [];
     for (const file of spec.files ?? []) {
+      let step = `read \`${file.filename}\` from parked storage`;
       try {
-        if (!this.bridgeHub) throw new Error("bridge hub is not ready");
-        const written = await this.bridgeHub.writeAttachment(host, cwd, file.storageName, Buffer.from(file.data, "base64"));
+        const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, file.storageId, file, true))!;
+        step = `write \`${file.filename}\` to ${this.parkedHostLabel(host)}`;
+        const hub = this.bridgeHub;
+        if (!hub) throw new Error("bridge hub is not ready");
+        let written: { path: string } | undefined;
+        for (;;) {
+          try {
+            written = await hub.writeAttachment(host, cwd, file.storageName, bytes);
+            break;
+          } catch (err) {
+            if (!(err instanceof BridgeUnreachableError) && hub.isBridgeReady(host)) throw err;
+            // The link dropped mid-write. Writing again is safe, so wait for the host and repeat.
+            this.logger.warn({ err, id: spec.id, host }, "parked: file write interrupted; waiting for the host");
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+            assertCurrent();
+            await waitForHost();
+          }
+        }
         if (!written?.path) throw new Error("host did not return a path");
         lines.push(`- \`${file.filename}\` → \`${written.path}\``);
       } catch (err) {
-        this.logger.warn({ err, filename: file.filename, id: spec.id, host }, "parked: writeAttachment failed");
+        if (err instanceof DispatchSuspendedError) throw err;
+        this.logger.warn({ err, filename: file.filename, id: spec.id, host }, "parked: file staging failed");
         throw DispatchSuspendedError.defect(spec.id,
-          `could not write \`${file.filename}\` to ${this.parkedHostLabel(host)}: ${err instanceof Error ? err.message : String(err)}`, err);
+          `could not ${step}: ${err instanceof Error ? err.message : String(err)}`, err);
       }
     }
     return `\n\n_The following file${lines.length === 1 ? " was" : "s were"} ` +
@@ -10522,7 +10568,8 @@ export class Orchestrator {
           ...isolatedSpawn,
           // A started turn already has its files' paths.
           ...(!isResume && spec.files
-            ? { stageFiles: (host: string) => this.stageTurnFiles(spec, this.effectiveCwd(record), host) }
+            ? { stageFiles: (host: string, waitForHost: () => Promise<void>) =>
+                this.stageTurnFiles(spec, this.effectiveCwd(record), host, waitForHost) }
             : {}),
           outputTo: target,
           ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),

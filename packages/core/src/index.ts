@@ -691,6 +691,8 @@ async function main(): Promise<void> {
   router.setAskUser((record, req, context) => orchestrator.requestPermission(record, req, context.requestId));
 
   const restartAfter = chatAdapter.catchUpMessagesAfter ? store.newestInboundMessageId(chatAdapter.platform) ?? null : null;
+  // Before intake opens, so no park is still being written.
+  await orchestrator.sweepParkedFiles().catch((err) => logger.warn({ err }, "parked file sweep failed"));
   await chatAdapter.start();
   if (config.SEAM_TEST_DRIVER_KEY && config.SEAM_TEST_DRIVER_ACTOR_ID) {
     testInteractionHandle = makeTestInteractionHandler({

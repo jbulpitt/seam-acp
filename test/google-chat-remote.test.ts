@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import type { AgentAdapter } from "@seam/adapters";
+import { BridgeUnreachableError, type AgentAdapter } from "@seam/adapters";
 import { pino } from "pino";
 import { buildChannelPresetMaps, type Config } from "../packages/core/src/config.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
@@ -163,7 +163,8 @@ async function parkedWithFile() {
   expect(h.hub.writeAttachment).not.toHaveBeenCalled();
   const fired = async () => { await manager.drain(); await watcher.tick(); };
   const reconnect = () => { oldHost.up = true; h.setReady(true); };
-  return { ...h, oldHost, reconnect, fired };
+  const stored = () => readdirSync(path.join(h.dir, "parked-attachments"));
+  return { ...h, oldHost, reconnect, fired, manager, watcher, stored };
 }
 
 describe("Google Chat sessions use the existing host binding", () => {
@@ -258,8 +259,9 @@ describe("Google Chat sessions use the existing host binding", () => {
     }
   });
 
-  it("writes a parked file on the thread's host and runs the turn there", async () => {
+  it("writes a parked file on the thread's host, then drops the stored copy once the turn settles", async () => {
     const h = await parkedWithFile();
+    expect(h.stored()).toHaveLength(1);
     h.reconnect(); await h.fired();
     await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
     expect(h.hub.writeAttachment).toHaveBeenCalledExactlyOnceWith(remote, remoteCwd,
@@ -267,6 +269,7 @@ describe("Google Chat sessions use the existing host binding", () => {
     expect(h.prompts[0]).toContain(`${remoteCwd}/.attachments/${h.hub.writeAttachment.mock.calls[0][2]}`);
     expect(h.bindings.get(h.record().id)).toBe(remote);
     expect(h.store.listParked()).toEqual([]);
+    await vi.waitFor(() => expect(h.stored()).toEqual([]));
   });
 
   it.each([false, true])("runs a waiting message, file included, on the thread's new host (old host back: %s)", async oldHostBack => {
@@ -289,9 +292,62 @@ describe("Google Chat sessions use the existing host binding", () => {
     await vi.waitFor(() => expect(h.store.turnAttempts.list("suspended")).toHaveLength(1));
     await vi.waitFor(() => expect(h.request.mock.calls.some(([, req]) => JSON.stringify(req.data).includes("ENOSPC"))).toBe(true));
     expect(h.prompts).toEqual([]);
-    expect(h.store.turnAttempts.list("suspended")[0]?.spec.files).toEqual([
-      expect.objectContaining({ filename: "in.bin", data: Buffer.from("CHAT949_INCOMING_BYTES").toString("base64") }),
+    const [attempt] = h.store.turnAttempts.list("suspended");
+    expect(attempt!.spec.files).toEqual([
+      { filename: "in.bin", storageName: expect.stringMatching(/in\.bin$/), storageId: h.stored()[0] },
     ]);
+    h.store.turnAttempts.cancel(attempt!.id);
+    await vi.waitFor(() => expect(h.stored()).toEqual([]));
+  });
+
+  it("suspends with the cause when a parked file cannot be read back", async () => {
+    const h = await parkedWithFile();
+    rmSync(path.join(h.dir, "parked-attachments", h.stored()[0]!), { recursive: true });
+    h.reconnect(); await h.fired();
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("suspended")).toHaveLength(1));
+    expect(h.store.turnAttempts.list("suspended")[0]?.stalledReason).toContain("from parked storage: ENOENT");
+    expect(h.hub.writeAttachment).not.toHaveBeenCalled();
+    expect(h.prompts).toEqual([]);
+  });
+
+  it("waits for the host and writes again when the link drops during the write", async () => {
+    const h = await parkedWithFile();
+    h.hub.writeAttachment.mockImplementationOnce(async () => {
+      h.oldHost.up = false;
+      throw new BridgeUnreachableError("bridge went away", true);
+    });
+    h.reconnect();
+    const running = h.fired();
+    await vi.waitFor(() => expect(h.hub.writeAttachment).toHaveBeenCalledTimes(1));
+    h.reconnect();
+    await running;
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1), { timeout: 5_000 });
+    expect(h.hub.writeAttachment).toHaveBeenCalledTimes(2);
+    expect(h.store.turnAttempts.list("suspended")).toEqual([]);
+  }, 15_000);
+
+  it("keeps parked files through a restart between admission and the write", async () => {
+    const h = await parkedWithFile();
+    h.watcher.stop(); await h.watcher.drain();
+    h.reconnect(); await h.manager.drain();
+    expect(h.store.turnAttempts.list("pending")).toHaveLength(1);
+    await h.orch.sweepParkedFiles();
+    expect(h.stored()).toHaveLength(1);
+    expect(h.hub.writeAttachment).not.toHaveBeenCalled();
+    const restarted = createRuntimeDispatchWatcher({ runtime: h.orch, attempts: h.store.turnAttempts,
+      dataDir: h.dir, logger, pollMs: 1_000_000 });
+    cleanups.push(async () => { restarted.stop(); await restarted.drain(); });
+    h.orch.setDispatchWatcher(restarted); await restarted.start(); await restarted.tick();
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
+    expect(h.hub.writeAttachment.mock.calls[0][3]).toEqual(Buffer.from("CHAT949_INCOMING_BYTES"));
+  });
+
+  it("sweeps only the parked folders that no waiting row refers to", async () => {
+    const h = await parkedWithFile();
+    const waiting = h.stored();
+    mkdirSync(path.join(h.dir, "parked-attachments", "left-over"));
+    await h.orch.sweepParkedFiles();
+    expect(h.stored()).toEqual(waiting);
   });
 
   it("reports an unknown location immediately with its real bridge cause", async () => {

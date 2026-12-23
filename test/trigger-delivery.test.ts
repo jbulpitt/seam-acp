@@ -223,7 +223,7 @@ describe("trigger lookup and durable dispatch ownership", () => {
     expect(store.getWatch("watch-1")?.fireCount).toBe(2);
   });
 
-  it("retains parked attachments until durable handoff and across failed admission", async () => {
+  it("retains parked attachments until the admitted turn settles, and across failed admission", async () => {
     const f = fixture();
     const t = trigger("parked", f);
     const attachment = await saveParkedAttachment(dir, "park-1", { filename: "note.txt", mime: "text/plain", bytes: Buffer.from("important") });
@@ -241,11 +241,13 @@ describe("trigger lookup and durable dispatch ownership", () => {
     await t.run();
     expect(fs.readFileSync(filename, "utf8")).toBe("important");
     await t.run();
-    expect(fs.existsSync(filename)).toBe(false);
+    expect(fs.existsSync(filename)).toBe(true);
     expect(store.turnAttempts.get(t.id)?.spec.files).toEqual([
-      { filename: "note.txt", storageName: "note.txt", data: Buffer.from("important").toString("base64") },
+      { filename: "note.txt", storageName: "note.txt", storageId: "park-1" },
     ]);
     expect(f.writeAttachment).not.toHaveBeenCalled();
+    store.turnAttempts.cancel(t.id);
+    await vi.waitFor(() => expect(fs.existsSync(filename)).toBe(false));
   });
 
   it.each(["cancel", "replace", "newer message", "busy"])("parked %s during transfer is not dispatched", async action => {

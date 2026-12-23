@@ -400,9 +400,8 @@ describe("park while remote bridge offline (#88)", () => {
     expect(spec.session).toBe("live");
     expect(spec.location).toBeUndefined();
     expect(spec.prompt).toBe("use the note");
-    expect(spec.files).toEqual([
-      { filename: "note.txt", storageName: "note.txt", data: Buffer.from("hi").toString("base64") },
-    ]);
+    expect(spec.files).toEqual([{ filename: "note.txt", storageName: "note.txt", storageId: "park-fire" }]);
+    expect(fs.existsSync(path.join(parkedDir, "note.txt"))).toBe(true);
   });
 
   it("manager + ready event fires the parked row", async () => {

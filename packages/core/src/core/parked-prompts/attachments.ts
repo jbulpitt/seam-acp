@@ -41,6 +41,13 @@ export async function deleteParkedAttachmentDir(dataDir: string, parkedId: strin
   await fsp.rm(dirFor(dataDir, parkedId), { recursive: true, force: true });
 }
 
+export async function listParkedAttachmentDirs(dataDir: string): Promise<string[]> {
+  return fsp.readdir(path.join(dataDir, "parked-attachments")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+}
+
 /** Rehydrate stored files as MessageAttachments (data URLs) for tests / debug.
  *  Fire uses {@link loadParkedAttachmentBytes} so we can `writeAttachment`. */
 export async function loadParkedAttachments(
@@ -66,7 +73,7 @@ export async function loadParkedAttachments(
 export async function loadParkedAttachmentBytes(
   dataDir: string,
   parkedId: string,
-  a: ParkedAttachment,
+  a: Pick<ParkedAttachment, "filename" | "storageName" | "storageId">,
   required = false,
 ): Promise<Buffer | null> {
   try {

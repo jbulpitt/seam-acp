@@ -44,6 +44,8 @@ export interface DispatchSpec {
     speakerLabel: string;
     attachments: Array<{ filename: string; contentType: string; size: number; url: string; voiceSourceUrl?: string }>;
   };
+  /** Parked files: read from parked storage and written on the agent's host when the turn runs. */
+  files?: Array<{ filename: string; storageName: string; storageId: string }>;
   prompt: string;
   session: DispatchSessionMode;
   /** Run next after the active turn; any session reset waits for this dispatch. */
@@ -266,8 +268,7 @@ export const DispatchSpecSchema = z.object({
   voiceNotes: z.object({ speakerLabel: z.string(), attachments: z.array(z.object({
     filename: z.string(), contentType: z.string(), size: z.number(), url: z.string(), voiceSourceUrl: z.string().optional(),
   })) }).optional(),
-  /** Written on the agent's host when the turn runs; `data` is base64. */
-  files: z.array(z.object({ filename: z.string(), storageName: z.string(), data: z.string() })).optional(),
+  files: z.array(z.object({ filename: z.string(), storageName: z.string(), storageId: z.string() })).optional(),
   prompt: z.string().min(1, "prompt is required"),
   session: z.enum(["live", "isolated"]).default("live"),
   interrupt: z.object({ fresh: z.boolean() }).optional(),
@@ -407,6 +408,7 @@ export function parseDispatchSpec(id: string, raw: string): DispatchSpec {
     ...(d.targetPlatform ? { targetPlatform: d.targetPlatform } : {}),
     ...(d.deliveryChannel ? { deliveryChannel: d.deliveryChannel } : {}),
     ...(d.voiceNotes ? { voiceNotes: d.voiceNotes } : {}),
+    ...(d.files ? { files: d.files } : {}),
     prompt: d.prompt,
     session: d.session,
     ...(d.model ? { model: d.model } : {}),

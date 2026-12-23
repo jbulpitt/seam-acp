@@ -1217,8 +1217,20 @@ export class TurnAttemptStore {
   }
 
   /** Synchronous cutoff, before any transport/runtime teardown can reject. */
+  /** A prompt whose recorded sends are all `not_sent` never arrived, so it is
+   * unstarted and the next boot sends it whole. Sign-in parking's rule: a later
+   * generation also needs an earlier one on record. */
   suspendBoot(ownerBoot: string): number {
-    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?
+    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?,
+      prompt_started=CASE
+        WHEN json_array_length(runtime_json, '$.submissions') > 0
+          AND json_extract(runtime_json, '$.remoteRecovery') IS NULL
+          AND json_extract(runtime_json, '$.stdoutFallback') IS NULL
+          AND (generation <= 1 OR EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
+            WHERE json_extract(value, '$.generation') < turn_attempts.generation))
+          AND NOT EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
+            WHERE json_extract(value, '$.outcome') IS NOT 'not_sent' OR json_extract(value, '$.outputGap'))
+        THEN 0 ELSE prompt_started END
       WHERE owner_boot=? AND state='active'`).run(new Date().toISOString(), ownerBoot).changes;
   }
 

@@ -86,7 +86,7 @@ import type {
   ElicitationRequestContext,
 } from "../core/elicitation/types.js";
 
-/** How long an unsent prompt waits for its bridge: long enough to cover a host reboot. */
+/** How long an unsent prompt waits for its bridge: AGENTS.md's wait for a lost bridge. */
 const BRIDGE_RECONNECT_WAIT_MS = 15 * 60_000;
 
 /** The existing bridge control command, pinned to the mux that owns this child. */

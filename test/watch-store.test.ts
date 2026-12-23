@@ -134,13 +134,8 @@ describe("SessionStore.pinWatchHosts (#1373)", () => {
       .toMatchObject({ host: "local", lastObserved: "exists:1:2" });
   });
 
-  it("moves a remote thread's watch to its host, keeping an absent baseline", () => {
-    expect(pinned({ channelRef: "thread-remote", lastObserved: "absent" }))
-      .toMatchObject({ host: "b", lastObserved: "absent" });
-  });
-
-  it("drops a signature read on the controller when the watch moves host", () => {
-    expect(pinned({ channelRef: "thread-remote", lastObserved: "exists:1:2" }))
+  it.each(["absent", "exists:1:2"])("moves a remote thread's watch to its host, dropping '%s'", (seen) => {
+    expect(pinned({ channelRef: "thread-remote", lastObserved: seen }))
       .toMatchObject({ host: "b", lastObserved: null });
   });
 

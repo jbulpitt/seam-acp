@@ -51,37 +51,54 @@ export function isCommandAllowed(spec: string, policy: WatchCommandPolicy): bool
 }
 
 /** Look at a path on another host: null when nothing is there, throws when the host could not look. */
-export type StatOnHost = (host: string, path: string) => Promise<{ size: number; mtimeMs: number } | null>;
+export type StatOnHost = (host: string, path: string) =>
+  Promise<{ size: number; mtimeMs: number; ageMs: number } | null>;
 
 const fileSignature = (st: { size: number; mtimeMs: number }): string =>
   `exists:${st.size}:${Math.floor(st.mtimeMs)}`;
 
 /** `file` — existence / size / mtime change against the last observation. The
  *  first check establishes a baseline (records the signature, does not fire), so
- *  "wait for this file to appear/change" fires on the *next* differing check. */
+ *  "wait for this file to appear/change" fires on the *next* differing check.
+ *  On another host, a file newer than the watch fires on that first check: the
+ *  host may have been unable to look when the watch was made. */
 async function evalFile(watch: WatchEvent, statOnHost?: StatOnHost): Promise<WatchEvalResult> {
   const remote = !isLocalLocation(watch.host);
+  const on = remote ? ` on ${watch.host}` : "";
+  // Read before asking, so a file that predates the watch never looks newer than it.
+  const watchAgeMs = Date.now() - Date.parse(watch.createdUtc);
   let signature: string;
-  if (remote) {
-    try {
+  let newerThanWatch = false;
+  try {
+    if (remote) {
       if (!statOnHost) throw new Error("no bridge hub");
       const st = await statOnHost(watch.host!, watch.spec);
       signature = st ? fileSignature(st) : "absent";
-    } catch (err) {
-      // Not "absent": nothing was seen, so the baseline stands.
-      return {
-        fired: false,
-        eventText: "",
-        observed: watch.lastObserved,
-        error: `could not check ${watch.spec} on ${watch.host}: ${(err as Error).message}`,
-      };
+      newerThanWatch = st !== null && st.ageMs < watchAgeMs;
+    } else {
+      const st = await stat(watch.spec).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
+        throw err;
+      });
+      signature = st ? fileSignature(st) : "absent";
     }
-  } else {
-    try {
-      signature = fileSignature(await stat(watch.spec));
-    } catch {
-      signature = "absent";
-    }
+  } catch (err) {
+    // Not "absent": nothing was seen, so the baseline stands.
+    return {
+      fired: false,
+      eventText: "",
+      observed: watch.lastObserved,
+      error: `could not check ${watch.spec}${on}: ${(err as Error).message}`,
+    };
+  }
+  if (watch.lastObserved === null && newerThanWatch) {
+    return {
+      fired: true,
+      eventText: clampEventText(
+        `File ${watch.spec}${on} was created or changed after this watch was made: ${signature}`
+      ),
+      observed: signature,
+    };
   }
   if (watch.lastObserved === null) {
     // Baseline — record without firing.
@@ -91,7 +108,7 @@ async function evalFile(watch: WatchEvent, statOnHost?: StatOnHost): Promise<Wat
     return {
       fired: true,
       eventText: clampEventText(
-        `File ${watch.spec}${remote ? ` on ${watch.host}` : ""} changed: ${watch.lastObserved} → ${signature}`
+        `File ${watch.spec}${on} changed: ${watch.lastObserved} → ${signature}`
       ),
       observed: signature,
     };

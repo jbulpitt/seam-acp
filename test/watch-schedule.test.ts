@@ -11,6 +11,7 @@ import type { SessionRecord } from "../packages/core/src/core/types.js";
 import type { WatchCreateRequest } from "../packages/core/src/core/watch/types.js";
 import { evaluateWatch } from "../packages/core/src/core/watch/evaluate.js";
 import { WatchManager } from "../packages/core/src/core/watch/manager.js";
+import { createWatchManager } from "../packages/core/src/core/watch/create.js";
 import {
   WATCH_MIN_INTERVAL_SECONDS,
   WATCH_MAX_INTERVAL_SECONDS,
@@ -248,7 +249,7 @@ describe("an expired watch reports its last check's error (#1373)", () => {
 
   it("for a host that was never reached", async () => {
     const notice = await expired(["offline", "offline"]);
-    expect(notice).toContain("It was NEVER checked");
+    expect(notice).toContain("every check of it failed");
     expect(notice).toContain(error);
     expect(notice).not.toContain("did not occur");
   });
@@ -260,9 +261,51 @@ describe("an expired watch reports its last check's error (#1373)", () => {
     expect(notice).not.toContain("did not occur");
   });
 
+  it("does not say an unanswered http watch was never checked", () => {
+    const orch = makeOrch();
+    const res = orch.createWatch(record(), req());
+    if (!res.ok) throw new Error(res.error);
+    store.markWatchChecked(res.watchId, new Date().toISOString(), null, "http request failed: fetch failed");
+    const notice = (orch as any).watchExpiryHarnessProvenance(store.getWatch(res.watchId)).join("\n");
+    expect(notice).toContain("every check of it failed");
+    expect(notice).toContain("The last check failed: http request failed: fetch failed");
+    expect(notice).not.toContain("NEVER checked");
+  });
+
   it("not once a later check succeeded", async () => {
     const notice = await expired(["offline", "missing"]);
     expect(notice).toContain("did not occur");
     expect(notice).not.toContain("The last check failed");
+  });
+});
+
+describe("createWatchManager at startup (#1373)", () => {
+  it("gives an older file watch its thread's host and checks it there", async () => {
+    const now = Date.now();
+    store.upsertWatch({
+      id: "old", platform: "discord", channelRef: "thread-1", parentRef: "channel-1", kind: "file",
+      spec: "/srv/out.txt", match: null, intervalSeconds: 15, prompt: "p", reason: "r", mode: "once",
+      maxFires: 1, fireCount: 0, lastCheckedUtc: null, lastFiredUtc: null, lastObserved: "absent",
+      expiresAtUtc: new Date(now + 3_600_000).toISOString(), createdBy: "discord:thread-1",
+      correlationId: null, createdUtc: new Date(now - 3_600_000).toISOString(),
+    });
+    const statHostFile = vi.fn(async () => ({ size: 3, mtimeMs: 9, ageMs: 86_400_000 }));
+    const onFire = vi.fn(async () => {});
+    const manager = createWatchManager({
+      store,
+      config: { threadPresets: new Map([["thread-1", { location: "b" }]]),
+        WATCH_COMMAND_ENABLED: false, WATCH_COMMAND_ALLOWLIST: [] } as any,
+      logger: silent,
+      bridgeHub: { statHostFile },
+      onFire,
+      onExpire: async () => {},
+      onStopped: async () => {},
+    });
+    await manager.sweep();
+
+    expect(statHostFile).toHaveBeenCalledWith("b", "/srv/out.txt");
+    // The file predates the watch, so dropping the old "absent" does not fire it.
+    expect(onFire).not.toHaveBeenCalled();
+    expect(store.getWatch("old")).toMatchObject({ host: "b", lastObserved: "exists:3:9" });
   });
 });

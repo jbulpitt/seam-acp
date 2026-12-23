@@ -102,7 +102,7 @@ describe("bridge host operations", () => {
     expect(result.signal).toMatch(/^SIG/);
   });
 
-  it("reports a path's size and time, or that nothing is there, without reading it", async () => {
+  it("reports a path's size, time and age, or that nothing is there, without reading it", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "seam-host-stat-"));
     dirs.push(dir);
     const file = path.join(dir, "out.txt");
@@ -110,9 +110,24 @@ describe("bridge host operations", () => {
     const check = (statPath: string) =>
       dispatchBridgeRpc("readAttachment", { hostPath: true, statPath }, undefined, context(dir));
 
-    await expect(check(file)).resolves.toEqual({ stat: { size: 3, mtimeMs: (await fs.stat(file)).mtimeMs } });
+    // An old mtime, as a moved or copied file has: the age still says it just arrived.
+    await fs.utimes(file, new Date(0), new Date(0));
+    const found = await check(file) as { stat: { size: number; mtimeMs: number; ageMs: number } };
+    expect(found.stat).toMatchObject({ size: 3, mtimeMs: 0 });
+    expect(found.stat.ageMs).toBeLessThan(60_000);
     await expect(check(dir)).resolves.toMatchObject({ stat: { size: expect.any(Number) } });
     await expect(check(path.join(dir, "missing"))).resolves.toEqual({ stat: null });
+    await expect(check(path.join(file, "child"))).resolves.toEqual({ stat: null });
+  });
+
+  it("fails a check it cannot make rather than calling the file absent", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "seam-host-stat-"));
+    dirs.push(dir);
+    const loop = path.join(dir, "loop");
+    await fs.symlink(loop, loop);
+
+    await expect(dispatchBridgeRpc("readAttachment", { hostPath: true, statPath: loop }, undefined, context(dir)))
+      .rejects.toThrow("ELOOP");
   });
 
   it("round-trips binary bytes through unrestricted attachment paths", async () => {

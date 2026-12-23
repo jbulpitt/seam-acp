@@ -78,7 +78,7 @@ import { scheduleBuilderDefaults } from "./core/schedule-ui.js";
 import { WakeManager } from "./core/wake/manager.js";
 import { ParkedPromptManager } from "./core/parked-prompts/manager.js";
 import { WarmSetManager } from "./core/warm-set/manager.js";
-import { WatchManager } from "./core/watch/manager.js";
+import { createWatchManager } from "./core/watch/create.js";
 import { LiveHelpManager } from "./core/live-help/manager.js";
 import { VoiceConsoleManager } from "./core/voice-console/manager.js";
 import { VoiceConsoleController } from "./platforms/discord/voice-console-controller.js";
@@ -87,7 +87,6 @@ import {
   truncateVoiceConsoleText,
 } from "./platforms/discord/voice-console-components.js";
 import { VoiceLeaseManager } from "./core/voice-lease.js";
-import { evaluateWatch } from "./core/watch/evaluate.js";
 import { createRuntimeDispatchWatcher } from "./core/dispatch/watcher.js";
 import { reconcileCompletedDoneFiles } from "./core/dispatch/done-reconcile.js";
 import { bindDoneDeliveryResolver, DoneRetention } from "./core/dispatch/done-retention.js";
@@ -1228,18 +1227,11 @@ async function main(): Promise<void> {
   // sweeper. The command source is gated by config (D8): the evaluator re-checks
   // WATCH_COMMAND_ENABLED + the allowlist as a backstop to registration-time
   // refusal, so a command watch persisted before the flag flipped won't run.
-  store.pinWatchHosts(channelRef => resolveThreadLocation(config, channelRef));
-  const watchManager = new WatchManager({
+  const watchManager = createWatchManager({
     store,
+    config,
     logger: logger.child({ mod: "watch" }),
-    evaluate: (watch) =>
-      evaluateWatch(watch, {
-        enabled: config.WATCH_COMMAND_ENABLED,
-        allowlist: config.WATCH_COMMAND_ALLOWLIST,
-      }, async (host, file) => {
-        if (!bridgeHub) throw new Error("bridge hub is not available");
-        return bridgeHub.statHostFile(host, file);
-      }),
+    bridgeHub,
     onFire: (watch, eventText, consume) => orchestrator.fireWatch(watch, eventText, consume),
     onExpire: (watch, consume) => orchestrator.fireWatchExpiry(watch, consume),
     onStopped: (watch, reason) => orchestrator.postWatchStopped(watch, reason),

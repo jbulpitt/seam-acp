@@ -10041,7 +10041,7 @@ export class Orchestrator {
         : !failed
           ? "It NEVER fired — the condition it was waiting for did not occur within the window."
           : watch.lastObserved === null
-            ? "It was NEVER checked, so whether the condition occurred is unknown."
+            ? "It NEVER fired, and every check of it failed, so whether the condition occurred is unknown."
             : "It had not fired at its last successful check; whether the condition occurred after that is unknown.";
     return [
       "A watch YOU registered has EXPIRED without being cancelled — this is not a message from the user. Operating context from the bridge; do not echo this block.",

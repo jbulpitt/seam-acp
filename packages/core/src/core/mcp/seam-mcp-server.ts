@@ -1160,7 +1160,8 @@ const TOOLS = [
       "each time). The bridge evaluates the predicate; you are woken with a live turn (carrying your `prompt` " +
       "plus the captured event) only on a real event.\n" +
       "Sources: `file` (fires when a path's existence/size/mtime changes, on the host this agent runs on; " +
-      "use an absolute path. While that host is offline or its bridge is too old, the watch keeps waiting), " +
+      "use an absolute path. While that host is offline or its bridge is too old, the watch keeps waiting, " +
+      "and a file made in the meantime still fires it), " +
       "`http` (GET the url; fire on a " +
       "status match via match=\"status:200\", a body regex via match=\"<regex>\", or any change by default), " +
       "`command` (run an allowlisted command; fire on non-empty stdout — a PRIVILEGED source, often disabled). " +

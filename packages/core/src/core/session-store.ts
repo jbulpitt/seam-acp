@@ -6006,14 +6006,14 @@ export class SessionStore {
   }
 
   /**
-   * File watches made before hosts were recorded take their thread's host. Only "absent"
-   * carries over to another host: any other signature was read on the controller's.
+   * File watches made before hosts were recorded take their thread's host. On another
+   * host the baseline is dropped: it was read on the controller's.
    */
   pinWatchHosts(hostFor: (channelRef: string) => string): void {
     const rows = this.db.prepare<[], { id: string; channel_ref: string }>(
       "SELECT id, channel_ref FROM watches WHERE kind = 'file' AND host IS NULL").all();
     const pin = this.db.prepare(`UPDATE watches SET host = @host, last_observed =
-      CASE WHEN @host = 'local' OR last_observed = 'absent' THEN last_observed END WHERE id = @id`);
+      CASE WHEN @host = 'local' THEN last_observed END WHERE id = @id`);
     for (const row of rows) pin.run({ id: row.id, host: hostFor(row.channel_ref) });
   }
 

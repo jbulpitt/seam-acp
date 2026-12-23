@@ -170,15 +170,18 @@ describe("evaluateWatch — command source (D8 guard, #60)", () => {
 });
 
 describe("evaluateWatch — a file on another host (#1373)", () => {
-  /** Sweep the watch once per host state, carrying the baseline as the manager does. */
-  async function sweeps(states: Array<"offline" | "missing" | "present">, spec = "/srv/out.txt") {
-    let watch = makeWatch({ kind: "file", spec, host: "b" });
+  /** Sweep the watch once per host state, carrying the baseline as the manager does.
+   *  "present" is a file older than the watch, "fresh" one made after it. */
+  async function sweeps(states: Array<"offline" | "missing" | "present" | "fresh">, spec = "/srv/out.txt") {
+    let watch = makeWatch({ kind: "file", spec, host: "b",
+      createdUtc: new Date(Date.now() - 60_000).toISOString() });
     const results = [];
     for (const state of states) {
       const result = await evaluateWatch(watch, OFF, async (host, file) => {
         expect([host, file]).toEqual(["b", spec]);
         if (state === "offline") throw new Error('bridge "b" is not connected');
-        return state === "present" ? { size: 3, mtimeMs: 1000.5 } : null;
+        if (state === "missing") return null;
+        return { size: 3, mtimeMs: 1000.5, ageMs: state === "fresh" ? 1_000 : 3_600_000 };
       });
       watch = { ...watch, lastObserved: result.observed };
       results.push(result);
@@ -203,6 +206,31 @@ describe("evaluateWatch — a file on another host (#1373)", () => {
     expect(results.map((r) => r.fired)).toEqual([false, false, false, false]);
     expect(results[1]).toMatchObject({ observed: "exists:3:1000" });
     expect(results[1]!.error).toContain('bridge "b" is not connected');
+  });
+
+  it("fires on the first check that reaches the host if the file is newer than the watch", async () => {
+    const [down, fired] = await sweeps(["offline", "fresh"]);
+    expect(down!.fired).toBe(false);
+    expect(fired).toMatchObject({ fired: true, observed: "exists:3:1000" });
+    expect(fired!.eventText).toContain("on b was created or changed after this watch was made");
+  });
+
+  it("does not fire for a file that was there before the watch", async () => {
+    const results = await sweeps(["present", "present"]);
+    expect(results.map((r) => r.fired)).toEqual([false, false]);
+  });
+
+  it("does not call a path it cannot read absent", async () => {
+    const loop = path.join(os.tmpdir(), `seam-watch-loop-${process.pid}`);
+    fs.rmSync(loop, { force: true });
+    fs.symlinkSync(loop, loop);
+    try {
+      const result = await evaluateWatch(makeWatch({ kind: "file", spec: loop, lastObserved: "exists:1:2" }), OFF);
+      expect(result).toMatchObject({ fired: false, observed: "exists:1:2" });
+      expect(result.error).toContain("ELOOP");
+    } finally {
+      fs.rmSync(loop, { force: true });
+    }
   });
 
   it("takes its baseline from the first check that reaches the host", async () => {

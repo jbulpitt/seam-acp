@@ -138,8 +138,15 @@ async function dispatchAdapter(
 
   // `statPath`, not `path`: an older bridge refuses it ("path required") without reading anything.
   if (method === "readAttachment" && params.hostPath === true && typeof params.statPath === "string") {
-    const stat = await fsp.stat(path.resolve(cwd, params.statPath)).catch(() => undefined);
-    return { stat: stat ? { size: stat.size, mtimeMs: stat.mtimeMs } : null };
+    // Only these mean nothing is there; any other error is a failed check.
+    const stat = await fsp.stat(path.resolve(cwd, params.statPath)).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT" || err.code === "ENOTDIR") return undefined;
+      throw err;
+    });
+    // Age on this host's clock, so the controller never compares two clocks.
+    return { stat: stat
+      ? { size: stat.size, mtimeMs: stat.mtimeMs, ageMs: Date.now() - Math.max(stat.mtimeMs, stat.ctimeMs) }
+      : null };
   }
 
   if (method === "readAttachment" && params.hostPath === true) {

@@ -135,12 +135,12 @@ describe("host file tools use the calling agent's host (#1299)", () => {
   });
 
   it("checks a file through the host file read, in a form an older bridge refuses unread", async () => {
-    const rpc = vi.spyOn(hub, "rpc").mockResolvedValueOnce({ stat: { size: 3, mtimeMs: 9 } })
+    const rpc = vi.spyOn(hub, "rpc").mockResolvedValueOnce({ stat: { size: 3, mtimeMs: 9, ageMs: 7 } })
       .mockResolvedValueOnce({ stat: null })
       .mockRejectedValueOnce(new Error("path required"))
       .mockResolvedValueOnce({ bytesBase64: "aGk=", size: 2 });
 
-    await expect(hub.statHostFile("b", "/srv/out.txt")).resolves.toEqual({ size: 3, mtimeMs: 9 });
+    await expect(hub.statHostFile("b", "/srv/out.txt")).resolves.toEqual({ size: 3, mtimeMs: 9, ageMs: 7 });
     await expect(hub.statHostFile("b", "/srv/out.txt")).resolves.toBeNull();
     await expect(hub.statHostFile("b", "/srv/out.txt")).rejects.toThrow("too old for file watches (path required)");
     await expect(hub.statHostFile("b", "/srv/out.txt")).rejects.toThrow("invalid file status");

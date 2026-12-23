@@ -991,6 +991,8 @@ export class Orchestrator {
   private readonly activeWakeDepth = new Map<string, number>();
   /** The live dispatch currently executing on each target, for explicit operator cancellation. */
   private readonly activeLiveDispatch = new Map<string, string>();
+  /** Messages that aborted a turn and have not reached their place in the queue yet. */
+  private readonly interruptingMessages = new Set<string>();
   /** Exact Voice Console artifact currently inside the ordinary user-turn
    *  pipeline, plus ids fenced by Package A's durable quarantine recovery. */
   private readonly activeThreadVoiceDispatch = new Map<string, string>();
@@ -2912,7 +2914,12 @@ export class Orchestrator {
         );
       } else {
         this.logger.info({ channelId, sessionId: record.id }, "new message arrived while turn active; aborting running turn");
-        interruptedDispatchFence = this.dispatchWatcher?.fenceTarget(this.queueChannelRef(channelId, msg.channel.platform));
+        if (admissionId) this.interruptingMessages.add(admissionId);
+        // Fence only to hold back the dispatches behind a running one. A dispatch already
+        // queued behind a typed turn keeps its claim and runs this message first.
+        if (this.activeLiveDispatch.has(queueRef)) {
+          interruptedDispatchFence = this.dispatchWatcher?.fenceTarget(queueRef);
+        }
         try {
           // Clear the superseded turn's marker before abort so a crash cannot replay it.
           await this.clearTurnMarkersForChannel(channelId, "cancelled", {
@@ -2947,6 +2954,7 @@ export class Orchestrator {
 
     const turn = this.queueOnChannel(this.queueChannelRef(channelId, msg.channel.platform), async (fence) => {
       if (this.restartCutoff) return;
+      if (admissionId) this.interruptingMessages.delete(admissionId);
       if (
         admissionId &&
         !this.store.claimInbound(admissionId, fence.epoch, new Date().toISOString())
@@ -10362,6 +10370,17 @@ export class Orchestrator {
         }
       };
       assertBeforeCutoff();
+      // A message that interrupted while this dispatch waited goes first, in this queue position.
+      if (effectiveSession === "live" && queueFence) {
+        const borrowed = { ...queueFence, release: undefined };
+        const interrupting = () => this.store.listInboundNonterminal(spec.target)
+          .find(r => r.state === "pending" && this.interruptingMessages.has(r.messageId));
+        for (let row = interrupting(); row; row = interrupting()) {
+          this.interruptingMessages.delete(row.messageId);
+          await this.startRecoveredInbound(row, false, borrowed);
+          assertBeforeCutoff();
+        }
+      }
       if (effectiveSession === "live" && !isResume && spec.kind !== "parked" && queueFence) {
         // A person's waiting message, then a directive, borrows this queue position;
         // only this dispatch may release it.
@@ -15708,13 +15727,16 @@ export class Orchestrator {
       );
       if (!this.store.turnAttempts.get(m.id)) cancelled = true;
     }
-    if (opts?.cancelLiveOnly && liveDispatchId) {
-      const settled = await this.dispatchWatcher
-        ?.cancelRunning({ id: liveDispatchId })
-        .catch((err) =>
-          this.logger.warn({ err, channelRef, dispatch: liveDispatchId }, "active dispatch cancellation failed")
-        );
-      cancelled = Boolean(settled?.length) || cancelled;
+    if (opts?.cancelLiveOnly) {
+      // An interrupt cancels the running turn only; waiting dispatches stay in line.
+      if (liveDispatchId) {
+        const settled = await this.dispatchWatcher
+          ?.cancelRunning({ id: liveDispatchId })
+          .catch((err) =>
+            this.logger.warn({ err, channelRef, dispatch: liveDispatchId }, "active dispatch cancellation failed")
+          );
+        cancelled = Boolean(settled?.length) || cancelled;
+      }
     } else if (!opts?.preserveDispatch) {
       const settled = await this.dispatchWatcher
         ?.cancelRunning({ target: this.queueChannelRef(channelRef, platform) })

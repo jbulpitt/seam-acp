@@ -1393,15 +1393,17 @@ export class TurnAttemptStore {
     return row ? this.get(row.id) : null;
   }
 
-  /** Only a terminal receipt proves a different turn will never send this prompt. */
+  /** An unsent arm is abandoned once its turn finished or a later generation took over. */
   hasAbandonedRecoveryArm(target: string, acpSessionId: string, submissionId: string): boolean {
     return this.db.prepare(`SELECT 1 FROM turn_attempts AS attempt
       JOIN json_each(attempt.runtime_json, '$.submissions') AS submission
-      WHERE attempt.acp_session_id=? AND attempt.state IN ('completed','cancelled')
+      WHERE attempt.acp_session_id=?
         AND json_extract(attempt.spec_json, '$.target')=?
         AND json_extract(submission.value, '$.id')=?
         AND json_extract(submission.value, '$.acpSessionId')=attempt.acp_session_id
-        AND json_extract(submission.value, '$.generation')=attempt.generation
+        AND (json_extract(submission.value, '$.generation')<attempt.generation
+          OR (json_extract(submission.value, '$.generation')=attempt.generation
+            AND attempt.state IN ('completed','cancelled')))
         AND json_extract(submission.value, '$.phase')='intent'
         AND json_extract(submission.value, '$.outcome')='not_sent'
         AND json_extract(submission.value, '$.acceptance.reason')='rpc_never_invoked'

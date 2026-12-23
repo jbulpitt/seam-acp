@@ -16,13 +16,16 @@ afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 
-/** A host whose bridge drops as the first recovery arm reaches it. */
-async function host() {
+/** A host whose bridge drops as the first recovery arm reaches it.
+ * `landed`: the child got that arm before the reply was lost. */
+async function host(landed = false) {
   const h = await savedSessionHost({ ...executables });
   cleanups.push(() => h.close());
-  vi.spyOn(h.slots, "armRecovery").mockImplementationOnce(async () => {
+  const arm = h.slots.armRecovery.bind(h.slots);
+  vi.spyOn(h.slots, "armRecovery").mockImplementationOnce(async (slot, input) => {
+    const armed = landed ? await arm(slot, input) : undefined;
     h.disconnectBridge();
-    return {} as never;
+    return armed as never;
   });
   const prompts = async () => (await h.requests().catch(() => []))
     .filter(row => row.method === "session/prompt").map(row => row.params.prompt[0].text as string);
@@ -70,9 +73,9 @@ async function host() {
   return { h, boot, waiting, redeploy, sentOnce };
 }
 
-describe("a redeploy during the wait for the bridge", () => {
+describe.each([false, true])("a redeploy during the wait for the bridge (arm had landed: %s)", landed => {
   it("sends a typed message once", async () => {
-    const t = await host();
+    const t = await host(landed);
     const first = await t.boot();
     const message = { messageId: "1407-typed", channel: { platform: "discord", id: t.h.record.channelRef },
       authorId: "fixture-user", authorName: "Fixture", authorIsBot: false, text: "ORIGINAL-WORK" };
@@ -90,7 +93,7 @@ describe("a redeploy during the wait for the bridge", () => {
   }, 40_000);
 
   it("sends a dispatch once", async () => {
-    const t = await host();
+    const t = await host(landed);
     const first = await t.boot();
     const id = "1407-dispatch";
     await enqueueDispatchSpec(t.h.root, { id, target: t.h.record.channelRef, prompt: "ORIGINAL-WORK",

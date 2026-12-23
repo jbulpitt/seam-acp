@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import path from "node:path";
 import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
+import { DiscordAdapter } from "../packages/core/src/platforms/discord/adapter.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { DispatchWatcher, createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec, dispatchDirs, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
@@ -256,27 +257,52 @@ async function adoptedCard() {
 }
 
 describe("#1363 prepared speech on a re-attached reply with no prose", () => {
-  it("posts the audio once, after the code block", async () => {
-    const h = await adoptedCard();
-    const posted: string[] = [];
-    h.adapter.sendMessage.mockImplementation(async (channel: any, text?: string) => {
-      posted.push(text!); return { channel, id: "code" };
+  it.each(["succeeds", "is rejected", "is accepted but unacknowledged"])(
+    "posts the audio once, after the code block, when the first upload %s", async first => {
+      const h = await adoptedCard();
+      const posted: string[] = [];
+      const attachments = new Map<string, { name: string }>();
+      const nonces = new Set<string>();
+      const edit = vi.fn(async () => {});
+      let uploads = 0;
+      h.adapter.sendMessage.mockImplementation(async (channel: any, text?: string) => {
+        posted.push(text!); return { channel, id: "code" };
+      });
+      Object.assign(h.adapter, {
+        sendFile: vi.fn(async (channel: any, file: { filename: string }, delivery: { nonce: string }) => {
+          const outcome = ++uploads === 1 ? first : "succeeds";
+          if (outcome === "is rejected") throw new Error("upload refused");
+          posted.push(file.filename);
+          attachments.set(file.filename, { name: file.filename });
+          nonces.add(delivery.nonce);
+          if (outcome === "is accepted but unacknowledged") throw new Error("connection lost");
+          return { channel, id: "audio" };
+        }),
+        findMessageByNonce: vi.fn(async (channel: any, nonce: string) => nonces.has(nonce)
+          ? { status: "found", message: { channel, id: "audio" } } : { status: "absent" }),
+        // The real attach step, which leaves a message that already has the file alone.
+        appendFile: DiscordAdapter.prototype.appendFile,
+        fetchSendableChannel: async () => ({ messages: { fetch: async () => ({ attachments, edit }) } }),
+      });
+      const attempt = () => h.store.turnAttempts.get(h.attempt.id)!;
+      h.store.turnAttempts.recordReplyAudio(attempt(), { requestKey: "clip", acpSessionId: "recorded-acp",
+        state: "prepared", file: { filename: "speech.ogg", mimeType: "audio/ogg", dataBase64: "T2dnUw==" } });
+      h.child.emit("remoteRecoveryResult", { version: 1, submissionId: "adopted-submission",
+        acpSessionId: "recorded-acp", status: "completed", text: "```\ncode only\n```", stopReason: "end_turn",
+        finishedUtc: new Date().toISOString() });
+      await h.adoption;
+      if (first !== "succeeds") {
+        expect(attempt().deliveryDone).toBe(false);
+        // Skip the retry back-off.
+        (h.restarted as any).adoptedDeliveryRetryAfter.clear();
+        await (h.restarted as any).retryAdoptedDeliveries();
+      }
+      await vi.waitFor(() => expect(attempt().deliveryDone).toBe(true));
+      expect(posted).toEqual(["```\ncode only\n```", "speech.ogg"]);
+      expect(uploads).toBe(first === "is rejected" ? 2 : 1);
+      expect(edit).not.toHaveBeenCalled();
+      expect(attempt().replyAudio).toMatchObject({ state: "delivered", messageId: "audio" });
     });
-    Object.assign(h.adapter, { appendFile: vi.fn(async () => {}),
-      sendFile: vi.fn(async (channel: any, file: { filename: string }) => {
-        posted.push(file.filename); return { channel, id: "audio" };
-      }) });
-    h.store.turnAttempts.recordReplyAudio(h.store.turnAttempts.get(h.attempt.id)!, { requestKey: "clip",
-      acpSessionId: "recorded-acp", state: "prepared",
-      file: { filename: "speech.ogg", mimeType: "audio/ogg", dataBase64: "T2dnUw==" } });
-    h.child.emit("remoteRecoveryResult", { version: 1, submissionId: "adopted-submission",
-      acpSessionId: "recorded-acp", status: "completed", text: "```\ncode only\n```", stopReason: "end_turn",
-      finishedUtc: new Date().toISOString() });
-    await h.adoption;
-    await vi.waitFor(() => expect(h.store.turnAttempts.get(h.attempt.id)?.deliveryDone).toBe(true));
-    expect(posted).toEqual(["```\ncode only\n```", "speech.ogg"]);
-    expect(h.store.turnAttempts.get(h.attempt.id)?.replyAudio).toMatchObject({ state: "delivered", messageId: "audio" });
-  });
 });
 
 describe("#576 adopted status-card diagnosis", () => {

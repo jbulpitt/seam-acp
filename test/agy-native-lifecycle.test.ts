@@ -42,7 +42,8 @@ async function fixture(timeoutSeconds = 10, fixtureLogger: Logger = logger, stop
   const log = path.join(root, "invocations");
   const ordinary = (managed ? createManagedAgyFixture : createOrdinaryAgyFixture)({
     source: path.join(fixtures, "fake-native-agy.mjs"), version: "agy fixture 1.1.28", cwd: root,
-    environment: { SEAM_AGY_CAPABILITY_FIXTURE_DIR: fixtures, SEAM_AGY_CAPABILITY_INVOCATIONS: log },
+    environment: { SEAM_AGY_CAPABILITY_FIXTURE_DIR: fixtures, SEAM_AGY_CAPABILITY_INVOCATIONS: log,
+      SEAM_AGY_CAPABILITY_BRAIN_DIR: path.join(process.env.HOME!, ".gemini/antigravity-cli/brain") },
   });
   const profile = makeAgyProfile({
     runtime: ordinary.runtime, dataDir: root, defaultModel: "Fixture Native Model",
@@ -362,6 +363,30 @@ describe.sequential("R5 native production lifecycle", () => {
       ]);
       // Counted as a tool, so a resume never takes this turn for one that did nothing.
       expect(f.events.filter((event) => event.kind === "tool-start" && event.title === "Generate image")).toHaveLength(1);
+    } finally { await f.close(); }
+  }, 15_000);
+
+  // #1321 tests written from AGY 1.6.2's recorded step shape; not run yet.
+  it("posts a subagent's picture for this turn once, and no other file it names (#1321)", async () => {
+    const f = await fixture();
+    try {
+      await expect(f.runtime.prompt("capability-subagent-image")).resolves.toMatchObject({ stopReason: "end_turn" });
+      const files = () => f.events.filter((event) => event.kind === "agent-file");
+      expect(files()).toEqual([expect.objectContaining({ filename: "plain_red_square_1.jpg", mimeType: "image/jpeg" })]);
+      // The system message is already a tool call, so a resume sees a turn that did something.
+      expect(f.events.some((event) => event.kind === "tool-start" && event.title === "system message")).toBe(true);
+      // The same steps seen again by a later turn belong to the earlier one.
+      await f.runtime.prompt("capability-subagent-image");
+      expect(files()).toHaveLength(1);
+    } finally { await f.close(); }
+  }, 15_000);
+
+  it("leaves the picture to a reply that attaches one itself (#1321)", async () => {
+    const f = await fixture();
+    try {
+      await expect(f.runtime.prompt("capability-subagent-image-attached")).resolves.toMatchObject({ stopReason: "end_turn" });
+      expect(f.events.filter((event) => event.kind === "agent-file")).toEqual([]);
+      expect(JSON.stringify(f.events)).toContain("seam-attach");
     } finally { await f.close(); }
   }, 15_000);
 

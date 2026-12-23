@@ -22,6 +22,10 @@ append, rather than claiming that exact prose came from a provider session.
 shape; the fake substitutes a private disposable path and writes synthetic PNG
 signature bytes so the real application layer, not the pure translator, owns IO.
 
+`turn-subagent-image.json` uses the step and field names read from AGY 1.6.2's
+stored conversation and protobuf descriptors for a picture made by its
+image-generator subagent. It is not a capture of the stream.
+
 The fake CLI exposes the same local health, model, and Connect streaming routes
 the production native adapter calls. Tests therefore execute the production
 native profile, in-process ACP facade, `AgentRuntime`, attachment mapper,

@@ -119,6 +119,8 @@ const scenarioFile = prompt === "ok" || isModelsCommand
       ? "turn-one.json"
   : prompt.includes("capability-generated-image")
     ? "turn-generated-image.json"
+  : prompt.includes("capability-subagent-image")
+    ? "turn-subagent-image.json"
   : prompt.includes("capability-correction")
     ? "turn-correction.json"
   : prompt.includes("capability-turn-one") || prompt === "r5-closing"
@@ -137,6 +139,37 @@ if (trace?.scenario === "turn-generated-image") {
   fs.writeFileSync(imagePath, Buffer.from("89504e470d0a1a0a", "hex"));
   trace.updates[1].mainTrajectoryUpdate.stepsUpdate.steps[0].content =
     `Generated image is saved at ${imagePath}.`;
+}
+if (trace?.scenario === "turn-subagent-image") {
+  // One new picture, plus an older one, a link out and another conversation's, all named by the subagent.
+  const brain = process.env.SEAM_AGY_CAPABILITY_BRAIN_DIR;
+  const own = path.join(brain, trace.conversationId);
+  const other = path.join(brain, "88888888-8888-4888-8888-888888888888");
+  const jpeg = Buffer.from("ffd8ffe0", "hex");
+  fs.mkdirSync(own, { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(own, "plain_red_square_1.jpg"), jpeg);
+  fs.writeFileSync(path.join(own, "earlier_2.jpg"), jpeg);
+  const before = new Date(Date.now() - 3_600_000);
+  fs.utimesSync(path.join(own, "earlier_2.jpg"), before, before);
+  fs.writeFileSync(path.join(other, "theirs_3.jpg"), jpeg);
+  fs.rmSync(path.join(own, "linked_4.jpg"), { force: true });
+  fs.symlinkSync(path.join(other, "theirs_3.jpg"), path.join(own, "linked_4.jpg"));
+  // AGY names the file through the session's private HOME, as recorded.
+  const seen = "/tmp/seam-agy-homes/session-x/.gemini/antigravity-cli/brain";
+  const content = [
+    `${seen}/${trace.conversationId}/plain_red_square_1.jpg`,
+    "A plain red square.",
+    `${seen}/${trace.conversationId}/earlier_2.jpg`,
+    `${seen}/${trace.conversationId}/linked_4.jpg`,
+    `${seen}/88888888-8888-4888-8888-888888888888/theirs_3.jpg`,
+  ].join("\n");
+  const steps = trace.updates[1].mainTrajectoryUpdate.stepsUpdate.steps;
+  steps[2].systemMessage.message = steps[2].systemMessage.message.replace("__CONTENT__", content);
+  steps[2].systemMessage.agentMessage.content = content;
+  if (prompt.includes("capability-subagent-image-attached")) {
+    steps[3].plannerResponse.modifiedResponse = "done\n```seam-attach\nred.jpg\n```\n";
+  }
 }
 if (isContinuation && prompt === "capability-turn-two") {
   // The interrupted fixture already emitted step 7; resumed work follows it.

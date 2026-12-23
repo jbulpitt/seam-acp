@@ -1,0 +1,60 @@
+{
+  "scenario": "turn-subagent-image",
+  "conversationId": "55555555-5555-4555-8555-555555555555",
+  "updates": [
+    {
+      "status": "CASCADE_RUN_STATUS_RUNNING"
+    },
+    {
+      "mainTrajectoryUpdate": {
+        "stepsUpdate": {
+          "indices": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "steps": [
+            {
+              "type": "CORTEX_STEP_TYPE_GENERIC",
+              "status": "CORTEX_STEP_STATUS_DONE"
+            },
+            {
+              "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+              "status": "CORTEX_STEP_STATUS_DONE",
+              "plannerResponse": {
+                "modifiedResponse": "Waiting for the image generation subagent to finish."
+              }
+            },
+            {
+              "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+              "status": "CORTEX_STEP_STATUS_DONE",
+              "systemMessage": {
+                "message": "[Message] sender=66666666-6666-4666-8666-666666666666 priority=MESSAGE_PRIORITY_HIGH content=__CONTENT__",
+                "eventType": "agent_message",
+                "agentMessage": {
+                  "id": "77777777-7777-4777-8777-777777777777",
+                  "recipient": "55555555-5555-4555-8555-555555555555",
+                  "sender": "66666666-6666-4666-8666-666666666666",
+                  "priority": "MESSAGE_PRIORITY_HIGH",
+                  "content": "__CONTENT__"
+                }
+              }
+            },
+            {
+              "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+              "status": "CORTEX_STEP_STATUS_DONE",
+              "plannerResponse": {
+                "modifiedResponse": "done"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "status": "CASCADE_RUN_STATUS_IDLE",
+      "fullyIdle": true
+    }
+  ]
+}

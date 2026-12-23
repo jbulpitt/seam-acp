@@ -691,6 +691,8 @@ async function main(): Promise<void> {
   router.setAskUser((record, req, context) => orchestrator.requestPermission(record, req, context.requestId));
 
   const restartAfter = chatAdapter.catchUpMessagesAfter ? store.newestInboundMessageId(chatAdapter.platform) ?? null : null;
+  // Before intake opens, so no park is still being written.
+  await orchestrator.sweepParkedFiles().catch((err) => logger.warn({ err }, "parked file sweep failed"));
   await chatAdapter.start();
   if (config.SEAM_TEST_DRIVER_KEY && config.SEAM_TEST_DRIVER_ACTOR_ID) {
     testInteractionHandle = makeTestInteractionHandler({
@@ -1465,6 +1467,7 @@ async function main(): Promise<void> {
     // #89: a reconnect must not fire a `/seam queue` row while that thread's
     // current turn is still running (D5/D9 — park stays cancellable).
     isChannelBusy: (id, platform) => orchestrator.isChannelBusy({ platform, id }),
+    hostOf: (parked) => orchestrator.parkedHost(parked),
   });
   orchestrator.setParkedManager(parkedManager);
   parkedManager.start();
@@ -1603,7 +1606,7 @@ async function main(): Promise<void> {
               connectedAt: conn?.connectedAt,
               ...(conn ? { releaseSha: conn.releaseSha } : {}),
               agents,
-              waiting: store.countParkedByLocation(b.id),
+              waiting: store.listParked().filter((p) => orchestrator.parkedHost(p) === b.id).length,
             };
           });
         return {

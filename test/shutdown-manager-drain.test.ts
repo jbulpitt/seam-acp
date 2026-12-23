@@ -383,8 +383,6 @@ function makeParkedStore(initial: ParkedPrompt[]) {
   const deletes: string[] = [];
   const store = {
     listParked: () => [...rows.values()],
-    listParkedByLocation: (location: string) =>
-      [...rows.values()].filter((p) => p.location === location),
     deleteParked: (id: string) => {
       deletes.push(id);
       rows.delete(id);

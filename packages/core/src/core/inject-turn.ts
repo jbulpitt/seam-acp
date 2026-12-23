@@ -147,6 +147,9 @@ export interface InjectTurnOptions {
    */
   resumeSessionId?: string;
 
+  /** Live only: called once the agent is acquired; returns text to append to the prompt. */
+  stageFiles?: (host: string, waitForHost: () => Promise<void>) => Promise<string>;
+
   /** Explicit bridge-slot launch used by isolated turns. */
   spawnFn?: (
     model?: string,

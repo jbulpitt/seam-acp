@@ -166,7 +166,29 @@ export interface DispatchSpec {
    * → loadSession(recordedAcpSessionId) instead of replaying the brief.
    */
   resume?: boolean;
+  /** Report-backs sharing one turn: the leader lists the others, whose prompts
+   *  its own now includes, and each of them names the leader until it settles.
+   *  Written by the dispatch watcher; never read from a spec file. */
+  reportBatch?: string[];
+  batchedInto?: string;
   createdUtc: string;
+}
+
+/** Most report text put into one shared turn. One larger report goes alone. */
+export const REPORT_BATCH_MAX_CHARS = 40_000;
+
+/** Whether two waiting report-backs can run as one turn. */
+export function sharesReportTurn(first: DispatchSpec, next: DispatchSpec): boolean {
+  return [first, next].every(s => s.kind === "report_back" && s.session === "live" && !s.interrupt) &&
+    Boolean(first.restricted) === Boolean(next.restricted) &&
+    first.targetPlatform === next.targetPlatform &&
+    isDeepStrictEqual(first.deliveryChannel, next.deliveryChannel);
+}
+
+/** Each prompt keeps its own block, which names its worker and correlation id. */
+export function reportBatchPrompt(prompts: readonly string[]): string {
+  return [`${prompts.length} reports arrived while you were busy. They are delivered together, ` +
+    `oldest first; handle each one.`, ...prompts].join("\n\n");
 }
 
 /** A failed worker turn can still have useful partial output. */

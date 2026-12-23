@@ -52,7 +52,8 @@ export function projectAttemptCard(
 
   if (latest.state === "completed") {
     if (latest.outcome?.status === "completed") {
-      return { state: "Done", action: latest.outcome.stopReason || "Completed" };
+      return { state: "Done", action: latest.spec.batchedInto ? "Delivered in one turn with other reports"
+        : latest.outcome.stopReason || "Completed" };
     }
     if (latest.outcome?.status === "failed") {
       return {

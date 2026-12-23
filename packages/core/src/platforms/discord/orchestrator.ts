@@ -15768,9 +15768,12 @@ export class Orchestrator {
     const adoptedChunks: string[] = [...(recordedStream?.texts ?? [])];
     const recordedChunks = [...adoptedChunks];
     // The previous controller read text but recorded none of it, so only the
-    // bridge's result still has the opening. Post the whole reply from there.
+    // bridge's result still has the opening. Hold new text and post the whole reply from there.
     const openingHeld = recordedChunks.length === 0 && attempt.submissions?.some(entry =>
       entry.id === binding.submissionId && entry.observedUpdateTypes.includes("agent_message_chunk"));
+    let heldText = "";
+    const withHeldText = (text: string): string =>
+      text.includes(heldText.trim()) ? text : `${heldText}\n\n${text}`;
     let adoptedText = "";
     let collectOnly = false;
     let catchingUp = false;
@@ -15780,20 +15783,26 @@ export class Orchestrator {
     if (adoptedPanel) this.attemptStatusPanels.set(attempt.id, adoptedPanel);
     if (recoveryRuntime && recoveryRecord) {
       let fenceCounter = 0;
+      const deliver = async (text: string): Promise<void> => {
+        if (collectOnly) this.store.turnAttempts.prepareStreamDelivery(attempt,
+          this.deliveryForChannel(target, attempt.source === "inbound" ? attempt.id.slice("inbound-".length) : undefined).channel.id, text, adoptedChunks.length);
+        else await this.sendStreamAttemptText(attempt, target, text, adoptedChunks.length);
+        const payload = this.store.turnAttempts.get(attempt.id)?.deliveryPayload;
+        if (payload?.kind === "messages") adoptedChunks.splice(0, adoptedChunks.length, ...payload.texts);
+        if (collectOnly) return;
+        const current = this.store.get(recoveryRecord!.id);
+        if (current) this.store.upsert({ ...current, updatedUtc: new Date().toISOString() });
+      };
       adoptedRenderer = new StreamingMessageRenderer(
-        async (text) => {
-          if (collectOnly) this.store.turnAttempts.prepareStreamDelivery(attempt,
-            this.deliveryForChannel(target, attempt.source === "inbound" ? attempt.id.slice("inbound-".length) : undefined).channel.id, text, adoptedChunks.length);
-          else await this.sendStreamAttemptText(attempt, target, text, adoptedChunks.length);
-          const payload = this.store.turnAttempts.get(attempt.id)?.deliveryPayload;
-          if (payload?.kind === "messages") adoptedChunks.splice(0, adoptedChunks.length, ...payload.texts);
-          if (collectOnly) return;
-          const current = this.store.get(recoveryRecord!.id);
-          if (current) this.store.upsert({ ...current, updatedUtc: new Date().toISOString() });
-        },
+        deliver,
         {
           logger: this.logger.child({ thread: target.id, turn: attempt.id }),
           handleFence: async (fence, notice) => {
+            // Recorded among the text around it, so the whole reply goes out in order.
+            if (openingHeld && collectOnly) {
+              await deliver(`\`\`\`${fence.lang}\n${fence.content}\n\`\`\`${notice ? `\n${notice}` : ""}`);
+              return true;
+            }
             if (fence.lang === ATTACH_FENCE_LANG) {
               // Text may repeat when its place in the result is unknown; a file must not.
               if (catchingUp && attachedFiles.has(fence.content.trim())) return true;
@@ -15818,7 +15827,7 @@ export class Orchestrator {
           case "agent-text":
             // The bridge's result has no link text, so it would never match there.
             if (!event.fromLink) {
-              if (openingHeld) return;
+              if (openingHeld) { heldText += event.text; return; }
               adoptedText += event.text;
             }
             renderer.feed(event.text);
@@ -15882,8 +15891,14 @@ export class Orchestrator {
       if (recoveryRuntime && !recoveryRecord) recoveryRuntime.releaseRecovery();
       this.remoteAdoptionFinishers.delete(attempt.id);
       if (!retained) child.detach();
-      if (cardSettlement) this.trackContinuation(cardSettlement.then(() => settle()));
-      else settle();
+      // No result will bring this text back. A stopping controller leaves it to the next re-attach.
+      const heldSettlement = heldText.trim() && !this.restartCutoff
+        ? this.awaitBoundedDispatchSettlement(attempt.id, "held-text", this.sendDeliveryPayload(target,
+            { kind: "message", text: heldText }, deliveryNonce(`held-${binding.submissionId}`), attempt.spec).then(() => {}))
+        : undefined;
+      if (cardSettlement || heldSettlement) {
+        this.trackContinuation(Promise.all([cardSettlement, heldSettlement]).then(() => settle()));
+      } else settle();
     };
     this.remoteAdoptionFinishers.set(attempt.id, finishAdoption);
     unsubscribeSettled = this.store.turnAttempts.onSettled(id => {
@@ -15903,6 +15918,7 @@ export class Orchestrator {
       if (result.status === "failed" && result.errorKind === "connection_closed") {
         // The agent process died mid-turn. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
+        if (adoptedRenderer && openingHeld) heldText = withHeldText(result.text);
         const cause = result.error || "the agent process exited before the turn finished";
         if (this.continueLostRemoteTurn(current, cause)) {
           void this.postResumeNotice(current.spec.target,
@@ -15925,7 +15941,7 @@ export class Orchestrator {
         }
         const start = adoptedText ? result.text.indexOf(adoptedText, through) : through;
         if (start >= 0) through = start + adoptedText.length;
-        const unseen = result.text.slice(through);
+        const unseen = openingHeld ? withHeldText(result.text) : result.text.slice(through);
         catchingUp = start < 0;
         if (unseen) adoptedRenderer.feed(!adoptedText && recordedChunks.length === 0 && binding.modelFallbackNotice
           ? `${binding.modelFallbackNotice}\n\n${unseen}` : unseen);
@@ -15955,6 +15971,7 @@ export class Orchestrator {
         finishedUtc: result.finishedUtc,
       };
       if (!this.store.turnAttempts.adoptRemoteResult(current, result, outcome)) return;
+      heldText = "";
       const identity = parseExecutionIdentity(current.identity);
       if (identity) this.plugins.turnActivity.emit({ type: "turn-completed", turnId: current.id, timestampMs: Date.now(),
         binding: { agentId: identity.agent, location: identity.location, account: identity.agent, ...(recoveryRecord ? { sessionId: recoveryRecord.id } : {}) } });

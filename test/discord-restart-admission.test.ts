@@ -88,7 +88,8 @@ describe("Discord restart replay through real admission", () => {
     expect(h.prompts).toHaveLength(2);
     expect(h.prompts[0]).toContain("NEWER_ACTIVE"); expect(h.prompts[1]).toContain("MISSED_REQUEST");
     expect(h.store.turnAttempts.get("inbound-200")?.state).toBe("completed");
-    expect(h.store.getInbound("100")?.state).toBe("completed");
+    // The thread is free as soon as the turn ends; its message row closes just after.
+    await wait(() => expect(h.store.getInbound("100")?.state).toBe("completed"));
     expect(h.maxConcurrent()).toBe(1);
     expect(h.posted.filter(p => p.text === "SYNTHETIC_FINAL")).toHaveLength(2);
     await h.replay(missed); await Promise.all(h.runs);
@@ -207,7 +208,7 @@ describe("Discord restart replay through real admission", () => {
     const batch = h.store.getParkedByChannel("discord", h.channel.id)!;
     expect(batch).toMatchObject({ id: first.id, kind: first.kind, noticeMessageId: first.noticeMessageId,
       authorId: "42", authorName: "Tester",
-      prompt: "NEWER_REQUEST\n\n---\n\nMISSED_REQUEST" });
+      prompt: "[From Tester (id 42)]\nNEWER_REQUEST\n\n---\n\n[From OtherTester (id 43)]\nMISSED_REQUEST" });
     expect(batch.deliveryChannel).toEqual(first.deliveryChannel);
     expect(batch.attachments).toHaveLength(2);
     expect((await loadParkedAttachmentBytes(h.dir, batch.id, batch.attachments[1]!, true))?.toString()).toBe("M_BYTES");

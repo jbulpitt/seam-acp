@@ -18,6 +18,10 @@ to freeze monotonic ACP usage emission; they are not claims about token billing.
 model a same-length replacement followed by growth. Its text is synthetic; the
 fixture freezes the required truthful handling of a snapshot that is not an
 append, rather than claiming that exact prose came from a provider session.
+`turn-held-bracket.json` puts a bracket that is not a link in one planner step,
+followed by a tool step and another planner step. The update that finishes the
+first step lists the tool step ahead of it.
+
 `turn-generated-image.json` freezes the existing native GENERATE_IMAGE union
 shape; the fake substitutes a private disposable path and writes synthetic PNG
 signature bytes so the real application layer, not the pure translator, owns IO.

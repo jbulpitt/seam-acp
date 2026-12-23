@@ -66,6 +66,8 @@ interface SessionActionServices {
     stats: PremiumCompactionResult["stats"]; analysisExecutor: PremiumCompactionResult["analysisExecutor"];
   }>;
   adoptMigration: RuntimeTransition["adoptMigratedSession"];
+  /** Runs `attach` once no turn is left on the thread. */
+  afterTurns<T>(record: SessionRecord, newSessionId: string, attach: () => Promise<T>): Promise<T>;
 }
 
 export interface SessionBrowserCapabilities {
@@ -194,7 +196,8 @@ export class SessionActions {
     });
     if (!built) throw new Error("Nothing to compact (empty transcript or no summarizer model).");
     const newId = await this.seedThread(cwd, built.seed);
-    const attachment = await this.attachCompacted({ sourceId: sessionId, newId, observedAtStart, intent: "attach" });
+    const attachment = await services.afterTurns(record, newId,
+      () => this.attachCompacted({ sourceId: sessionId, newId, observedAtStart, intent: "attach" }));
     return { newId, attachment, keptTurns: built.keptTurns, summarizedTurns: built.summarizedTurns, pinnedCount: built.pinnedCount };
   }
 

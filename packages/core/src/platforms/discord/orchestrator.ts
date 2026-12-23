@@ -7186,7 +7186,7 @@ export class Orchestrator {
       ...(described.effort.value ? { effort: described.effort.value } : {}),
       summary: result.assembledSeed,
     });
-    const attachment = await this.attachCompactedSession({
+    const attachment = await this.afterThreadTurns(record, newSessionId, () => this.attachCompactedSession({
       record,
       sourceId: sessionId,
       newId: newSessionId,
@@ -7194,7 +7194,7 @@ export class Orchestrator {
       // binding moved — never as the value to write back.
       observedAtStart,
       intent: opts?.attachIntent ?? "swap-only",
-    });
+    }));
 
     return {
       newSessionId,
@@ -18618,16 +18618,39 @@ export class Orchestrator {
       ...(compactBinding.effort.value ? { effort: compactBinding.effort.value } : {}),
       summary: summaryText,
     });
-    assertConversationFits(this.router, this.store.get(record.id) ?? record,
-      { agent: compactAgentId, location: compactLocation, cwd }, newSessionId);
-    await this.router.invalidate(record.id);
-    this.store.upsert({
-      ...(this.store.get(record.id) ?? record),
-      acpSessionId: newSessionId,
-      updatedUtc: new Date().toISOString(),
-    }, { source: "Orchestrator.compactSessionFromThread", cause: "attach compacted provider session" });
-    await this.identityEffects.flush(record.id);
+    await this.afterThreadTurns(record, newSessionId, async () => {
+      assertConversationFits(this.router, this.store.get(record.id) ?? record,
+        { agent: compactAgentId, location: compactLocation, cwd }, newSessionId);
+      await this.router.invalidate(record.id);
+      this.store.upsert({
+        ...(this.store.get(record.id) ?? record),
+        acpSessionId: newSessionId,
+        updatedUtc: new Date().toISOString(),
+      }, { source: "Orchestrator.compactSessionFromThread", cause: "attach compacted provider session" });
+      await this.identityEffects.flush(record.id);
+    });
     return { newSessionId, summary: summaryText };
+  }
+
+  /**
+   * Attaching a compacted session replaces the thread's runtime, so it waits for
+   * the turns already running or queued. A cancel drops the wait, not the result.
+   */
+  private async afterThreadTurns<T>(record: SessionRecord, newSessionId: string, attach: () => Promise<T>): Promise<T> {
+    const queueRef = this.queueChannelRef(record.channelRef, record.platform);
+    for (;;) {
+      try {
+        return await this.queueOnChannel(queueRef, async () => {
+          // A restart detaches the turn and leaves it running.
+          if (this.restartCutoff) {
+            throw new Error(`Seam restarted before \`${newSessionId}\` was attached. Run \`/seam info sessions\` to attach it.`);
+          }
+          return attach();
+        });
+      } catch (err) {
+        if (!(err instanceof ChannelQueueFencedError)) throw err;
+      }
+    }
   }
 
   private async migrateThreadAgentModelAndRebuild(
@@ -19171,6 +19194,7 @@ export class Orchestrator {
         rebuild: args => this.queueRebuild(args.channel, (record, beforeAttach) =>
           this.reconstructSessionFromDiscord({ ...args, record, beforeAttach })),
         compactFromThread: (channel, record) => this.compactSessionFromThread(channel, record),
+        afterTurns: (record, newSessionId, attach) => this.afterThreadTurns(record, newSessionId, attach),
         premium: (record, opts) => this.compactThread(record, opts),
         adoptMigration: (record, selection, actor) => this.getRuntimeTransition().adoptMigratedSession(record, selection, actor),
       },

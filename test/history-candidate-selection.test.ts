@@ -5,7 +5,7 @@ import path from "node:path";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { projectAttemptCompletions } from "../packages/core/src/core/dispatch/attempt-recovery.js";
-import { interruptedRowForCompletedAttempt } from "../packages/core/src/platforms/discord/workflows-view.js";
+import { interruptedRowActions, interruptedRowForCompletedAttempt } from "../packages/core/src/platforms/discord/workflows-view.js";
 import type { TurnAttempt } from "../packages/core/src/core/dispatch/attempt-store.js";
 
 let dir: string, store: SessionStore;
@@ -34,7 +34,15 @@ function inbound(id: string, state: "pending" | "running" | "completed", channel
   store.admitInbound({ messageId, platform: "discord", channelRef, sessionRecordId: "discord:worker", authorId: "user", text: "synthetic", createdUtc: now });
   (store as any).db.prepare("UPDATE inbound_admissions SET state=? WHERE message_id=?").run(state, messageId);
 }
-const ids = (rows: TurnAttempt[]) => rows.map(row => row.id);
+function workflowHost() {
+  const host = Object.create(Orchestrator.prototype) as any;
+  host.store = store; host.config = { DATA_DIR: dir };
+  host.parkedAttemptContext = () => [];
+  host.platformForAttempt = () => "discord";
+  host.dispatchWatcher = { listStaleRunning: async () => [] };
+  host.liveTurnInventory = async () => [];
+  return host;
+}
 
 it.each([undefined, "worker", "other"])("matches historical workflow selection in scope %s, including old dispositions and unreadable rows", target => {
   seed("a-delivered", "completed", "dispatch", { delivery_done: 1 });
@@ -50,15 +58,31 @@ it.each([undefined, "worker", "other"])("matches historical workflow selection i
   seed("k-active", "active");
   seed("l-unreadable", "completed", "dispatch", { outcome_json: "{" });
   seed("m-bad-spec", "suspended", "dispatch", { spec_json: "{" });
+  seed("n-bad-spec-completed", "completed", "dispatch", { spec_json: "{" });
+  seed("o-full", "completed", "inbound", { delivery_uncertain_reason: "unknown", delivery_channel: "elsewhere",
+    acp_session_id: "acp", spec_json: JSON.stringify({ id: "o-full", target: "worker", prompt: "synthetic",
+      session: "live", correlationId: "corr" }) });
   const warn = vi.spyOn(console, "error").mockImplementation(() => {});
-  const old = ["completed", "suspended"].flatMap(state => store.turnAttempts.list(state as any)
-    .filter(a => (!target || a.spec.target === target) && (state === "suspended" || interruptedRowForCompletedAttempt(a))));
+  const inScope = (state: "completed" | "suspended") => store.turnAttempts.list(state)
+    .filter(a => !target || a.spec.target === target);
+  const shown = (a: TurnAttempt) => ({ id: a.id, source: a.source, acpSessionId: a.acpSessionId,
+    updatedUtc: a.updatedUtc, deliveryDone: a.deliveryDone, deliveryChannel: a.deliveryChannel,
+    deliveryAbandonedReason: a.deliveryAbandonedReason, deliveryUncertainReason: a.deliveryUncertainReason,
+    spec: { target: a.spec.target, ...(a.spec.correlationId ? { correlationId: a.spec.correlationId } : {}) } });
+  const oldCompleted = inScope("completed").filter(a => interruptedRowForCompletedAttempt(a)).map(shown);
+  const oldSuspended = inScope("suspended");
+  warn.mockClear();
   const read = vi.spyOn(store.turnAttempts, "get");
-  const current = ["completed", "suspended"].flatMap(state => store.turnAttempts.listWorkflowAttempts(state as any, target));
-  expect(current).toEqual(old);
-  expect(ids(current)).not.toContain("a-delivered");
-  expect(read.mock.calls.flat()).not.toContain("a-delivered");
-  expect(warn).toHaveBeenCalledWith(expect.any(String), "m-bad-spec", expect.any(Error));
+  const completed = store.turnAttempts.listWorkflowCompletions(target);
+  expect(completed).toStrictEqual(oldCompleted);
+  expect(store.turnAttempts.listWorkflowAttempts("suspended", target)).toEqual(oldSuspended);
+  expect(completed.map(row => row.id)).not.toContain("a-delivered");
+  // Only rows that cannot be read are decoded, which reports why.
+  expect(read.mock.calls.flat().filter(id => id !== "i-suspended" && id !== "m-bad-spec"))
+    .toEqual(target === "other" ? ["n-bad-spec-completed"] : ["l-unreadable", "n-bad-spec-completed"]);
+  for (const id of ["m-bad-spec", "n-bad-spec-completed"]) {
+    expect(warn).toHaveBeenCalledWith(expect.any(String), id, expect.any(Error));
+  }
 });
 
 it("matches scheduled and inbound recovery candidates before decoding settled history", () => {
@@ -131,12 +155,7 @@ it("a parked notice and single-id action read only that attempt, using the inven
   for (let i = 0; i < 200; i++) seed(`history-${i}`, "completed", "dispatch", { delivery_done: 1 });
   seed("parked", "suspended", "schedule", { stalled_reason: "fixture bridge unavailable", acp_session_id: "same-acp", prompt_started: 1 });
   occurrence("parked", false);
-  const host = Object.create(Orchestrator.prototype) as any;
-  host.store = store; host.config = { DATA_DIR: dir };
-  host.parkedAttemptContext = () => [];
-  host.platformForAttempt = () => "discord";
-  host.dispatchWatcher = { listStaleRunning: async () => [] };
-  host.liveTurnInventory = async () => [];
+  const host = workflowHost();
   host.adapter = { sendMessage: vi.fn(async () => ({ id: "notice" })) };
   const read = vi.spyOn(store.turnAttempts, "get");
   await host.postParkedTurnNotice("worker", store.turnAttempts.get("parked"), "Still suspended");
@@ -146,4 +165,26 @@ it("a parked notice and single-id action read only that attempt, using the inven
   expect(new Set(read.mock.calls.map(([id]) => id))).toEqual(new Set(["parked"]));
   expect(await host.interruptedRow("parked", "worker")).toEqual((await host.collectInterruptedRows("worker"))[0]);
   expect(read.mock.calls.some(([id]) => id.startsWith("history-"))).toBe(false);
+});
+
+it("resume suggestions match the full listing without reading finished turns", async () => {
+  for (let i = 0; i < 20; i++) seed(`history-${i}`, "completed", "dispatch", { delivery_uncertain_reason: "unknown" });
+  seed("parked", "suspended", "schedule", { stalled_reason: "fixture bridge unavailable", acp_session_id: "same-acp", prompt_started: 1 });
+  occurrence("parked", false);
+  const host = workflowHost();
+  const resumable = async (...args: unknown[]) => (await host.collectInterruptedRows(...args))
+    .filter((row: any) => interruptedRowActions(row).includes("resume"));
+  const full = await resumable("worker");
+  expect(full.map((row: any) => row.id)).toEqual(["parked"]);
+  const db = (store as any).db;
+  const read = vi.spyOn(store.turnAttempts, "get");
+  const prepare = vi.spyOn(db, "prepare");
+  expect(await resumable("worker", "worker", "resume")).toEqual(full);
+  const queries = prepare.mock.calls.map(([sql]) => sql as string).filter(sql => sql.includes("FROM turn_attempts"));
+  prepare.mockRestore();
+  expect(read.mock.calls.filter(([id]) => id.startsWith("history-"))).toEqual([]);
+  const plans = queries.flatMap(sql => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+    .all(...Array.from(sql.matchAll(/\?/g), () => "x")) as { detail: string }[]).map(row => row.detail));
+  expect(plans).toContainEqual(expect.stringContaining("idx_turn_attempt_state_id"));
+  expect(plans.filter(detail => detail.startsWith("SCAN turn_attempts"))).toEqual([]);
 });

@@ -246,14 +246,24 @@ interface TurnAttemptRow {
   resume_lookup_json: string | null;
 }
 
+/** What a `/seam workflows` row needs from a finished turn. */
+export type CompletedWorkflowAttempt = Pick<TurnAttempt, "id" | "source" | "acpSessionId" | "updatedUtc"
+  | "deliveryDone" | "deliveryChannel" | "deliveryAbandonedReason" | "deliveryUncertainReason">
+  & { spec: Pick<DispatchSpec, "target" | "correlationId"> };
+
 export class TurnAttemptStore {
+  /** Per claim not yet running, the attempts settled since it was last known not superseded. */
+  private readonly settledSinceClaim = new Map<string, Set<string>>();
   private readonly settledListeners = new Set<(id: string) => void>();
   onSettled(listener: (id: string) => void): () => void {
     this.settledListeners.add(listener);
     return () => { this.settledListeners.delete(listener); };
   }
   private settled(id: string, changed: boolean): boolean {
-    if (changed) for (const listener of this.settledListeners) listener(id);
+    if (changed) {
+      for (const since of this.settledSinceClaim.values()) since.add(id);
+      for (const listener of this.settledListeners) listener(id);
+    }
     return changed;
   }
   constructor(private readonly db: Database.Database) {
@@ -402,7 +412,7 @@ export class TurnAttemptStore {
   }
 
   claim(spec: DispatchSpec, identity: string, ownerBoot: string, source: TurnAttempt["source"] = "dispatch", operatorResume = false): TurnAttempt {
-    return this.db.transaction(() => {
+    const claimed = this.db.transaction(() => {
       const old = this.get(spec.id);
       if (old?.state === "suspended" && isAwaitingReauth(old.stalledReason)) {
         throw DispatchSuspendedError.defect(spec.id, old.stalledReason);
@@ -481,6 +491,9 @@ export class TurnAttemptStore {
       }
       return this.get(spec.id)!;
     }).immediate();
+    // Nothing already recorded can have finished after this claim.
+    this.settledSinceClaim.set(claimed.id, new Set());
+    return claimed;
   }
 
   isCurrent(a: TurnAttempt): boolean {
@@ -1184,13 +1197,24 @@ export class TurnAttemptStore {
    * Independent workers share a delivery target, not the target's session. */
   settleSupersededUnstartedAttempts(target?: string): SettledUnstartedAttempt[] {
     const settled: SettledUnstartedAttempt[] = [];
-    for (const attempt of this.list("active")) {
-      if (attempt.promptStarted || attempt.acpSessionId) continue;
+    const unstarted = this.list("active").filter(a => !a.promptStarted && !a.acpSessionId);
+    if (target === undefined) {
+      const waiting = new Set(unstarted.map(a => a.id));
+      for (const id of this.settledSinceClaim.keys()) if (!waiting.has(id)) this.settledSinceClaim.delete(id);
+    }
+    for (const attempt of unstarted) {
       const key = attempt.spec?.target;
       if (!key || (target !== undefined && key !== target)) continue;
       if (attempt.spec.session === "isolated" || attempt.spec.preset || attempt.spec.agentId) continue;
-      const laterId = this.laterQueueCompletion(key, attempt.id, attempt.updatedUtc);
-      if (!laterId) continue;
+      // This runs every second and reading all finished turns blocks for 400 ms,
+      // so look only at what has settled since the last answer.
+      const since = this.settledSinceClaim.get(attempt.id);
+      if (since?.size === 0) continue;
+      const laterId = this.laterQueueCompletion(key, attempt.id, attempt.updatedUtc, since);
+      if (!laterId) {
+        this.settledSinceClaim.set(attempt.id, new Set());
+        continue;
+      }
       if (!this.cancelUnstarted(attempt, UNSTARTED_SUPERSEDED_REASON)) continue;
       settled.push({ target: key, settledId: attempt.id, laterId });
     }
@@ -1230,7 +1254,8 @@ export class TurnAttemptStore {
   }
 
   /** A completion whose finished time is after this claim, on the serial queue. */
-  private laterQueueCompletion(target: string, id: string, claimedUtc: string): string | null {
+  private laterQueueCompletion(target: string, id: string, claimedUtc: string,
+    among?: ReadonlySet<string>): string | null {
     const row = this.db.prepare(`SELECT id FROM turn_attempts
       WHERE id != ?
         AND state = 'completed'
@@ -1240,8 +1265,9 @@ export class TurnAttemptStore {
         AND json_extract(spec_json, '$.agentId') IS NULL
         AND typeof(json_extract(outcome_json, '$.finishedUtc')) = 'text'
         AND json_extract(outcome_json, '$.finishedUtc') > ?
+        ${among ? "AND id IN (SELECT value FROM json_each(?))" : ""}
       ORDER BY json_extract(outcome_json, '$.finishedUtc'), id
-      LIMIT 1`).get(id, target, claimedUtc) as { id: string } | undefined;
+      LIMIT 1`).get(id, target, claimedUtc, ...(among ? [JSON.stringify([...among])] : [])) as { id: string } | undefined;
     return row?.id ?? null;
   }
 
@@ -1331,16 +1357,41 @@ export class TurnAttemptStore {
       LIMIT 1`).get(acpSessionId, target, submissionId) !== undefined;
   }
 
-  /** Workflow rows that can actually be displayed; delivered history stays in SQL. */
-  listWorkflowAttempts(state: "completed" | "suspended", target?: string, id?: string): TurnAttempt[] {
+  /** Suspended turns for `/seam workflows`. */
+  listWorkflowAttempts(state: "suspended", target?: string, id?: string): TurnAttempt[] {
     return this.readSelected(this.db.prepare(`SELECT id FROM turn_attempts WHERE state=?
-      ${state === "completed" ? `AND CASE
-        WHEN delivery_abandoned_reason IS NOT NULL THEN delivery_abandoned_reason != ''
-        WHEN delivery_uncertain_reason IS NOT NULL THEN delivery_uncertain_reason != ''
-        ELSE delivery_done IS NOT 1 END` : ""}
       ${target ? "AND (NOT json_valid(spec_json) OR json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.target')=?)" : ""}
       ${id ? "AND id=?" : ""}
       ORDER BY id`).all(state, ...(target ? [target] : []), ...(id ? [id] : [])) as { id: string }[]);
+  }
+
+  /** Finished turns `/seam workflows` can display; delivered history stays in SQL.
+   * Reads only what a row shows: decoding each in full took longer than finding them. */
+  listWorkflowCompletions(target?: string, id?: string): CompletedWorkflowAttempt[] {
+    const spec = (path: string) => `CASE WHEN json_valid(spec_json) THEN json_extract(spec_json, '${path}') END`;
+    const readable = ["runtime_json", "outcome_json", "status_card_state_json", "delivery_payload_json",
+      "reply_audio_json", "resume_lookup_json"].map(c => `(${c} IS NULL OR ${c}='' OR json_valid(${c}))`);
+    const rows = this.db.prepare(`SELECT id, source, acp_session_id, updated_utc, delivery_done, delivery_channel,
+        delivery_abandoned_reason, delivery_uncertain_reason, ${spec("$.target")} AS target,
+        ${spec("$.correlationId")} AS correlation_id,
+        json_valid(spec_json) AND ${readable.join(" AND ")} AS readable
+      FROM turn_attempts WHERE state='completed' AND CASE
+        WHEN delivery_abandoned_reason IS NOT NULL THEN delivery_abandoned_reason != ''
+        WHEN delivery_uncertain_reason IS NOT NULL THEN delivery_uncertain_reason != ''
+        ELSE delivery_done IS NOT 1 END
+      ${target ? "AND (NOT json_valid(spec_json) OR json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.target')=?)" : ""}
+      ${id ? "AND id=?" : ""}
+      ORDER BY id`).all(...(target ? [target] : []), ...(id ? [id] : [])) as (Pick<TurnAttemptRow,
+        "id" | "source" | "acp_session_id" | "updated_utc" | "delivery_done" | "delivery_channel"
+        | "delivery_abandoned_reason" | "delivery_uncertain_reason">
+        & { target: string; correlation_id: string | null; readable: number })[];
+    // A full decode of an unreadable row reports why.
+    return rows.flatMap((row): CompletedWorkflowAttempt[] => !row.readable ? this.readSelected([row]) : [{
+      id: row.id, source: row.source, acpSessionId: row.acp_session_id, updatedUtc: row.updated_utc,
+      deliveryDone: row.delivery_done === 1, deliveryChannel: row.delivery_channel,
+      deliveryAbandonedReason: row.delivery_abandoned_reason, deliveryUncertainReason: row.delivery_uncertain_reason,
+      spec: { target: row.target, ...(row.correlation_id !== null ? { correlationId: row.correlation_id } : {}) },
+    }]);
   }
 
   /** Completed SQL attempts also suppress obsolete legacy ledger rows. */

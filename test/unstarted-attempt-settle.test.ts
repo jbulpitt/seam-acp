@@ -8,7 +8,7 @@
  * Deleting the predicate, or keying it on updated_utc, fails the tests
  * below. The watcher tick is what runs it during operation.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -16,7 +16,7 @@ import { pino } from "pino";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import {
   UNSTARTED_SUPERSEDED_REASON,
-  type TurnAttemptStore,
+  TurnAttemptStore,
 } from "../packages/core/src/core/dispatch/attempt-store.js";
 import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { dispatchDirs, enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
@@ -64,6 +64,64 @@ describe("settleSupersededUnstartedAttempts", () => {
       id, target, status: "completed", finishedUtc,
     })).toBe(true);
   }
+
+  const database = (store: TurnAttemptStore) => (store as any).db;
+  const finishedReads = (prepare: { mock: { calls: unknown[][] } }) =>
+    prepare.mock.calls.map(([sql]) => sql as string).filter(sql => sql.includes("state = 'completed'"));
+
+  it("finds the same superseding turn as reading every finished one", async () => {
+    const store = await attempts();
+    const db = database(store);
+    complete(store, "before", "thread-a", "2020-01-01T00:00:00.000Z");
+    claim(store, "stranded");
+    expect(store.settleSupersededUnstartedAttempts()).toEqual([]);
+    complete(store, "elsewhere", "thread-b", "2099-01-01T00:00:00.000Z");
+    complete(store, "isolated", "thread-a", "2099-01-01T00:00:00.000Z", "isolated");
+    complete(store, "second", "thread-a", "2099-01-02T00:00:00.000Z");
+    complete(store, "first", "thread-a", "2099-01-01T00:00:00.000Z");
+    // A store that never saw the claim still reads everything.
+    db.exec("SAVEPOINT full_read");
+    const full = new TurnAttemptStore(db).settleSupersededUnstartedAttempts();
+    db.exec("ROLLBACK TO full_read; RELEASE full_read");
+    expect(full).toEqual([{ target: "thread-a", settledId: "stranded", laterId: "first" }]);
+    expect(store.settleSupersededUnstartedAttempts()).toEqual(full);
+  });
+
+  it("asks nothing until a turn settles, then looks only those up by id", async () => {
+    const store = await attempts();
+    const db = database(store);
+    for (let i = 0; i < 20; i++) complete(store, `history-${i}`, "thread-a", "2020-01-01T00:00:00.000Z");
+    claim(store, "stranded");
+    const prepare = vi.spyOn(db, "prepare");
+    expect(store.settleSupersededUnstartedAttempts()).toEqual([]);
+    expect(finishedReads(prepare)).toEqual([]);
+    complete(store, "elsewhere", "thread-b", "2099-01-01T00:00:00.000Z");
+    prepare.mockClear();
+    store.settleSupersededUnstartedAttempts();
+    const queries = finishedReads(prepare);
+    prepare.mockRestore();
+    expect(queries).toHaveLength(1);
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${queries[0]}`)
+      .all(...Array.from(queries[0]!.matchAll(/\?/g), () => "[]")) as { detail: string }[]).map(row => row.detail);
+    expect(plan).toContainEqual(expect.stringMatching(/^SEARCH turn_attempts USING .*id=\?/));
+    expect(plan.filter(detail => detail.startsWith("SCAN turn_attempts"))).toEqual([]);
+  });
+
+  it("reads every finished turn once for a claim it did not make, then only new ones", async () => {
+    const store = await attempts();
+    const db = database(store);
+    claim(store, "stranded");
+    const restarted = new TurnAttemptStore(db);
+    const prepare = vi.spyOn(db, "prepare");
+    expect(restarted.settleSupersededUnstartedAttempts()).toEqual([]);
+    expect(restarted.settleSupersededUnstartedAttempts()).toEqual([]);
+    expect(finishedReads(prepare)).toHaveLength(1);
+    prepare.mockRestore();
+    complete(restarted, "later", "thread-a", "2099-01-01T00:00:00.000Z");
+    expect(restarted.settleSupersededUnstartedAttempts()).toEqual([
+      { target: "thread-a", settledId: "stranded", laterId: "later" },
+    ]);
+  });
 
   it("cancels an active never-started row once a later attempt on the target has completed", async () => {
     const store = await attempts();

@@ -8367,6 +8367,11 @@ export class Orchestrator {
       await evt.replyEphemeral("The waiting messages changed or are no longer waiting. Nothing was changed.");
       return;
     }
+    // Interrupting now would drop released messages that have not started yet.
+    if (action.action === "interrupt" && this.store.hasUnstartedUserBatch(batch.platform, batch.channelRef)) {
+      await evt.replyEphemeral("Your earlier message is just starting. This one runs next.");
+      return;
+    }
     // Whoever presses the button joins the contributors, so it can only narrow the limits.
     const presser = { id: evt.userId, name: evt.userName ?? null };
     const release = (text: string, writers: TurnAuthor[]) => ({ messageId,

@@ -96,6 +96,14 @@ describe("Google Chat command -> existing core operations", () => {
     expect(h.applyAgentChange).not.toHaveBeenCalled();
   });
 
+  it("does not say the context survived when /effort started a fresh session", async () => {
+    const h = harness();
+    const outcome = await h.configure();
+    h.configure.mockResolvedValueOnce({ ...outcome, sessionReset: true, warnings: ["Fresh conversation."] } as never);
+    await executeGoogleChatCommand({ ...command, command: "effort", args: "high" }, h.deps);
+    expect(h.respond).toHaveBeenCalledWith(channel, "Effort set to high. Session reset.\nFresh conversation.");
+  });
+
   it.each(["repo", "effort"] as const)("preserves /%s's shared operation refusal verbatim", async kind => {
     const h = harness();
     const error = kind === "repo" ? "spawn /bin/sh ENOENT: /remote/projects/missing" : "Runtime/catalog drift: provider-special is not advertised";

@@ -53,6 +53,8 @@ export async function savedSessionHost(options: {
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
   runtimeIdleTtlMs?: number;
+  /** Claude-style effort: sent with the session, so changing it reloads. */
+  metaEffort?: boolean;
 } & Partial<SessionExecutables> = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-797-"));
   const failure = path.join(root, "load.failure");
@@ -166,6 +168,8 @@ export async function savedSessionHost(options: {
   const classifyError = options.notFound && !options.notFound.codex
     ? (error: unknown) => classifyClaudeError(error, "codex") : classifyCodexError;
   const profile = { id: "codex", defaultModel: "default", classifyError,
+    ...(options.metaEffort ? { effort: { mechanism: "meta", levels: ["low", "high"] },
+      newSessionMeta: (_model?: string, effort?: string) => ({ claudeCode: { options: { effort } } }) } : {}),
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
   const catalog = fixtureModelCatalog([profile]);
   const routers: SessionRouter[] = [];
@@ -197,7 +201,7 @@ export async function savedSessionHost(options: {
   const requests = async () => (await fs.readFile(path.join(root, "requests.jsonl"), "utf8"))
     .trim().split("\n").map(line => JSON.parse(line));
   return { root, db, record, store, get mux() { return mux; }, server, get slots() { return slots; }, get client() { return client; },
-    commands, inputFailures, notices, makeRouter, makeOrchestrator, requests,
+    catalog, commands, inputFailures, notices, makeRouter, makeOrchestrator, requests,
     reconnectController(cold = false) {
       socket.close();
       if (cold) mux = makeMux({ id: "fixture" });

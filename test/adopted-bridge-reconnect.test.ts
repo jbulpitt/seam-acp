@@ -588,15 +588,15 @@ describe("scheduled live adoption delivery", () => {
   });
 
   it("uses the adopted stream nonces without replaying pre-adoption scheduled text", async () => {
-    const h = await setup("schedule");
+    const h = await setup("schedule", "full", { stream: { texts: ["before adoption"], delivered: 1 } });
     await drain();
     h.text("adopted narration\n\n");
     h.update({ sessionUpdate: "tool_call", toolCallId: "flush", title: "read", kind: "read" });
     await drain();
-    expect(h.visible).toEqual(["adopted narration"]);
+    expect(h.visible).toEqual(["before adoption", "adopted narration"]);
     h.complete("before adoption\n\nadopted narration\n\nSEAM875_FINAL");
     await h.run;
-    expect(h.visible).toEqual(["adopted narration", "SEAM875_FINAL"]);
+    expect(h.visible).toEqual(["before adoption", "adopted narration", "SEAM875_FINAL"]);
     expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ deliveryDone: true,
       deliveryPayload: { kind: "messages", texts: h.visible } });
   });
@@ -1118,7 +1118,7 @@ describe("adopted turns across a bridge reconnect", () => {
   });
 
   it("reconciles an unseen terminal suffix against the bridge result before recording delivery", async () => {
-    const h = await setup();
+    const h = await setup("inbound", "full", { stream: { texts: ["before adoption"], delivered: 1 } });
     await drain();
     h.text("adopted narration\n\n");
     h.update({ sessionUpdate: "tool_call", toolCallId: "tool", title: "read",
@@ -1129,7 +1129,7 @@ describe("adopted turns across a bridge reconnect", () => {
     h.complete("before adoption\n\nadopted narration\n\n" + final);
     await h.run;
     expect(h.visible.filter(text => text.includes("adopted narration"))).toHaveLength(1);
-    expect(h.visible.join(" ")).not.toContain("before adoption");
+    expect(h.visible.filter(text => text.includes("before adoption"))).toHaveLength(1);
     expect(h.visible.join(" ")).toContain("unseen FINAL");
     expect(h.visible.join(" ")).toContain("END");
     expect(h.store.turnAttempts.get("inbound-1")?.deliveryPayload).toMatchObject({

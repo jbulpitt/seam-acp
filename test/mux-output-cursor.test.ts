@@ -623,3 +623,24 @@ describe("#444 an unparseable frame is counted, not swallowed", () => {
     expect(ws.terminated).toBe(true);
   });
 });
+
+describe("held output (#1326)", () => {
+  it("acks what was read and leaves later frames for the next controller", async () => {
+    const ws = new FakeWs();
+    const mux = makeMux({ id: "b1" });
+    mux.attach(ws as never);
+    const child = mux.adopt(12, { allowAppTraffic: true });
+    const read: string[] = [];
+    child.stdout.on("data", chunk => read.push(String(chunk)));
+    await flush();
+    ws.reply(ws.cmds("replayOutput")[0]!, { frames: [] });
+    await flush();
+    ws.deliver({ slot: 12, seq: 1, type: "data", data: "one\n" });
+    mux.holdOutput(12);
+    ws.deliver({ slot: 12, seq: 2, type: "data", data: "two\n" });
+    await flush();
+    expect(read).toEqual(["one\n"]);
+    expect(ws.cmds("ackOutput").at(-1)).toMatchObject({ payload: { slot: 12, throughSeq: 1 } });
+    child.detach();
+  });
+});

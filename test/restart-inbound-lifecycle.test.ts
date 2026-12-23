@@ -92,6 +92,7 @@ function setup(logger = pino({ level: "silent" }), recoverySleep?: (ms: number) 
     evidence: (evidence: unknown) => onEvent({ kind: "submission-evidence", evidence }),
     fallback: (code: string) => onEvent({ kind: "agy-stdout-fallback", code }),
     emit: (text: string) => onEvent({ kind: "agent-text", text }),
+    event: (event: any) => onEvent(event),
     emitRecovery: (event: any) => onRecoveryEvent(event),
   };
 }
@@ -569,6 +570,8 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       acpSessionId: "recorded-acp",
       delegatedUtc: "2026-09-22T12:00:00.000Z",
     })).toBe(true);
+    attempts.prepareStreamDelivery(attempt, "worker", "before restart", 0);
+    attempts.acknowledgeStreamDelivery(attempt, 0);
     expect(attempts.suspendBoot("pre-restart-owner")).toBe(1);
 
     const alreadyVisible = "before restart\n\n";
@@ -655,7 +658,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(attempts.get("inbound-1")).toMatchObject({
       state: "completed",
       deliveryDone: true,
-      deliveryPayload: { kind: "messages", texts: visible },
+      deliveryPayload: { kind: "messages", texts: ["before restart", ...visible] },
       outcome: { output: alreadyVisible + resumedText },
     });
     expect(h.adapter.editPanel).toHaveBeenCalledWith(
@@ -1248,5 +1251,152 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(h.store.turnAttempts.get("inbound-1")?.state).toBe("active");
     expect(h.adapter.sendMessage).not.toHaveBeenCalled();
     expect(await listLiveMarkers(h.dir)).toHaveLength(1);
+  });
+});
+
+describe("#1326 a streamed reply across a controller restart", () => {
+  const drain = async () => { for (let i = 0; i < 30; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+  const toolStart = { kind: "tool-start", toolCallId: "tool", title: "Read file" };
+  const code = "```ts\nconst shown = 1;\n```\n";
+  const attach = (name: string) => `\`\`\`seam-attach\n${name}\n\`\`\`\n`;
+
+  /** A live turn streaming through the production path, until the test restarts it. */
+  async function streaming() {
+    const h = setup();
+    const visible: string[] = [];
+    const nonces = new Set<string>();
+    h.adapter.sendMessage.mockImplementation(async (channel: any, text: string, delivery?: { nonce?: string }) => {
+      if (!delivery?.nonce || !nonces.has(delivery.nonce)) visible.push(text);
+      if (delivery?.nonce) nonces.add(delivery.nonce);
+      return { channel, id: `sent-${visible.length}` };
+    });
+    const files: string[] = [];
+    vi.spyOn(Orchestrator.prototype as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+      files.push(fence.content.trim());
+    });
+    const first = h.run();
+    first.catch(() => {});
+    await h.started;
+    h.store.turnAttempts.recordRemoteRecovery(h.store.turnAttempts.get("inbound-1")!, { version: 1,
+      location: "remote-one", slot: 6, submissionId: "submission-6", acpSessionId: "recorded-acp",
+      delegatedUtc: new Date().toISOString() });
+    const holdOutput = vi.fn();
+    const adopted = Object.assign(new EventEmitter(), { kill: vi.fn(), detach: vi.fn() });
+    const hub = { muxFor: () => ({ holdOutput, adopt: vi.fn(() => adopted),
+      sendCmd: vi.fn(async () => ({ health: [{ slot: 6, alive: true, outputAckedThrough: 41,
+        recovery: { version: 1, owner: "bridge", submissionId: "submission-6", acpSessionId: "recorded-acp",
+          rung: 1, phase: "executing", retry: 0, budget: 3, remaining: 3, disposition: "none",
+          updatedUtc: new Date().toISOString() } }] })) }), slotHealthFor: () => [] };
+    h.orch.setBridgeHub(hub as any);
+    let host = h.orch;
+    const stop = async (readAfterCutoff: string[] = []) => {
+      host.suspendForRestart();
+      for (const text of readAfterCutoff) await (host === h.orch ? h.emit(text) : h.emitRecovery({ kind: "agent-text", text }));
+      if (host === h.orch) { h.release(); await first.catch(() => {}); }
+      await drain();
+    };
+    const reattach = async () => {
+      host = h.make(hub);
+      await host.recoverInterruptedTurns();
+      await drain();
+    };
+    const live = async (event: any) => { await h.emitRecovery(event); await drain(); };
+    const finish = async (text: string) => {
+      adopted.emit("remoteRecoveryResult", { version: 1, submissionId: "submission-6", acpSessionId: "recorded-acp",
+        status: "completed", text, stopReason: "end_turn", finishedUtc: new Date().toISOString() });
+      await vi.waitFor(() => expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true));
+    };
+    const post = async (text: string) => { await h.emit(text); await h.event(toolStart); await drain(); };
+    const count = (part: string) => visible.join("\n").split(part).length - 1;
+    const inOrder = (parts: string[]) => {
+      const posted = visible.join("\n");
+      expect(parts.map(count)).toEqual(parts.map(() => 1));
+      expect(parts.map(part => posted.indexOf(part))).toEqual(parts.map(part => posted.indexOf(part)).sort((a, b) => a - b));
+    };
+    return { h, visible, files, holdOutput, stop, reattach, live, finish, post, count, inOrder,
+      /** The same stop with nothing saved, as after a crash. */
+      crash: async () => { await stop(); h.store.turnAttempts.takeStreamHandoff("inbound-1"); await reattach(); } };
+  }
+
+  it.each(["one restart", "two restarts"])("posts text read before and after the cutoff once, in order (%s)", async restarts => {
+    const t = await streaming();
+    await t.post("alpha recorded\n\n");
+    await t.h.emit("bravo buffered\n\n");
+    await t.stop(["charlie after cutoff\n\n"]);
+    expect(t.holdOutput).toHaveBeenCalledWith(6);
+    expect(t.count("bravo")).toBe(0);
+    await t.reattach();
+    await t.live({ kind: "agent-text", text: "delta live\n\n" });
+    if (restarts === "two restarts") {
+      await t.stop(["echo after second cutoff\n\n"]);
+      await t.reattach();
+    }
+    await t.live({ kind: "agent-text", text: "foxtrot live\n\n" });
+    await t.live(toolStart);
+    const parts = ["alpha recorded", "bravo buffered", "charlie after cutoff", "delta live",
+      ...(restarts === "two restarts" ? ["echo after second cutoff"] : []), "foxtrot live"];
+    // Output flows before the turn ends.
+    t.inOrder(parts);
+    await t.finish(parts.map(part => `${part}\n\n`).join(""));
+    t.inOrder(parts);
+  });
+
+  it("streams the opening after the restart when none of it had been posted", async () => {
+    const t = await streaming();
+    await t.h.emit("opening buffered\n\n");
+    await t.stop();
+    await t.reattach();
+    await t.live({ kind: "agent-text", text: "later live\n\n" });
+    await t.live(toolStart);
+    t.inOrder(["opening buffered", "later live"]);
+    await t.finish("opening buffered\n\nlater live\n\n");
+    t.inOrder(["opening buffered", "later live"]);
+  });
+
+  it("sends each code block and file once around a clean stop", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.h.emit(code);
+    await t.h.emit(attach("report.pdf"));
+    await t.h.emit("tail buffered\n\n");
+    await t.stop([attach("late.pdf"), "after cutoff\n\n"]);
+    await t.reattach();
+    await t.live({ kind: "agent-text", text: "resumed\n\n" });
+    await t.finish(`intro\n\n${code}${attach("report.pdf")}tail buffered\n\n${attach("late.pdf")}after cutoff\n\nresumed\n\n`);
+    expect(t.files).toEqual(["report.pdf", "late.pdf"]);
+    t.inOrder(["intro", "const shown", "tail buffered", "after cutoff", "resumed"]);
+  });
+
+  it("posts a crash's missing text late, without sending a posted block or file again", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.h.emit(code);
+    await t.h.emit(attach("report.pdf"));
+    await t.h.emit("lost prose\n\n");
+    await t.crash();
+    await t.live({ kind: "agent-text", text: "resumed\n\n" });
+    await t.finish(`intro\n\n${code}${attach("report.pdf")}lost prose\n\nresumed\n\n`);
+    expect(t.files).toEqual(["report.pdf"]);
+    expect(["intro", "const shown", "lost prose", "resumed"].map(t.count)).toEqual([1, 1, 1, 1]);
+  });
+
+  it("posts a block and file that only the lost text held", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.crash();
+    await t.live({ kind: "agent-text", text: "resumed\n\n" });
+    await t.finish(`intro\n\nlost prose\n\n${code}${attach("report.pdf")}resumed\n\n`);
+    expect(t.files).toEqual(["report.pdf"]);
+    expect(["intro", "lost prose", "const shown", "resumed"].map(t.count)).toEqual([1, 1, 1, 1]);
+  });
+
+  it("does not mistake an earlier copy of the re-attached text for it", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.h.emit("lost one\n\nrepeated\n\nlost two\n\n");
+    await t.crash();
+    await t.live({ kind: "agent-text", text: "repeated" });
+    await t.finish("intro\n\nlost one\n\nrepeated\n\nlost two\n\nrepeated");
+    expect(["intro", "lost one", "lost two", "repeated"].map(t.count)).toEqual([1, 1, 1, 2]);
   });
 });

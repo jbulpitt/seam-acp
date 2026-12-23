@@ -292,8 +292,13 @@ describe("waiting report-backs share a turn (#1383)", () => {
     const before = await h.boot();
     h.queue(report(1), report(2), report(3));
     for (const n of [1, 2, 3]) await before.orch.observeQueuedDispatch(report(n));
+    const release = h.hold();
+    const running = h.drain(before.watcher);
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
+    // Edits are lost from here: the controller is stopping as the turn ends.
     h.discord.down = true;
-    await h.drain(before.watcher);
+    release();
+    await running;
     before.watcher.stop();
     await (before.orch as any).settleTrackedContinuations();
     for (const n of [1, 2, 3]) expect(h.settled(n)).toEqual(h.ok(n));

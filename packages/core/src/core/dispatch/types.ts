@@ -15,6 +15,7 @@ import { access, mkdir, readdir, readFile, rename, writeFile } from "node:fs/pro
 import type { DelegationKind } from "../types.js";
 import { parseDispatchWorker } from "../location.js";
 import type { ChannelRef } from "../../platforms/chat-adapter.js";
+import type { TurnAuthor } from "../turn-authors.js";
 
 export interface SelfMigrationDispatchTarget {
   agent: string;
@@ -42,10 +43,12 @@ export interface DispatchSpec {
   /** Cached parked audio stays with its durable admission until ordinary STT runs. */
   voiceNotes?: {
     speakerLabel: string;
-    attachments: Array<{ filename: string; contentType: string; size: number; url: string; voiceSourceUrl?: string }>;
+    attachments: Array<{ filename: string; contentType: string; size: number; url: string; voiceSourceUrl?: string; speakerName?: string }>;
   };
   /** Parked files: read from parked storage and written on the agent's host when the turn runs. */
-  files?: Array<{ filename: string; storageName: string; storageId: string }>;
+  files?: Array<{ filename: string; storageName: string; storageId: string; authorName?: string }>;
+  /** The people whose queued words this turn carries; its permissions are the most limited one's. */
+  authors?: TurnAuthor[];
   prompt: string;
   session: DispatchSessionMode;
   /** Run next after the active turn; any session reset waits for this dispatch. */
@@ -267,8 +270,10 @@ export const DispatchSpecSchema = z.object({
   deliveryChannel: z.object({ platform: z.string().min(1), id: z.string().min(1), parentId: z.string().optional() }).optional(),
   voiceNotes: z.object({ speakerLabel: z.string(), attachments: z.array(z.object({
     filename: z.string(), contentType: z.string(), size: z.number(), url: z.string(), voiceSourceUrl: z.string().optional(),
+    speakerName: z.string().optional(),
   })) }).optional(),
-  files: z.array(z.object({ filename: z.string(), storageName: z.string(), storageId: z.string() })).optional(),
+  files: z.array(z.object({ filename: z.string(), storageName: z.string(), storageId: z.string(), authorName: z.string().optional() })).optional(),
+  authors: z.array(z.object({ id: z.string(), name: z.string().nullable() })).optional(),
   prompt: z.string().min(1, "prompt is required"),
   session: z.enum(["live", "isolated"]).default("live"),
   interrupt: z.object({ fresh: z.boolean() }).optional(),
@@ -409,6 +414,7 @@ export function parseDispatchSpec(id: string, raw: string): DispatchSpec {
     ...(d.deliveryChannel ? { deliveryChannel: d.deliveryChannel } : {}),
     ...(d.voiceNotes ? { voiceNotes: d.voiceNotes } : {}),
     ...(d.files ? { files: d.files } : {}),
+    ...(d.authors ? { authors: d.authors } : {}),
     prompt: d.prompt,
     session: d.session,
     ...(d.model ? { model: d.model } : {}),

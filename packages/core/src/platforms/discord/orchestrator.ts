@@ -35,6 +35,7 @@ import { MessageFlags, EmbedBuilder, ButtonBuilder, ActionRowBuilder, ButtonStyl
 import type { Logger } from "../../lib/logger.js";
 import { raceDeadline, type DeadlineClock } from "../../lib/shutdown-budget.js";
 import type { Config } from "../../config.js";
+import { authorLabel, knownAuthorIds, limitingAuthorId, mergeAuthors, parkedAuthors, sharedTurnRule, type TurnAuthor } from "../../core/turn-authors.js";
 import {
   resolveChannelPreset,
   areHostToolsEnabled,
@@ -48,6 +49,7 @@ import {
   resolveThreadTtsPace,
   resolveThreadTtsStyle,
   isRestrictedParticipant,
+  UNKNOWN_AUTHOR_ID,
   mayConfigureUserIds,
   PARTICIPANT_CONFIG_REFUSAL,
 } from "../../config.js";
@@ -119,7 +121,7 @@ import type { WakeManager } from "../../core/wake/manager.js";
 import type { WakeEvent, WakeScheduleRequest } from "../../core/wake/types.js";
 import type { ParkedPromptManager } from "../../core/parked-prompts/manager.js";
 import { QUEUED_BATCH_COMPONENT, queuedBatchActions, parseQueuedBatchAction } from "../../core/parked-prompts/controls.js";
-import type { ParkedAttachment, ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
+import type { ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
   saveParkedAttachment,
@@ -559,6 +561,7 @@ import {
   sweepExpiredSecrets,
 } from "../../core/thread-secrets.js";
 import {
+  defaultMessagesWhileBusy,
   defaultSessionConfig,
   type ActiveProject,
   type DelegationKind,
@@ -983,6 +986,8 @@ export class Orchestrator {
    *  Always the message author id, independent of SPEAKER_IDENTITY_ENABLED.
    *  Unset for injected turns (dispatch / isolated / wake / watch). */
   private readonly currentAuthorIds = new Map<string, string>();
+  /** Who may answer the current turn's questions, for turns that record their contributors. */
+  private readonly turnAnswerers = new Map<string, { owner: string; ids: string[] }>();
   /** In-memory pending multi-select picks (#94). Keyed by `${choiceId}:${userId}`
    *  → option indices. Reset on process restart is fine. */
   private readonly choicePending = new Map<string, number[]>();
@@ -1056,7 +1061,11 @@ export class Orchestrator {
       store: this.store,
       adapter: this.adapter,
       logger: this.logger,
-      currentUserId: (channelRef) => this.currentAuthorIds.get(channelRef),
+      currentUserId: (channelRef) => {
+        const id = this.currentAuthorIds.get(channelRef);
+        return id === UNKNOWN_AUTHOR_ID ? undefined : id;
+      },
+      currentAnswerers: (channelRef) => this.turnAnswerers.get(channelRef)?.ids ?? [],
       owner: async (row, response) => {
         const record = this.store.get(row.sessionRecordId);
         if (!record || record.acpSessionId !== row.acpSessionId) return {
@@ -1254,6 +1263,13 @@ export class Orchestrator {
         this.logger.warn({ err, attemptId: id }, "permission cleanup after turn failed")));
       // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
       const gone = this.store.turnAttempts.get(id);
+      if (gone?.state === "cancelled" && gone.source === "inbound") this.finishCancelledInbound(gone);
+      // Normally the queue link starts the next batch. After the watchdog dropped the link, only this does.
+      if (gone?.state === "completed" && gone.source === "inbound") {
+        this.trackContinuation(Promise.resolve()
+          .then(() => this.tryFireParked(gone.spec.target, this.platformForAttempt(gone)))
+          .catch(err => this.logger.warn({ err, attemptId: id }, "waiting batch after a completed turn failed")));
+      }
       if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
         this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
           `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
@@ -1267,6 +1283,11 @@ export class Orchestrator {
         if (attempt && !attempt.promptStarted) await this.renderPersistedAttemptCard(attempt);
       }).catch(err => this.logger.warn({ err, attempt: id }, "terminal status-card settlement failed")));
     });
+
+    this.router.onSessionReplaced?.(channel => this.trackContinuation(
+      new Promise<void>(resolve => setImmediate(resolve))
+        .then(() => this.tryFireParked(channel.id, channel.platform))
+        .catch(err => this.logger.warn({ err, channelId: channel.id }, "waiting batch after session replacement failed"))));
 
     this.autocomplete.register("config", "tts", "voice", "canonical", (ctx) =>
       toAutocompleteChoices(geminiTtsVoiceChoices(ctx.focusedValue))
@@ -2060,7 +2081,59 @@ export class Orchestrator {
     const id = typeof channel === "string" ? channel : channel.id;
     const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
     if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
-    return this.store.listInboundNonterminal(id).some(row => row.platform === platform && !row.commandResult);
+    return this.store.listInboundNonterminal(id).some(row => {
+      if (row.platform !== platform || row.commandResult) return false;
+      const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
+      // A finished turn still owns the thread through its queue link until its answer is posted.
+      return attempt ? attempt.state !== "cancelled" && attempt.state !== "completed"
+        : !this.failedSetups?.has(row.messageId);
+    });
+  }
+
+  /** Messages whose setup failed in this process. Their rows wait for the next boot, so nothing is running them. */
+  private readonly failedSetups = new Set<string>();
+
+  /** Work that is running, or that Seam will finish by itself. Anything else unfinished waits for a person. */
+  private hasWorkInProgress(channel: ChannelRef): boolean {
+    if (this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform))
+      || this.store.hasUnstartedUserBatch(channel.platform, channel.id)) return true;
+    return this.store.listInboundNonterminal(channel.id).some(row => row.platform === channel.platform
+      && !row.commandResult && this.finishesUnaided(row));
+  }
+
+  private finishesUnaided(row: InboundAdmission): boolean {
+    const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
+    // Unclaimed: queued or awaiting boot recovery. A legacy `running` row is never replayed.
+    if (!attempt) return row.state === "pending" && !this.failedSetups?.has(row.messageId);
+    if (attempt.state !== "suspended") return attempt.state !== "cancelled" && attempt.state !== "completed";
+    if (isAwaitingReauth(attempt.stalledReason)) return false;
+    // The bridge still holds it, even while disconnected or silent.
+    if (attempt.remoteRecovery) return true;
+    const lookup = attempt.resumeLookupFailure;
+    if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < 15 * 60_000;
+    return !attempt.stalledReason || attempt.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX);
+  }
+
+  /** A cancelled turn frees its thread: close its admission and start what was waiting. */
+  private finishCancelledInbound(attempt: TurnAttempt): void {
+    this.store.settleInboundExecution(attempt.id.slice("inbound-".length));
+    const channel = { platform: this.platformForAttempt(attempt), id: attempt.spec.target };
+    // A running turn settles its own card. Read now, before a replacement joins the queue.
+    const running = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
+    this.trackContinuation((async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (!running && attempt.promptStarted) await this.renderPersistedAttemptCard(attempt);
+      // A session replacement is still in progress here; the router reports when it has finished.
+      if (attempt.outcome?.error !== OPERATOR_SESSION_REPLACED_REASON) await this.tryFireParked(channel.id, channel.platform);
+    })().catch(err => this.logger.warn({ err, attemptId: attempt.id }, "cancelled turn follow-up failed")));
+  }
+
+  /** A newer message replaces turns waiting for a person, as the interrupt path does, but keeps the waiting batch. */
+  private async supersedeWaitingTurns(channel: ChannelRef): Promise<void> {
+    for (const row of this.store.listInboundNonterminal(channel.id)) {
+      if (row.platform === channel.platform && !row.commandResult) this.store.supersedeInbound(row.messageId);
+    }
+    await this.tryFireParked(channel.id, channel.platform);
   }
 
   private queueEpoch(channelRef: string): number {
@@ -2544,7 +2617,7 @@ export class Orchestrator {
   messagesWhileBusy(channel: ChannelRef): "interrupt" | "queue" | "inbox" {
     const record = this.store.getByChannel(channel.platform, channel.id);
     const mode = record && this.store.readConfig(record).messagesWhileBusy;
-    return mode ?? (this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt");
+    return mode ?? defaultMessagesWhileBusy(this.config.SEAM_MIDTURN_REPLY_MODE);
   }
 
   setMessagesWhileBusy(channel: ChannelRef, mode: "interrupt" | "queue"): void {
@@ -2614,7 +2687,8 @@ export class Orchestrator {
       const accepted = this.store.admitUserInterrupt({ messageId: msg.messageId!, platform: msg.channel.platform,
         channelRef: channelId, parentRef: msg.channel.parentId, sessionRecordId: record.id,
         authorId: msg.authorId, authorName: msg.authorName, text: msg.text,
-        attachments: msg.attachments, deliveryChannel: msg.deliveryChannel, createdUtc: new Date().toISOString() }, batch);
+        attachments: msg.attachments, authors: msg.authors, deliveryChannel: msg.deliveryChannel,
+        createdUtc: new Date().toISOString() }, batch);
       if (batch && !accepted) throw new Error("This batch changed or is no longer waiting. No running turn was interrupted.");
       msg.onAdmitted?.();
       if (!accepted) return;
@@ -2631,9 +2705,18 @@ export class Orchestrator {
     const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
       : this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt";
     if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" &&
-        ((busyMode === "queue" && waiting) || (!recovered && !preemptive && parkedPrompt && msg.messageId &&
-          /^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
+        // A turn waiting for a person is not something to queue behind.
+        ((busyMode === "queue" && waiting && (!!parkedPrompt || this.hasWorkInProgress(msg.channel))) ||
+          (!recovered && !preemptive && parkedPrompt && msg.messageId && /^\d+$/.test(msg.messageId) &&
+            this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
       await this.appendQueuedUserMessage(msg);
+      // The running turn may be waiting for this very answer. Close its question so the turn can end.
+      const asking = !msg.userMessageAction && preemptive && this.store.getByChannel(msg.channel.platform, channelId);
+      if (asking) await this.elicitations.cancelForSession(asking.id, "superseded", "Answered in a new message, which runs next.");
+      // Behind a turn that waits for a person the batch would never run.
+      if (!msg.userMessageAction && preemptive && busyMode === "queue" && !this.hasWorkInProgress(msg.channel)) {
+        await this.supersedeWaitingTurns(msg.channel);
+      }
       return;
     }
 
@@ -2963,6 +3046,7 @@ export class Orchestrator {
       },
       authorId: row.authorId,
       ...(row.authorName ? { authorName: row.authorName } : {}),
+      ...(row.authors ? { authors: row.authors } : {}),
       authorIsBot: false,
       text: row.text,
       ...(row.userMessageAction ? { userMessageAction: row.userMessageAction } : {}),
@@ -3386,6 +3470,23 @@ export class Orchestrator {
   /** Transcribe a message's voice notes, post the Heard: line, and return
    *  the text block the prompt carries (a fail-visible note on error). */
   private async transcribeVoiceNotes(msg: IncomingMessage, channel: ChannelRef): Promise<string | undefined> {
+    // Notes from several people are transcribed per speaker, so each keeps its own name.
+    if (msg.attachments?.some(a => a.speakerName)) {
+      const runs: Array<{ name: string | undefined; attachments: MessageAttachment[] }> = [];
+      for (const { speakerName, ...attachment } of msg.attachments) {
+        const name = speakerName ?? msg.authorName;
+        const last = runs[runs.length - 1];
+        if (last && last.name === name) last.attachments.push(attachment);
+        else runs.push({ name, attachments: [attachment] });
+      }
+      const prompts: string[] = [];
+      for (const run of runs) {
+        const prompt = await this.transcribeVoiceNotes(
+          { ...msg, authorName: run.name, attachments: run.attachments }, channel);
+        if (prompt) prompts.push(prompt);
+      }
+      return prompts.join("\n\n") || undefined;
+    }
     const speakerLabel = (msg.authorName && msg.authorName.trim()) || "user";
     try {
       const voiced = await applyVoiceNoteTranscriptions({
@@ -3583,15 +3684,24 @@ export class Orchestrator {
     try {
       await this.executeIncomingMessage(msg, queueFence, scheduledAttempt, operatorResume);
     } catch (err) {
-      const a = scheduledAttempt ? this.store.turnAttempts.get(scheduledAttempt.id)
+      let a = scheduledAttempt ? this.store.turnAttempts.get(scheduledAttempt.id)
         : msg.messageId ? this.store.turnAttempts.get(inboundAttemptId(msg.messageId)) : null;
+      // A refused resume needs a person; unmarked, it would read as work still coming.
+      if (!scheduledAttempt && a?.state === "suspended" && !a.remoteRecovery
+        && (!a.stalledReason || a.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))
+        && err instanceof DispatchSuspendedError && err.suspension === "defect") {
+        this.store.turnAttempts.markStalled(a.id, err.reason);
+        a = this.store.turnAttempts.get(a.id);
+      }
       if (a?.state === "suspended" && a.stalledUtc && !isAwaitingReauth(a.stalledReason)) {
         await this.notifyParkedTurn(a).catch(noticeErr => this.logger.warn({ err: noticeErr, attempt: a.id }, "parked-turn notice failed"));
       }
       // Only this current invocation can prove setup failed before an execution claim.
       // Missing attempt metadata alone is neither terminal-result nor replay proof.
       if (!a && !scheduledAttempt && msg.messageId && queueFence && this.queueFenceCurrent(queueFence)) {
-        this.store.releaseUnstartedInbound(msg.messageId, queueFence.epoch, new Date().toISOString());
+        if (this.store.releaseUnstartedInbound(msg.messageId, queueFence.epoch, new Date().toISOString())) {
+          this.failedSetups?.add(msg.messageId);
+        }
       }
       // Setup can fail before the streaming finalizer; persist genuine unsubmitted
       // failures while leaving shutdown and strict-resume refusals nonterminal.
@@ -4167,7 +4277,9 @@ export class Orchestrator {
     // Available during session/new as well as session/prompt so request-scoped
     // elicitation during agent setup can still be safely attributed. The
     // existing finally below clears it even if runtime startup fails.
-    if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
+    this.turnAnswerers.delete(record.channelRef);
+    if (msg.authors) this.setTurnAuthors(record.channelRef, msg.messageId ?? "", msg.authors);
+    else if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
     const waitForHost = async (): Promise<void> => {
       const action = status.action;
       await this.waitForTurnHost(liveMarkerId, described.location.value, undefined, async () => {
@@ -4533,15 +4645,19 @@ export class Orchestrator {
         record.channelRef
       );
       // Supply optional speaker identity to the harness preamble.
+      const authorId = msg.authors ? this.limitingAuthor(msg.authors) : msg.authorId;
+      const shared = (msg.authors?.length ?? 0) > 1;
       const speaker =
-        this.config.SPEAKER_IDENTITY_ENABLED && msg.authorId
-          ? { id: msg.authorId, name: msg.authorName ?? "" }
+        this.config.SPEAKER_IDENTITY_ENABLED && authorId && authorId !== UNKNOWN_AUTHOR_ID && !shared
+          ? { id: authorId, name: msg.authorName ?? "" }
           : undefined;
       // The config gate uses this optional speaker ID, not author attribution.
-      if (speaker) this.currentSpeakerIds.set(record.channelRef, speaker.id);
-      if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
+      if (!msg.authors) {
+        if (speaker) this.currentSpeakerIds.set(record.channelRef, speaker.id);
+        if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
+      }
       const secretFiles = await listThreadSecrets(this.config.DATA_DIR, channel.id).catch(() => []);
-      const extraRules = [...riders, ...secretHarnessRules(secretFiles)];
+      const extraRules = [...riders, ...secretHarnessRules(secretFiles), ...(shared ? [sharedTurnRule(msg.authors!)] : [])];
       // Give the preamble current identity instead of stale conversation history.
       extraRules.push(
         `Runtime identity for this thread: agent=${described.agent.value}; ` +
@@ -4551,9 +4667,9 @@ export class Orchestrator {
       const seamMcp = sessionHasSeamMcp(this.router.reuseMcpServers(record.id));
       const seamFences = true; // live user-turn loop runs emitClosedFence
       const canAuthorChoice =
-        Boolean(msg.authorId) &&
+        Boolean(authorId) &&
         !isRestrictedParticipant(
-          msg.authorId,
+          authorId!,
           this.config.SEAM_PARTICIPANT_USER_IDS,
           this.config.SEAM_CONFIG_ADMIN_USER_IDS
         );
@@ -4958,8 +5074,7 @@ export class Orchestrator {
       // next message starts now while the card and bookkeeping finish (#661).
       // Channel-keyed turn state is cleared first so it can't clobber the next turn's.
       if (result !== "timeout" && !result.cancelled && this.queueFenceCurrent(queueFence)) {
-        this.currentSpeakerIds.delete(record.channelRef);
-        this.currentAuthorIds.delete(record.channelRef);
+        this.clearTurnAuthors(record.channelRef);
         queueReleased = true;
         queueFence?.release?.();
       }
@@ -5075,8 +5190,7 @@ export class Orchestrator {
         cancelFlushTimer();
         if (pendingRefresh) clearTimeout(pendingRefresh);
         await settleAttemptCard();
-        this.currentSpeakerIds.delete(record.channelRef);
-        this.currentAuthorIds.delete(record.channelRef);
+        this.clearTurnAuthors(record.channelRef);
         if (voiceConsoleSpeech) {
           await this.voiceConsole?.cancelVisibleTurn(voiceConsoleSpeech).catch(() => {});
           if (this.voiceConsoleSpeechByChannel.get(channel.id) === voiceConsoleSpeech) {
@@ -5108,8 +5222,7 @@ export class Orchestrator {
         // config_propose on a later dispatched/scheduled turn (no human speaker).
         // Once released, the next turn may already own these channel keys.
         if (!queueReleased) {
-          this.currentSpeakerIds.delete(record.channelRef);
-          this.currentAuthorIds.delete(record.channelRef);
+          this.clearTurnAuthors(record.channelRef);
         }
         if (status.state === "Failed" && humanAttempt) freezeStatusCard();
         else void refresh(true);
@@ -5160,6 +5273,28 @@ export class Orchestrator {
    */
   currentSpeaker(channelRef: string): string | undefined {
     return this.currentSpeakerIds.get(channelRef);
+  }
+
+  private limitingAuthor(authors: readonly TurnAuthor[]): string {
+    return limitingAuthorId(authors, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
+  }
+
+  /** The turn runs under its most limited contributor, and any contributor may answer it. */
+  private setTurnAuthors(channelRef: string, owner: string, authors: readonly TurnAuthor[]): void {
+    const id = this.limitingAuthor(authors);
+    this.currentAuthorIds.set(channelRef, id);
+    // A restriction applies with speaker identity off too.
+    if (this.config.SPEAKER_IDENTITY_ENABLED || isRestrictedParticipant(
+      id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS)) {
+      this.currentSpeakerIds.set(channelRef, id);
+    } else this.currentSpeakerIds.delete(channelRef);
+    this.turnAnswerers.set(channelRef, { owner, ids: knownAuthorIds(authors) });
+  }
+
+  private clearTurnAuthors(channelRef: string): void {
+    this.currentSpeakerIds.delete(channelRef);
+    this.currentAuthorIds.delete(channelRef);
+    this.turnAnswerers.delete(channelRef);
   }
 
   // --- slash commands ---
@@ -7960,6 +8095,7 @@ export class Orchestrator {
       prompt: msg.text,
       authorId: msg.authorId,
       authorName: msg.authorName ?? null,
+      ...(msg.authors ? { authors: msg.authors } : {}),
       kind: "bridge_offline",
       attachments: msg.attachments,
       deliveryChannel: msg.deliveryChannel,
@@ -7974,24 +8110,17 @@ export class Orchestrator {
       ...(msg.channel.parentId ? { parentRef: msg.channel.parentId } : {}), cwd: msg.cwd ?? this.config.REPOS_ROOT });
     const location = resolveThreadLocation(this.config, record.channelRef);
     const contributionId = randomUUID();
-    const attachments: ParkedAttachment[] = [];
+    const author = { id: msg.authorId, name: msg.authorName ?? null };
     try {
-      for (const a of msg.attachments ?? []) {
-        const bytes = a.platform && this.adapter.downloadAttachment ? await this.adapter.downloadAttachment(a) : await (async () => {
-          const response = await fetch(a.url);
-          if (!response.ok) throw new Error(`download ${response.status} ${response.statusText}`);
-          return Buffer.from(await response.arrayBuffer());
-        })();
-        if (bytes.length > PARKED_ATTACH_MAX_BYTES) throw new Error(`${a.filename} exceeds the parked attachment limit (${PARKED_ATTACH_MAX_BYTES} bytes)`);
-        attachments.push(await saveParkedAttachment(this.config.DATA_DIR, contributionId, {
-          filename: a.filename, mime: a.contentType ?? "application/octet-stream", bytes, unique: true,
-          voiceSourceUrl: voiceNoteSourceUrl(a),
-        }));
-      }
+      // A file that cannot be kept is reported; the text is queued regardless.
+      const { kept: attachments, skipped } = await this.stageParkedAttachments(contributionId, msg.attachments, msg.authorName);
+      const note = skipped.length === 0 ? "" : `_Some attachments were not sent to the agent:_\n` +
+        skipped.map(r => `• \`${r.filename}\` — ${r.reason}`).join("\n");
       const now = new Date().toISOString();
       const result = this.store.appendParkedBatch({ id: contributionId, platform: msg.channel.platform,
         channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, location, kind: "user_queue",
-        prompt: msg.text, authorId: msg.authorId, authorName: msg.authorName ?? null, attachments,
+        prompt: [msg.text, note].filter(Boolean).join("\n\n"), authorId: author.id, authorName: author.name,
+        authors: msg.authors ?? [author], attachments,
         noticeMessageId: null, createdUtc: now, ...(msg.deliveryChannel ? { deliveryChannel: msg.deliveryChannel } : {}),
       }, { messageId: msg.messageId, platform: msg.channel.platform, channelRef: msg.channel.id,
         parentRef: msg.channel.parentId, sessionRecordId: record.id, authorId: msg.authorId,
@@ -8012,6 +8141,14 @@ export class Orchestrator {
         }
       }
       msg.onAdmitted?.();
+      // The batch answers in one place. Say so to someone who wrote somewhere else.
+      const here = msg.deliveryChannel ?? msg.channel;
+      const elsewhere = here.id !== (parked.deliveryChannel ?? msg.channel).id;
+      for (const text of [note, elsewhere ? "_📥 Added to the messages already waiting. The answer will appear " +
+        "where the first of them was sent, not here._" : ""].filter(Boolean)) {
+        await this.adapter.sendMessage(here, text).catch(err =>
+          this.logger.warn({ err, id: parked.id }, "queued-message notice failed to post"));
+      }
       this.onParkedChange?.();
       await this.tryFireParked(msg.channel.id, msg.channel.platform);
     } catch (error) {
@@ -8063,9 +8200,14 @@ export class Orchestrator {
       await evt.replyEphemeral("This batch changed or is no longer waiting. No current work was changed.");
       return;
     }
+    // Whoever presses the button joins the contributors, so it can only narrow the limits.
+    const written = parkedAuthors(batch);
+    const text = written.length === 1 && written[0]!.id !== evt.userId
+      ? `${authorLabel(written[0]!)}\n${batch.prompt}` : batch.prompt;
     const input = { messageId, channel: { platform: batch.platform, id: batch.channelRef,
       ...(batch.parentRef ? { parentId: batch.parentRef } : {}) },
-      authorId: evt.userId, authorName: evt.userName, authorIsBot: false, text: batch.prompt,
+      authorId: evt.userId, authorName: evt.userName, authorIsBot: false, text,
+      authors: mergeAuthors(written, [{ id: evt.userId, name: evt.userName ?? null }]),
       deliveryChannel: batch.deliveryChannel };
     if (action.action === "cancel") {
       const record = this.router.ensureSessionRecord({ platform: batch.platform, channelRef: batch.channelRef,
@@ -8087,6 +8229,7 @@ export class Orchestrator {
       const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, batch.id, file, true))!;
       return { filename: file.storageName ?? file.filename, contentType: file.mime, size: bytes.length,
         ...(file.voiceSourceUrl ? { voiceSourceUrl: file.voiceSourceUrl } : {}),
+        ...(file.authorName ?? batch.authorName ? { speakerName: (file.authorName ?? batch.authorName)! } : {}),
         url: `data:${file.mime};base64,${bytes.toString("base64")}` };
     }));
     await this.submitUserMessage({ ...input, attachments, userMessageAction: "interrupt" }, batch);
@@ -8136,6 +8279,7 @@ export class Orchestrator {
     prompt: string;
     authorId: string;
     authorName: string | null;
+    authors?: TurnAuthor[];
     kind: ParkedKind;
     attachments?: ReadonlyArray<MessageAttachment>;
     busy?: boolean;
@@ -8149,12 +8293,12 @@ export class Orchestrator {
     }
 
     const id = randomUUID();
-    const { kept, skipped } = await this.stageParkedAttachments(id, args.attachments);
+    const { kept, skipped } = await this.stageParkedAttachments(id, args.attachments, args.authorName);
     const body = this.parkedNoticeBody({
       kind: args.kind,
       location: args.location,
       busy: args.busy === true,
-      skipped,
+      skipped: skipped.map(r => `${r.filename} (${r.reason})`),
     });
 
     const row: ParkedPrompt = {
@@ -8168,6 +8312,7 @@ export class Orchestrator {
       prompt: args.prompt,
       authorId: args.authorId,
       authorName: args.authorName,
+      authors: args.authors ?? [{ id: args.authorId, name: args.authorName }],
       noticeMessageId: null,
       attachments: kept,
       createdUtc: new Date().toISOString(),
@@ -8195,14 +8340,17 @@ export class Orchestrator {
 
   private async stageParkedAttachments(
     parkedId: string,
-    attachments: ReadonlyArray<MessageAttachment> | undefined
-  ): Promise<{ kept: ParkedPrompt["attachments"]; skipped: string[] }> {
+    attachments: ReadonlyArray<MessageAttachment> | undefined,
+    authorName?: string | null
+  ): Promise<{ kept: ParkedPrompt["attachments"]; skipped: RejectedAttachment[] }> {
     const kept: ParkedPrompt["attachments"] = [];
-    const skipped: string[] = [];
+    const skipped: RejectedAttachment[] = [];
     if (!attachments || attachments.length === 0) return { kept, skipped };
+    // Parked files stay at 25 MB: a host write is one bridge message, which tops out at 100 MiB.
+    const tooLarge = (size: number) => `${size} B, over the 25 MB limit for queued files`;
     for (const a of attachments) {
       if (a.size > PARKED_ATTACH_MAX_BYTES) {
-        skipped.push(`${a.filename} (${a.size} B)`);
+        skipped.push({ filename: a.filename, reason: tooLarge(a.size) });
         continue;
       }
       try {
@@ -8212,7 +8360,7 @@ export class Orchestrator {
           return Buffer.from(await res.arrayBuffer());
         })();
         if (buf.length > PARKED_ATTACH_MAX_BYTES) {
-          skipped.push(`${a.filename} (${buf.length} B)`);
+          skipped.push({ filename: a.filename, reason: tooLarge(buf.length) });
           continue;
         }
         const saved = await saveParkedAttachment(this.config.DATA_DIR, parkedId, {
@@ -8222,10 +8370,11 @@ export class Orchestrator {
           unique: true,
           voiceSourceUrl: voiceNoteSourceUrl(a),
         });
-        kept.push(saved);
+        const from = a.speakerName ?? authorName;
+        kept.push({ ...saved, ...(from ? { authorName: from } : {}) });
       } catch (err) {
-        this.logger.warn({ err, filename: a.filename }, "parked attachment download failed; parking without file");
-        skipped.push(`${a.filename} (download failed)`);
+        this.logger.warn({ err, filename: a.filename }, "parked attachment could not be saved; parking without file");
+        skipped.push({ filename: a.filename, reason: `could not be queued: ${errorMessage(err)}` });
       }
     }
     return { kept, skipped };
@@ -8363,19 +8512,24 @@ export class Orchestrator {
       ...(parked.parentRef ? { parentRef: parked.parentRef } : {}),
       cwd: this.config.REPOS_ROOT,
     });
+    const authors = parkedAuthors(parked);
+    const responder = this.limitingAuthor(authors);
     const files: NonNullable<DispatchSpec["files"]> = [];
     const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
     for (const a of parked.attachments) {
       const bytes = isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })
         ? await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a) : null;
       if (bytes) {
+        const from = a.authorName ?? parked.authorName;
         voiceNotes.push({ filename: a.filename, contentType: a.mime, size: bytes.length,
           ...(a.voiceSourceUrl ? { voiceSourceUrl: a.voiceSourceUrl } : {}),
+          ...(from ? { speakerName: from } : {}),
           url: `data:${a.mime};base64,${bytes.toString("base64")}` });
         continue;
       }
       // The turn reads and writes these; one it can't read suspends it with the cause.
-      files.push({ filename: a.filename, storageName: a.storageName ?? a.filename, storageId: a.storageId ?? parked.id });
+      files.push({ filename: a.filename, storageName: a.storageName ?? a.filename, storageId: a.storageId ?? parked.id,
+        ...(authors.length > 1 ? { authorName: a.authorName ?? parked.authorName ?? "unknown" } : {}) });
     }
 
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
@@ -8439,6 +8593,8 @@ export class Orchestrator {
       prompt: parked.prompt || (voiceNotes.length ? "_Queued voice note:_" : files.length ? "_Queued file:_" : ""),
       ...(files.length ? { files } : {}),
       ...(voiceNotes.length ? { voiceNotes: { speakerLabel: parked.authorName ?? "user", attachments: voiceNotes } } : {}),
+      authors,
+      ...(responder === UNKNOWN_AUTHOR_ID ? {} : { responderUserId: responder }),
       session: "live",
       kind: "parked",
       correlationId: parked.id,
@@ -8486,7 +8642,8 @@ export class Orchestrator {
           }
         }
         if (!written?.path) throw new Error("host did not return a path");
-        lines.push(`- \`${file.filename}\` → \`${written.path}\``);
+        const from = file.authorName ? ` (from ${sanitizeSpeakerName(file.authorName)})` : "";
+        lines.push(`- \`${file.filename}\` → \`${written.path}\`${from}`);
       } catch (err) {
         if (err instanceof DispatchSuspendedError) throw err;
         this.logger.warn({ err, filename: file.filename, id: spec.id, host }, "parked: file staging failed");
@@ -8520,7 +8677,16 @@ export class Orchestrator {
     const record = this.recordForChannel(channelRef, platform) ?? this.store.get(channelRef);
     channelRef = record?.channelRef ?? channelRef;
     platform = record?.platform ?? platform;
-    if (this.isChannelBusy({ platform, id: channelRef })) return;
+    if (this.isChannelBusy({ platform, id: channelRef })) {
+      const waiting = this.store.getParkedByChannel(platform, channelRef);
+      if (waiting?.kind === "user_queue" && !this.intakeStopped && !this.hasWorkInProgress({ platform, id: channelRef })) {
+        // In the other modes a new message discards this batch.
+        const queues = this.messagesWhileBusy({ platform, id: channelRef }) === "queue";
+        await this.editParkedNotice(waiting, "📥 Queued — the turn ahead needs you. Use its card"
+          + (queues ? ", or send another message to run this now." : " to continue or cancel it."));
+      }
+      return;
+    }
     // #174: once admission is closed, RETAIN the parked row instead of
     // deleting it and starting a turn. Firing here would admit a brand-new
     // channel turn after the quiesce snapshot; deleting without firing would
@@ -9905,6 +10071,7 @@ export class Orchestrator {
       }
       throw err;
     } finally {
+      if (this.turnAnswerers.get(spec.target)?.owner === spec.id) this.clearTurnAuthors(spec.target);
       this.dispatchAcquisitions.delete(phase);
     }
   }
@@ -10075,6 +10242,13 @@ export class Orchestrator {
       Boolean(spec.watchFeedback && seamMcp)
     );
     const choiceRefusal = agentChoiceRefusal(spec);
+    // A queued turn without recorded contributors fails closed.
+    const authors = spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
+    const authorId = authors && this.limitingAuthor(authors);
+    const restricted = !!authorId && isRestrictedParticipant(
+      authorId, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
+    const speaker = this.config.SPEAKER_IDENTITY_ENABLED && authors?.length === 1 && authorId !== UNKNOWN_AUTHOR_ID
+      ? { id: authors[0]!.id, name: authors[0]!.name ?? "" } : undefined;
     // #250: a dispatch resume stays quiet in the thread. The situation goes
     // to the model only. The note exists so a live resume can post the same
     // sentences; posting it here would be the intermediate restart message
@@ -10083,8 +10257,9 @@ export class Orchestrator {
       ? (await this.processRestartRender(previousAttempt!)).prompt
       : withHarnessPreamble(tasked, [
           ...resolveChannelPreset(this.config, record.parentRef ?? record.channelRef, record.channelRef).riders,
-          ...(choiceRefusal ? [choiceRefusal] : choiceAuthoringRules({ fence: true, mcp: seamMcp })),
-        ], undefined, {
+          ...(authors && authors.length > 1 ? [sharedTurnRule(authors)] : []),
+          ...(choiceRefusal ? [choiceRefusal] : choiceAuthoringRules({ fence: !restricted, mcp: seamMcp && !restricted })),
+        ], speaker, {
           seamMcp,
           hostTools: areHostToolsEnabled(this.config, record.parentRef ?? undefined),
           seamFences: true,
@@ -10563,6 +10738,8 @@ export class Orchestrator {
       // Track live work for the explicit operator-cancel path.
       const isLiveDispatch = effectiveSession === "live";
       if (isLiveDispatch) this.activeLiveDispatch.set(this.queueChannelRef(spec.target, spec.targetPlatform), spec.id);
+      // Set here, after any dispatch run first; the caller releases it once output is delivered.
+      if (isLiveDispatch && authors) this.setTurnAuthors(spec.target, spec.id, authors);
       // Both kinds carry an HTTP waiter that must be settled when the turn ends.
       // #224 live ingest additionally treats "no declared result" as success:
       // the POST was a handoff, so the answer belongs in the thread, not in a
@@ -15431,7 +15608,14 @@ export class Orchestrator {
     if (pre === "unreachable") { this.recordAutomaticResumeLookupFailure(current, lookupError); return; }
     this.store.turnAttempts.resolveResumeLookupFailure(current);
     this.resumeLookupRetries?.delete(id);
-    if (pre !== "ok") { await this.notifyParkedTurn(current); return; }
+    if (pre !== "ok") {
+      if (current.source === "inbound" && !current.remoteRecovery
+        && (!current.stalledReason || current.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))) {
+        this.store.turnAttempts.markStalled(id, `not resumed after a restart (${pre})`);
+      }
+      await this.notifyParkedTurn(this.store.turnAttempts.get(id) ?? current);
+      return;
+    }
     const refusal = await this.continueSuspendedTurn(id, false);
     if (refusal) this.logger.info({ attempt: id, refusal }, "lookup recovered; continuation remains suspended");
   }
@@ -16497,8 +16681,16 @@ export class Orchestrator {
           continue;
         }
         if (isAwaitingReauth(a.stalledReason)) continue;
-        if (a.state !== "suspended" || (a.promptStarted && !enabled)) continue;
-        if (await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel) !== "ok") continue;
+        if (a.state !== "suspended") continue;
+        const blocked = a.promptStarted && !enabled ? "automatic resume is off"
+          : await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel);
+        if (blocked !== "ok") {
+          // An unreachable thread is retried by the lookup timer; the rest need a person.
+          if (blocked !== "unreachable" && (!a.stalledReason || a.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))) {
+            this.store.turnAttempts.markStalled(a.id, `not resumed after a restart (${blocked})`);
+          }
+          continue;
+        }
       } else if (row.state !== "pending" || (row.preemptive && live.some(m => m.channelRef === row.channelRef))) {
         // Legacy ambiguous execution is inventory, not original-task replay.
         continue;

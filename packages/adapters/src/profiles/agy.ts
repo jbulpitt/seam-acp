@@ -2494,10 +2494,10 @@ function subagentImageNames(step: AgyStep, cascadeId: string): string[] {
   return [...content.matchAll(re)].map((match) => match[1]!);
 }
 
-/** True when the reply itself attaches or embeds an image. */
+/** True when the reply itself posts an image. An embed posts only from an absolute path. */
 function postsAnImage(reply: string): boolean {
-  return /```seam-attach[^\n]*\n\s*[^\n]*\.(?:png|jpe?g|gif|webp|svg)[ \t]*\n/i.test(reply)
-    || /!\[[^\]]*\]\([^)]*\.(?:png|jpe?g|gif|webp|svg)\)/i.test(reply);
+  return /```seam-attach[^\n]*\n\s*[^\n]*\.(?:png|jpe?g|gif|webp|svg)[ \t]*(?:\n|$)/i.test(reply)
+    || /!\[[^\]]*\]\((?:file:\/\/)?\/[^)]*\.(?:png|jpe?g|gif|webp|svg)\)/i.test(reply);
 }
 
 /** Scan an agent message for `![label](path)` markdown image references.

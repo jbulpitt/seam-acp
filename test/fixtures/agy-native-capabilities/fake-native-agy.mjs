@@ -167,6 +167,9 @@ if (trace?.scenario === "turn-subagent-image") {
   const steps = trace.updates[1].mainTrajectoryUpdate.stepsUpdate.steps;
   steps[2].systemMessage.message = steps[2].systemMessage.message.replace("__CONTENT__", content);
   steps[2].systemMessage.agentMessage.content = content;
+  if (prompt.includes("capability-subagent-image-named")) {
+    steps[3].plannerResponse.modifiedResponse = "done ![red](plain_red_square_1.jpg)";
+  }
   if (prompt.includes("capability-subagent-image-attached")) {
     steps[3].plannerResponse.modifiedResponse = "done\n```seam-attach\nred.jpg\n```\n";
   }

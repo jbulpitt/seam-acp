@@ -381,6 +381,15 @@ describe.sequential("R5 native production lifecycle", () => {
     } finally { await f.close(); }
   }, 15_000);
 
+  it("posts the picture when the reply only names it in an embed that posts nothing (#1321)", async () => {
+    const f = await fixture();
+    try {
+      await expect(f.runtime.prompt("capability-subagent-image-named")).resolves.toMatchObject({ stopReason: "end_turn" });
+      expect(f.events.filter((event) => event.kind === "agent-file"))
+        .toEqual([expect.objectContaining({ filename: "plain_red_square_1.jpg" })]);
+    } finally { await f.close(); }
+  }, 15_000);
+
   it("leaves the picture to a reply that attaches one itself (#1321)", async () => {
     const f = await fixture();
     try {

@@ -183,6 +183,7 @@ it("resume suggestions match the full listing without reading finished turns", a
   const queries = prepare.mock.calls.map(([sql]) => sql as string).filter(sql => sql.includes("FROM turn_attempts"));
   prepare.mockRestore();
   expect(read.mock.calls.filter(([id]) => id.startsWith("history-"))).toEqual([]);
+  expect(queries.filter(sql => sql.includes("state='completed'"))).toEqual([]);
   const plans = queries.flatMap(sql => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`)
     .all(...Array.from(sql.matchAll(/\?/g), () => "x")) as { detail: string }[]).map(row => row.detail));
   expect(plans).toContainEqual(expect.stringContaining("idx_turn_attempt_state_id"));

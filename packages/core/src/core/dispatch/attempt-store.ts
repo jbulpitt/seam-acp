@@ -1205,7 +1205,11 @@ export class TurnAttemptStore {
     for (const attempt of unstarted) {
       const key = attempt.spec?.target;
       if (!key || (target !== undefined && key !== target)) continue;
-      if (attempt.spec.session === "isolated" || attempt.spec.preset || attempt.spec.agentId) continue;
+      if (attempt.spec.session === "isolated" || attempt.spec.preset || attempt.spec.agentId) {
+        // Never checked, so there is nothing to collect for it.
+        this.settledSinceClaim.delete(attempt.id);
+        continue;
+      }
       // This runs every second and reading all finished turns blocks for 400 ms,
       // so look only at what has settled since the last answer.
       const since = this.settledSinceClaim.get(attempt.id);

@@ -87,6 +87,25 @@ describe("settleSupersededUnstartedAttempts", () => {
     expect(store.settleSupersededUnstartedAttempts()).toEqual(full);
   });
 
+  it("sees a later turn completed by adopting its bridge's result", async () => {
+    const store = await attempts();
+    claim(store, "stranded");
+    expect(store.settleSupersededUnstartedAttempts()).toEqual([]);
+    const later = claim(store, "later");
+    store.bind(later, "acp-later");
+    store.startPrompt(later);
+    store.recordRemoteRecovery(later, { version: 1, location: "remote", slot: 1, acpSessionId: "acp-later",
+      submissionId: "sub-later", delegatedUtc: "2099-01-01T00:00:00.000Z" });
+    expect(store.suspend(later.id, "boot-1")).toBe(true);
+    const finishedUtc = "2099-01-01T00:00:00.000Z";
+    expect(store.adoptRemoteResult(store.get(later.id)!, { version: 1, submissionId: "sub-later",
+      acpSessionId: "acp-later", status: "completed", text: "done", finishedUtc },
+      { id: later.id, target: "thread-a", status: "completed", finishedUtc })).toBe(true);
+    expect(store.settleSupersededUnstartedAttempts()).toEqual([
+      { target: "thread-a", settledId: "stranded", laterId: "later" },
+    ]);
+  });
+
   it("asks nothing until a turn settles, then looks only those up by id", async () => {
     const store = await attempts();
     const db = database(store);

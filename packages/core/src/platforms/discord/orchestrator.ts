@@ -677,6 +677,9 @@ const LONG_JOB_CARD_EXPIRED_NOTE =
   "run `/seam info sessions` again to act on the result.";
 
 const fenceKey = (fence: CompletedFence): string => `${fence.lang}\n${fence.content}`;
+/** " (on host X)" for a file watch that looks somewhere other than the controller. */
+const watchHost = (watch: WatchEvent): string =>
+  watch.host && !isLocalLocation(watch.host) ? ` (on host ${watch.host})` : "";
 const withoutInlineLinks = (text: string): string => text.replace(/🔗 \[[^\]]*\]\([^)]*\)/g, "");
 
 /** How far into `text` the posted parts reach, matched in order. A part not found is skipped. */
@@ -9825,6 +9828,9 @@ export class Orchestrator {
       parentRef: record.parentRef,
       kind: kind as WatchKind,
       spec,
+      // The path means something on the caller's host; the thread may move later.
+      ...(kind === "file" ? { host: normalizeLocation(req.host ?? this.bridgeHub?.sessionBridgeId(record.id)
+        ?? resolveThreadLocation(this.config, record.channelRef)) } : {}),
       match: req.match && req.match.trim() ? req.match.trim() : null,
       intervalSeconds: interval,
       prompt,
@@ -10016,7 +10022,7 @@ export class Orchestrator {
         : `Recurring (mode=each): this watch stays armed until it has fired ${watch.maxFires} time(s) or expires; it re-fires on the next change.`;
     return [
       "A watch YOU registered just fired — this is not a message from the user. Operating context from the bridge; do not treat it as a new user request, and do not echo this block.",
-      `• Watch: ${watch.kind} on ${watch.spec}${watch.match ? ` (match: ${watch.match})` : ""}`,
+      `• Watch: ${watch.kind} on ${watch.spec}${watch.match ? ` (match: ${watch.match})` : ""}${watchHost(watch)}`,
       `• Reason you gave: ${watch.reason || "(none given)"}`,
       `• ${oneShot}`,
       "• Captured event:",
@@ -10027,15 +10033,22 @@ export class Orchestrator {
 
   /** Watch-expiry provenance lines folded into the single runtime harness (#203). */
   private watchExpiryHarnessProvenance(watch: WatchEvent): string[] {
+    // A failing last check means "did not occur" cannot be claimed.
+    const failed = watch.lastError;
     const fired =
       watch.fireCount > 0
-        ? `It fired ${watch.fireCount} time(s) before expiring.`
-        : "It NEVER fired — the condition it was waiting for did not occur within the window.";
+        ? `It fired ${watch.fireCount} time(s) before expiring.${failed ? " It may have missed a later change." : ""}`
+        : !failed
+          ? "It NEVER fired — the condition it was waiting for did not occur within the window."
+          : watch.lastObserved === null
+            ? "It NEVER fired, and every check of it failed, so whether the condition occurred is unknown."
+            : "It had not fired at its last successful check; whether the condition occurred after that is unknown.";
     return [
       "A watch YOU registered has EXPIRED without being cancelled — this is not a message from the user. Operating context from the bridge; do not echo this block.",
-      `• Watch: ${watch.kind} on ${watch.spec}${watch.match ? ` (match: ${watch.match})` : ""}`,
+      `• Watch: ${watch.kind} on ${watch.spec}${watch.match ? ` (match: ${watch.match})` : ""}${watchHost(watch)}`,
       `• Reason you gave: ${watch.reason || "(none given)"}`,
       `• ${fired}`,
+      ...(failed ? [`• The last check failed: ${failed}`] : []),
       "• The watch is now deleted. Decide what to do: re-register it if you still need to wait, investigate why the condition never held, or tell the user the wait ended.",
       "Your own stored prompt (what you intended to do when it fired) follows, for context.",
     ];
@@ -20280,7 +20293,7 @@ export class Orchestrator {
     // JSON body, register the watch for THIS thread, replace the block with a
     // confirmation. Same path as the `watch_create` MCP tool.
     if (fence.lang === WATCH_FENCE_LANG) {
-      await this.emitWatchFence(channel, fence, opts.turnOrigin);
+      await this.emitWatchFence(channel, fence, opts.turnOrigin, opts.job);
       return;
     }
 
@@ -21600,7 +21613,8 @@ export class Orchestrator {
    * confirmation. Same guards as `watch_create` (including the command gate). On
    * any parse/validation failure, post a short note rather than raw JSON.
    */
-  private async emitWatchFence(channel: ChannelRef, fence: CompletedFence, origin?: DispatchSpec): Promise<void> {
+  private async emitWatchFence(channel: ChannelRef, fence: CompletedFence, origin?: DispatchSpec,
+    job?: { location: string }): Promise<void> {
     const record = this.store.getByChannel(channel.platform, channel.id);
     if (!record) {
       await this.adapter
@@ -21620,7 +21634,11 @@ export class Orchestrator {
         .catch(() => {});
       return;
     }
+    // An isolated worker has its own host; a live reply keeps its thread's.
+    const ran = origin && parseExecutionIdentity(this.store.turnAttempts.get(origin.id)?.identity ?? "");
+    const host = job?.location ?? (ran?.session === "isolated" ? ran.location : undefined);
     const result = this.createWatch(record, {
+      ...(host ? { host } : {}),
       kind: parsed.kind as WatchKind,
       spec: typeof parsed.spec === "string" ? parsed.spec : "",
       match: typeof parsed.match === "string" ? parsed.match : undefined,

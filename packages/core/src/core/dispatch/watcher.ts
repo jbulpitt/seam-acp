@@ -26,6 +26,7 @@ import {
   DispatchTurnError,
   dispatchDirs,
   parseDispatchSpec,
+  dispatchSpecConflicts,
   shouldInlineCardReportBack,
 } from "./types.js";
 
@@ -902,8 +903,9 @@ export class DispatchWatcher {
           }
         }
       }
-      if (recorded && incoming && JSON.stringify(recorded.spec) !== JSON.stringify(incoming)) {
-        this.logger.warn({ id, authority: "turn_attempts" },
+      const conflicts = recorded && incoming ? dispatchSpecConflicts(recorded.spec, incoming) : [];
+      if (conflicts.length > 0) {
+        this.logger.warn({ id, authority: "turn_attempts", fields: conflicts },
           "dispatch: ingress conflicts with SQL; continuing recorded execution");
       }
       if (await this.hasCompleted(id)) {

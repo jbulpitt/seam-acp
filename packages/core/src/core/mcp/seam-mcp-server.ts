@@ -35,6 +35,7 @@ import { formatCatalogEvidence } from "../catalog-evidence-render.js";
 import type { Logger } from "../../lib/logger.js";
 import type { McpRegistry } from "../../plugins/mcp-registry.js";
 import { raceDeadline, type DeadlineClock } from "../../lib/shutdown-budget.js";
+import { keepIdleConnections, releaseIdleConnections } from "../../lib/http-keep-alive.js";
 import type { SessionRecord } from "../types.js";
 import {
   bridgeOwnedRetryInProgress,
@@ -313,6 +314,7 @@ export interface SeamMcpServerDeps {
     req: {
       kind: string;
       spec: string;
+      host?: string;
       match?: string;
       intervalSeconds: number;
       prompt: string;
@@ -333,6 +335,7 @@ export interface SeamMcpServerDeps {
     id: string;
     kind: string;
     spec: string;
+    host?: string;
     intervalSeconds: number;
     mode: string;
     fireCount: number;
@@ -1157,9 +1160,13 @@ const TOOLS = [
       "actually fires — instead of you waking every N minutes to check for yourself (which burns a whole turn " +
       "each time). The bridge evaluates the predicate; you are woken with a live turn (carrying your `prompt` " +
       "plus the captured event) only on a real event.\n" +
-      "Sources: `file` (fires when a path's existence/size/mtime changes), `http` (GET the url; fire on a " +
+      "Sources: `file` (fires when a path's existence/size/mtime changes, on the host this agent runs on; " +
+      "use an absolute path. While that host is offline or its bridge is too old, the watch keeps waiting, " +
+      "and a file made in the meantime still fires it), " +
+      "`http` (GET the url; fire on a " +
       "status match via match=\"status:200\", a body regex via match=\"<regex>\", or any change by default), " +
       "`command` (run an allowlisted command; fire on non-empty stdout — a PRIVILEGED source, often disabled). " +
+      "`http` and `command` run on the controller's host, NOT on this agent's host. " +
       "Default `mode:\"once\"` fires once then deletes; `mode:\"each\"` re-fires up to `maxFires`. " +
       "`expiresInSeconds` is REQUIRED — on expiry you are told so, so a wait never silently evaporates. " +
       "Prefer this over schedule_wake for \"wait until X\"; write predicates that also match FAILURE states, " +
@@ -1928,6 +1935,7 @@ export class SeamMcpServer {
   async start(): Promise<void> {
     if (this.server) return;
     const server = http.createServer((req, res) => void this.handle(req, res));
+    keepIdleConnections(server);
     this.server = server;
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -1954,6 +1962,7 @@ export class SeamMcpServer {
   closeAdmission(): void {
     if (!this.admissionOpen) return;
     this.admissionOpen = false;
+    if (this.server) releaseIdleConnections(this.server);
     this.logger.info({ inFlight: this.inFlight.size }, "seam-mcp admission closed");
   }
 
@@ -2228,7 +2237,7 @@ export class SeamMcpServer {
         case "cancel_wake":
           return rpcResult(id, this.toolCancelWake(record, args));
         case "watch_create":
-          return rpcResult(id, this.toolWatchCreate(record, args));
+          return rpcResult(id, this.toolWatchCreate(record, args, callerHost));
         case "watch_cancel":
           return rpcResult(id, this.toolWatchCancel(record, args));
         case "watch_list":
@@ -3455,7 +3464,8 @@ export class SeamMcpServer {
    *  identically. */
   private toolWatchCreate(
     caller: SessionRecord,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    callerHost?: string
   ): McpToolResult {
     if (!this.deps.createWatch) {
       return textResult("watches are not supported on this deployment.", true);
@@ -3468,6 +3478,7 @@ export class SeamMcpServer {
     const result = this.deps.createWatch(caller, {
       kind,
       spec,
+      ...(callerHost ? { host: callerHost } : {}),
       ...(optionalString(args, "match") ? { match: optionalString(args, "match")! } : {}),
       intervalSeconds,
       prompt,
@@ -3517,7 +3528,8 @@ export class SeamMcpServer {
     const lines = watches.map((w) => {
       const fires = w.mode === "each" ? ` [${w.fireCount}/${w.maxFires} fires]` : "";
       const reason = w.reason ? ` — ${w.reason}` : "";
-      return `• ${w.id} — ${w.kind}:${w.spec} every ${w.intervalSeconds}s (${w.mode}), expires ${formatLocalTime(w.expiresAtUtc)}${fires}${reason}`;
+      const host = w.host && w.host !== "local" ? ` on ${w.host}` : "";
+      return `• ${w.id} — ${w.kind}:${w.spec}${host} every ${w.intervalSeconds}s (${w.mode}), expires ${formatLocalTime(w.expiresAtUtc)}${fires}${reason}`;
     });
     return textResult(`Pending watches in this thread (${watches.length}):\n${lines.join("\n")}`);
   }

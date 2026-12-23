@@ -63,6 +63,28 @@ describe("evaluateWatch — file source (#60)", () => {
     expect(r.eventText).toContain("changed");
   });
 
+  it("fires on the first check for a file made after the watch (#1373)", async () => {
+    const p = path.join(dir, "build.done");
+    const w = makeWatch({ kind: "file", spec: p, createdUtc: new Date(Date.now() - 60_000).toISOString() });
+    fs.writeFileSync(p, "ok");
+    const r = await evaluateWatch(w, OFF);
+    expect(r.fired).toBe(true);
+    expect(r.eventText).toContain("was created or changed after this watch was made");
+  });
+
+  it("only takes a baseline for a file that predates the watch", async () => {
+    const p = path.join(dir, "old.txt");
+    fs.writeFileSync(p, "ok");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 60_000);
+      const r = await evaluateWatch(makeWatch({ kind: "file", spec: p }), OFF);
+      expect(r).toMatchObject({ fired: false, observed: expect.stringMatching(/^exists:/) });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not fire when the signature is unchanged", async () => {
     const p = path.join(dir, "steady.txt");
     fs.writeFileSync(p, "hello");
@@ -166,5 +188,76 @@ describe("evaluateWatch — command source (D8 guard, #60)", () => {
     const policy: WatchCommandPolicy = { enabled: true, allowlist: ["true"] };
     const r = await evaluateWatch(makeWatch({ kind: "command", spec: "true" }), policy);
     expect(r.fired).toBe(false);
+  });
+});
+
+describe("evaluateWatch — a file on another host (#1373)", () => {
+  /** Sweep the watch once per host state, carrying the baseline as the manager does.
+   *  "present" is a file older than the watch, "fresh" one made after it. */
+  async function sweeps(states: Array<"offline" | "missing" | "present" | "fresh">, spec = "/srv/out.txt") {
+    let watch = makeWatch({ kind: "file", spec, host: "b",
+      createdUtc: new Date(Date.now() - 60_000).toISOString() });
+    const results = [];
+    for (const state of states) {
+      const result = await evaluateWatch(watch, OFF, async (host, file) => {
+        expect([host, file]).toEqual(["b", spec]);
+        if (state === "offline") throw new Error('bridge "b" is not connected');
+        if (state === "missing") return null;
+        return { size: 3, mtimeMs: 1000.5, ageMs: state === "fresh" ? 1_000 : 3_600_000 };
+      });
+      watch = { ...watch, lastObserved: result.observed };
+      results.push(result);
+    }
+    return results;
+  }
+
+  it("fires when the file appears on that host", async () => {
+    const [baseline, fired] = await sweeps(["missing", "present"]);
+    expect(baseline).toMatchObject({ fired: false, observed: "absent" });
+    expect(fired).toMatchObject({ fired: true, observed: "exists:3:1000" });
+    expect(fired!.eventText).toContain("on b changed: absent");
+  });
+
+  it("looks on that host even when the controller has the same path", async () => {
+    const [baseline] = await sweeps(["missing"], process.execPath);
+    expect(baseline!.observed).toBe("absent");
+  });
+
+  it("keeps waiting while the host cannot look, without calling the file missing", async () => {
+    const results = await sweeps(["present", "offline", "offline", "present"]);
+    expect(results.map((r) => r.fired)).toEqual([false, false, false, false]);
+    expect(results[1]).toMatchObject({ observed: "exists:3:1000" });
+    expect(results[1]!.error).toContain('bridge "b" is not connected');
+  });
+
+  it("fires on the first check that reaches the host if the file is newer than the watch", async () => {
+    const [down, fired] = await sweeps(["offline", "fresh"]);
+    expect(down!.fired).toBe(false);
+    expect(fired).toMatchObject({ fired: true, observed: "exists:3:1000" });
+    expect(fired!.eventText).toContain("on b was created or changed after this watch was made");
+  });
+
+  it("does not fire for a file that was there before the watch", async () => {
+    const results = await sweeps(["present", "present"]);
+    expect(results.map((r) => r.fired)).toEqual([false, false]);
+  });
+
+  it("does not call a path it cannot read absent", async () => {
+    const loop = path.join(os.tmpdir(), `seam-watch-loop-${process.pid}`);
+    fs.rmSync(loop, { force: true });
+    fs.symlinkSync(loop, loop);
+    try {
+      const result = await evaluateWatch(makeWatch({ kind: "file", spec: loop, lastObserved: "exists:1:2" }), OFF);
+      expect(result).toMatchObject({ fired: false, observed: "exists:1:2" });
+      expect(result.error).toContain("ELOOP");
+    } finally {
+      fs.rmSync(loop, { force: true });
+    }
+  });
+
+  it("takes its baseline from the first check that reaches the host", async () => {
+    const results = await sweeps(["offline", "missing", "present"]);
+    expect(results[0]).toMatchObject({ fired: false, observed: null });
+    expect(results[2]!.fired).toBe(true);
   });
 });

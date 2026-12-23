@@ -42,11 +42,12 @@ function makeStore(initial: WatchEvent[]) {
   const deletes: string[] = [];
   const store: WatchManagerStore = {
     listAllWatches: () => [...rows.values()],
-    markWatchChecked: (id, checkedUtc, observed) => {
+    markWatchChecked: (id, checkedUtc, observed, error) => {
       const w = rows.get(id);
       if (w) {
         w.lastCheckedUtc = checkedUtc;
         w.lastObserved = observed;
+        w.lastError = error;
       }
     },
     incrementWatchFire: (id, firedUtc) => {

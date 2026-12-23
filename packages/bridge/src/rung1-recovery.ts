@@ -94,6 +94,18 @@ function textChunk(message: JsonRpcRecord, sessionId: string): string | undefine
     : undefined;
 }
 
+/** Copilot marks what a subagent sends in its parent's session. */
+function fromCopilotSubagent(update: Record<string, unknown> | undefined): boolean {
+  return !!record(record(update?._meta)?.["github.com/copilot"])?.agentId;
+}
+
+function subagentText(message: JsonRpcRecord): boolean {
+  if (message.method !== "session/update") return false;
+  const update = record(record(message.params)?.update);
+  return update?.sessionUpdate === "agent_message_chunk"
+    && record(update.content)?.type === "text" && fromCopilotSubagent(update);
+}
+
 function textFrame(sessionId: string, text: string): string {
   return `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
     sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
@@ -360,6 +372,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         const state = armed.get(slot);
         if (state) state.replyGate = undefined;
       }
+      // A subagent's text is not part of the reply, armed or not.
+      if (message && subagentText(message)) return { forward: null };
       const state = armed.get(slot);
       if (!state || state.terminal) return { forward: line };
       if (!message) return { forward: line };
@@ -388,10 +402,9 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       if (message.method === "session/update" && params?.sessionId === state.acpSessionId) {
         const update = record(params.update);
         // A subagent's tools run while the main agent is still writing. Claude and Copilot mark its calls.
-        const meta = record(update?._meta);
         if (update?.sessionUpdate === "tool_call" && state.text
-          && !record(meta?.claudeCode)?.parentToolUseId
-          && !record(meta?.["github.com/copilot"])?.agentId) state.toolCalled = true;
+          && !record(record(update._meta)?.claudeCode)?.parentToolUseId
+          && !fromCopilotSubagent(update)) state.toolCalled = true;
         progress(slot, state, params.update);
       }
 

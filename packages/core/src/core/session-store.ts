@@ -388,6 +388,7 @@ export class SessionStore {
     }
     this.migrateWakeFireOnStartup();
     this.migrateRestrictedColumns();
+    this.migrateWatchColumns();
     this.migrateInboxPriority();
     this.presets = new PresetRepository(this.db);
     try { this.db.exec("ALTER TABLE sessions ADD COLUMN name_prefix TEXT"); } catch { /* exists */ }
@@ -927,6 +928,14 @@ export class SessionStore {
       if (!columns.some((c) => c.name === "restricted")) {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0`);
       }
+    }
+  }
+
+  /** Additive: a file watch's host, and why a watch's latest check failed. */
+  private migrateWatchColumns(): void {
+    const columns = this.db.prepare<[], { name: string }>("PRAGMA table_info(watches)").all();
+    for (const name of ["host", "last_error"]) {
+      if (!columns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE watches ADD COLUMN ${name} TEXT`);
     }
   }
 
@@ -5950,12 +5959,12 @@ export class SessionStore {
            (id, platform, channel_ref, parent_ref, kind, spec, match_expr,
             interval_seconds, prompt, reason, mode, max_fires, fire_count,
             last_checked_utc, last_fired_utc, last_observed, expires_at_utc,
-            created_by, correlation_id, created_utc, restricted)
+            created_by, correlation_id, created_utc, restricted, host)
          VALUES
            (@id, @platform, @channelRef, @parentRef, @kind, @spec, @match,
             @intervalSeconds, @prompt, @reason, @mode, @maxFires, @fireCount,
             @lastCheckedUtc, @lastFiredUtc, @lastObserved, @expiresAtUtc,
-            @createdBy, @correlationId, @createdUtc, @restricted)
+            @createdBy, @correlationId, @createdUtc, @restricted, @host)
          ON CONFLICT(id) DO UPDATE SET
            spec             = excluded.spec,
            match_expr       = excluded.match_expr,
@@ -5992,7 +6001,20 @@ export class SessionStore {
         correlationId: w.correlationId,
         createdUtc: w.createdUtc,
         restricted: w.restricted ? 1 : 0,
+        host: w.host ?? null,
       });
+  }
+
+  /**
+   * File watches made before hosts were recorded take their thread's host. On another
+   * host the baseline is dropped: it was read on the controller's.
+   */
+  pinWatchHosts(hostFor: (channelRef: string) => string): void {
+    const rows = this.db.prepare<[], { id: string; channel_ref: string }>(
+      "SELECT id, channel_ref FROM watches WHERE kind = 'file' AND host IS NULL").all();
+    const pin = this.db.prepare(`UPDATE watches SET host = @host, last_observed =
+      CASE WHEN @host = 'local' THEN last_observed END WHERE id = @id`);
+    for (const row of rows) pin.run({ id: row.id, host: hostFor(row.channel_ref) });
   }
 
   getWatch(id: string): WatchEvent | null {
@@ -6033,10 +6055,10 @@ export class SessionStore {
 
   /** Record an evaluation: set the last-checked time and the new change-detection
    *  snapshot (both without touching fire bookkeeping). */
-  markWatchChecked(id: string, checkedUtc: string, observed: string | null): void {
+  markWatchChecked(id: string, checkedUtc: string, observed: string | null, error?: string): void {
     this.db
-      .prepare("UPDATE watches SET last_checked_utc = ?, last_observed = ? WHERE id = ?")
-      .run(checkedUtc, observed, id);
+      .prepare("UPDATE watches SET last_checked_utc = ?, last_observed = ?, last_error = ? WHERE id = ?")
+      .run(checkedUtc, observed, error ?? null, id);
   }
 
   /** A non-terminal `each` fire: bump the counter and stamp the fire time. */
@@ -7304,6 +7326,8 @@ interface WatchRow {
   correlation_id: string | null;
   created_utc: string;
   restricted: number;
+  host: string | null;
+  last_error: string | null;
 }
 
 const mapWatch = (r: WatchRow): WatchEvent => ({
@@ -7313,6 +7337,8 @@ const mapWatch = (r: WatchRow): WatchEvent => ({
   parentRef: r.parent_ref,
   kind: r.kind as WatchEvent["kind"],
   spec: r.spec,
+  ...(r.host ? { host: r.host } : {}),
+  ...(r.last_error ? { lastError: r.last_error } : {}),
   match: r.match_expr,
   intervalSeconds: r.interval_seconds,
   prompt: r.prompt,

@@ -28,6 +28,8 @@ describe("host file tools use the calling agent's host (#1299)", () => {
   let server: SeamMcpServer;
   let hub: BridgeHub;
   let registry: SeamTokenRegistry;
+  const createWatch = vi.fn(() => ({ ok: true as const, watchId: "w", intervalSeconds: 15,
+    expiresAtUtc: new Date(Date.now() + 60_000).toISOString() }));
 
   beforeEach(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "seam-1299-"));
@@ -44,6 +46,7 @@ describe("host file tools use the calling agent's host (#1299)", () => {
       hostExec: vi.fn(),
       hostPush: (record, input, callerHost) => hub.hostPush(record.id, input, callerHost),
       hostPull: (record, input, callerHost) => hub.hostPull(record.id, input, callerHost),
+      createWatch,
     } as Partial<SeamMcpServerDeps> as SeamMcpServerDeps);
     await server.start();
     httpServer = createServer();
@@ -109,6 +112,39 @@ describe("host file tools use the calling agent's host (#1299)", () => {
     expect(await call(job, "host_push")).toMatchObject({ sourceHost: "b", targetHost: "other" });
     expect(await call(job, "host_pull")).toMatchObject({ sourceHost: "other", targetHost: "b" });
     expect(hub.sessionBridgeId(THREAD)).toBe("a");
+  });
+
+  it("a file watch is made for the host its agent runs on (#1373)", async () => {
+    hub.markSessionBridge(THREAD, "a");
+    vi.spyOn(hub, "get").mockReturnValue({ mux: {} } as ReturnType<BridgeHub["get"]>);
+    const job = planIsolatedBridgeSpawn({
+      hub, sessionId: THREAD, location: "b", threadHost: "a", agentId: "claude", cwd: "/repo",
+    }).mcpServers[0]!;
+    const { url, headers } = job as unknown as { url: string; headers: Array<{ name: string; value: string }> };
+
+    await fetch(`http://127.0.0.1:${server.port}/mcp${new URL(url).search}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...Object.fromEntries(headers.map((x) => [x.name, x.value])) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "watch_create",
+        arguments: { kind: "file", spec: "/srv/out.txt", intervalSeconds: 15, prompt: "p", expiresInSeconds: 60,
+          host: "c" } } }),
+    });
+
+    // The host comes from the agent's own URL, never from its arguments.
+    expect(createWatch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ host: "b" }));
+  });
+
+  it("checks a file through the host file read, in a form an older bridge refuses unread", async () => {
+    const rpc = vi.spyOn(hub, "rpc").mockResolvedValueOnce({ stat: { size: 3, mtimeMs: 9, ageMs: 7 } })
+      .mockResolvedValueOnce({ stat: null })
+      .mockRejectedValueOnce(new Error("path required"))
+      .mockResolvedValueOnce({ bytesBase64: "aGk=", size: 2 });
+
+    await expect(hub.statHostFile("b", "/srv/out.txt")).resolves.toEqual({ size: 3, mtimeMs: 9, ageMs: 7 });
+    await expect(hub.statHostFile("b", "/srv/out.txt")).resolves.toBeNull();
+    await expect(hub.statHostFile("b", "/srv/out.txt")).rejects.toThrow("too old for file watches (path required)");
+    await expect(hub.statHostFile("b", "/srv/out.txt")).rejects.toThrow("invalid file status");
+    expect(rpc.mock.calls[0]!.slice(0, 3)).toEqual(["b", "readAttachment", { hostPath: true, statPath: "/srv/out.txt" }]);
   });
 
   it("an agent launched without a host in its URL uses the thread's", async () => {

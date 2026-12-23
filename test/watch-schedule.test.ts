@@ -1,5 +1,5 @@
 import { testSessionRouter } from "./helpers/session-fixture.js";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,9 @@ import { SessionStore } from "../packages/core/src/core/session-store.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
 import type { SessionRecord } from "../packages/core/src/core/types.js";
 import type { WatchCreateRequest } from "../packages/core/src/core/watch/types.js";
+import { evaluateWatch } from "../packages/core/src/core/watch/evaluate.js";
+import { WatchManager } from "../packages/core/src/core/watch/manager.js";
+import { createWatchManager } from "../packages/core/src/core/watch/create.js";
 import {
   WATCH_MIN_INTERVAL_SECONDS,
   WATCH_MAX_INTERVAL_SECONDS,
@@ -45,11 +48,13 @@ const req = (over: Partial<WatchCreateRequest> = {}): WatchCreateRequest => ({
 });
 
 /** Build an Orchestrator with a config whose command-watch policy we control. */
-function makeOrch(config: { WATCH_COMMAND_ENABLED?: boolean; WATCH_COMMAND_ALLOWLIST?: string[] } = {}) {
+function makeOrch(config: { WATCH_COMMAND_ENABLED?: boolean; WATCH_COMMAND_ALLOWLIST?: string[];
+  threadPresets?: Map<string, { location: string }> } = {}) {
   return new Orchestrator({
     logger: silent,
     config: {
       DATA_DIR: dir,
+      threadPresets: config.threadPresets,
       WATCH_COMMAND_ENABLED: config.WATCH_COMMAND_ENABLED ?? false,
       WATCH_COMMAND_ALLOWLIST: config.WATCH_COMMAND_ALLOWLIST ?? [],
     } as any,
@@ -182,5 +187,125 @@ describe("Orchestrator.createWatch guards (#60)", () => {
     orch.createWatch(record(), req({ reason: "b" }));
     expect(orch.listWatches("discord", "thread-1")).toHaveLength(2);
     expect(orch.listWatches("discord", "thread-other")).toHaveLength(0);
+  });
+});
+
+describe("Orchestrator.createWatch host (#1373)", () => {
+  const made = (over: Partial<WatchCreateRequest>, threadPresets?: Map<string, { location: string }>) => {
+    const res = makeOrch({ ...(threadPresets ? { threadPresets } : {}) }).createWatch(record(), req({ kind: "file", spec: "/srv/out.txt", ...over }));
+    if (!res.ok) throw new Error(res.error);
+    return store.getWatch(res.watchId)!;
+  };
+
+  it("records the calling agent's host on a file watch", () => {
+    expect(made({ host: "b" }).host).toBe("b");
+  });
+
+  it("falls back to the thread's host when the caller's is unknown", () => {
+    expect(made({}, new Map([["thread-1", { location: "b" }]])).host).toBe("b");
+    expect(made({}).host).toBe("local");
+  });
+
+  it("records no host for other kinds", () => {
+    expect(made({ kind: "http", spec: "https://ci/status", host: "b" }).host).toBeUndefined();
+  });
+});
+
+describe("an expired watch reports its last check's error (#1373)", () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** Sweep a remote file watch once per host state, then past its expiry; returns the notice. */
+  async function expired(states: Array<"offline" | "missing">) {
+    vi.useFakeTimers();
+    const orch = makeOrch();
+    const res = orch.createWatch(record(), req({ kind: "file", spec: "/srv/out.txt", host: "b" }));
+    expect(res.ok).toBe(true);
+    let state = states[0];
+    let notice = "";
+    const manager = new WatchManager({
+      store,
+      logger: silent,
+      evaluate: (watch) => evaluateWatch(watch, { enabled: false, allowlist: [] }, async () => {
+        if (state === "offline") throw new Error('bridge "b" is not connected');
+        return null;
+      }),
+      onFire: async () => {},
+      onExpire: async (watch, consume) => {
+        notice = (orch as any).watchExpiryHarnessProvenance(watch).join("\n");
+        consume();
+      },
+      onStopped: async () => {},
+    });
+    for (state of states) {
+      await manager.sweep();
+      vi.advanceTimersByTime(61_000);
+    }
+    vi.advanceTimersByTime(3_600_000);
+    await manager.sweep();
+    return notice;
+  }
+
+  const error = 'The last check failed: could not check /srv/out.txt on b: bridge "b" is not connected';
+
+  it("for a host that was never reached", async () => {
+    const notice = await expired(["offline", "offline"]);
+    expect(notice).toContain("every check of it failed");
+    expect(notice).toContain(error);
+    expect(notice).not.toContain("did not occur");
+  });
+
+  it("for a host that became unreachable later", async () => {
+    const notice = await expired(["missing", "offline"]);
+    expect(notice).toContain("after that is unknown");
+    expect(notice).toContain(error);
+    expect(notice).not.toContain("did not occur");
+  });
+
+  it("does not say an unanswered http watch was never checked", () => {
+    const orch = makeOrch();
+    const res = orch.createWatch(record(), req());
+    if (!res.ok) throw new Error(res.error);
+    store.markWatchChecked(res.watchId, new Date().toISOString(), null, "http request failed: fetch failed");
+    const notice = (orch as any).watchExpiryHarnessProvenance(store.getWatch(res.watchId)).join("\n");
+    expect(notice).toContain("every check of it failed");
+    expect(notice).toContain("The last check failed: http request failed: fetch failed");
+    expect(notice).not.toContain("NEVER checked");
+  });
+
+  it("not once a later check succeeded", async () => {
+    const notice = await expired(["offline", "missing"]);
+    expect(notice).toContain("did not occur");
+    expect(notice).not.toContain("The last check failed");
+  });
+});
+
+describe("createWatchManager at startup (#1373)", () => {
+  it("gives an older file watch its thread's host and checks it there", async () => {
+    const now = Date.now();
+    store.upsertWatch({
+      id: "old", platform: "discord", channelRef: "thread-1", parentRef: "channel-1", kind: "file",
+      spec: "/srv/out.txt", match: null, intervalSeconds: 15, prompt: "p", reason: "r", mode: "once",
+      maxFires: 1, fireCount: 0, lastCheckedUtc: null, lastFiredUtc: null, lastObserved: "absent",
+      expiresAtUtc: new Date(now + 3_600_000).toISOString(), createdBy: "discord:thread-1",
+      correlationId: null, createdUtc: new Date(now - 3_600_000).toISOString(),
+    });
+    const statHostFile = vi.fn(async () => ({ size: 3, mtimeMs: 9, ageMs: 86_400_000 }));
+    const onFire = vi.fn(async () => {});
+    const manager = createWatchManager({
+      store,
+      config: { threadPresets: new Map([["thread-1", { location: "b" }]]),
+        WATCH_COMMAND_ENABLED: false, WATCH_COMMAND_ALLOWLIST: [] } as any,
+      logger: silent,
+      bridgeHub: { statHostFile },
+      onFire,
+      onExpire: async () => {},
+      onStopped: async () => {},
+    });
+    await manager.sweep();
+
+    expect(statHostFile).toHaveBeenCalledWith("b", "/srv/out.txt");
+    // The file predates the watch, so dropping the old "absent" does not fire it.
+    expect(onFire).not.toHaveBeenCalled();
+    expect(store.getWatch("old")).toMatchObject({ host: "b", lastObserved: "exists:3:9" });
   });
 });

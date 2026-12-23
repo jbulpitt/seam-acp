@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { handoverProof, loadOutageProof, savedSessionHost, sessionGoneProof,
   NOT_FOUND_SESSION, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
+import { RuntimeTransition } from "../packages/core/src/core/runtime-transition.js";
 
 const executables = await prepareSessionExecutables();
 afterAll(() => executables.close());
@@ -75,6 +76,38 @@ describe("saved conversations survive load failures and settlement", () => {
         expect((await h.requests()).filter(r => r.method === "session/status")).toHaveLength(1);
       } finally { await h.close(); }
     }, 20_000);
+  });
+
+  describe("a configuration change that reloads the session (#1364)", () => {
+    const setup = async (status: "saved" | "missing") => {
+      const h = await savedSessionHost({ ...executables, notFound: { status }, metaEffort: true });
+      const transition = new RuntimeTransition({ store: h.store, router: h.makeRouter(), modelCatalog: h.catalog,
+        mutation: { applyThreadOverlay: () => ({ ok: true, message: "", auditId: "fixture" }) } as never });
+      const row = () => h.store.get(h.record.id)!;
+      return { h, setEffort: (effort: string) => transition.configure(row(), row(), { effort }) };
+    };
+
+    it("replaces a conversation that session/status also says is missing", async () => {
+      const { h, setEffort } = await setup("missing");
+      try {
+        expect(await setEffort("high")).toMatchObject({ ok: true, sessionReset: true,
+          newSessionId: "replacement-conversation",
+          warnings: [expect.stringContaining("fresh conversation")] });
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe("replacement-conversation");
+        // The next change loads the replacement, with no start-failure cooldown.
+        expect(await setEffort("low")).toMatchObject({ ok: true, sessionReset: false, runtimeReloaded: true });
+        expect((await h.requests()).filter(r => r.method === "session/new")).toHaveLength(1);
+      } finally { await h.close(); }
+    }, 30_000);
+
+    it("keeps a stored conversation when the load fails", async () => {
+      const { h, setEffort } = await setup("saved");
+      try {
+        await expect(setEffort("high")).rejects.toThrow("Resource not found");
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe(NOT_FOUND_SESSION);
+        expect((await h.requests()).filter(r => r.method === "session/new")).toEqual([]);
+      } finally { await h.close(); }
+    }, 30_000);
   });
 
   describe("missing sessions", () => {

@@ -640,6 +640,8 @@ interface ChannelQueueFence {
   epoch: number;
   /** Let the next queued task start while this one finishes its wrap-up. */
   release?: () => void;
+  /** Nothing has queued on the thread behind this place. */
+  isLast?: () => boolean;
 }
 
 interface ChannelQueueMeta {
@@ -3003,7 +3005,8 @@ export class Orchestrator {
     }
     let releaseLink!: () => void;
     const released = new Promise<void>((resolve) => { releaseLink = resolve; });
-    const fence: ChannelQueueFence = { channelId, epoch, release: () => releaseLink() };
+    const fence: ChannelQueueFence = { channelId, epoch, release: () => releaseLink(),
+      isLast: () => this.channelQueues.get(channelId) === link };
     const result = existing.then(async () => {
       this.assertQueueFence(fence);
       meta.runtimeIdleSinceMs = undefined;
@@ -10076,6 +10079,16 @@ export class Orchestrator {
     return { output, stopReason };
   }
 
+  /** A report-back that ran inside another's turn: record what its own would have. */
+  settleBatchedDispatch(id: string, outcome: DispatchResult): void {
+    // Ledger first: until the attempt completes, a restart settles this again.
+    this.store.updateDelegationStatus(id,
+      outcome.workerStatus ?? (outcome.status === "completed" ? "completed" : "failed"));
+    this.store.turnAttempts.completePending(id, outcome);
+    const attempt = this.store.turnAttempts.get(id);
+    if (attempt) void this.renderPersistedAttemptCard(attempt);
+  }
+
   async observeQueuedDispatch(spec: DispatchSpec): Promise<void> {
     await this.refreshDispatchChoice(spec);
     const attempt = this.store.turnAttempts.get(spec.id);
@@ -10431,9 +10444,7 @@ export class Orchestrator {
     // to the model only. The note exists so a live resume can post the same
     // sentences; posting it here would be the intermediate restart message
     // that path refuses.
-    const effectivePrompt = isResume
-      ? (await this.processRestartRender(previousAttempt!)).prompt
-      : withHarnessPreamble(tasked, [
+    const framed = (body: string) => withHarnessPreamble(body, [
           ...resolveChannelPreset(this.config, record.parentRef ?? record.channelRef, record.channelRef).riders,
           ...(authors && authors.length > 1 ? [sharedTurnRule(authors)] : []),
           ...(choiceRefusal ? [choiceRefusal] : choiceAuthoringRules({ fence: !restricted, mcp: seamMcp && !restricted })),
@@ -10445,6 +10456,9 @@ export class Orchestrator {
           pluginToolInstructions: this.plugins.mcp.list({ threadId: record.channelRef, parentId: record.parentRef ?? undefined, platform: record.platform }).map(tool => tool.instruction),
           ...(runtimePrompt.provenance ? { provenance: runtimePrompt.provenance } : {}),
         });
+    const effectivePrompt = isResume
+      ? (await this.processRestartRender(previousAttempt!)).prompt
+      : framed(tasked);
 
     // Ledger: record the dispatch as a handoff (operator-originated, so no
     // source thread). Best-effort — a ledger write must never break a dispatch.
@@ -10547,6 +10561,10 @@ export class Orchestrator {
         // credential-scope digest and an environment fingerprint, which drift
         // on token refresh and strand in-flight work — the defect this fixes.
       });
+      // Here, as the turn starts, so it takes in what arrived while this one waited.
+      // A message, schedule or click queued behind it still goes before later reports.
+      const batched = spec.kind === "report_back" && effectiveSession === "live" && !isResume && queueFence?.isLast?.()
+        ? this.dispatchWatcher?.batchReportBacks(spec) : undefined;
       this.store.turnAttempts.registerOwner(this.attemptBoot);
       const attempt = this.store.turnAttempts.claim(spec, identity, this.attemptBoot, "dispatch", operatorResume);
       unstartedClaim = attempt;
@@ -10722,7 +10740,7 @@ export class Orchestrator {
       let toolSeen = false;
       let statusCardDone = false;
       let statusCardFinalizeTimeout: SelfCanaryDispatchResult["statusCardFinalizeTimeout"];
-      let promptForExecution = effectivePrompt;
+      let promptForExecution = batched && batched !== spec ? framed(batched.prompt) : effectivePrompt;
       if (!isResume && spec.kind === "parked" && spec.voiceNotes) {
         const transcript = await this.transcribeVoiceNotes({ channel: target, authorId: "user",
           authorName: spec.voiceNotes.speakerLabel, authorIsBot: false,

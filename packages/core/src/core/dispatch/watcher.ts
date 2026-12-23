@@ -18,6 +18,7 @@ import { bootRecoveryBackoff, bootErrorClassification, DEFAULT_BOOT_RECOVERY_BAC
 import { PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
 import {
   DispatchSuspendedError,
+  type TurnAttempt,
   type TurnAttemptStore,
 } from "./attempt-store.js";
 import type { Logger } from "../../lib/logger.js";
@@ -28,6 +29,8 @@ import {
   parseDispatchSpec,
   dispatchSpecConflicts,
   shouldInlineCardReportBack,
+  sharesReportTurn,
+  REPORT_BATCH_MAX_CHARS,
 } from "./types.js";
 
 /**
@@ -69,6 +72,8 @@ export interface DispatchWatcherOpts {
    * reject ⇒ `status: "failed"` with the error message.
    */
   onDispatch: (spec: DispatchSpec, operatorResume?: boolean) => Promise<{ output: string; stopReason: string }>;
+  /** Record the end of a report-back that ran inside another's turn. */
+  onBatchSettled?: (id: string, result: DispatchResult) => void;
   /** Publish pending visibility before either target FIFO admits the turn. */
   onQueued?: (spec: DispatchSpec) => Promise<void>;
   /**
@@ -145,6 +150,7 @@ export function createRuntimeDispatchWatcher(
     runtime: {
       dispatchInjectTurn(spec: DispatchSpec, operatorResume?: boolean): Promise<{ output: string; stopReason: string }>;
       observeQueuedDispatch?(spec: DispatchSpec): Promise<void>;
+      settleBatchedDispatch?(id: string, result: DispatchResult): void;
       observeRetainedDispatch(spec: DispatchSpec, err?: DispatchSuspendedError): Promise<void>;
       recoverInterruptedTurns(): Promise<void>;
       dispatchTargetKey?(spec: DispatchSpec): string;
@@ -159,6 +165,7 @@ export function createRuntimeDispatchWatcher(
     onDispatch: (spec, operatorResume) => operatorResume ? runtime.dispatchInjectTurn(spec, true) : runtime.dispatchInjectTurn(spec),
     onQueued: spec => runtime.observeQueuedDispatch?.(spec) ?? Promise.resolve(),
     onRetained: (spec, err) => runtime.observeRetainedDispatch(spec, err),
+    onBatchSettled: runtime.settleBatchedDispatch?.bind(runtime),
     // #307: protects the production recovery barrier; deleting this wire lets
     // the runtime watcher admit pending work before interrupted turns requeue.
     beforeAdmission: () => runtime.recoverInterruptedTurns(),
@@ -188,6 +195,7 @@ export class DispatchWatcher {
   private readonly logger: Logger;
   private readonly onDispatch: DispatchWatcherOpts["onDispatch"];
   private readonly onQueued: DispatchWatcherOpts["onQueued"];
+  private readonly onBatchSettled: DispatchWatcherOpts["onBatchSettled"];
   private readonly onRetained?: DispatchWatcherOpts["onRetained"];
   private readonly pollMs: number;
   private readonly mayRecover: (id: string) => boolean;
@@ -260,6 +268,7 @@ export class DispatchWatcher {
     this.logger = opts.logger.child({ comp: "dispatch-watcher" });
     this.onDispatch = opts.onDispatch;
     this.onQueued = opts.onQueued;
+    this.onBatchSettled = opts.onBatchSettled;
     this.reconcileRecovery = opts.reconcileRecovery;
     this.onRetained = opts.onRetained;
     this.pollMs = opts.pollMs ?? 1000;
@@ -598,6 +607,33 @@ export class DispatchWatcher {
     }
   }
 
+  /**
+   * Called as a report-back's turn starts: the report-backs waiting directly
+   * behind it join that turn. Stops at the first other job, so nothing in line
+   * is reordered. Returns the spec to run.
+   */
+  batchReportBacks(spec: DispatchSpec): DispatchSpec {
+    const target = this.targetKey(spec);
+    const line = this.attempts.list("pending")
+      .filter(a => a.source === "dispatch" && this.targetKey(a.spec) === target && !a.spec.interrupt
+        && !a.spec.batchedInto && !a.stalledUtc && !this.deferred.has(a.id) && !this.quarantined.has(a.id))
+      .sort((a, b) => a.spec.createdUtc.localeCompare(b.spec.createdUtc) || a.id.localeCompare(b.id));
+    const at = line.findIndex(a => a.id === spec.id);
+    if (at < 0) return spec;
+    let chars = line[at]!.spec.prompt.length;
+    const members: string[] = [];
+    for (const next of line.slice(at + 1)) {
+      chars += next.spec.prompt.length;
+      if (next.spec.reportBatch || !sharesReportTurn(spec, next.spec) || chars > REPORT_BATCH_MAX_CHARS) break;
+      members.push(next.id);
+    }
+    const leader = members.length > 0 ? this.attempts.batchReports(spec.id, members) : null;
+    if (!leader) return spec;
+    this.logger.info({ id: spec.id, target: spec.target, reports: leader.spec.reportBatch!.length + 1 },
+      "dispatch: report-backs batched into one turn");
+    return leader.spec;
+  }
+
   /** Promote pending next-turn work inside the caller's already-owned live queue position.
    * `assertOpen` throws once a restart has cut the caller off. */
   async runNextPending(target: string, execute: DispatchWatcherOpts["onDispatch"],
@@ -919,6 +955,10 @@ export class DispatchWatcher {
         await this.terminalizeLocked(incoming, "abandoned: durable delegation ledger is terminal");
         return null;
       }
+      if (recorded?.state === "pending" && recorded.spec.batchedInto) {
+        if (await this.settleBatchedLocked(id) !== "released") return null;
+        recorded = this.attempts.get(id);
+      }
       let spec = recorded ? { ...recorded.spec, resume: recorded.promptStarted } : incoming;
       if (!spec) return null;
       if ((this.targetFenceSequences.get(this.targetKey(spec)) ?? 0) > startedFenceSequence ||
@@ -1041,6 +1081,8 @@ export class DispatchWatcher {
         return;
       }
       if (!this.owns(owner)) return;
+      if (this.attempts.get(id)?.spec.batchedInto
+          && await this.withArtifact(id, () => this.settleBatchedLocked(id)) !== "released") return;
       const base = {
         id,
         target: spec.target,
@@ -1175,8 +1217,47 @@ export class DispatchWatcher {
         if (committed) this.logger.warn({ id, target: spec.target, err }, "dispatch: failed");
       }
     };
+    const turn = async () => {
+      try {
+        await run();
+      } finally {
+        if (spec.kind === "report_back") await this.settleBatch(id);
+      }
+    };
     // Adopted and promoted live work already holds its target FIFO position.
-    await (atAdmission ? run() : this.queueFor(this.targetKey(spec)).run(run));
+    await (atAdmission ? turn() : this.queueFor(this.targetKey(spec)).run(turn));
+  }
+
+  private async settleBatch(leaderId: string): Promise<void> {
+    for (const member of this.attempts.batchedWith(leaderId)) {
+      await this.withArtifact(member.id, () => this.settleBatchedLocked(member.id)).catch(err =>
+        this.logger.warn({ err, id: member.id, leader: leaderId },
+          "dispatch: batched report-back not settled; a later tick retries"));
+    }
+  }
+
+  /**
+   * A report-back batched into another's turn is held until that turn ends and
+   * then ends the same way. If the prompt was never sent, or that turn was
+   * cancelled, it is released to run by itself. Call under `withArtifact(id)`.
+   */
+  private async settleBatchedLocked(id: string): Promise<"held" | "released" | "settled"> {
+    const member: TurnAttempt | null = this.attempts.get(id);
+    if (member?.state !== "pending" || !member.spec.batchedInto) return "settled";
+    const leader = this.attempts.get(member.spec.batchedInto);
+    if (leader && leader.state !== "completed" && leader.state !== "cancelled") return "held";
+    if (leader?.state !== "completed" || !leader.promptStarted || !leader.outcome) {
+      this.attempts.unbatch(id);
+      return "released";
+    }
+    const { status, stopReason, output, error, workerStatus, workerError, finishedUtc } = leader.outcome;
+    const { target, targetPlatform, kind, correlationId } = member.spec;
+    // The leader's finish time: a later one would read as work done after a newer claim.
+    const result: DispatchResult = { id, target, targetPlatform, kind, correlationId,
+      status, stopReason, output, error, workerStatus, workerError, finishedUtc };
+    this.onBatchSettled?.(id, result);
+    await this.finishLocked(id, result);
+    return "settled";
   }
 
   /** Write the done-file (atomically, so `--wait` never reads a half-file),

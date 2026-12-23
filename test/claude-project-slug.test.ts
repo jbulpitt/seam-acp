@@ -20,7 +20,7 @@ async function listed(folderName: string, cwd: string): Promise<string[]> {
     type: "user", timestamp: "2026-12-22T12:00:00Z", message: { content: "fixture prompt" },
   }) + "\n");
   const manager = makeClaudeProfile({ configDir: root, defaultModel: "default" }).sessionManager!;
-  return (await manager.listSessions(cwd)).map(session => session.id);
+  return (await manager.listSessions(cwd)).map(session => session.sessionId);
 }
 
 describe("Claude project folder names", () => {

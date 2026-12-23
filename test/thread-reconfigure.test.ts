@@ -377,7 +377,7 @@ describe("bulk thread configuration production facade", () => {
   });
   it("skips stale previews and per-target policy changes at commit", async () => {
     const h = await fixture(2); const p = await h.preview();
-    h.meta.get("1000")!.name = "Renamed"; h.denied.add("201");
+    h.store.upsert({ ...h.row(), configJson: JSON.stringify({ model: "old", reasoningEffort: "high", role: "worker" }) }); h.denied.add("201");
     expect((await h.service.apply(actor, p)).every(r => r.status === "skipped" && r.saved === false)).toBe(true);
     expect(h.store.listConfigMutations()).toEqual([]);
   });

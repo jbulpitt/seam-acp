@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { pino } from "pino";
+import { makeMux, type AgentAdapter } from "@seam/adapters";
+import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { userQueueFixture } from "./helpers/user-message-queue.js";
 
@@ -35,6 +39,65 @@ async function allRanAfter(h: Fixture, before: string[]) {
   expect(ran(h)).toEqual([...before, ...REPORTS]);
   expect(h.maxConcurrent()).toBe(1);
 }
+
+/** A live turn the previous controller left running on a bridge, as boot finds it. */
+function leftRunning(h: Fixture, source: "inbound" | "dispatch") {
+  const id = source === "inbound" ? "inbound-old" : "adopted", now = new Date().toISOString();
+  const attempts = h.store.turnAttempts;
+  attempts.registerOwner("old-controller");
+  const attempt = attempts.claim({ id, target: h.channel.id, targetPlatform: h.channel.platform, prompt: "work",
+    session: "live", kind: source === "inbound" ? "parked" : "handoff", createdUtc: now }, "identity", "old-controller", source);
+  attempts.bind(attempt, "same-acp");
+  attempts.startPrompt(attempt);
+  attempts.recordRemoteRecovery(attempt, { version: 1, location: "remote", slot: 6,
+    submissionId: "submission", acpSessionId: "same-acp", delegatedUtc: now });
+  attempts.suspendBoot("old-controller");
+  return id;
+}
+
+/** A bridge that still runs the recorded turn, or has lost its slot. */
+function bridge(h: Fixture, slot: "running" | "lost") {
+  const now = new Date().toISOString();
+  let rows = slot === "lost" ? [] : [{ slot: 6, alive: true, attached: true, outputAckedThrough: 0,
+    recovery: { version: 1, owner: "bridge", submissionId: "submission", acpSessionId: "same-acp", rung: 1,
+      phase: "executing", retry: 0, budget: 3, remaining: 3, disposition: "none", updatedUtc: now } }];
+  class Socket extends EventEmitter {
+    readyState = 1;
+    send(raw: string) {
+      const cmd = JSON.parse(raw);
+      if (cmd.type === "kill") {
+        rows = [];
+        queueMicrotask(() => this.deliver({ slot: 6, seq: 1, type: "exit", code: 0, signal: "SIGTERM" }));
+      }
+      if (cmd.type !== "cmd") return;
+      queueMicrotask(() => this.deliver({ type: "cmd_reply", cmdId: cmd.cmdId,
+        payload: cmd.action === "listSlots" ? { slots: rows.map(row => row.slot), health: rows }
+          : cmd.action === "replayOutput" ? { frames: [] } : { state: "owned" } }));
+    }
+    close() {}
+    deliver(frame: Record<string, unknown>) { this.emit("message", Buffer.from(JSON.stringify(frame))); }
+  }
+  const socket = new Socket();
+  const mux = makeMux({ id: "remote" });
+  mux.attach(socket as never);
+  socket.deliver({ type: "hello", instanceId: "first", capabilities: { durableSlots: true } });
+  Object.assign(h.hub, { muxFor: (location: string) => location === "remote" ? mux : undefined });
+  let adopted: AgentRuntime | undefined;
+  const router = h.router as any, busy = router.isBusy;
+  Object.assign(router, {
+    getRuntime: () => adopted,
+    isBusy: (id: string) => Boolean(adopted?.busy) || busy(id),
+    adoptRecoveryRuntime: (_record: unknown, child: any, session: string) => {
+      adopted = new AgentRuntime({ profile: { id: "codex" } as AgentAdapter, logger: pino({ level: "silent" }) as any,
+        spawnFn: () => { throw new Error("must not spawn"); } });
+      adopted.attachRecovery(child, session);
+      return adopted;
+    },
+    releaseRecoveryRuntime: (_id: string, runtime: AgentRuntime) => { adopted = undefined; return runtime.releaseRecovery(); },
+  });
+  return { attached: () => adopted !== undefined };
+}
+const adopt = (h: Fixture, id: string) => (h.host as any).adoptRemoteRecovery(h.store.turnAttempts.get(id));
 
 describe.each(["discord", "google-chat"])("%s interrupt leaves waiting reports in line", platform => {
   it("when a typed message interrupts a typed turn", async () => {
@@ -129,6 +192,41 @@ describe.each(["discord", "google-chat"])("%s interrupt leaves waiting reports i
     await h.message("again", "SECOND");
     h.router.isBusy = busy;
     await allRanAfter(h, ["ACTIVE", "REPLACEMENT", "SECOND"]);
+  });
+
+  it.each(["dispatch", "inbound"] as const)("and cancels a %s turn adopted after a restart", async source => {
+    const h = await fixture(platform);
+    const host = bridge(h, "running");
+    const id = leftRunning(h, source);
+    await adopt(h, id);
+    await wait(() => expect(host.attached()).toBe(true));
+    await reportsWaiting(h);
+    await wait(() => expect((h.host as any).inspectChannelQueue(h.channel.id).queued).toBe(2));
+    // No prompt runs here to stop; the recorded cancel is what releases the adoption.
+    h.router.abortTurn.mockImplementationOnce(async () => "cancelled");
+    await h.message("next", "REPLACEMENT");
+    await allRanAfter(h, ["REPLACEMENT"]);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("cancelled");
+  });
+
+  it("and cancels the continuation of an adopted turn whose slot was lost", async () => {
+    const h = await fixture(platform);
+    bridge(h, "lost");
+    const id = leftRunning(h, "dispatch");
+    // Stands in for the recorded-session resume: a live dispatch in the adoption's queue position.
+    vi.spyOn(h.host, "resumeTurnManually").mockImplementation(async (_id, fence) => {
+      await h.host.dispatchInjectTurn({ id: "continued", target: h.channel.id, targetPlatform: h.channel.platform,
+        prompt: "ACTIVE", session: "live", kind: "handoff", createdUtc: "2026-01-01T00:00:00.000Z" }, false, fence)
+        .catch(() => {});
+      return "Continuation requested";
+    });
+    await adopt(h, id);
+    await h.began.promise;
+    await reportsWaiting(h);
+    await wait(() => expect((h.host as any).inspectChannelQueue(h.channel.id).queued).toBe(2));
+    await h.message("next", "REPLACEMENT");
+    await allRanAfter(h, ["ACTIVE", "REPLACEMENT"]);
+    expect(h.store.turnAttempts.get("continued")?.state).toBe("cancelled");
   });
 
   it("but /seam cancel still cancels them", async () => {

@@ -993,6 +993,8 @@ export class Orchestrator {
   private readonly activeLiveDispatch = new Map<string, string>();
   /** Messages that aborted a turn and have not reached their place in the queue yet. */
   private readonly interruptingMessages = new Set<string>();
+  /** The live turn each thread's recovery adoption holds the queue for, by queue ref. */
+  private readonly adoptedTurns = new Map<string, string>();
   /** Exact Voice Console artifact currently inside the ordinary user-turn
    *  pipeline, plus ids fenced by Package A's durable quarantine recovery. */
   private readonly activeThreadVoiceDispatch = new Map<string, string>();
@@ -2916,8 +2918,8 @@ export class Orchestrator {
         this.logger.info({ channelId, sessionId: record.id }, "new message arrived while turn active; aborting running turn");
         if (admissionId) this.interruptingMessages.add(admissionId);
         // Fence only to hold back the dispatches behind a running one. A dispatch already
-        // queued behind a typed turn keeps its claim and runs this message first.
-        if (this.activeLiveDispatch.has(queueRef)) {
+        // queued behind a typed or adopted turn keeps its claim and runs this message first.
+        if (this.activeLiveDispatch.has(queueRef) && !this.adoptedTurns.has(queueRef)) {
           interruptedDispatchFence = this.dispatchWatcher?.fenceTarget(queueRef);
         }
         try {
@@ -15685,7 +15687,9 @@ export class Orchestrator {
     const markerId = this.liveTurnByChannel.get(channelRef);
     const markerAttempt = markerId ? this.store.turnAttempts.get(markerId) : undefined;
     const liveId = markerAttempt && this.platformForAttempt(markerAttempt) !== platform ? undefined : markerId;
-    const liveDispatchId = this.activeLiveDispatch.get(this.queueChannelRef(channelRef, platform));
+    const queueRef = this.queueChannelRef(channelRef, platform);
+    // An adopted turn sets no live marker; its adoption names it instead.
+    const liveDispatchId = this.activeLiveDispatch.get(queueRef) ?? this.adoptedTurns.get(queueRef);
     if (opts?.cancelLiveOnly) {
       const attemptId = liveDispatchId ?? liveId;
       if (attemptId) {
@@ -16024,7 +16028,9 @@ export class Orchestrator {
     this.adoptingRemoteResults.add(attempt.id);
     const run = () => this.adoptRemoteRecoveryOwned(attempt);
     if (attempt.spec.session === "live") {
-      void this.queueOnChannel(this.queueChannelRef(attempt.spec.target, this.platformForAttempt(attempt)), async (fence) => {
+      const queueRef = this.queueChannelRef(attempt.spec.target, this.platformForAttempt(attempt));
+      void this.queueOnChannel(queueRef, async (fence) => {
+        this.adoptedTurns.set(queueRef, attempt.id);
         while (!this.restartCutoff) {
           const current = this.store.turnAttempts.get(attempt.id);
           if (!current || current.state !== "suspended" || current.generation !== attempt.generation) return;
@@ -16075,6 +16081,7 @@ export class Orchestrator {
       }).catch((err) => {
         this.logger.warn({ err, attempt: attempt.id }, "remote recovery queue ownership failed");
       }).finally(() => {
+        if (this.adoptedTurns.get(queueRef) === attempt.id) this.adoptedTurns.delete(queueRef);
         this.adoptingRemoteResults.delete(attempt.id);
       });
       return true;

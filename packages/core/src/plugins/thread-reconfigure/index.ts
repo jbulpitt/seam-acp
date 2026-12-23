@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { SlashCommandSubcommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
-import type { Plugin } from "../types.js";
+import type { Plugin, PluginContext } from "../types.js";
 import type { Actor, BulkPlan, BulkPorts, BulkRequest, BulkRow } from "./ports.js";
 
 interface SavedPlan extends BulkPlan { result?: BulkRow[]; applying?: boolean }
@@ -14,6 +14,7 @@ const APPLY_WAIT_MS = 10_000;
 
 export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
   let file: string | undefined;
+  let logger: PluginContext["logger"] | undefined;
   const plans = new Map<string, SavedPlan>();
   const running = new Set<string>();
   const persist = () => { if (file) { fs.writeFileSync(`${file}.tmp`, JSON.stringify([...plans.values()])); fs.renameSync(`${file}.tmp`, file); } };
@@ -35,8 +36,16 @@ export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
     running.add(plan.id);
     const work = (async () => {
       try { plan.result = await ports.apply(actor, plan); }
-      catch (error) { plan.notes.push(`Apply stopped: ${errorText(error)}`); throw error; }
-      finally { running.delete(plan.id); persist(); }
+      catch (error) {
+        // The caller may already have its early answer, so only the log and the page see this.
+        logger?.warn({ err: error, preview: plan.id }, "bulk apply stopped");
+        plan.notes.push(`Apply stopped: ${errorText(error)}`); throw error;
+      }
+      finally {
+        running.delete(plan.id);
+        try { persist(); }
+        catch (error) { logger?.warn({ err: error, preview: plan.id }, "bulk apply results not saved"); throw error; }
+      }
     })();
     let timer: NodeJS.Timeout | undefined;
     try { await Promise.race([work, new Promise<void>(done => { timer = setTimeout(done, APPLY_WAIT_MS); })]); }
@@ -107,7 +116,7 @@ export function createThreadReconfigurePlugin(ports: BulkPorts): Plugin {
     return { content: [{ type: "text" as const, text }], structuredContent: { id: plan.id, pages: all.length, page: index + 1, text } };
   };
   return { id: "thread-reconfigure", apiVersion: 1, builtin: true, internal: true,
-    activate: context => { file = context.storage?.path("previews.json"); if (file && fs.existsSync(file)) for (const plan of JSON.parse(fs.readFileSync(file, "utf8")) as SavedPlan[]) plans.set(plan.id, plan); },
+    activate: context => { logger = context.logger; file = context.storage?.path("previews.json"); if (file && fs.existsSync(file)) for (const plan of JSON.parse(fs.readFileSync(file, "utf8")) as SavedPlan[]) plans.set(plan.id, plan); },
     contributions: {
       slash: [
         { command: "seamadmin", group, leaf: previewLeaf.toJSON(), access: { kind: "read-only" }, authorization: "config-admin", acknowledgement: "ephemeral", help: "`/seamadmin threads preview scope: target-effort:high` — preview effort alone or with target-model/target-agent", handle: async i => i.reply(page(await preview(i.actor, i.threadId, requestFrom(i.string)))) },

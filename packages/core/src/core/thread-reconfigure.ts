@@ -132,7 +132,9 @@ export class ThreadReconfiguration implements BulkPorts {
         }
         const current = await this.snapshot(record);
         const live = await this.deps.adapter.getThreadLiveState?.({ platform: "discord", id: before.id });
-        if (!current || !same(current, before) || !this.matches(current, plan.request)) {
+        // Seam's own late renames change names, so a name only counts when the request filters on it.
+        if (!current || !same(plan.request.name === undefined ? { ...current, name: before.name } : current, before)
+          || !this.matches(current, plan.request)) {
           results.push({ ...row, status: "skipped", saved: false, reason: "preview changed; preview again" }); continue;
         }
         if (!live || live.archived || this.deps.router.describeConfig(record).detached.value) {

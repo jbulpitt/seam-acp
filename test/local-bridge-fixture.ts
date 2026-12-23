@@ -132,6 +132,7 @@ export function localBridgeHub(
     get: (location: string) => location === "local" && mux ? { mux, host: { workspaceRoot } } : undefined,
     defaultCwdForLocation: () => workspaceRoot,
     markSessionBridge: () => {},
+    sessionBridgeId: () => undefined,
     mcpServersForBridgeSpawn: wiring.mcpServersForBridgeSpawn,
     hostExec: async (_location: string, input: { command: string; cwd?: string; timeoutSec?: number }) =>
       dispatchBridgeRpc("shell", input, undefined, { adapters: new Map(), workspaceRoot, cwd: workspaceRoot }),

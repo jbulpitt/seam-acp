@@ -163,7 +163,7 @@ describe("controller Grok off switch", () => {
     await (h.orch as any).handleQueuedBatchComponent({ ...event, interactionId: "still-can-cancel",
       customId: controls.find(button => button.label === "Cancel")!.customId });
     expect(h.store.getParked(batch.id)).toBeNull();
-    expect(replyEphemeral).toHaveBeenLastCalledWith(expect.stringContaining("Cancelled the waiting batch"));
+    expect(replyEphemeral).toHaveBeenLastCalledWith(expect.stringContaining("Cancelled the waiting messages"));
     expect(abort).not.toHaveBeenCalled(); expect(warm.kill).not.toHaveBeenCalled();
   });
 

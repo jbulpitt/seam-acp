@@ -28,11 +28,13 @@ function action(prefix: string, detail?: string): string {
  */
 export function projectAttemptCard(
   latest: TurnAttempt | null,
-  invocation: Pick<TurnAttempt, "generation" | "ownerBoot">
+  invocation: Pick<TurnAttempt, "generation" | "ownerBoot">,
+  interrupted = false,
 ): AttemptCardProjection | null {
   if (!latest) return null;
 
   if (latest.state === "cancelled") {
+    if (interrupted) return { state: "Interrupted", action: "Stopped for a newer message" };
     const reason = latest.outcome?.error;
     return {
       state: "Failed",

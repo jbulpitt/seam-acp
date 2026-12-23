@@ -10,6 +10,39 @@ async function fixture(platform: string, options?: Parameters<typeof userQueueFi
 const wait = (f: () => void) => vi.waitFor(f, { timeout: 2000, interval: 10 });
 
 describe.each(["discord", "google-chat"])("%s exact queued batch controls", platform => {
+  it("says what happens to the waiting messages, and that the reply was interrupted", async () => {
+    const h = await fixture(platform);
+    await h.command("mode", "queue-mode", "on");
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    await h.message("next", "NEXT");
+    await wait(() => expect(h.batchCard().panel.description).toBe(
+      "📥 Queued — waiting for the current reply to finish. Anything else you send joins it."));
+    const card = h.batchCard();
+    const replies = await h.click(card, "Interrupt");
+    expect(replies.join(" ")).toContain("your waiting messages go next");
+    expect(h.panels.get(card.messageId)?.panel).toMatchObject({ title: "⏭️ Interrupted",
+      description: "⏭️ Interrupted — your waiting messages were moved to the front." });
+    await wait(() => expect([...h.panels.values()].some(({ panel }) =>
+      panel.title === "Interrupted" || panel.author === "Interrupted")).toBe(true));
+  });
+
+  it("says /interrupt replaced the waiting messages rather than running them", async () => {
+    const h = await fixture(platform);
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    await h.command("q", "queue", "REPLACED"); const card = h.batchCard();
+    await h.command("i", "interrupt", "INSTEAD");
+    expect(h.panels.get(card.messageId)?.panel.description).toContain("will not run");
+  });
+
+  it("names an away host, then says the waiting messages started", async () => {
+    const h = await fixture(platform); h.setReady(false);
+    await h.command("q", "queue", "LATER"); const card = h.batchCard();
+    expect(card.panel.description).toContain("to reconnect. Anything else you queue joins it.");
+    h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
+    await wait(() => expect(h.panels.get(card.messageId)?.panel).toMatchObject({ title: "▶️ Started",
+      description: "▶️ Your waiting messages have started." }));
+  });
+
   it("shows Interrupt and Cancel, and cancels only the shown waiting batch while active work continues", async () => {
     const h = await fixture(platform);
     await h.message("active", "ACTIVE"); await h.began.promise;
@@ -20,7 +53,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     h.store.admitTriggeredDispatch(independent, () => {});
     h.store.pushInbox(h.record.id, "someone", "KEEP_INBOX");
     const replies = await h.click(card, "Cancel", "43");
-    expect(replies.join(" ")).toMatch(/cancelled.*batch/i);
+    expect(replies.join(" ")).toMatch(/cancelled.*waiting/i);
     expect(h.store.getParked(card.batch.id)).toBeNull();
     expect(h.router.abortTurn).not.toHaveBeenCalled();
     expect(h.prompts).toHaveLength(1);
@@ -138,7 +171,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     const dir = h.dir; await h.close(true);
     h = await fixture(platform, { directory: dir }); h.setReady(false);
     const replies = await h.click(card, "Cancel");
-    expect(replies.join(" ")).toMatch(/cancelled.*batch/i);
+    expect(replies.join(" ")).toMatch(/cancelled.*waiting/i);
     expect(h.store.getParked(card.batch.id)).toBeNull();
     expect(h.router.abortTurn).not.toHaveBeenCalled();
   });

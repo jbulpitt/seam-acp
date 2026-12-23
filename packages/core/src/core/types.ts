@@ -218,6 +218,8 @@ export type TurnState =
   | "Working"
   | "Done"
   | "Failed"
+  // Stopped because the person sent something to run instead.
+  | "Interrupted"
   | "Timed out"
   | "Waiting"
   // Turn ended but the agent left background/monitor work running that may

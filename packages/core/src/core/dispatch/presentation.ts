@@ -3,7 +3,7 @@ import type { DelegationKind } from "../types.js";
 export const DISPATCH_PANEL_TITLES = {
   handoff: "📨 Handoff", forward: "📤 Forward", wake: "⏰ Wake", watch: "👁 Watch",
   report_back: "🔁 Report-back", peek: "🔍 Peek", compact: "🗜 Compact",
-  scheduled: "📅 Scheduled", parked: "📥 Parked", choice: "🗳️ Choice",
+  scheduled: "📅 Scheduled", parked: "📥 Queued", choice: "🗳️ Choice",
   ingest: "🌐 Ingest", migrate_self: "🔀 Migration", chain: "🔗 Chain",
 } as const;
 

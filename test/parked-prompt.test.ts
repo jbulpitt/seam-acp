@@ -447,7 +447,7 @@ describe("park while remote bridge offline (#88)", () => {
     await orch.fireParked(store.getParked("park-back")!);
     expect(store.getParked("park-back")).not.toBeNull();
     expect(store.turnAttempts.list("pending")).toEqual([]);
-    expect(edited.join(" ")).toContain("waiting for host **office**");
+    expect(edited.join(" ")).toContain("waiting for **office** to reconnect");
   });
 
   it("manager + ready event fires the parked row", async () => {

@@ -16,7 +16,8 @@ function deliveredPrompt(post: MessagePageItem): {
   text: string; authorName: string; responseEndTimestampMs?: number;
 } | undefined {
   for (const embed of post.embeds ?? []) {
-    const prefix = Object.values(DISPATCH_PANEL_TITLES).find(title => embed.title?.startsWith(`${title} · `));
+    // "📥 Parked" is what queued-message cards were titled before.
+    const prefix = [...Object.values(DISPATCH_PANEL_TITLES), "📥 Parked"].find(title => embed.title?.startsWith(`${title} · `));
     if (embed.title?.startsWith("⏰ Running scheduled: ") && embed.fields.some(field => field.name === "Schedule")) {
       return { text: "[Scheduled prompt text was not recorded in this Discord card.]",
         authorName: `scheduled — ${embed.title.slice("⏰ Running scheduled: ".length)}` };
@@ -28,7 +29,7 @@ function deliveredPrompt(post: MessagePageItem): {
     const source = embed.fields.find(field => field.name === "From")?.value
       ?? lines.find(line => line.startsWith("↩ "))?.slice("↩ ".length);
     const kind = prefix.slice(prefix.indexOf(" ") + 1).toLowerCase();
-    const terminal = embed.title?.endsWith(" · Done") || embed.title?.endsWith(" · Failed");
+    const terminal = [" · Done", " · Failed", " · Interrupted"].some(end => embed.title?.endsWith(end));
     return {
       text: text?.trim() || "[Prompt text was not recorded in this Discord card.]",
       authorName: `${kind}${source ? ` from ${source}` : ""}${text?.trim() ? " (Discord prompt excerpt)" : ""}`,
@@ -55,7 +56,7 @@ export function projectDiscordConversation(
     if (!prompt && isMessageCardOrNoise(post)) {
       const previous = logical.at(-1);
       if (ownOutput && previous?.role === "user" && post.editedTimestampMs != null && post.embeds?.some(embed =>
-        (embed.title === "Done" || embed.title === "Failed")
+        (embed.title === "Done" || embed.title === "Failed" || embed.title === "Interrupted")
         && embed.fields.some(field => field.name === "Repo") && embed.fields.some(field => field.name === "Action"))) {
         previous.responseEndTimestampMs = post.editedTimestampMs;
       }

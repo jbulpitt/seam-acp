@@ -87,6 +87,13 @@ describe("durable attempt status-card projection (#576)", () => {
     expect(new Set([cancelled?.action, suspended?.action, superseded?.action, failed?.action]).size).toBe(4);
   });
 
+  it("says interrupted only for a cancellation the person's newer message caused", () => {
+    const cancelled = { ...base(), state: "cancelled" as const };
+    expect(projectAttemptCard(cancelled, cancelled, true))
+      .toEqual({ state: "Interrupted", action: "Stopped for a newer message" });
+    expect(projectAttemptCard(cancelled, cancelled)?.state).toBe("Failed");
+  });
+
   it("refuses to infer a terminal card from the same active generation", () => {
     const attempt = base();
     // Protects the active-owner guard: deleting this check lets an in-flight turn

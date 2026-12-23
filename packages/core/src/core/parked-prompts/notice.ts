@@ -4,7 +4,7 @@
  */
 export type ParkedNotice =
   | { waiting: true; title: string; text?: string }
-  | { waiting: false; title: string; text: string };
+  | { waiting: false; title: string; text?: string };
 
 export const WAITING_FOR_REPLY: ParkedNotice = { waiting: true, title: "⏳ Waiting for the last reply to finish" };
 export const STARTING_NEXT: ParkedNotice = { waiting: true, title: "⏳ Starting next" };
@@ -16,7 +16,9 @@ export const startedNotice = (text: string): ParkedNotice => ({ waiting: false, 
 export const interruptedNotice = (text: string): ParkedNotice => ({ waiting: false, title: "⏭️ Interrupted", text });
 export const goneNotice = (text: string): ParkedNotice => ({ waiting: false, title: "No longer waiting", text });
 export const cancelledNotice = (text: string): ParkedNotice => ({ waiting: false, title: "🚫 Cancelled", text });
+/** A card left behind by a move that could not be deleted. */
+export const MOVED_NOTICE: ParkedNotice = { waiting: false, title: "Moved below" };
 
 /** For a platform with no panels. An ended card's text already says its state. */
 export const plainNotice = (notice: ParkedNotice): string =>
-  notice.waiting ? [notice.title, notice.text].filter(Boolean).join("\n") : notice.text;
+  notice.waiting ? [notice.title, notice.text].filter(Boolean).join("\n") : notice.text ?? notice.title;

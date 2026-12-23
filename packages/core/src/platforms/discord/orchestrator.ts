@@ -126,8 +126,8 @@ import { QUEUED_BATCH_COMPONENT, queuedBatchActions, parseQueuedBatchAction } fr
 import type { ParkedKind, ParkedPart, ParkedPrompt } from "../../core/parked-prompts/types.js";
 import { splitAtCommand } from "../../core/parked-prompts/split.js";
 import {
-  cancelledNotice, goneNotice, interruptedNotice, plainNotice, startedNotice, STARTING_NEXT, WAITING_FOR_REPLY,
-  waitingForHost, waitingForYou, type ParkedNotice,
+  cancelledNotice, goneNotice, interruptedNotice, MOVED_NOTICE, plainNotice, startedNotice, STARTING_NEXT,
+  WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
 } from "../../core/parked-prompts/notice.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
@@ -8271,24 +8271,30 @@ export class Orchestrator {
         return;
       }
       const parked = result.parked!;
+      // The batch answers in one place, and its card stays there.
+      const here = msg.deliveryChannel ?? msg.channel;
+      const elsewhere = here.id !== (parked.deliveryChannel ?? msg.channel).id;
       const notice = this.queuedNotice(msg.channel, location);
-      if (parked.noticeMessageId) await this.editParkedNotice(parked, notice);
-      else {
+      // A message under the card moves the card below it. One from elsewhere only updates it.
+      const moves = Boolean(parked.noticeMessageId) && !elsewhere;
+      if (parked.noticeMessageId) {
+        if (!moves) await this.editParkedNotice(parked, notice);
+      } else {
         const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, notice, parked.prompt, parked);
         if (ref) {
           await this.recordParkedNotice(parked, ref);
         }
       }
       msg.onAdmitted?.();
-      // The batch answers in one place. Say so to someone who wrote somewhere else.
-      const here = msg.deliveryChannel ?? msg.channel;
-      const elsewhere = here.id !== (parked.deliveryChannel ?? msg.channel).id;
+      // Say where the answer goes to someone who wrote somewhere else.
       for (const text of [note, elsewhere ? "_⏳ Added to the messages already waiting. The answer will appear " +
         "where the first of them was sent, not here._" : ""].filter(Boolean)) {
         await this.adapter.sendMessage(here, text).catch(err =>
           this.logger.warn({ err, id: parked.id }, "queued-message notice failed to post"));
       }
       this.onParkedChange?.();
+      // After the admission, so messages that arrive while the card posts share the next move.
+      if (moves) await this.moveParkedNotice(msg.channel);
       // The card already names an away host; calling on would only repeat that edit.
       if (this.isChannelBusy(msg.channel) || this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) {
         await this.tryFireParked(msg.channel.id, msg.channel.platform);
@@ -8583,14 +8589,77 @@ export class Orchestrator {
    *  "▶️ Started" or "🚫 Cancelled" should still say WHICH prompt it was. */
   private async editParkedNotice(parked: ParkedPrompt, notice: ParkedNotice): Promise<void> {
     if (!parked.noticeMessageId) return;
-    const ref: MessageRef = {
+    // The edit lands on the card that remains, even if the caller read the row before it moved.
+    const moving = this.cardMoves.get(this.queueChannelRef(parked.channelRef, parked.platform));
+    if (moving) await moving;
+    let id = parked.noticeMessageId;
+    for (let next = this.movedNotices.get(id); next; next = this.movedNotices.get(id)) id = next;
+    await this.writeParkedNotice(parked, id, notice);
+  }
+
+  private parkedNoticeRef(parked: ParkedPrompt, id: string): MessageRef {
+    return {
       channel: parked.deliveryChannel ?? {
         platform: parked.platform,
         id: parked.channelRef,
         ...(parked.parentRef ? { parentId: parked.parentRef } : {}),
       },
-      id: parked.noticeMessageId,
+      id,
     };
+  }
+
+  /** Card moves under way, by thread, and the threads that have a newer message than their card. */
+  private readonly cardMoves = new Map<string, Promise<void>>();
+  private readonly cardsToMove = new Set<string>();
+  /** Old card id to new: an edit may still hold the old one. */
+  private readonly movedNotices = new Map<string, string>();
+
+  /** Move the waiting card below the newest message. Messages that arrive while it posts share the next move. */
+  private moveParkedNotice(channel: ChannelRef): Promise<void> {
+    const key = this.queueChannelRef(channel.id, channel.platform);
+    this.cardsToMove.add(key);
+    let moving = this.cardMoves.get(key);
+    if (!moving) {
+      moving = (async () => {
+        try {
+          while (this.cardsToMove.delete(key)) await this.repostParkedNotice(channel);
+        } finally {
+          this.cardMoves.delete(key);
+        }
+      })();
+      this.cardMoves.set(key, moving);
+    }
+    return moving;
+  }
+
+  /** Post, record, then delete, so there is always a card with working buttons. */
+  private async repostParkedNotice(channel: ChannelRef): Promise<void> {
+    const batch = this.store.getParkedByChannel(channel.platform, channel.id);
+    const old = batch?.noticeMessageId;
+    if (!batch || !old) return;
+    const notice = this.queuedNotice(channel, this.parkedHost(batch));
+    const ref = await this.postParkedNotice(batch.deliveryChannel ?? channel, notice, batch.prompt, batch);
+    if (!ref) {
+      // The old card stays, with buttons for what is waiting now.
+      const latest = this.store.getParked(batch.id);
+      if (latest) await this.writeParkedNotice(latest, old, notice);
+      return;
+    }
+    this.movedNotices.set(old, ref.id);
+    // Whatever row holds the old card now: a command may have split the batch while this posted.
+    const latest = this.store.getParkedByChannel(channel.platform, channel.id);
+    if (latest?.noticeMessageId === old) this.store.setParkedNotice(latest.id, ref.id);
+    try {
+      if (!this.adapter.deleteMessage) throw new Error("this platform cannot delete messages");
+      await this.adapter.deleteMessage(this.parkedNoticeRef(batch, old));
+    } catch (err) {
+      this.logger.warn({ err, id: batch.id }, "moved waiting card could not be deleted");
+      await this.writeParkedNotice(batch, old, MOVED_NOTICE);
+    }
+  }
+
+  private async writeParkedNotice(parked: ParkedPrompt, id: string, notice: ParkedNotice): Promise<void> {
+    const ref = this.parkedNoticeRef(parked, id);
     try {
       const fields = this.promptField(parked.prompt);
       const p: StructuredPanel = {

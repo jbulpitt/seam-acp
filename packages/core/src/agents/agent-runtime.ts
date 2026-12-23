@@ -40,6 +40,7 @@ import {
   permitsAgyStdoutFallback,
   attachErrorClassification,
   classified,
+  BridgeUnreachableError,
   errorData,
   errorMessage,
   redactProbeText,
@@ -84,6 +85,9 @@ import type {
   ElicitationHandler,
   ElicitationRequestContext,
 } from "../core/elicitation/types.js";
+
+/** How long an unsent prompt waits for its bridge: long enough to cover a host reboot. */
+const BRIDGE_RECONNECT_WAIT_MS = 15 * 60_000;
 
 /** The existing bridge control command, pinned to the mux that owns this child. */
 export type BridgeHealthSource = Pick<ReturnType<typeof makeMux>, "sendCmd">;
@@ -1195,19 +1199,22 @@ export class AgentRuntime {
     try {
       return await arm();
     } catch (error) {
-      const isAbandoned = this.isAbandonedRecoveryArm;
-      if (!isAbandoned || errorMessage(error) !== "rung-1 recovery already owns this slot submission") throw error;
+      if (errorMessage(error) !== "rung-1 recovery already owns this slot submission") throw error;
       try {
         const listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
         const owner = listed?.health?.find(row => row.slot === slot && row.alive)?.recovery;
         if (!isRemoteRecoverySnapshot(owner) || owner.phase !== "armed"
-          || owner.acpSessionId !== acpSessionId || owner.submissionId === submissionId
-          || !isAbandoned(acpSessionId, owner.submissionId)) throw error;
+          || owner.acpSessionId !== acpSessionId) throw error;
+        // An arm of ours whose reply was lost. Nothing has been sent on it.
+        if (owner.submissionId === submissionId) return owner;
+        const isAbandoned = this.isAbandonedRecoveryArm;
+        if (!isAbandoned?.(acpSessionId, owner.submissionId)) throw error;
         // The child also refuses disarm if it observed any input.
         const result = await send("disarmRung1Recovery", { slot, submissionId: owner.submissionId });
         if (result?.disarmed !== true) throw error;
         this.logger.info({ slot, submissionId: owner.submissionId }, "released abandoned pre-submit recovery arm");
       } catch (recoveryError) {
+        if (recoveryError instanceof BridgeUnreachableError) throw recoveryError;
         if (recoveryError !== error) {
           this.logger.warn({ err: recoveryError, slot }, "abandoned pre-submit recovery could not be confirmed");
         }
@@ -1229,11 +1236,18 @@ export class AgentRuntime {
   ): Promise<unknown> {
     const child = this.child;
     let firstRefusal: unknown;
+    // The prompt is not sent until the arm is acknowledged, so a lost bridge only means waiting.
+    let bridgeLost: unknown;
     try {
       const snapshot = await runBoundedRecovery({
         signal,
-        windowMs: () => providerRetryWindow("unclassified"),
+        windowMs: error => error instanceof BridgeUnreachableError
+          ? BRIDGE_RECONNECT_WAIT_MS : providerRetryWindow("unclassified"),
         delays: error => {
+          if (error instanceof BridgeUnreachableError) {
+            bridgeLost ??= error;
+            return [1_000];
+          }
           // sessiond refused before writing any control bytes; an absent ACK is not this proof.
           if ((error as { code?: unknown } | null)?.code !== "slot_not_alive") return [];
           firstRefusal ??= error;
@@ -1241,29 +1255,43 @@ export class AgentRuntime {
         },
         run: async () => {
           signal.throwIfAborted();
-          if (firstRefusal) {
+          if (firstRefusal || bridgeLost) {
             if (this.child !== child || this.sessionId !== sid || this.getSlot() !== slot) {
-              throw new Error("pre-submit recovery attachment changed; input was not submitted", { cause: firstRefusal });
+              throw new Error("pre-submit recovery attachment changed; input was not submitted",
+                { cause: firstRefusal ?? bridgeLost });
             }
             const listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
             signal.throwIfAborted();
             const ownerSid = listed?.health?.find(row => row.slot === slot)?.session?.acpSessionId;
             if (ownerSid && ownerSid !== sid) {
-              throw new Error(`pre-submit recovery slot belongs to ACP session ${ownerSid}, expected ${sid}`, { cause: firstRefusal });
+              throw new Error(`pre-submit recovery slot belongs to ACP session ${ownerSid}, expected ${sid}`,
+                { cause: firstRefusal ?? bridgeLost });
             }
           }
           return this.armRemoteRecovery(send, slot, sid, evidence.id);
         },
         onRetry: async (error, retry, delayMs) => {
+          const away = error instanceof BridgeUnreachableError;
+          if (away) {
+            // Waiting for the bridge is not agent silence. Say so once, not on every poll.
+            this.touchActivity();
+            if (error !== bridgeLost) return;
+          }
           evidence.outcome = "not_sent";
           evidence.acceptance = { state: "not_accepted", scope: "provider_submission", reason: "rpc_never_invoked" };
           await this.publishSubmission(evidence);
+          if (away) {
+            const message = `Reconnecting to session… The message will be sent when the bridge is back.\n${errorMessage(error)}`;
+            this.logger.warn({ err: error, slot, sessionId: sid }, message);
+            await this.emit({ kind: "recovery", message });
+            return;
+          }
           const message = `Reconnecting to the same session before submitting; retry in ${delayMs / 1000}s.\n${errorMessage(firstRefusal)}`;
           this.logger.warn({ err: error, firstRefusal, slot, sessionId: sid, retry, delayMs }, message);
           await this.emit({ kind: "recovery", message });
         },
       });
-      if (firstRefusal) {
+      if (firstRefusal || bridgeLost) {
         evidence.outcome = "unknown";
         evidence.acceptance = { state: "unknown", scope: "provider_submission", reason: "no_correlated_provider_ack" };
       }
@@ -1273,6 +1301,7 @@ export class AgentRuntime {
         signal.throwIfAborted();
         throw firstRefusal ?? error;
       }
+      if (error instanceof BridgeUnreachableError) signal.throwIfAborted();
       throw error;
     }
   }

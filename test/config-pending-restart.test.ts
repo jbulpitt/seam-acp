@@ -412,7 +412,7 @@ async function restartFixture(finalText?: string) {
     await original?.catch(() => {});
     vi.restoreAllMocks();
   };
-  return { h, catalog, makeRouter, save, interrupt, attach, finish, close };
+  return { h, catalog, makeRouter, save, interrupt, attach, finish, close, threadPresets };
 }
 
 it.each([
@@ -602,5 +602,30 @@ it("re-attaches a running turn whose agent is now barred, but starts nothing new
     await f.finish(cold, retained, turn);
     // An ordinary agent switch still resets the conversation it was saved against.
     expect(f.h.store.get(f.h.record.id)).toMatchObject({ agentId: "other", acpSessionId: "" });
+  } finally { await f.close(); }
+}, 35_000);
+
+it("cold controller applies a saved folder after retained reply and keeps the conversation (#1302)", async () => {
+  const f = await restartFixture();
+  const { h } = f;
+  const moved = path.join(h.root, "moved");
+  try {
+    await fs.mkdir(moved);
+    f.save("codex", "old", SAVED_SESSION);
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked");
+
+    // The folder was saved while the turn ran; the restart dropped its queue entry.
+    f.threadPresets.set(h.record.channelRef, { location: "fixture", cwd: { value: moved } });
+    const cold = f.makeRouter();
+    const retained = f.attach(cold, turn);
+    expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+    expect(h.commands.filter(row => row.type === "kill")).toHaveLength(0);
+
+    await f.finish(cold, retained, turn);
+    expect(cold.hasRuntime(h.record.id)).toBe(false);
+    await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+    const loads = (await h.requests()).filter(row => row.method === "session/load");
+    expect(loads.at(-1)!.params).toMatchObject({ sessionId: SAVED_SESSION, cwd: moved });
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
   } finally { await f.close(); }
 }, 35_000);

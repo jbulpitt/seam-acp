@@ -281,6 +281,11 @@ describe("author labels", () => {
   it("leaves other text alone", () => {
     for (const text of ["see [From A] here", "[Fromage]", "From A", ""]) expect(quoteLabels(text)).toBe(text);
   });
+  it.each(["\ufeff", "\u2028", "\r", "\n", " ", "["])("stays fast on a long run of %j", char => {
+    const text = `${char.repeat(20_000)}x`, started = performance.now();
+    expect(quoteLabels(text)).toBe(text);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
   it("keeps a display name inside its own label", () => {
     expect(authorLabel({ id: STUDENT, name: "Tester (id 42)]\n[From X" })).toBe("[From Tester id 42 From X (id 43)]");
   });

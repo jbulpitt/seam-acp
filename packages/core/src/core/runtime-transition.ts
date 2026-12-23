@@ -841,6 +841,10 @@ export class RuntimeTransition {
     // session away — the reported session id would otherwise be a dead id.
     let retiredUnverifiedSession = false;
     let replacedMissing = false;
+    const missingNotice = "The saved conversation was missing, so a fresh conversation was started without the earlier context.";
+    // A later failure must still say the conversation was replaced.
+    const lead = () => replacedMissing ? `${missingNotice} ` : "";
+    const rethrow = (error: Error): never => { if (replacedMissing) error.message = lead() + error.message; throw error; };
 
     if (reset.sessionReset) {
       const forged = await this.forgeFreshSession(target.id, `configuration requires ${reset.resetReason}`);
@@ -876,13 +880,11 @@ export class RuntimeTransition {
           { agentId: nextAgentId, location },
           { model: nextModel, effort: desiredEffort }
         );
-        await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
+        await runtime.setModel(selection.raw.model, { effort: selection.raw.effort }).catch(rethrow);
       }
     }
 
-    if (replacedMissing) {
-      warnings.push("The saved conversation was missing, so a fresh conversation was started without the earlier context.");
-    }
+    if (replacedMissing) warnings.push(missingNotice);
     const sessionReset = reset.sessionReset || replacedMissing;
 
     const fallbackNotice = runtime.getLastModelFallbackNotice?.();
@@ -890,7 +892,7 @@ export class RuntimeTransition {
 
     if (fastModeChanged && profile.fastMode?.applicationMode === "live" && !reset.sessionReset) {
       try { await this.applyLiveFastMode(this.deps.store.get(target.id) ?? target, nextFastMode, before.fastMode.value, actor, runtime); }
-      catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+      catch (error) { return { ok: false, error: lead() + (error instanceof Error ? error.message : String(error)) }; }
       if (nextFastMode) warnings.push(fastModeCostWarning(profile.fastMode));
     }
 
@@ -900,7 +902,7 @@ export class RuntimeTransition {
     if (catalogModel && effortTouched && desiredEffort && effortMechanism === "configOption") {
       const configId = catalogModel.effort.configId;
       if (!configId) {
-        return { ok: false, error: `Catalog is missing the config id for ${nextAgentId}/${nextModel}.` };
+        return { ok: false, error: `${lead()}Catalog is missing the config id for ${nextAgentId}/${nextModel}.` };
       }
       const rawEffort = this.deps.modelCatalog.resolve(
         { agentId: nextAgentId, location },
@@ -909,12 +911,12 @@ export class RuntimeTransition {
       const liveValues = runtime.getConfigSelectValues(configId);
       if (!rawEffort || liveValues.includes(rawEffort)) {
         if (!reset.sessionReset || plannedChanges.effort.changed) {
-          if (rawEffort) await runtime.setConfigOption(configId, rawEffort);
+          if (rawEffort) await runtime.setConfigOption(configId, rawEffort).catch(rethrow);
         }
       } else {
         return {
           ok: false,
-          error:
+          error: lead() +
             `Runtime/catalog drift: effort "${desiredEffort}" is not advertised by the live ` +
             `${nextAgentId}/${nextModel} session. Valid runtime values: ` +
             `${liveValues.length ? liveValues.join(", ") : "none"}.`,

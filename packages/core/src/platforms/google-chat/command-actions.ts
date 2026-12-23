@@ -107,7 +107,8 @@ export async function executeGoogleChatCommand(
   if (command.command === "effort") {
     const outcome = await deps.runtimeTransition.configure(record, record, { effort: command.args }, actor);
     await respond(outcome.ok
-      ? `Effort set to ${outcome.applied.effort}. Session not reset.${outcome.runtimeReloaded ? " Runtime reloaded with the same context." : ""}${outcome.warnings.length ? `\n${outcome.warnings.join("\n")}` : ""}`
+      ? `Effort set to ${outcome.applied.effort}. ${outcome.sessionReset ? "Session reset."
+        : `Session not reset.${outcome.runtimeReloaded ? " Runtime reloaded with the same context." : ""}`}${outcome.warnings.length ? `\n${outcome.warnings.join("\n")}` : ""}`
       : outcome.error);
     return { command: "effort", channel, outcome };
   }

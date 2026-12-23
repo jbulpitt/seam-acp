@@ -53,7 +53,7 @@ export async function savedSessionHost(options: {
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
   runtimeIdleTtlMs?: number;
-  /** Claude-style effort: changing it reloads the session. */
+  /** Claude-style effort: sent with the session, so changing it reloads. */
   metaEffort?: boolean;
 } & Partial<SessionExecutables> = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-797-"));
@@ -168,7 +168,8 @@ export async function savedSessionHost(options: {
   const classifyError = options.notFound && !options.notFound.codex
     ? (error: unknown) => classifyClaudeError(error, "codex") : classifyCodexError;
   const profile = { id: "codex", defaultModel: "default", classifyError,
-    ...(options.metaEffort ? { effort: { mechanism: "meta", levels: ["low", "high"] } } : {}),
+    ...(options.metaEffort ? { effort: { mechanism: "meta", levels: ["low", "high"] },
+      newSessionMeta: (_model?: string, effort?: string) => ({ claudeCode: { options: { effort } } }) } : {}),
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
   const catalog = fixtureModelCatalog([profile]);
   const routers: SessionRouter[] = [];

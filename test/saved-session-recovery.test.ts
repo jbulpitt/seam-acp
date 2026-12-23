@@ -81,29 +81,42 @@ describe("saved conversations survive load failures and settlement", () => {
   describe("a configuration change that reloads the session (#1364)", () => {
     const setup = async (status: "saved" | "missing") => {
       const h = await savedSessionHost({ ...executables, notFound: { status }, metaEffort: true });
-      const transition = new RuntimeTransition({ store: h.store, router: h.makeRouter(), modelCatalog: h.catalog,
+      // Claude reloads for a model change; the fixture's "codex" id would start fresh instead.
+      const modelCatalog = { ...h.catalog, model: (...args: Parameters<typeof h.catalog.model>) => {
+        const row = h.catalog.model(...args);
+        return row && { ...row, applicationMode: "reload" as const };
+      } };
+      const transition = new RuntimeTransition({ store: h.store, router: h.makeRouter(), modelCatalog,
         mutation: { applyThreadOverlay: () => ({ ok: true, message: "", auditId: "fixture" }) } as never });
       const row = () => h.store.get(h.record.id)!;
-      return { h, setEffort: (effort: string) => transition.configure(row(), row(), { effort }) };
+      return { h, configure: (input: { model?: string; effort: string }) => transition.configure(row(), row(), input) };
     };
 
-    it("replaces a conversation that session/status also says is missing", async () => {
-      const { h, setEffort } = await setup("missing");
+    it.each([
+      { change: "effort", input: { effort: "high" }, model: "default" },
+      { change: "model", input: { model: "other", effort: "high" }, model: "other" },
+    ])("replaces a conversation that session/status also says is missing; $change change", async ({ input, model }) => {
+      const { h, configure } = await setup("missing");
       try {
-        expect(await setEffort("high")).toMatchObject({ ok: true, sessionReset: true,
-          newSessionId: "replacement-conversation",
+        expect(await configure(input)).toMatchObject({ ok: true, sessionReset: true,
+          newSessionId: "replacement-conversation", applied: { model, effort: "high" },
           warnings: [expect.stringContaining("fresh conversation")] });
         expect(h.store.get(h.record.id)!.acpSessionId).toBe("replacement-conversation");
+        const requests = await h.requests();
+        expect(requests.find(r => r.method === "session/new").params._meta)
+          .toMatchObject({ claudeCode: { options: { effort: "high" } } });
+        expect(requests.filter(r => r.method === "session/set_config_option"
+          && r.params.sessionId === "replacement-conversation").map(r => r.params.value)).toContain(model);
         // The next change loads the replacement, with no start-failure cooldown.
-        expect(await setEffort("low")).toMatchObject({ ok: true, sessionReset: false, runtimeReloaded: true });
+        expect(await configure({ effort: "low" })).toMatchObject({ ok: true, sessionReset: false, runtimeReloaded: true });
         expect((await h.requests()).filter(r => r.method === "session/new")).toHaveLength(1);
       } finally { await h.close(); }
     }, 30_000);
 
     it("keeps a stored conversation when the load fails", async () => {
-      const { h, setEffort } = await setup("saved");
+      const { h, configure } = await setup("saved");
       try {
-        await expect(setEffort("high")).rejects.toThrow("Resource not found");
+        await expect(configure({ model: "other", effort: "high" })).rejects.toThrow("Resource not found");
         expect(h.store.get(h.record.id)!.acpSessionId).toBe(NOT_FOUND_SESSION);
         expect((await h.requests()).filter(r => r.method === "session/new")).toEqual([]);
       } finally { await h.close(); }

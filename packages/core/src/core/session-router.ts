@@ -1825,9 +1825,17 @@ export class SessionRouter {
     const plan = this.planRuntimeSpawn(record);
     const mux = this.executionBridge?.muxForLocation(plan.location);
     if (record.acpSessionId && mux?.adopt && plan.bridgeHealth?.sendCmd) {
-      const reply = await plan.bridgeHealth.sendCmd("listSlots", {}) as { health?: BridgeSlotHealth[] };
-      const slot = reply.health?.find(row => row.alive && this.retainedSlotSession(plan.location, row)?.id === record.id);
-      if (slot) {
+      const retained = async () => {
+        const reply = await plan.bridgeHealth!.sendCmd!("listSlots", {}) as { health?: BridgeSlotHealth[] };
+        return reply.health?.find(row => row.alive && this.retainedSlotSession(plan.location, row)?.id === record.id);
+      };
+      let slot = await retained();
+      // A kill sent as the bridge returned takes a moment to end the process.
+      for (let check = 0; check < 20 && slot && mux.wasKilled?.(slot.slot); check += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        slot = await retained();
+      }
+      if (slot && !mux.wasKilled?.(slot.slot)) {
         const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
         const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
         try {

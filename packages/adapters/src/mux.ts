@@ -443,10 +443,23 @@ export function makeMux(opts: {
     }
   }
 
+  /** Slots asked to stop. Slot numbers are never reused. */
+  const killedSlots = new Set<number>();
+  /** Kills asked for while the bridge was away. */
+  const unsentKills = new Set<number>();
+
   function send(msg: MuxMsg) {
+    const killed = msg.type === "kill" ? msg.slot : undefined;
+    if (killed !== undefined) killedSlots.add(killed);
     if (bridgeWs?.readyState === WebSocket.OPEN) {
       bridgeWs.send(JSON.stringify(msg));
+    } else if (killed !== undefined) {
+      unsentKills.add(killed);
     }
+  }
+
+  function wasKilled(slot: number): boolean {
+    return killedSlots.has(slot);
   }
 
   function flushQueues() {
@@ -526,6 +539,12 @@ export function makeMux(opts: {
       }
     }
     bridgeWs = newWs;
+
+    // Ahead of everything else: a stopped turn must not outlive the outage.
+    for (const slot of [...unsentKills]) {
+      unsentKills.delete(slot);
+      send({ slot, type: "kill" });
+    }
 
     // Notify listener that a fresh bridge connection arrived.
     opts.onBridgeConnect?.();
@@ -1112,5 +1131,5 @@ export function makeMux(opts: {
     return entry?.fake === child && !entry.killed && entry.holdStdin;
   }
 
-  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn, holdOutput };
+  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn, holdOutput, wasKilled };
 }

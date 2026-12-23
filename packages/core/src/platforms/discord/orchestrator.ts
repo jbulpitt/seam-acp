@@ -16926,6 +16926,8 @@ export class Orchestrator {
       this.logger.warn({ location, slot }, "a lingering slot did not stop within 10s");
     } catch (err) {
       if (err instanceof DispatchSuspendedError) throw err;
+      // With the bridge away, the mux holds this kill until it returns.
+      if (err instanceof BridgeUnreachableError && mayStop()) mux.sendFrame({ slot, type: "kill" });
       this.logger.warn({ err, location, slot }, "could not confirm a lingering slot stopped");
     }
     return false;

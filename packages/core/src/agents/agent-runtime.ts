@@ -1105,6 +1105,14 @@ export class AgentRuntime {
       }
     } catch (error) {
       await this.checkMissingSession(error, opts.sessionId);
+      if (cwd !== opts.cwd && readErrorClassification(error)?.sourceKind === "session_cwd") {
+        // The host lacks the folder, so this load ran in a substitute and says
+        // nothing about the conversation. It loads again once the folder is back.
+        const details = `\`${opts.cwd}\` isn't on this host right now`;
+        const refusal = new Error(details, { cause: error });
+        attachErrorClassification(refusal, classified(this.profile.id, "invalid_request", { details }));
+        throw refusal;
+      }
       throw error;
     } finally {
       this.loadReplayInProgress = false;

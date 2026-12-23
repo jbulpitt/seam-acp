@@ -7151,11 +7151,11 @@ export class Orchestrator {
       } catch (err) {
         assertCurrent();
         const classification = readErrorClassification(err);
-        if (classification?.errorKind === "session_gone") {
+        // The agent keeps this conversation in its old folder; it is not missing.
+        const otherFolder = classification?.sourceKind === "session_cwd";
+        if (classification && (classification.errorKind === "session_gone" || otherFolder)) {
           const lostSessionId = resumeSessionId ?? record.acpSessionId;
           const held = this.store.turnAttempts.get(attemptId);
-          // The agent keeps this conversation in its old folder; it is not missing.
-          const otherFolder = classification.sourceKind === "session_cwd";
           // A rebuild's history lives in that session; the parked notice carries this to the thread.
           if (held?.spec.kind === "migrate_self" && held.spec.rebuild && !held.promptStarted) {
             throw new Error(`The rebuilt session \`${lostSessionId}\` ${otherFolder ? "belongs to another folder" : "no longer exists"}, so the manifest was not run ` +

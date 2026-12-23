@@ -42,6 +42,8 @@ export function localBridgeWiring(
   spawn: ((params: RemoteSlotSpawnParams) => SpawnedChild) | AgentAdapter | readonly AgentAdapter[] = () => {
     throw new Error("synthetic local bridge spawn was not configured");
   },
+  /** Where the bridge works when the host lacks the requested folder. */
+  workspace?: string,
 ): SeamMcpWiring {
   let nextSlot = 0;
   const profiles = Array.isArray(spawn) ? spawn : typeof spawn === "function" ? null : [spawn];
@@ -70,7 +72,7 @@ export function localBridgeWiring(
       const input = params as RemoteSlotSpawnParams & { slot: number };
       return dispatchBridgeRpc(method, params, input.agentId, {
         adapters: new Map((profiles ?? []).map(profile => [profile.id, profile])),
-        workspaceRoot: input.cwd ?? process.cwd(), cwd: input.cwd ?? process.cwd(),
+        workspaceRoot: workspace ?? input.cwd ?? process.cwd(), cwd: workspace ?? input.cwd ?? process.cwd(),
         configureSlot: (slot: number, config: SlotSpawnConfig) => {
           const state = slots.get(slot)!;
           const launch = { ...input, ...config, mcpServers: config.mcpServers ?? [] } as RemoteSlotSpawnParams;

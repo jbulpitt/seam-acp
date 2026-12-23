@@ -92,7 +92,7 @@ process.stdin.on("data", (chunk) => {
         // AGY's refusal of a conversation from another folder, as its adapter shapes it.
         const details = `AGY session ${message.params.sessionId} belongs to cwd ${process.env.FAKE_AGENT_SESSION_CWD}`;
         send({ id: message.id, error: { code: -32602, message: "Invalid params",
-          data: { errorKind: "session_gone", agentId: "codex", sourceKind: "session_cwd", details } } });
+          data: { errorKind: "invalid_request", agentId: "codex", sourceKind: "session_cwd", details } } });
         continue;
       }
       if (process.env.FAKE_AGENT_LOAD_FAILURE && fs.existsSync(process.env.FAKE_AGENT_LOAD_FAILURE)) {

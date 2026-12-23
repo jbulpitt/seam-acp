@@ -1514,8 +1514,9 @@ class AgyAgent implements Agent {
     }
     if (persisted.cwd && persisted.cwd !== params.cwd) {
       const detail = `AGY session ${params.sessionId} belongs to cwd ${persisted.cwd}`;
-      // Nothing was sent. The controller starts fresh in the new folder (#1302).
-      throw RequestError.invalidParams(this.errorData("session_gone",
+      // Nothing was sent. The controller starts fresh on session_cwd (#1302);
+      // an older one reports the invalid_request as before.
+      throw RequestError.invalidParams(this.errorData("invalid_request",
         { details: detail, sourceKind: "session_cwd" }), detail);
     }
     const mcpServers = params.mcpServers?.length ? params.mcpServers : this.defaultMcpServers;

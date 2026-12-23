@@ -22,11 +22,13 @@ import type { RequestPermissionRequest, RequestPermissionResponse } from "@agent
 import {
   DispatchSuspendedError,
   inboundAttemptId,
+  OPERATOR_SESSION_REPLACED_REASON,
+  runningIdentity,
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
 import { BootAcquisitionExhaustedError, DispatchAcquisitionPhase, isRetryableBootAcquisitionError, bootRecoveryBackoff, bootErrorClassification } from "../../core/dispatch/acquisition-phase.js";
-import { PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
+import { BridgeUnreachableError, PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
 import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
 import { projectAttemptCard } from "../../core/attempt-card-projection.js";
 import { MessageFlags, EmbedBuilder, ButtonBuilder, ActionRowBuilder, ButtonStyle, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, AttachmentBuilder, type ChatInputCommandInteraction, type AutocompleteInteraction, type MessageComponentInteraction, type ModalSubmitInteraction, type Message, type InteractionEditReplyOptions } from "discord.js";
@@ -122,6 +124,7 @@ import {
   PARKED_ATTACH_MAX_BYTES,
   saveParkedAttachment,
   deleteParkedAttachmentDir,
+  listParkedAttachmentDirs,
   loadParkedAttachmentBytes,
 } from "../../core/parked-prompts/attachments.js";
 import type { InboxMessage } from "../../core/inbox/types.js";
@@ -211,6 +214,7 @@ import {
   acceptReauthWait,
   isAwaitingReauth,
   parkReauthAttempt,
+  signInPark,
   ReauthParked,
   continueFailedOnSignIn,
   reauthWaitNotice,
@@ -1241,12 +1245,22 @@ export class Orchestrator {
       },
     });
     this.store.turnAttempts.onSettled(id => {
+      this.trackContinuation(this.releaseParkedFiles(id).catch(err =>
+        this.logger.warn({ err, attemptId: id }, "parked file cleanup failed")));
       this.trackContinuation(this.confirmProvenSignins(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "completed-turn sign-in confirmation failed")));
       this.trackContinuation(this.retireParkedTurnCards(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "parked-turn card retirement failed")));
       this.trackContinuation(this.actionCards.finishAttempt(id).catch(err =>
         this.logger.warn({ err, attemptId: id }, "permission cleanup after turn failed")));
+      // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
+      const gone = this.store.turnAttempts.get(id);
+      if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
+        this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
+          `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
+          "Send the request again if you still want it.").catch(err =>
+          this.logger.warn({ err, attemptId: id }, "replaced parked-turn notice failed")));
+      }
       // Prompted turns finalize after output; early settlements have no live finalizer.
       this.trackContinuation(Promise.resolve().then(async () => {
         const attempt = this.store.turnAttempts.get(id);
@@ -1269,7 +1283,7 @@ export class Orchestrator {
 
   /** Shared commit path for mutation writes and the raw preset-file watcher. */
   reloadPresets() {
-    return this.getConfigApplyPlan().reloadPresets(() => {
+    const reloaded = this.getConfigApplyPlan().reloadPresets(() => {
       const before = new Map(this.config.channelPresets);
       const result = reloadChannelPresets(this.config, this.config.CHANNEL_PRESETS_FILE, this.logger);
       if (result.ok) this.identityEffects.presetsCommitted(new Set(
@@ -1278,6 +1292,9 @@ export class Orchestrator {
       ));
       return result;
     });
+    // A thread moved off an offline host may have waiting work that can run now.
+    if (reloaded.ok) void this.parkedManager?.rehydrate();
+    return reloaded;
   }
 
   async loadPlugins(): Promise<void> { await Promise.all([this.identityEffects.ready, this.cardVisualsReady, this.scheduleUi.ready, this.configUi.ready, this.presetsUi.ready, this.sessionBrowserReady, this.threadReconfigureReady]); }
@@ -2605,7 +2622,8 @@ export class Orchestrator {
       admissionId = msg.messageId;
       if (accepted.parked) {
         await this.editParkedNotice(accepted.parked, "🚫 Cancelled — an explicit interrupt is replacing this batch.");
-        await this.cleanupParkedAttachments(accepted.parked);
+        await this.cleanupParkedAttachments(accepted.parked).catch((err) =>
+          this.logger.warn({ err, batch: accepted.parked!.id }, "interrupted batch file cleanup failed"));
       }
     }
 
@@ -6084,6 +6102,11 @@ export class Orchestrator {
         }
       }
       rt.onEvent(handler);
+      if (opts.stageFiles) {
+        const host = this.router.runtimeLocation(record.id) ?? liveConfig.location.value;
+        await waitForHost(host);
+        prompt += await opts.stageFiles(host, () => waitForHost(host));
+      }
       const outcome = await runPrompt(rt);
       if (outcome === "timeout") {
         return settle({
@@ -7133,6 +7156,12 @@ export class Orchestrator {
         const classification = readErrorClassification(err);
         if (classification?.errorKind === "session_gone") {
           const lostSessionId = resumeSessionId ?? record.acpSessionId;
+          const held = this.store.turnAttempts.get(attemptId);
+          // A rebuild's history lives in that session; the parked notice carries this to the thread.
+          if (held?.spec.kind === "migrate_self" && held.spec.rebuild && !held.promptStarted) {
+            throw new Error(`The rebuilt session \`${lostSessionId}\` no longer exists, so the manifest was not run ` +
+              "without its history. Cancel this turn and send migrate_self with rebuild again", { cause: err });
+          }
           const resolution = resolveError({ ...classification,
             viableOptions: [{ id: "fresh-context", rung: 4 }] }, DEFAULT_ERROR_RULES);
           this.logger.warn({ err, session: record.id, lostSessionId, resolution },
@@ -8069,8 +8098,35 @@ export class Orchestrator {
   }
 
   private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {
-    await Promise.all([...new Set([parked.id, ...parked.attachments.map(a => a.storageId ?? parked.id)])]
-      .map(id => deleteParkedAttachmentDir(this.config.DATA_DIR, id)));
+    await this.deleteUnheldParkedDirs([parked.id, ...parked.attachments.map(a => a.storageId ?? parked.id)]);
+  }
+
+  private async releaseParkedFiles(attemptId: string): Promise<void> {
+    const files = this.store.turnAttempts.get(attemptId)?.spec.files;
+    if (files) await this.deleteUnheldParkedDirs(files.map((f) => f.storageId));
+  }
+
+  /** Boot only, before intake opens. */
+  async sweepParkedFiles(): Promise<void> {
+    await this.deleteUnheldParkedDirs(await listParkedAttachmentDirs(this.config.DATA_DIR));
+  }
+
+  /** Parked files stay while a waiting row or an unfinished turn refers to them. */
+  private async deleteUnheldParkedDirs(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const held = new Set<string>();
+    for (const row of this.store.listParked()) {
+      held.add(row.id);
+      for (const a of row.attachments) held.add(a.storageId ?? row.id);
+    }
+    for (const state of ["pending", "active", "suspended"] as const) {
+      // An unreadable attempt may own files, so it stops the deletion.
+      for (const attempt of this.store.turnAttempts.list(state, (_id, err) => { throw err; })) {
+        for (const file of attempt.spec.files ?? []) held.add(file.storageId);
+      }
+    }
+    await Promise.all([...new Set(ids)].filter((id) => !held.has(id))
+      .map((id) => deleteParkedAttachmentDir(this.config.DATA_DIR, id)));
   }
 
   /**
@@ -8092,8 +8148,8 @@ export class Orchestrator {
     const previous = this.store.getParkedByChannel(args.channel.platform, args.channel.id);
     if (previous) {
       await this.editParkedNotice(previous, `🚫 Cancelled — replaced by a newer parked prompt.`);
-      await this.cleanupParkedAttachments(previous).catch(() => {});
       this.store.deleteParked(previous.id);
+      await this.cleanupParkedAttachments(previous).catch(() => {});
     }
 
     const id = randomUUID();
@@ -8237,10 +8293,15 @@ export class Orchestrator {
     }
   }
 
+  /** A waiting message follows its thread's current host, like any next message. */
+  parkedHost(parked: Pick<ParkedPrompt, "channelRef">): string {
+    return resolveThreadLocation(this.config, parked.channelRef);
+  }
+
   /**
-   * ParkedPromptManager `onFire`: thread still postable, ferry staged files
-   * onto the host via `writeAttachment`, announce, then enqueue a live turn
-   * on the same host. Admission consumes the row, then releases staged files.
+   * ParkedPromptManager `onFire`: thread still postable, announce, then enqueue
+   * a live turn carrying the parked files. Admission consumes the row, then
+   * releases staged files.
    */
   async fireParked(
     parked: ParkedPrompt,
@@ -8299,65 +8360,37 @@ export class Orchestrator {
     }
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
-    const record = this.router.ensureSessionRecord({
+    // Creates the record with its parent channel, which the turn's spec does not carry.
+    this.router.ensureSessionRecord({
       platform: parked.platform,
       channelRef: parked.channelRef,
       ...(parked.parentRef ? { parentRef: parked.parentRef } : {}),
       cwd: this.config.REPOS_ROOT,
     });
-    // Same host as park time — never fall back to @local if the thread
-    // preset moved (D4 / #85). startRuntime still re-reads the preset;
-    // this pins the in-memory session→bridge map for the inject.
-    bindSessionLocation(this.bridgeHub, record.id, parked.location);
-    const cwd = this.effectiveCwd(record);
-    const pathLines: string[] = [];
+    const files: NonNullable<DispatchSpec["files"]> = [];
     const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
     for (const a of parked.attachments) {
-      const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a, !!parked.revision);
-      if (!bytes) {
-        pathLines.push(`- \`${a.filename}\` — could not be loaded from parked storage`);
-        continue;
-      }
-      if (isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })) {
+      const bytes = isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })
+        ? await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a) : null;
+      if (bytes) {
         voiceNotes.push({ filename: a.filename, contentType: a.mime, size: bytes.length,
           ...(a.voiceSourceUrl ? { voiceSourceUrl: a.voiceSourceUrl } : {}),
           url: `data:${a.mime};base64,${bytes.toString("base64")}` });
         continue;
       }
-      try {
-        if (!this.bridgeHub) throw new Error("bridge hub is not ready");
-        const result = await this.bridgeHub.writeAttachment(
-          parked.location,
-          cwd,
-          a.storageName ?? a.filename,
-          bytes
-        );
-        const written = result?.path;
-        pathLines.push(
-          written
-            ? `- \`${a.filename}\` → \`${written}\``
-            : `- \`${a.filename}\` — host did not return a path`
-        );
-      } catch (err) {
-        this.logger.warn({ err, filename: a.filename, id: parked.id }, "parked: writeAttachment failed");
-        if (parked.revision) throw err;
-        pathLines.push(`- \`${a.filename}\` — could not be transferred to the agent host`);
-      }
-    }
-    let prompt = parked.prompt;
-    if (pathLines.length > 0) {
-      const hint =
-        `\n\n_The following file${pathLines.length === 1 ? " was" : "s were"} ` +
-        `uploaded and saved to the agent's filesystem:_\n${pathLines.join("\n")}`;
-      prompt = prompt ? `${prompt}${hint}` : hint.trimStart();
+      // The turn reads and writes these; one it can't read suspends it with the cause.
+      files.push({ filename: a.filename, storageName: a.storageName ?? a.filename, storageId: a.storageId ?? parked.id });
     }
 
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
     const queued = parked.kind === "user_queue";
+    const host = this.parkedHost(parked);
+    const hostLabel = this.parkedHostLabel(host);
+    const reconnected = host === parked.location;
     const runningText = queued
       ? "▶️ queued prompt"
-      : `▶️ Running parked prompt (host **${this.parkedHostLabel(parked.location)}** reconnected).`;
+      : `▶️ Running parked prompt (host **${hostLabel}**${reconnected ? " reconnected" : ""}).`;
     if (parked.noticeMessageId) {
       await this.editParkedNotice(parked, runningText);
     } else {
@@ -8367,7 +8400,7 @@ export class Orchestrator {
           queued ? "▶️ queued prompt" : "▶️ Running parked prompt",
           queued
             ? "Running the prompt that was waiting."
-            : `Host **${this.parkedHostLabel(parked.location)}** reconnected — running the prompt that was waiting.`,
+            : `Host **${hostLabel}**${reconnected ? " reconnected" : ""} — running the prompt that was waiting.`,
           PARKED_COLOR
         );
       } catch (err) {
@@ -8395,16 +8428,23 @@ export class Orchestrator {
       return;
     }
 
+    // A move rolled back while this ran leaves the row waiting for its own host.
+    const admitHost = this.parkedHost(parked);
+    if (!this.bridgeHub?.isBridgeReady(admitHost)) {
+      await this.editParkedNotice(parked, `📥 Queued — waiting for host **${this.parkedHostLabel(admitHost)}**.`);
+      return;
+    }
+
     const spec: DispatchSpec = {
       id: `parked-${parked.id}`,
       target: parked.channelRef,
       targetPlatform: parked.platform,
       ...(parked.deliveryChannel ? { deliveryChannel: parked.deliveryChannel } : {}),
-      prompt: prompt || (voiceNotes.length ? "_Queued voice note:_" : prompt),
+      prompt: parked.prompt || (voiceNotes.length ? "_Queued voice note:_" : files.length ? "_Queued file:_" : ""),
+      ...(files.length ? { files } : {}),
       ...(voiceNotes.length ? { voiceNotes: { speakerLabel: parked.authorName ?? "user", attachments: voiceNotes } } : {}),
       session: "live",
       kind: "parked",
-      location: parked.location,
       correlationId: parked.id,
       createdUtc: new Date().toISOString(),
     };
@@ -8418,10 +8458,48 @@ export class Orchestrator {
     catch (err) { this.logger.warn({ err, id: spec.id }, "trigger dispatch admitted; ingress publication failed"); }
     await this.cleanupParkedAttachments(parked).catch(() => {});
     this.logger.info(
-      { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: parked.location },
+      { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: host },
       "parked: fired (dispatch enqueued)"
     );
     this.onParkedChange?.();
+  }
+
+  /** A failed read or write keeps the turn unsent, with its cause, for Resume or Cancel. */
+  private async stageTurnFiles(spec: DispatchSpec, cwd: string, host: string, waitForHost: () => Promise<void>): Promise<string> {
+    const assertCurrent = this.runtimeAcquisitionFence(spec.id);
+    const lines: string[] = [];
+    for (const file of spec.files ?? []) {
+      let step = `read \`${file.filename}\` from parked storage`;
+      try {
+        const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, file.storageId, file, true))!;
+        step = `write \`${file.filename}\` to ${this.parkedHostLabel(host)}`;
+        const hub = this.bridgeHub;
+        if (!hub) throw new Error("bridge hub is not ready");
+        let written: { path: string } | undefined;
+        for (;;) {
+          try {
+            written = await hub.writeAttachment(host, cwd, file.storageName, bytes);
+            break;
+          } catch (err) {
+            if (!(err instanceof BridgeUnreachableError) && hub.isBridgeReady(host)) throw err;
+            // The link dropped mid-write. Writing again is safe, so wait for the host and repeat.
+            this.logger.warn({ err, id: spec.id, host }, "parked: file write interrupted; waiting for the host");
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+            assertCurrent();
+            await waitForHost();
+          }
+        }
+        if (!written?.path) throw new Error("host did not return a path");
+        lines.push(`- \`${file.filename}\` → \`${written.path}\``);
+      } catch (err) {
+        if (err instanceof DispatchSuspendedError) throw err;
+        this.logger.warn({ err, filename: file.filename, id: spec.id, host }, "parked: file staging failed");
+        throw DispatchSuspendedError.defect(spec.id,
+          `could not ${step}: ${err instanceof Error ? err.message : String(err)}`, err);
+      }
+    }
+    return `\n\n_The following file${lines.length === 1 ? " was" : "s were"} ` +
+      `uploaded and saved to the agent's filesystem:_\n${lines.join("\n")}`;
   }
 
   private parkedSupersededByNewerUser(parked: ParkedPrompt): boolean {
@@ -8465,7 +8543,7 @@ export class Orchestrator {
       );
       return;
     }
-    if (!this.bridgeHub?.isBridgeReady(parked.location)) {
+    if (!this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) {
       return;
     }
     try {
@@ -10205,10 +10283,19 @@ export class Orchestrator {
         },
         mayDeleteSession: () => outcomeOwned || this.store.turnAttempts.get(spec.id)?.state === "cancelled",
       } : undefined;
-      if (spec.kind === "migrate_self") {
+      // A bound attempt has already switched: this is its manifest resuming.
+      if (spec.kind === "migrate_self" && !previousAttempt?.acpSessionId) {
         if (!spec.migration || !this.selfMigrationHandler) {
           throw new Error("dispatch: self migration is not wired");
         }
+        // Sign-in can clear, so keep the manifest parked for it instead of failing the dispatch.
+        const parkForSignIn = async (cause: unknown, detail: string): Promise<void> => {
+          const park = signInPark(cause, spec.migration!.agent);
+          const parked = park && parkReauthAttempt(this.store.turnAttempts, spec.id, park);
+          if (!parked) return;
+          await this.postReauthCard(spec.target, spec.id, park, detail);
+          throw parked;
+        };
         const prior = this.store.get(record.id) ?? record;
         const snapshot: SessionRecord = { ...prior };
         let migrated: ExecuteSelfMigrationOutcome;
@@ -10218,6 +10305,7 @@ export class Orchestrator {
           migrated = { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
         if (!migrated.ok) {
+          await parkForSignIn(migrated.cause, migrated.error);
           await this.adapter.sendMessage(
             target,
             `⚠️ Migration failed; continuing on the prior agent/model. ${migrated.error}`
@@ -10227,6 +10315,7 @@ export class Orchestrator {
           throw new Error(migrated.error);
         }
         record = migrated.record;
+        let rebuiltNote = "";
         if (spec.rebuild === true) {
           try {
             const rebuilt = await this.reconstructSessionFromDiscord({
@@ -10240,18 +10329,15 @@ export class Orchestrator {
               attachIntent: "attach",
             });
             record = this.store.get(record.id) ?? record;
-            await this.adapter.sendMessage(
-              target,
-              `🔀 Migrated to ${migrated.agent} / ${migrated.model} — rebuilt from Discord (` +
-                `\`${rebuilt.destination.agentId}\` · \`${rebuilt.destination.model}\` · ` +
-                `window ${rebuilt.destination.contextWindow}) — continuing`
-            ).catch((err) =>
-              this.logger.warn({ err, dispatch: spec.id }, "self migration rebuild notice failed")
-            );
+            rebuiltNote = ` — rebuilt from Discord (\`${rebuilt.destination.agentId}\` · ` +
+              `\`${rebuilt.destination.model}\` · window ${rebuilt.destination.contextWindow})`;
           } catch (err) {
-            const emsg = err instanceof Error ? err.message : String(err);
             await this.router.invalidate(snapshot.id, { clearStartFailure: true }).catch(() => {});
+            const restored = migrated.restoreOverlay?.();
+            const emsg = `${err instanceof Error ? err.message : String(err)}${
+              restored && !restored.ok ? ` Overlay rollback failed: ${restored.error}` : ""}`;
             this.store.upsert(snapshot, { source: "Orchestrator.executeDispatch", cause: `migration rebuild rollback: ${emsg}` });
+            await parkForSignIn(err, emsg);
             await this.adapter.sendMessage(
               target,
               `⚠️ Migration failed; continuing on the prior agent/model. ${emsg}`
@@ -10260,14 +10346,15 @@ export class Orchestrator {
             );
             throw new Error(emsg);
           }
-        } else {
-          await this.adapter.sendMessage(
-            target,
-            `🔀 Migrated to ${migrated.agent} / ${migrated.model} — continuing`
-          ).catch((err) =>
-            this.logger.warn({ err, dispatch: spec.id }, "self migration notice failed")
-          );
         }
+        // Recorded before the notice, so a restart during that send cannot repeat the switch.
+        if (attempt && record.acpSessionId) this.store.turnAttempts.bind(attempt, record.acpSessionId);
+        await this.adapter.sendMessage(
+          target,
+          `🔀 Migrated to ${migrated.agent} / ${migrated.model}${rebuiltNote} — continuing`
+        ).catch((err) =>
+          this.logger.warn({ err, dispatch: spec.id }, "self migration notice failed")
+        );
       }
       // Isolated: do not mark `running` here — wait for newSession() so the
       // status transition carries the ACP session id (#75). Live: the thread's
@@ -10510,6 +10597,11 @@ export class Orchestrator {
             : {}),
           ...(lifecycle ? { lifecycle } : {}),
           ...isolatedSpawn,
+          // A started turn already has its files' paths.
+          ...(!isResume && spec.files
+            ? { stageFiles: (host: string, waitForHost: () => Promise<void>) =>
+                this.stageTurnFiles(spec, this.effectiveCwd(record), host, waitForHost) }
+            : {}),
           outputTo: target,
           ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),
           timeoutMs: this.config.TURN_TIMEOUT_SECONDS * 1000,
@@ -16054,12 +16146,12 @@ export class Orchestrator {
   private async confirmProvenSignins(completedId?: string): Promise<void> {
     if (this.restartCutoff) return;
     const completed = completedId ? this.store.turnAttempts.get(completedId) : undefined;
-    const completedIdentity = completed && parseExecutionIdentity(completed.identity);
+    const completedIdentity = completed && parseExecutionIdentity(runningIdentity(completed));
     if (completedId && (completed?.state !== "completed" || !completedIdentity)) return;
     for (const held of this.store.turnAttempts.list("suspended")) {
       if (!isAwaitingReauth(held.stalledReason)) continue;
       const heldIdentity = parseExecutionIdentity(held.identity);
-      if (completedIdentity && (completedIdentity.agent !== heldIdentity?.agent
+      if (completedIdentity && (completedIdentity.agent !== (held.spec.migration?.agent ?? heldIdentity?.agent)
         || completedIdentity.location !== heldIdentity?.location)) continue;
       const proof = this.store.turnAttempts.successfulReauthProof(held, completedId);
       if (!proof || !this.store.turnAttempts.claimReauthProof(held, proof)) continue;
@@ -16473,8 +16565,10 @@ export class Orchestrator {
             await this.abandonDispatchSpec(spec, "bridge not ready (past max-age)");
             return;
           }
-          bindSessionLocation(this.bridgeHub, this.recordForChannel(spec.target, spec.targetPlatform)?.id
-            ?? makeSessionId(this.platformForDispatch(spec), spec.target), loc);
+          const sessionId = this.recordForChannel(spec.target, spec.targetPlatform)?.id
+            ?? makeSessionId(this.platformForDispatch(spec), spec.target);
+          // A running agent keeps the thread's entry on its own host.
+          bindSessionLocation(this.bridgeHub, sessionId, this.router.runtimeLocation(sessionId) ?? loc);
           const refusal = await this.requestDispatchContinuation(spec, false, onLookupFailure);
           if (refusal) await this.observeRetainedDispatch(spec, DispatchSuspendedError.defect(spec.id, refusal));
         })());
@@ -20685,7 +20779,7 @@ export class Orchestrator {
       const resolved = this.router.describeConfig(record);
       const location = attempt?.spec.location ?? resolved.location.value;
       const context = {
-        agentId: attempt?.spec.agentId ?? resolved.agent.value,
+        agentId: attempt?.spec.agentId ?? attempt?.spec.migration?.agent ?? resolved.agent.value,
         host: isLocalLocation(location) ? os.hostname() : location,
         cause,
         promptStarted: attempt?.promptStarted === true,

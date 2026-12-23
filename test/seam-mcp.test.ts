@@ -644,10 +644,10 @@ describe("SeamMcpServer", () => {
     }, headers);
     expect(hostPush).toHaveBeenCalledWith(expect.anything(), {
       host: "remote", from: "/local/from.bin", to: "/remote/to.bin",
-    });
+    }, undefined);
     expect(hostPull).toHaveBeenCalledWith(expect.anything(), {
       host: "remote", from: "/remote/to.bin", to: "/local/back.bin",
-    });
+    }, undefined);
     expect(pushed.body.result.content[0].text).toContain('"bytes": 8');
     expect(pulled.body.result.content[0].text).toContain('"bytes": 8');
   });

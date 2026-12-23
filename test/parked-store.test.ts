@@ -69,16 +69,6 @@ describe("SessionStore parked_prompts (#88)", () => {
     expect(store.listParked()).toHaveLength(1);
   });
 
-  it("listParkedByLocation is scoped to that host", () => {
-    store.upsertParked(makeParked({ id: "a", channelRef: "t1", location: "mac" }));
-    store.upsertParked(makeParked({ id: "b", channelRef: "t2", location: "mac" }));
-    store.upsertParked(makeParked({ id: "c", channelRef: "t3", location: "office" }));
-    expect(store.listParkedByLocation("mac").map((p) => p.id).sort()).toEqual(["a", "b"]);
-    expect(store.countParkedByLocation("mac")).toBe(2);
-    expect(store.countParkedByLocation("office")).toBe(1);
-    expect(store.countParkedByLocation("none")).toBe(0);
-  });
-
   it("deleteParkedByChannel returns the row and removes it", () => {
     store.upsertParked(makeParked());
     const gone = store.deleteParkedByChannel("discord", "thread-1");

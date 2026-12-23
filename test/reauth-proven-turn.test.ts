@@ -9,7 +9,7 @@ import { acceptReauthWait, REAUTH_WAITING_TEXT } from "../packages/core/src/core
 import { REAUTH_PROVEN_REPLY_TEXT } from "../packages/core/src/core/dispatch/recovery-story.js";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
-import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { pino } from "pino";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
@@ -19,10 +19,11 @@ const spec = (id: string) => ({ id, target: id, prompt: "original request", sess
   kind: "wake" as const, createdUtc: new Date().toISOString() });
 const identity = (agent = "fixture", location = "fixture") => executionIdentity({ agent, location });
 function successfulTurn(store: SessionStore, id: string, who: string, finished: string, submitted = true,
-  providerReply = true, output = "actual synthetic result", invoked = finished) {
+  providerReply = true, output = "actual synthetic result", invoked = finished,
+  extra: Partial<DispatchSpec> = {}) {
   const a = store.turnAttempts;
   a.registerOwner("proof-owner");
-  const proof = a.claim(spec(id), who, "proof-owner");
+  const proof = a.claim({ ...spec(id), ...extra }, who, "proof-owner");
   a.bind(proof, `acp-${id}`); a.startPrompt(proof);
   if (submitted) {
     const evidence = { ...newSubmissionEvidence(`acp-${id}`), outcome: "completed" as const,
@@ -274,6 +275,35 @@ it("does not scan completed history on idle ticks or completion of another agent
     orch.suspendForRestart();
     await (orch as any).settleTrackedContinuations();
     prepare.mockRestore();
+    await h.close();
+  }
+}, 30_000);
+
+it("counts a migrate_self as sign-in proof for the agent it moved to, not the one it left", async () => {
+  const h = await savedSessionHost();
+  const a = h.store.turnAttempts;
+  a.registerOwner("park-owner");
+  const moving = { kind: "migrate_self" as const, migration: { agent: "codex", model: "fixture-model",
+    previousAgent: "claude", previousModel: "fixture-model", previousSessionId: "old-acp" } };
+  const park = (id: string, agent: string, extra: Partial<DispatchSpec> = {}) => {
+    const task = a.claim({ ...spec(id), ...extra }, identity(agent), "park-owner");
+    a.markStalled(task.id, REAUTH_WAITING_TEXT, "2026-01-01T00:00:00.000Z");
+    return task.id;
+  };
+  const onClaude = park("parked-claude", "claude"), onCodex = park("parked-codex", "codex");
+  const heldMove = park("parked-migration", "claude", moving);
+  const orch = h.makeOrchestrator(h.makeRouter());
+  try {
+    await orch.reconcileRemoteRecoveries();
+    const proof = successfulTurn(h.store, "moved", identity("claude"), "2026-12-22T00:00:01.000Z",
+      true, true, undefined, undefined, moving);
+    await (orch as any).settleTrackedContinuations();
+    expect(a.get(onCodex)?.automaticReauthProof).toBe(proof.id);
+    expect(a.get(heldMove)?.automaticReauthProof).toBe(proof.id);
+    expect(a.get(onClaude)?.automaticReauthProof).toBeNull();
+  } finally {
+    orch.suspendForRestart();
+    await (orch as any).settleTrackedContinuations();
     await h.close();
   }
 }, 30_000);

@@ -691,6 +691,8 @@ async function main(): Promise<void> {
   router.setAskUser((record, req, context) => orchestrator.requestPermission(record, req, context.requestId));
 
   const restartAfter = chatAdapter.catchUpMessagesAfter ? store.newestInboundMessageId(chatAdapter.platform) ?? null : null;
+  // Before intake opens, so no park is still being written.
+  await orchestrator.sweepParkedFiles().catch((err) => logger.warn({ err }, "parked file sweep failed"));
   await chatAdapter.start();
   if (config.SEAM_TEST_DRIVER_KEY && config.SEAM_TEST_DRIVER_ACTOR_ID) {
     testInteractionHandle = makeTestInteractionHandler({
@@ -1161,33 +1163,13 @@ async function main(): Promise<void> {
         if (!bridgeHub) throw new Error("bridge hub is not available");
         return bridgeHub.hostExec(input.host, input);
       },
-      hostPush: async (record, input) => {
+      hostPush: async (record, input, callerHost) => {
         if (!bridgeHub) throw new Error("bridge hub is not available");
-        const sourceHost = bridgeHub.sessionBridgeId(record.id);
-        if (!sourceHost) throw new Error("calling agent session has no bridge host");
-        const file = await bridgeHub.readHostFile(sourceHost, input.from);
-        const written = await bridgeHub.writeHostFile(input.host, input.to, file.bytesBase64);
-        if (written.size !== file.size) throw new Error("host push byte count mismatch");
-        return {
-          sourceHost,
-          targetHost: input.host,
-          bytes: written.size,
-          path: written.path,
-        };
+        return bridgeHub.hostPush(record.id, input, callerHost);
       },
-      hostPull: async (record, input) => {
+      hostPull: async (record, input, callerHost) => {
         if (!bridgeHub) throw new Error("bridge hub is not available");
-        const targetHost = bridgeHub.sessionBridgeId(record.id);
-        if (!targetHost) throw new Error("calling agent session has no bridge host");
-        const file = await bridgeHub.readHostFile(input.host, input.from);
-        const written = await bridgeHub.writeHostFile(targetHost, input.to, file.bytesBase64);
-        if (written.size !== file.size) throw new Error("host pull byte count mismatch");
-        return {
-          sourceHost: input.host,
-          targetHost,
-          bytes: written.size,
-          path: written.path,
-        };
+        return bridgeHub.hostPull(record.id, input, callerHost);
       },
       // #58 P2/P3: propose-then-confirm mutation. The orchestrator validates,
       // renders the confirm card, and applies only on a human click (D5),
@@ -1485,6 +1467,7 @@ async function main(): Promise<void> {
     // #89: a reconnect must not fire a `/seam queue` row while that thread's
     // current turn is still running (D5/D9 — park stays cancellable).
     isChannelBusy: (id, platform) => orchestrator.isChannelBusy({ platform, id }),
+    hostOf: (parked) => orchestrator.parkedHost(parked),
   });
   orchestrator.setParkedManager(parkedManager);
   parkedManager.start();
@@ -1623,7 +1606,7 @@ async function main(): Promise<void> {
               connectedAt: conn?.connectedAt,
               ...(conn ? { releaseSha: conn.releaseSha } : {}),
               agents,
-              waiting: store.countParkedByLocation(b.id),
+              waiting: store.listParked().filter((p) => orchestrator.parkedHost(p) === b.id).length,
             };
           });
         return {

@@ -586,7 +586,7 @@ describe("ThreadSessionControlService", () => {
 
     const result = await h.service.executeSelfMigration(h.target, prepared.migration);
 
-    expect(result).toEqual({ ok: false, error: "replacement unavailable" });
+    expect(result).toEqual({ ok: false, error: "replacement unavailable", cause: expect.any(Error) });
     expect(h.records.get(h.target.id)).toEqual(h.target);
     expect(h.threadPresets.has(h.target.channelRef)).toBe(false);
     expect(h.invalidated).toEqual([h.target.id, h.target.id]);

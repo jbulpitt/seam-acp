@@ -74,8 +74,10 @@ export type ExecuteSelfMigrationOutcome =
       effort: string;
       newSessionId: string;
       warnings: string[];
+      /** Undoes the switch's saved settings, for a caller whose next step fails. */
+      restoreOverlay?: () => { ok: boolean; error?: string };
     }
-  | { ok: false; error: string };
+  | { ok: false; error: string; cause?: unknown };
 
 export interface ConfigureThreadSuccess {
   verification?: ModelVerification;
@@ -501,6 +503,8 @@ export class RuntimeTransition {
         effort: desiredEffort ?? "auto",
         newSessionId: info.sessionId,
         warnings,
+        restoreOverlay: () => this.deps.mutation.restoreThreadPresetEntry(
+          threadPresetKey(current.platform, current.channelRef), overlayBefore),
       };
     } catch (err) {
       // A candidate runtime may already exist. Retire it before restoring the
@@ -513,6 +517,7 @@ export class RuntimeTransition {
       return {
         ok: false,
         error: `${err instanceof Error ? err.message : String(err)}${restored.ok ? "" : ` Overlay rollback failed: ${restored.error}`}`,
+        cause: err,
       };
     }
   }

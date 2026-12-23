@@ -2594,24 +2594,6 @@ export class SessionStore {
       .map(mapParked);
   }
 
-  listParkedByLocation(location: string): ParkedPrompt[] {
-    return this.db
-      .prepare<[string], ParkedRow>(
-        "SELECT * FROM parked_prompts WHERE location = ? ORDER BY created_utc ASC, rowid ASC"
-      )
-      .all(location)
-      .map(mapParked);
-  }
-
-  countParkedByLocation(location: string): number {
-    const row = this.db
-      .prepare<[string], { n: number }>(
-        "SELECT COUNT(*) AS n FROM parked_prompts WHERE location = ?"
-      )
-      .get(location);
-    return row?.n ?? 0;
-  }
-
   deleteParked(id: string): void {
     this.db.prepare("DELETE FROM parked_prompts WHERE id = ?").run(id);
   }

@@ -384,11 +384,13 @@ export interface SeamMcpServerDeps {
   }>;
   hostPush?: (
     record: SessionRecord,
-    input: { host: string; from: string; to: string }
+    input: { host: string; from: string; to: string },
+    callerHost?: string
   ) => Promise<{ sourceHost: string; targetHost: string; bytes: number; path: string }>;
   hostPull?: (
     record: SessionRecord,
-    input: { host: string; from: string; to: string }
+    input: { host: string; from: string; to: string },
+    callerHost?: string
   ) => Promise<{ sourceHost: string; targetHost: string; bytes: number; path: string }>;
   /**
    * Propose a config mutation for the calling thread (#58 P2/P3). The platform
@@ -769,7 +771,7 @@ const TOOLS = [
       properties: {
         thread: { type: "string", description: "Target thread id from threads()." },
         agent: { type: "string", description: "Optional registered agent id, or agent@host. A bare id keeps the current host." },
-        cwd: { type: "string", description: "Optional repo name relative to the bound host's workspace root, or absolute cwd. Uses the shared repo picker validation and thread overlay; explicit session cwd pins still win." },
+        cwd: { type: "string", description: "Optional repo name relative to the bound host's workspace root, or absolute cwd. Uses the shared repo picker validation and thread overlay, and replaces any session cwd pin." },
         model: { type: "string", description: "Optional model id. Unlisted ids pass unchanged for the provider to validate." },
         effort: {
           type: "string",
@@ -2055,7 +2057,8 @@ export class SeamMcpServer {
     const isNotification = msg.id === undefined || msg.id === null;
 
     const token = sessionTokenFromRequest(req);
-    const response = await this.dispatch(msg, token);
+    const callerHost = new URLSearchParams(req.url?.split("?")[1]).get("seamHost") || undefined;
+    const response = await this.dispatch(msg, token, callerHost);
 
     if (isNotification) {
       res.writeHead(202);
@@ -2098,7 +2101,8 @@ export class SeamMcpServer {
 
   private async dispatch(
     msg: JsonRpcRequest,
-    token: string | undefined
+    token: string | undefined,
+    callerHost?: string
   ): Promise<JsonRpcResponse> {
     const id = msg.id ?? null;
     switch (msg.method) {
@@ -2118,7 +2122,7 @@ export class SeamMcpServer {
       case "tools/list":
         return rpcResult(id, { tools: this.toolsForToken(token) });
       case "tools/call":
-        return this.callTool(id, msg.params, token);
+        return this.callTool(id, msg.params, token, callerHost);
       default:
         return rpcError(id, -32601, `method not found: ${msg.method}`);
     }
@@ -2127,7 +2131,8 @@ export class SeamMcpServer {
   private async callTool(
     id: JsonRpcId,
     params: JsonRpcRequest["params"],
-    token: string | undefined
+    token: string | undefined,
+    callerHost?: string
   ): Promise<JsonRpcResponse> {
     const record = this.deps.resolveSession(token);
     if (!record) {
@@ -2169,9 +2174,9 @@ export class SeamMcpServer {
         case "host_exec":
           return rpcResult(id, await this.toolHostExec(record, args));
         case "host_push":
-          return rpcResult(id, await this.toolHostPush(record, args));
+          return rpcResult(id, await this.toolHostPush(record, args, callerHost));
         case "host_pull":
-          return rpcResult(id, await this.toolHostPull(record, args));
+          return rpcResult(id, await this.toolHostPull(record, args, callerHost));
         case "handoff":
           return rpcResult(id, await this.toolHandoff(record, args));
         case "forward":
@@ -2289,25 +2294,27 @@ export class SeamMcpServer {
 
   private async toolHostPush(
     caller: SessionRecord,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    callerHost?: string
   ): Promise<McpToolResult> {
     const result = await this.deps.hostPush!(caller, {
       host: requireString(args, "host"),
       from: requireString(args, "from"),
       to: requireString(args, "to"),
-    });
+    }, callerHost);
     return textResult(JSON.stringify(result, null, 2));
   }
 
   private async toolHostPull(
     caller: SessionRecord,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    callerHost?: string
   ): Promise<McpToolResult> {
     const result = await this.deps.hostPull!(caller, {
       host: requireString(args, "host"),
       from: requireString(args, "from"),
       to: requireString(args, "to"),
-    });
+    }, callerHost);
     return textResult(JSON.stringify(result, null, 2));
   }
   // --- staging driver tools ------------------------------------------------
@@ -3888,13 +3895,17 @@ export class SeamMcpServer {
 export function buildSeamMcpServerEntry(
   port: number,
   token: string,
-  opts?: { url?: string }
+  opts?: { url?: string; host?: string }
 ): McpServer {
   const headers: HttpHeader[] = [{ name: "X-Seam-Session", value: token }];
+  let url = opts?.url ?? `http://127.0.0.1:${port}/mcp`;
+  // Where this process runs: an isolated job can share a thread's token but not its host.
+  // In the URL because some clients drop custom headers.
+  if (opts?.host) url += `${url.includes("?") ? "&" : "?"}seamHost=${encodeURIComponent(opts.host)}`;
   return {
     type: "http",
     name: "seam-mcp",
-    url: opts?.url ?? `http://127.0.0.1:${port}/mcp`,
+    url,
     headers,
   };
 }

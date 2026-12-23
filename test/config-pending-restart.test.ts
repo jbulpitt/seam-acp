@@ -527,7 +527,9 @@ it.each([true, false])("reads a dispatched live reply's attachment from the fold
     await orch.loadPlugins();
     const turn = orch.dispatchInjectTurn({ id: "held-reply", target: h.record.channelRef, prompt: "attach the report",
       session: "live", kind: "handoff", stream, reportBack: false, createdUtc: new Date().toISOString() });
-    await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+    // This prompt waits on a cold agent start, which can take over waitFor's default second.
+    await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1),
+      { timeout: 30_000 });
     save(path.join(h.root, "next-folder"));
     await h.releasePrompt();
     await turn;

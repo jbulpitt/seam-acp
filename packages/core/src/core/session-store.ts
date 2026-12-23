@@ -94,7 +94,7 @@ import {
   type VoiceConsoleUpgradeDefaults,
 } from "./voice-console/types.js";
 import { INBOX_MAX_PER_SESSION, type InboxMessage } from "./inbox/types.js";
-import type { ParkedAttachment, ParkedPrompt } from "./parked-prompts/types.js";
+import type { ParkedAttachment, ParkedPart, ParkedPrompt } from "./parked-prompts/types.js";
 import type {
   InboundAdmission,
   InboundCommandResult,
@@ -978,6 +978,7 @@ export class SessionStore {
     if (!columns.has("revision")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     if (!columns.has("delivery_channel_json")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN delivery_channel_json TEXT");
     if (!columns.has("authors_json")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN authors_json TEXT");
+    if (!columns.has("parts_json")) this.db.exec("ALTER TABLE parked_prompts ADD COLUMN parts_json TEXT");
   }
 
 
@@ -2514,10 +2515,10 @@ export class SessionStore {
         .prepare(
         `INSERT INTO parked_prompts
            (id, platform, channel_ref, parent_ref, location, kind, prompt,
-           author_id, author_name, notice_message_id, attachments_json, created_utc, revision, delivery_channel_json, authors_json)
+           author_id, author_name, notice_message_id, attachments_json, created_utc, revision, delivery_channel_json, authors_json, parts_json)
          VALUES
            (@id, @platform, @channelRef, @parentRef, @location, @kind, @prompt,
-            @authorId, @authorName, @noticeMessageId, @attachmentsJson, @createdUtc, @revision, @deliveryChannelJson, @authorsJson)
+            @authorId, @authorName, @noticeMessageId, @attachmentsJson, @createdUtc, @revision, @deliveryChannelJson, @authorsJson, @partsJson)
          ON CONFLICT(platform, channel_ref) DO UPDATE SET
            id                 = excluded.id,
            parent_ref         = excluded.parent_ref,
@@ -2531,7 +2532,8 @@ export class SessionStore {
            created_utc        = excluded.created_utc,
            revision           = excluded.revision,
            delivery_channel_json = excluded.delivery_channel_json,
-           authors_json       = excluded.authors_json`
+           authors_json       = excluded.authors_json,
+           parts_json         = excluded.parts_json`
       )
         .run({
           id: p.id,
@@ -2549,6 +2551,7 @@ export class SessionStore {
           revision: p.revision ?? 0,
           deliveryChannelJson: p.deliveryChannel ? JSON.stringify(p.deliveryChannel) : null,
           authorsJson: p.authors ? JSON.stringify(p.authors) : null,
+          partsJson: p.parts ? JSON.stringify(p.parts) : null,
         });
       if (completedInboundMessageId) {
         const completed = this.db
@@ -2587,6 +2590,8 @@ export class SessionStore {
         merged = { ...old, authors,
           prompt: `${kept}${BATCH_SEPARATOR}${shared ? `${authorLabel(added[0]!)}\n${quoteLabels(p.prompt) || "(attachment only)"}` : p.prompt}`,
           attachments: [...old.attachments, ...p.attachments], revision: (old.revision ?? 0) + 1,
+          // A row with unrecorded messages stays one turn.
+          parts: old.parts && p.parts ? [...old.parts, ...p.parts] : undefined,
         };
       }
       this.upsertParked(merged, inbound.messageId);
@@ -2725,7 +2730,8 @@ export class SessionStore {
         AND COALESCE(json_extract(spec_json,'$.targetPlatform'),'discord')=? LIMIT 1`).get(channelRef, platform);
   }
 
-  admitUserInterrupt(input: NewInboundAdmission, expected?: Pick<ParkedPrompt, "id" | "revision">): { parked: ParkedPrompt | null } | null {
+  admitUserInterrupt(input: NewInboundAdmission,
+    expected?: Pick<ParkedPrompt, "id" | "revision"> & { rest?: ParkedPrompt }): { parked: ParkedPrompt | null } | null {
     return this.db.transaction(() => {
       if (expected) {
         const current = this.getParkedByChannel(input.platform, input.channelRef);
@@ -2734,6 +2740,8 @@ export class SessionStore {
       if (!this.admitInbound({ ...input, preemptive: true, userMessageAction: "interrupt" })) return null;
       const parked = this.deleteParkedByChannel(input.platform, input.channelRef);
       this.cancelUnstartedUserBatches(input.platform, input.channelRef, REPLACED_BY_NEWER_MESSAGE_REASON);
+      // What the released messages do not include goes on waiting.
+      if (expected?.rest) this.upsertParked(expected.rest);
       return { parked };
     })();
   }
@@ -7425,6 +7433,7 @@ interface ParkedRow {
   revision: number;
   delivery_channel_json: string | null;
   authors_json: string | null;
+  parts_json: string | null;
 }
 
 function parseParkedAttachments(raw: string): ParkedAttachment[] {
@@ -7460,6 +7469,7 @@ const mapParked = (r: ParkedRow): ParkedPrompt => ({
   ...(r.revision ? { revision: r.revision } : {}),
   ...(r.delivery_channel_json ? { deliveryChannel: JSON.parse(r.delivery_channel_json) as ChannelRef } : {}),
   ...(r.authors_json ? { authors: JSON.parse(r.authors_json) as TurnAuthor[] } : {}),
+  ...(r.parts_json ? { parts: JSON.parse(r.parts_json) as ParkedPart[] } : {}),
 });
 
 // --- durable inbound admission schema + row mapping (#180) -----------------

@@ -359,6 +359,9 @@ function bridgeCloseCode(error: unknown): number | undefined {
   return undefined;
 }
 
+/** The command `text` starts with, if it starts like one. */
+export const slashCommandName = (text: string): string | undefined => /^\/(\S+)/.exec(text)?.[1];
+
 export class AgentRuntime {
   private readonly profile: AgentAdapter;
   private readonly logger: Logger;
@@ -2420,7 +2423,7 @@ export class AgentRuntime {
 
   /** True when `text` starts with a slash command this session's agent advertised. */
   advertisesCommand(text: string): boolean {
-    const name = /^\/(\S+)/.exec(text)?.[1];
+    const name = slashCommandName(text);
     return name !== undefined && this.commandNames.has(name);
   }
 

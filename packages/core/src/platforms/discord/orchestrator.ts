@@ -75,7 +75,7 @@ import type {
   MessageAttachment,
   SessionRecord,
 } from "../chat-adapter.js";
-import { AgentRuntime, type AgentEventHandler, type PromptOutcome } from "../../agents/agent-runtime.js";
+import { AgentRuntime, slashCommandName, type AgentEventHandler, type PromptOutcome } from "../../agents/agent-runtime.js";
 import {
   isRemoteRecoverySnapshot,
   type BridgeSlotHealth,
@@ -123,7 +123,8 @@ import type { WakeManager } from "../../core/wake/manager.js";
 import type { WakeEvent, WakeScheduleRequest } from "../../core/wake/types.js";
 import type { ParkedPromptManager } from "../../core/parked-prompts/manager.js";
 import { QUEUED_BATCH_COMPONENT, queuedBatchActions, parseQueuedBatchAction } from "../../core/parked-prompts/controls.js";
-import type { ParkedKind, ParkedPrompt } from "../../core/parked-prompts/types.js";
+import type { ParkedKind, ParkedPart, ParkedPrompt } from "../../core/parked-prompts/types.js";
+import { splitAtCommand } from "../../core/parked-prompts/split.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
   saveParkedAttachment,
@@ -631,6 +632,9 @@ export interface ChannelQueueHealth {
   unsettledDispatchCount: number;
   unsettledDispatchIds: string[];
 }
+
+/** The waiting row an Interrupt button releases, and what of it stays waiting. */
+type ReleasedBatch = Pick<ParkedPrompt, "id" | "revision"> & { rest?: ParkedPrompt };
 
 interface ChannelQueueFence {
   channelId: string;
@@ -2695,7 +2699,7 @@ export class Orchestrator {
   }
 
   /** Commands wait for admission, not for the agent's eventual completion. */
-  async submitUserMessage(msg: IncomingMessage, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
+  async submitUserMessage(msg: IncomingMessage, batch?: ReleasedBatch): Promise<void> {
     let admit!: () => void;
     let refuse!: (cause: unknown) => void;
     const admitted = new Promise<void>((resolve, reject) => { admit = resolve; refuse = reject; });
@@ -2704,7 +2708,7 @@ export class Orchestrator {
     await admitted;
   }
 
-  private async handleIncomingMessage(msg: IncomingMessage, recovered?: InboundAdmission, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
+  private async handleIncomingMessage(msg: IncomingMessage, recovered?: InboundAdmission, batch?: ReleasedBatch): Promise<void> {
     if (!msg.messageId) return this.handleAdmittedUserMessage(msg);
     const key = this.queueChannelRef(msg.channel.id, msg.channel.platform);
     const previous = this.userAdmissionTails.get(key) ?? Promise.resolve();
@@ -2731,7 +2735,7 @@ export class Orchestrator {
   }
 
   private async handleAdmittedUserMessage(msg: IncomingMessage, recovered?: InboundAdmission,
-    releaseInterruptAdmission?: () => void, batch?: Pick<ParkedPrompt, "id" | "revision">): Promise<void> {
+    releaseInterruptAdmission?: () => void, batch?: ReleasedBatch): Promise<void> {
     // Refuse before interrupt/queue admission can change existing work.
     if (!msg.userMessageAction && await this.tryConsumeConfigEditorRiderUpload(msg)) return;
     if (!recovered) {
@@ -2760,7 +2764,8 @@ export class Orchestrator {
       admissionId = msg.messageId;
       if (accepted.parked) {
         // The Interrupt button runs the waiting messages; /interrupt replaces them.
-        await this.editParkedNotice(accepted.parked, batch
+        if (batch?.rest) await this.editParkedNotice(batch.rest, this.queuedNoticeText(msg.channel, this.parkedHost(batch.rest)));
+        else await this.editParkedNotice(accepted.parked, batch
           ? "⏭️ Interrupted — your waiting messages were moved to the front."
           : "🚫 Cancelled — an Interrupt message replaced what was waiting, so it will not run.");
         await this.cleanupParkedAttachments(accepted.parked).catch((err) =>
@@ -6376,6 +6381,7 @@ export class Orchestrator {
         await waitForHost(host);
         prompt += await opts.stageFiles(host, () => waitForHost(host));
       }
+      if (opts.agentCommand && rt.advertisesCommand(opts.agentCommand)) prompt = opts.agentCommand;
       const outcome = await runPrompt(rt);
       if (outcome === "timeout") {
         return settle({
@@ -8275,6 +8281,8 @@ export class Orchestrator {
         channelRef: msg.channel.id, parentRef: msg.channel.parentId ?? null, location, kind: "user_queue",
         prompt: [msg.text, note].filter(Boolean).join("\n\n"), authorId: author.id, authorName: author.name,
         authors: msg.authors ?? [author], attachments,
+        parts: [{ id: contributionId, text: [msg.text, note].filter(Boolean).join("\n\n"), author,
+          commandable: !msg.authors && !msg.attachments?.length }],
         noticeMessageId: null, createdUtc: now, ...(msg.deliveryChannel ? { deliveryChannel: msg.deliveryChannel } : {}),
       }, { messageId: msg.messageId, platform: msg.channel.platform, channelRef: msg.channel.id,
         parentRef: msg.channel.parentId, sessionRecordId: record.id, authorId: msg.authorId,
@@ -8313,6 +8321,19 @@ export class Orchestrator {
       if (!this.store.getInbound(msg.messageId)) await deleteParkedAttachmentDir(this.config.DATA_DIR, contributionId);
       throw error;
     }
+  }
+
+  /**
+   * Whether a queued message is a command: the typed-message rules, judged on
+   * the list the thread's current session saved, since it may not be running.
+   */
+  private queuedCommandTest(platform: string, channelRef: string): (part: ParkedPart) => boolean {
+    const record = this.store.getByChannel(platform, channelRef);
+    const saved = record && this.store.readConfig(record).advertisedCommands;
+    const names = saved && saved.sessionId === record.acpSessionId ? saved.names : [];
+    return part => part.commandable && names.includes(slashCommandName(part.text) ?? "")
+      && ![part.author, part.releasedBy].some(a => a && isRestrictedParticipant(
+        a.id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS));
   }
 
   private queuedNoticeText(channel: ChannelRef, host: string): string {
@@ -8367,14 +8388,16 @@ export class Orchestrator {
       return;
     }
     // Whoever presses the button joins the contributors, so it can only narrow the limits.
-    const written = parkedAuthors(batch);
-    const text = written.length === 1 && written[0]!.id !== evt.userId
-      ? `${authorLabel(written[0]!)}\n${quoteLabels(batch.prompt)}` : batch.prompt;
-    const input = { messageId, channel: { platform: batch.platform, id: batch.channelRef,
-      ...(batch.parentRef ? { parentId: batch.parentRef } : {}) },
-      authorId: evt.userId, authorName: evt.userName, authorIsBot: false, text,
-      authors: mergeAuthors(written, [{ id: evt.userId, name: evt.userName ?? null }]),
-      deliveryChannel: batch.deliveryChannel };
+    const presser = { id: evt.userId, name: evt.userName ?? null };
+    const release = (text: string, writers: TurnAuthor[]) => ({ messageId,
+      channel: { platform: batch.platform, id: batch.channelRef,
+        ...(batch.parentRef ? { parentId: batch.parentRef } : {}) },
+      authorId: evt.userId, authorName: evt.userName, authorIsBot: false,
+      text: writers.length === 1 && writers[0]!.id !== evt.userId
+        ? `${authorLabel(writers[0]!)}\n${quoteLabels(text)}` : text,
+      authors: mergeAuthors(writers, [presser]),
+      deliveryChannel: batch.deliveryChannel });
+    const input = release(batch.prompt, parkedAuthors(batch));
     if (action.action === "cancel") {
       const record = this.router.ensureSessionRecord({ platform: batch.platform, channelRef: batch.channelRef,
         ...(batch.parentRef ? { parentRef: batch.parentRef } : {}), cwd: this.config.REPOS_ROOT });
@@ -8391,14 +8414,27 @@ export class Orchestrator {
       await evt.replyEphemeral("Cancelled the waiting messages. Nothing else was changed.");
       return;
     }
-    const attachments = await Promise.all(batch.attachments.map(async file => {
+    // A command takes its own turn, so only up to the first one moves to the front.
+    // A host that is away keeps one waiting row, so nothing is split off for it.
+    const { head, rest, command } = this.wouldParkForOfflineBridge(input) ? { head: batch, rest: undefined, command: false }
+      : splitAtCommand({ ...batch, parts: batch.parts?.map(part =>
+          part.author.id === evt.userId ? part : { ...part, releasedBy: presser }) },
+        this.queuedCommandTest(batch.platform, batch.channelRef));
+    // A command stays its writer's own message: text in front of it would stop the agent reading it.
+    const released = command
+      ? { ...input, authorId: head.authorId, authorName: head.authorName ?? evt.userName, text: head.prompt, authors: undefined }
+      : rest ? release(head.prompt, mergeAuthors(head.parts!.map(part => part.author))) : input;
+    const attachments = await Promise.all(head.attachments.map(async file => {
       const bytes = (await loadParkedAttachmentBytes(this.config.DATA_DIR, batch.id, file, true))!;
       return { filename: file.storageName ?? file.filename, contentType: file.mime, size: bytes.length,
         ...(file.voiceSourceUrl ? { voiceSourceUrl: file.voiceSourceUrl } : {}),
         ...(file.authorName ?? batch.authorName ? { speakerName: (file.authorName ?? batch.authorName)! } : {}),
         url: `data:${file.mime};base64,${bytes.toString("base64")}` };
     }));
-    await this.submitUserMessage({ ...input, attachments, userMessageAction: "interrupt" }, batch);
+    await this.submitUserMessage({ ...released, attachments, userMessageAction: "interrupt" },
+      { id: batch.id, revision: batch.revision,
+        // A new id: the old card's buttons and the released turn's job must not apply to it.
+        ...(rest ? { rest: { ...rest, id: randomUUID(), revision: 1 } } : {}) });
     await evt.replyEphemeral("Interrupt accepted — your waiting messages go next.");
   }
 
@@ -8680,15 +8716,19 @@ export class Orchestrator {
       ...(parked.parentRef ? { parentRef: parked.parentRef } : {}),
       cwd: this.config.REPOS_ROOT,
     });
-    const authors = parkedAuthors(parked);
+    // A command takes its own turn: this admits up to it, and the rest goes on waiting.
+    const split = splitAtCommand(parked, this.queuedCommandTest(parked.platform, parked.channelRef));
+    const head = split.head;
+    const rest = split.rest && { ...split.rest, id: randomUUID(), revision: 1 };
+    const authors = parkedAuthors(head);
     const responder = this.limitingAuthor(authors);
     const files: NonNullable<DispatchSpec["files"]> = [];
     const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
-    for (const a of parked.attachments) {
+    for (const a of head.attachments) {
       const bytes = isVoiceNoteAttachment({ filename: a.filename, contentType: a.mime })
         ? await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a) : null;
       if (bytes) {
-        const from = a.authorName ?? parked.authorName;
+        const from = a.authorName ?? head.authorName;
         voiceNotes.push({ filename: a.filename, contentType: a.mime, size: bytes.length,
           ...(a.voiceSourceUrl ? { voiceSourceUrl: a.voiceSourceUrl } : {}),
           ...(from ? { speakerName: from } : {}),
@@ -8697,7 +8737,7 @@ export class Orchestrator {
       }
       // The turn reads and writes these; one it can't read suspends it with the cause.
       files.push({ filename: a.filename, storageName: a.storageName ?? a.filename, storageId: a.storageId ?? parked.id,
-        ...(authors.length > 1 ? { authorName: a.authorName ?? parked.authorName ?? "unknown" } : {}) });
+        ...(authors.length > 1 ? { authorName: a.authorName ?? head.authorName ?? "unknown" } : {}) });
     }
 
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
@@ -8710,8 +8750,9 @@ export class Orchestrator {
     const startedText = queued ? "Your waiting messages have started."
       : reconnected ? `**${hostLabel}** is back. Your waiting message has started.`
       : `Your waiting message has started on **${hostLabel}**.`;
+    // With messages left over, the card stays theirs.
     if (parked.noticeMessageId) {
-      await this.editParkedNotice(parked, `▶️ ${startedText}`);
+      if (!rest) await this.editParkedNotice(parked, `▶️ ${startedText}`);
     } else {
       try {
         await this.sendResultCard(target, "▶️ Started", startedText, PARKED_COLOR);
@@ -8754,9 +8795,10 @@ export class Orchestrator {
       target: parked.channelRef,
       targetPlatform: parked.platform,
       ...(parked.deliveryChannel ? { deliveryChannel: parked.deliveryChannel } : {}),
-      prompt: parked.prompt || (voiceNotes.length ? "_Queued voice note:_" : files.length ? "_Queued file:_" : ""),
+      prompt: head.prompt || (voiceNotes.length ? "_Queued voice note:_" : files.length ? "_Queued file:_" : ""),
+      ...(split.command ? { agentCommand: true } : {}),
       ...(files.length ? { files } : {}),
-      ...(voiceNotes.length ? { voiceNotes: { speakerLabel: parked.authorName ?? "user", attachments: voiceNotes } } : {}),
+      ...(voiceNotes.length ? { voiceNotes: { speakerLabel: head.authorName ?? "user", attachments: voiceNotes } } : {}),
       authors,
       ...(responder === UNKNOWN_AUTHOR_ID ? {} : { responderUserId: responder }),
       session: "live",
@@ -8766,7 +8808,8 @@ export class Orchestrator {
       correlationId: parked.id,
       createdUtc: new Date().toISOString(),
     };
-    const admitted = this.store.admitParkedBatch(parked, spec, consume);
+    const admitted = this.store.admitParkedBatch(parked, spec,
+      rest ? () => { consume(); this.store.upsertParked(rest); } : consume);
     if (!admitted) {
       const updated = this.store.getParked(parked.id);
       if (updated) await this.fireParked(updated, consume, holdingQueue);
@@ -8775,6 +8818,7 @@ export class Orchestrator {
     try { await enqueueDispatchSpec(this.config.DATA_DIR, admitted); }
     catch (err) { this.logger.warn({ err, id: spec.id }, "trigger dispatch admitted; ingress publication failed"); }
     await this.cleanupParkedAttachments(parked).catch(() => {});
+    if (rest) await this.editParkedNotice(rest, this.queuedNoticeText(target, host));
     this.logger.info(
       { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: host },
       "parked: fired (dispatch enqueued)"
@@ -11010,6 +11054,8 @@ export class Orchestrator {
       try {
         result = await this.injectTurn(record, promptForExecution, {
           session: effectiveSession,
+          // A started turn resumes with its own words.
+          ...(spec.agentCommand && !isResume ? { agentCommand: spec.prompt } : {}),
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
           ...(effectiveSession === "isolated" ? { cwd: isolatedWorkerCwd! } : {}),
           ...(workerProfile ? { profile: workerProfile } : {}),

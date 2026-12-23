@@ -184,6 +184,22 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     expect(pending(h)).toBeNull();
   });
 
+  it("does not replay a failed message after the batch queued behind it (#1327)", async () => {
+    const h = await fixture(platform);
+    let fail!: (error: Error) => void;
+    const bind = vi.spyOn(h.host as any, "bindThreadRecord")
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    void h.message("broken", "FAILS").catch(() => {});
+    await wait(() => expect(bind).toHaveBeenCalled());
+    await queueBehind(h, "WAITS");
+    fail(new Error("setup failed"));
+    await runFiredBatch(h);
+    expect(h.prompts[0]).not.toContain("FAILS");
+    // A pending row is what the next boot replays.
+    await wait(() => expect(h.store.listInboundNonterminal(h.channel.id).filter(row => row.state === "pending")).toEqual([]));
+    expect(h.posted.some(post => (post as { text?: string }).text?.includes("couldn't start: setup failed"))).toBe(true);
+  });
+
   it("does not count a row left behind by an earlier cancellation", async () => {
     const h = await fixture(platform);
     await earlierTurn(h);

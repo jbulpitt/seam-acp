@@ -3691,6 +3691,15 @@ export class Orchestrator {
       if (!a && !scheduledAttempt && msg.messageId && queueFence && this.queueFenceCurrent(queueFence)) {
         if (this.store.releaseUnstartedInbound(msg.messageId, queueFence.epoch, new Date().toISOString())) {
           this.failedSetups?.add(msg.messageId);
+          // A batch queued behind it runs now; replaying this one after a restart would run it out of order.
+          if (this.store.getParkedByChannel(msg.channel.platform, msg.channel.id)?.kind === "user_queue"
+            && !this.restartCutoff && !(err instanceof DispatchSuspendedError)) {
+            this.store.supersedeInbound(msg.messageId);
+            await this.adapter.sendMessage(msg.channel,
+              `⚠️ A message couldn't start: ${err instanceof Error ? err.message : String(err)}\n` +
+              "The messages queued after it run instead. Send it again if you still want it.")
+              .catch(noticeErr => this.logger.warn({ err: noticeErr, channel: msg.channel.id }, "replaced-message notice failed"));
+          }
         }
       }
       // Setup can fail before the streaming finalizer; persist genuine unsubmitted

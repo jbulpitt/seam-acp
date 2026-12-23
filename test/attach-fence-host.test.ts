@@ -148,16 +148,57 @@ describe("seam-attach while the host's bridge is reconnecting (#1394)", () => {
     expect(h.files()).toEqual([]);
   });
 
+  it("queues a later file behind one still being read after the host returns", async () => {
+    const h = away();
+    const read = h.hub.readHostFile.getMockImplementation()!;
+    h.hub.readHostFile.mockImplementation(async (host: string, requested: string) => {
+      const found = await read(host, requested);
+      if (requested.endsWith("a.png")) await new Promise(resolve => setTimeout(resolve, 5_000));
+      return found;
+    });
+    const first = h.run("/tmp/a.png");
+    await vi.advanceTimersByTimeAsync(30_000);
+    await first;
+    h.reconnect();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await h.run("/tmp/b.png");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.files()).toEqual(["a.png", "b.png"]);
+    expect(h.texts()).toEqual(["_(`/tmp/a.png` will be posted here when **rhc** reconnects.)_"]);
+  });
+
   it.each([["in place", 5_000], ["after the reply went on", 60_000]])(
-    "says so when Seam restarts while waiting %s", async (_when, waited) => {
+    "says so at once when Seam shuts down while waiting %s, without holding the drain", async (_when, waited) => {
       const h = away();
       const run = h.run("/tmp/a.pdf");
       await vi.advanceTimersByTimeAsync(waited);
-      (h.self as any).suspendForRestart();
-      await vi.advanceTimersByTimeAsync(2_000);
+      const drain = h.self.quiesce({ timeoutMs: 10_000 });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await drain).drained).toBe(true);
       await run;
       expect(h.texts().at(-1)).toBe("_(couldn't read `/tmp/a.pdf` from the host: "
         + "Seam restarted while waiting for the host to reconnect; ask for the file again)_");
-      expect(h.self.pendingContinuationCount).toBe(0);
     });
+
+  it("does not wait in place while redelivering a saved reply at boot", async () => {
+    const h = away();
+    const now = new Date().toISOString();
+    h.store.admitInbound({ messageId: "p", platform: "discord", channelRef: h.channel.id, sessionRecordId: h.record.id,
+      authorId: "42", text: "Attach the report", createdUtc: now });
+    const attempts = h.store.turnAttempts;
+    attempts.registerOwner("previous-boot");
+    const attempt = attempts.claim({ id: "inbound-p", target: h.channel.id, prompt: "x", session: "live",
+      createdUtc: now }, "fixture", "previous-boot", "inbound");
+    attempts.bind(attempt, "saved-acp");
+    attempts.startPrompt(attempt);
+    attempts.complete(attempt, { id: attempt.id, target: h.channel.id, status: "completed", output: "done", finishedUtc: now });
+    attempts.prepareDelivery(attempt.id, h.channel.id, { kind: "message", text: "```seam-attach\n/tmp/a.pdf\n```" });
+    Object.assign(h.adapter, { findMessageByNonce: vi.fn(async () => ({ status: "absent" })) });
+    // The clock is stopped, so this would never return from a wait in place.
+    await (h.self as any).recoverInboundOutput();
+    expect(h.texts()).toEqual(["_(`/tmp/a.pdf` will be posted here when **rhc** reconnects.)_"]);
+    h.reconnect();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.files()).toEqual(["a.pdf"]);
+  });
 });

@@ -875,6 +875,8 @@ export class Orchestrator {
   private readonly restartAbort = new AbortController();
   /** Per thread, the files still waiting for their host, in order. */
   private readonly lateAttaches = new Map<string, Promise<void>>();
+  /** Replies being redelivered at boot, which must not wait for a host: running turns re-attach after them. */
+  private readonly redeliveredAtBoot = new WeakSet<DispatchSpec>();
   /** Raw text of each streaming reply, so a restart can hand over what was never posted. */
   private readonly turnText = new Map<string, { chunks: string[]; links: string[]; seq?: number }>();
   private turnTextSettled?: () => void;
@@ -885,7 +887,6 @@ export class Orchestrator {
    * Synchronous durable winner before teardown is allowed to reject prompts. */
   suspendForRestart(): void {
     this.restartCutoff = true;
-    this.restartAbort?.abort(new Error("Seam restarted while waiting for the host to reconnect; ask for the file again"));
     // Before anything detaches: leave the rest on the bridge, and save what was read.
     for (const [id, heard] of this.turnText) {
       const recovery = this.store.turnAttempts.get(id)?.remoteRecovery;
@@ -3523,6 +3524,8 @@ export class Orchestrator {
    */
   closeAdmission(): void {
     this.stopIntake();
+    // Before anything drains: a file waiting for its host would hold the drain open.
+    this.restartAbort?.abort(new Error("Seam restarted while waiting for the host to reconnect; ask for the file again"));
     if (this.gatewayClosed) return;
     this.gatewayClosed = true;
     this.logger.info(
@@ -17396,6 +17399,7 @@ export class Orchestrator {
         }
         if (occurrence.settled && this.store.turnAttempts.isDeliveryDispositionTerminal(attempt.id)) continue;
         this.store.scheduledOccurrences.settle(attempt.id);
+        this.redeliveredAtBoot.add(attempt.spec);
         try {
           await this.deliverScheduledCompletion(occurrence, attempt);
         } catch (err) {
@@ -17422,6 +17426,7 @@ export class Orchestrator {
       if (!row || row.channelRef !== a.spec.target) continue;
       const channel = this.inboundMessage(row).channel;
       if (await this.checkResumePreconditions(channel) !== "ok") continue;
+      this.redeliveredAtBoot.add(a.spec);
       try {
         const resolution = await this.recoverRecordedDelivery(a, channel);
         if (resolution === "deferred") continue;
@@ -20446,19 +20451,21 @@ export class Orchestrator {
       } catch (err) {
         return failed(err);
       }
-      // Behind a file that is already waiting for this host, don't hold the reply a second time.
-      const waitHere = this.lateAttaches?.has(channel.id) && !hub.isBridgeReady(host) ? 0 : ATTACH_INLINE_WAIT_MS;
-      const outcome = await deliver(waitHere);
+      // Behind a file still waiting in this thread, this one goes to the back of that line.
+      const ahead = this.lateAttaches?.get(channel.id);
+      const atBoot = opts.turnOrigin !== undefined && this.redeliveredAtBoot?.has(opts.turnOrigin);
+      const outcome = ahead ? "away" : await deliver(atBoot ? 0 : ATTACH_INLINE_WAIT_MS);
       if (outcome === "done") return;
       if (outcome === "away") {
         const where = this.parkedHostLabel(host);
-        await this.adapter
+        if (!ahead || !hub.isBridgeReady(host)) await this.adapter
           .sendMessage(channel, `_(\`${reqPath}\` will be posted here when **${where}** reconnects.)_${note}`)
           .catch(err => this.logger.warn({ err, reqPath }, "seam-attach waiting notice failed to post"));
         const until = Date.now() + ATTACH_WAIT_MS - ATTACH_INLINE_WAIT_MS;
         const next: Promise<void> = (this.lateAttaches.get(channel.id) ?? Promise.resolve()).then(async () => {
           const late = await deliver(Math.max(0, until - Date.now()));
           if (late === "done") return;
+          if (late === "local" && isLocalLocation(host)) return this.attachFromDisk(channel, reqPath, preferredRoot, sendFile, opts);
           await failed(new Error(late === "away"
             ? `**${where}** did not reconnect within ${ATTACH_WAIT_MS / 60_000} minutes`
             : `**${where}** returned no file`));
@@ -20470,6 +20477,13 @@ export class Orchestrator {
         return;
       }
     }
+    await this.attachFromDisk(channel, reqPath, preferredRoot, sendFile, opts);
+  }
+
+  private async attachFromDisk(channel: ChannelRef, reqPath: string, preferredRoot: string | null | undefined,
+    sendFile: (file: Parameters<NonNullable<ChatAdapter["sendFile"]>>[1]) => Promise<unknown>,
+    opts: { notice?: string; onUnsent?: () => void }): Promise<void> {
+    const note = opts.notice ? `\n\n${opts.notice}` : "";
     const resolved = await this.resolveAllowedHostFile(reqPath, {
       preferredRoot: preferredRoot || null,
     });

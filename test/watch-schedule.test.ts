@@ -1,5 +1,5 @@
 import { testSessionRouter } from "./helpers/session-fixture.js";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,8 @@ import { SessionStore } from "../packages/core/src/core/session-store.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
 import type { SessionRecord } from "../packages/core/src/core/types.js";
 import type { WatchCreateRequest } from "../packages/core/src/core/watch/types.js";
+import { evaluateWatch } from "../packages/core/src/core/watch/evaluate.js";
+import { WatchManager } from "../packages/core/src/core/watch/manager.js";
 import {
   WATCH_MIN_INTERVAL_SECONDS,
   WATCH_MAX_INTERVAL_SECONDS,
@@ -205,5 +207,62 @@ describe("Orchestrator.createWatch host (#1373)", () => {
 
   it("records no host for other kinds", () => {
     expect(made({ kind: "http", spec: "https://ci/status", host: "b" }).host).toBeUndefined();
+  });
+});
+
+describe("an expired watch reports its last check's error (#1373)", () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** Sweep a remote file watch once per host state, then past its expiry; returns the notice. */
+  async function expired(states: Array<"offline" | "missing">) {
+    vi.useFakeTimers();
+    const orch = makeOrch();
+    const res = orch.createWatch(record(), req({ kind: "file", spec: "/srv/out.txt", host: "b" }));
+    expect(res.ok).toBe(true);
+    let state = states[0];
+    let notice = "";
+    const manager = new WatchManager({
+      store,
+      logger: silent,
+      evaluate: (watch) => evaluateWatch(watch, { enabled: false, allowlist: [] }, async () => {
+        if (state === "offline") throw new Error('bridge "b" is not connected');
+        return null;
+      }),
+      onFire: async () => {},
+      onExpire: async (watch, consume) => {
+        notice = (orch as any).watchExpiryHarnessProvenance(watch).join("\n");
+        consume();
+      },
+      onStopped: async () => {},
+    });
+    for (state of states) {
+      await manager.sweep();
+      vi.advanceTimersByTime(61_000);
+    }
+    vi.advanceTimersByTime(3_600_000);
+    await manager.sweep();
+    return notice;
+  }
+
+  const error = 'The last check failed: could not check /srv/out.txt on b: bridge "b" is not connected';
+
+  it("for a host that was never reached", async () => {
+    const notice = await expired(["offline", "offline"]);
+    expect(notice).toContain("It was NEVER checked");
+    expect(notice).toContain(error);
+    expect(notice).not.toContain("did not occur");
+  });
+
+  it("for a host that became unreachable later", async () => {
+    const notice = await expired(["missing", "offline"]);
+    expect(notice).toContain("after that is unknown");
+    expect(notice).toContain(error);
+    expect(notice).not.toContain("did not occur");
+  });
+
+  it("not once a later check succeeded", async () => {
+    const notice = await expired(["offline", "missing"]);
+    expect(notice).toContain("did not occur");
+    expect(notice).not.toContain("The last check failed");
   });
 });

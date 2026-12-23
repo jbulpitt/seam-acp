@@ -418,7 +418,12 @@ export class BridgeHub {
   /** Size and mtime of a path on a host, or null when nothing is there. Throws when the host could not look. */
   async statHostFile(bridgeId: string, requested: string): Promise<{ size: number; mtimeMs: number } | null> {
     const result = (await this.rpc(bridgeId, "readAttachment", { hostPath: true, statPath: requested }, undefined,
-      { timeoutMs: WATCH_STAT_TIMEOUT_MS })) as { stat?: { size?: unknown; mtimeMs?: unknown } | null };
+      { timeoutMs: WATCH_STAT_TIMEOUT_MS }).catch((err: Error) => {
+      // Only a bridge that does not know `statPath` asks for a path.
+      if (err.message !== "path required") throw err;
+      throw new Error(`bridge "${normalizeLocation(bridgeId)}" is too old for file watches (path required)`,
+        { cause: err });
+    })) as { stat?: { size?: unknown; mtimeMs?: unknown } | null };
     if (result.stat === null) return null;
     const { size, mtimeMs } = result.stat ?? {};
     if (typeof size !== "number" || typeof mtimeMs !== "number") {

@@ -69,6 +69,8 @@ export interface WatchEvent {
    *  signature (`exists:size:mtime`), or an http `status:len` / `matched`. Null
    *  before the first check establishes a baseline. */
   lastObserved: string | null;
+  /** Why the latest check failed; cleared by one that succeeds. */
+  lastError?: string;
   /** Absolute UTC instant the watch expires (ISO 8601). Mandatory (D4). */
   expiresAtUtc: string;
   /** Session that registered the watch (its session id). Provenance only. */

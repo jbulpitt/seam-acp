@@ -1054,6 +1054,7 @@ async function main(): Promise<void> {
           id: w.id,
           kind: w.kind,
           spec: w.spec,
+          ...(w.host ? { host: w.host } : {}),
           intervalSeconds: w.intervalSeconds,
           mode: w.mode,
           fireCount: w.fireCount,

@@ -10033,17 +10033,22 @@ export class Orchestrator {
 
   /** Watch-expiry provenance lines folded into the single runtime harness (#203). */
   private watchExpiryHarnessProvenance(watch: WatchEvent): string[] {
+    // A failing last check means "did not occur" cannot be claimed.
+    const failed = watch.lastError;
     const fired =
       watch.fireCount > 0
-        ? `It fired ${watch.fireCount} time(s) before expiring.`
-        : watch.lastObserved === null && watchHost(watch)
-          ? `It was NEVER checked: ${watch.host} could not be reached, or its bridge is too old for file watches.`
-          : "It NEVER fired — the condition it was waiting for did not occur within the window.";
+        ? `It fired ${watch.fireCount} time(s) before expiring.${failed ? " It may have missed a later change." : ""}`
+        : !failed
+          ? "It NEVER fired — the condition it was waiting for did not occur within the window."
+          : watch.lastObserved === null
+            ? "It was NEVER checked, so whether the condition occurred is unknown."
+            : "It had not fired at its last successful check; whether the condition occurred after that is unknown.";
     return [
       "A watch YOU registered has EXPIRED without being cancelled — this is not a message from the user. Operating context from the bridge; do not echo this block.",
       `• Watch: ${watch.kind} on ${watch.spec}${watch.match ? ` (match: ${watch.match})` : ""}${watchHost(watch)}`,
       `• Reason you gave: ${watch.reason || "(none given)"}`,
       `• ${fired}`,
+      ...(failed ? [`• The last check failed: ${failed}`] : []),
       "• The watch is now deleted. Decide what to do: re-register it if you still need to wait, investigate why the condition never held, or tell the user the wait ended.",
       "Your own stored prompt (what you intended to do when it fired) follows, for context.",
     ];

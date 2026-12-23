@@ -142,7 +142,7 @@ describe("host file tools use the calling agent's host (#1299)", () => {
 
     await expect(hub.statHostFile("b", "/srv/out.txt")).resolves.toEqual({ size: 3, mtimeMs: 9 });
     await expect(hub.statHostFile("b", "/srv/out.txt")).resolves.toBeNull();
-    await expect(hub.statHostFile("b", "/srv/out.txt")).rejects.toThrow("path required");
+    await expect(hub.statHostFile("b", "/srv/out.txt")).rejects.toThrow("too old for file watches (path required)");
     await expect(hub.statHostFile("b", "/srv/out.txt")).rejects.toThrow("invalid file status");
     expect(rpc.mock.calls[0]!.slice(0, 3)).toEqual(["b", "readAttachment", { hostPath: true, statPath: "/srv/out.txt" }]);
   });

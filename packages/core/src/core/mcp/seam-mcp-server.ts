@@ -334,6 +334,7 @@ export interface SeamMcpServerDeps {
     id: string;
     kind: string;
     spec: string;
+    host?: string;
     intervalSeconds: number;
     mode: string;
     fireCount: number;

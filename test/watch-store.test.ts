@@ -153,3 +153,13 @@ describe("SessionStore.pinWatchHosts (#1373)", () => {
     expect(http.lastObserved).toBe("200:5");
   });
 });
+
+describe("SessionStore watch check errors (#1373)", () => {
+  it("keeps the latest check's error until a check succeeds", () => {
+    store.upsertWatch(makeWatch());
+    store.markWatchChecked("watch-1", "2026-01-01T00:00:00.000Z", null, "bridge \"b\" is not connected");
+    expect(store.getWatch("watch-1")!.lastError).toBe('bridge "b" is not connected');
+    store.markWatchChecked("watch-1", "2026-01-01T00:00:15.000Z", "absent");
+    expect(store.getWatch("watch-1")!.lastError).toBeUndefined();
+  });
+});

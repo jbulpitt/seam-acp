@@ -388,7 +388,7 @@ export class SessionStore {
     }
     this.migrateWakeFireOnStartup();
     this.migrateRestrictedColumns();
-    this.migrateWatchHost();
+    this.migrateWatchColumns();
     this.migrateInboxPriority();
     this.presets = new PresetRepository(this.db);
     try { this.db.exec("ALTER TABLE sessions ADD COLUMN name_prefix TEXT"); } catch { /* exists */ }
@@ -931,10 +931,12 @@ export class SessionStore {
     }
   }
 
-  /** Additive: a file watch records the host it looks on. */
-  private migrateWatchHost(): void {
+  /** Additive: a file watch's host, and why a watch's latest check failed. */
+  private migrateWatchColumns(): void {
     const columns = this.db.prepare<[], { name: string }>("PRAGMA table_info(watches)").all();
-    if (!columns.some((c) => c.name === "host")) this.db.exec("ALTER TABLE watches ADD COLUMN host TEXT");
+    for (const name of ["host", "last_error"]) {
+      if (!columns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE watches ADD COLUMN ${name} TEXT`);
+    }
   }
 
   /**
@@ -6053,10 +6055,10 @@ export class SessionStore {
 
   /** Record an evaluation: set the last-checked time and the new change-detection
    *  snapshot (both without touching fire bookkeeping). */
-  markWatchChecked(id: string, checkedUtc: string, observed: string | null): void {
+  markWatchChecked(id: string, checkedUtc: string, observed: string | null, error?: string): void {
     this.db
-      .prepare("UPDATE watches SET last_checked_utc = ?, last_observed = ? WHERE id = ?")
-      .run(checkedUtc, observed, id);
+      .prepare("UPDATE watches SET last_checked_utc = ?, last_observed = ?, last_error = ? WHERE id = ?")
+      .run(checkedUtc, observed, error ?? null, id);
   }
 
   /** A non-terminal `each` fire: bump the counter and stamp the fire time. */
@@ -7325,6 +7327,7 @@ interface WatchRow {
   created_utc: string;
   restricted: number;
   host: string | null;
+  last_error: string | null;
 }
 
 const mapWatch = (r: WatchRow): WatchEvent => ({
@@ -7335,6 +7338,7 @@ const mapWatch = (r: WatchRow): WatchEvent => ({
   kind: r.kind as WatchEvent["kind"],
   spec: r.spec,
   ...(r.host ? { host: r.host } : {}),
+  ...(r.last_error ? { lastError: r.last_error } : {}),
   match: r.match_expr,
   intervalSeconds: r.interval_seconds,
   prompt: r.prompt,

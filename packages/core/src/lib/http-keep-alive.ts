@@ -8,9 +8,6 @@ export const KEEP_ALIVE_TIMEOUT_MS = 310_000;
 
 export function keepIdleConnections(server: Server): void {
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
-  server.headersTimeout = KEEP_ALIVE_TIMEOUT_MS + 5_000;
-  // Node swaps these two limits if headersTimeout is the larger.
-  server.requestTimeout = KEEP_ALIVE_TIMEOUT_MS + 10_000;
 }
 
 /**

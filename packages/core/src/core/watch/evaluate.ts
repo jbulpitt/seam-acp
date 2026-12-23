@@ -16,6 +16,7 @@
  */
 import { stat } from "node:fs/promises";
 import { spawn } from "node:child_process";
+import { isLocalLocation } from "../location.js";
 import type { WatchEvent, WatchEvalResult } from "./types.js";
 import {
   WATCH_HTTP_TIMEOUT_MS,
@@ -49,16 +50,38 @@ export function isCommandAllowed(spec: string, policy: WatchCommandPolicy): bool
   return policy.allowlist.some((c) => c.trim() === wanted);
 }
 
+/** Look at a path on another host: null when nothing is there, throws when the host could not look. */
+export type StatOnHost = (host: string, path: string) => Promise<{ size: number; mtimeMs: number } | null>;
+
+const fileSignature = (st: { size: number; mtimeMs: number }): string =>
+  `exists:${st.size}:${Math.floor(st.mtimeMs)}`;
+
 /** `file` — existence / size / mtime change against the last observation. The
  *  first check establishes a baseline (records the signature, does not fire), so
  *  "wait for this file to appear/change" fires on the *next* differing check. */
-async function evalFile(watch: WatchEvent): Promise<WatchEvalResult> {
+async function evalFile(watch: WatchEvent, statOnHost?: StatOnHost): Promise<WatchEvalResult> {
+  const remote = !isLocalLocation(watch.host);
   let signature: string;
-  try {
-    const st = await stat(watch.spec);
-    signature = `exists:${st.size}:${Math.floor(st.mtimeMs)}`;
-  } catch {
-    signature = "absent";
+  if (remote) {
+    try {
+      if (!statOnHost) throw new Error("no bridge hub");
+      const st = await statOnHost(watch.host!, watch.spec);
+      signature = st ? fileSignature(st) : "absent";
+    } catch (err) {
+      // Not "absent": nothing was seen, so the baseline stands.
+      return {
+        fired: false,
+        eventText: "",
+        observed: watch.lastObserved,
+        error: `could not check ${watch.spec} on ${watch.host}: ${(err as Error).message}`,
+      };
+    }
+  } else {
+    try {
+      signature = fileSignature(await stat(watch.spec));
+    } catch {
+      signature = "absent";
+    }
   }
   if (watch.lastObserved === null) {
     // Baseline — record without firing.
@@ -68,7 +91,7 @@ async function evalFile(watch: WatchEvent): Promise<WatchEvalResult> {
     return {
       fired: true,
       eventText: clampEventText(
-        `File ${watch.spec} changed: ${watch.lastObserved} → ${signature}`
+        `File ${watch.spec}${remote ? ` on ${watch.host}` : ""} changed: ${watch.lastObserved} → ${signature}`
       ),
       observed: signature,
     };
@@ -241,11 +264,12 @@ async function evalCommand(
  */
 export async function evaluateWatch(
   watch: WatchEvent,
-  policy: WatchCommandPolicy
+  policy: WatchCommandPolicy,
+  statOnHost?: StatOnHost
 ): Promise<WatchEvalResult> {
   switch (watch.kind) {
     case "file":
-      return evalFile(watch);
+      return evalFile(watch, statOnHost);
     case "http":
       return evalHttp(watch);
     case "command":

@@ -1227,6 +1227,7 @@ async function main(): Promise<void> {
   // sweeper. The command source is gated by config (D8): the evaluator re-checks
   // WATCH_COMMAND_ENABLED + the allowlist as a backstop to registration-time
   // refusal, so a command watch persisted before the flag flipped won't run.
+  store.pinWatchHosts(channelRef => resolveThreadLocation(config, channelRef));
   const watchManager = new WatchManager({
     store,
     logger: logger.child({ mod: "watch" }),
@@ -1234,6 +1235,9 @@ async function main(): Promise<void> {
       evaluateWatch(watch, {
         enabled: config.WATCH_COMMAND_ENABLED,
         allowlist: config.WATCH_COMMAND_ALLOWLIST,
+      }, async (host, file) => {
+        if (!bridgeHub) throw new Error("bridge hub is not available");
+        return bridgeHub.statHostFile(host, file);
       }),
     onFire: (watch, eventText, consume) => orchestrator.fireWatch(watch, eventText, consume),
     onExpire: (watch, consume) => orchestrator.fireWatchExpiry(watch, consume),

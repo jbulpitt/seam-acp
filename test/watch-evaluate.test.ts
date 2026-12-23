@@ -168,3 +168,46 @@ describe("evaluateWatch — command source (D8 guard, #60)", () => {
     expect(r.fired).toBe(false);
   });
 });
+
+describe("evaluateWatch — a file on another host (#1373)", () => {
+  /** Sweep the watch once per host state, carrying the baseline as the manager does. */
+  async function sweeps(states: Array<"offline" | "missing" | "present">, spec = "/srv/out.txt") {
+    let watch = makeWatch({ kind: "file", spec, host: "b" });
+    const results = [];
+    for (const state of states) {
+      const result = await evaluateWatch(watch, OFF, async (host, file) => {
+        expect([host, file]).toEqual(["b", spec]);
+        if (state === "offline") throw new Error('bridge "b" is not connected');
+        return state === "present" ? { size: 3, mtimeMs: 1000.5 } : null;
+      });
+      watch = { ...watch, lastObserved: result.observed };
+      results.push(result);
+    }
+    return results;
+  }
+
+  it("fires when the file appears on that host", async () => {
+    const [baseline, fired] = await sweeps(["missing", "present"]);
+    expect(baseline).toMatchObject({ fired: false, observed: "absent" });
+    expect(fired).toMatchObject({ fired: true, observed: "exists:3:1000" });
+    expect(fired!.eventText).toContain("on b changed: absent");
+  });
+
+  it("looks on that host even when the controller has the same path", async () => {
+    const [baseline] = await sweeps(["missing"], process.execPath);
+    expect(baseline!.observed).toBe("absent");
+  });
+
+  it("keeps waiting while the host cannot look, without calling the file missing", async () => {
+    const results = await sweeps(["present", "offline", "offline", "present"]);
+    expect(results.map((r) => r.fired)).toEqual([false, false, false, false]);
+    expect(results[1]).toMatchObject({ observed: "exists:3:1000" });
+    expect(results[1]!.error).toContain('bridge "b" is not connected');
+  });
+
+  it("takes its baseline from the first check that reaches the host", async () => {
+    const results = await sweeps(["offline", "missing", "present"]);
+    expect(results[0]).toMatchObject({ fired: false, observed: null });
+    expect(results[2]!.fired).toBe(true);
+  });
+});

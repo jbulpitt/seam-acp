@@ -33,6 +33,7 @@ import {
 } from "./config-mutation.js";
 import type { SeamTokenRegistry } from "./mcp/token-registry.js";
 import { isLocalLocation, normalizeLocation } from "./location.js";
+import { WATCH_STAT_TIMEOUT_MS } from "./watch/types.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -412,6 +413,18 @@ export class BridgeHub {
       filename: typeof result.filename === "string" ? result.filename : "file",
       size: result.size,
     };
+  }
+
+  /** Size and mtime of a path on a host, or null when nothing is there. Throws when the host could not look. */
+  async statHostFile(bridgeId: string, requested: string): Promise<{ size: number; mtimeMs: number } | null> {
+    const result = (await this.rpc(bridgeId, "readAttachment", { hostPath: true, statPath: requested }, undefined,
+      { timeoutMs: WATCH_STAT_TIMEOUT_MS })) as { stat?: { size?: unknown; mtimeMs?: unknown } | null };
+    if (result.stat === null) return null;
+    const { size, mtimeMs } = result.stat ?? {};
+    if (typeof size !== "number" || typeof mtimeMs !== "number") {
+      throw new Error(`bridge "${normalizeLocation(bridgeId)}" returned an invalid file status`);
+    }
+    return { size, mtimeMs };
   }
 
   async writeHostFile(

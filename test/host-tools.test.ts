@@ -102,6 +102,19 @@ describe("bridge host operations", () => {
     expect(result.signal).toMatch(/^SIG/);
   });
 
+  it("reports a path's size and time, or that nothing is there, without reading it", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "seam-host-stat-"));
+    dirs.push(dir);
+    const file = path.join(dir, "out.txt");
+    await fs.writeFile(file, "abc");
+    const check = (statPath: string) =>
+      dispatchBridgeRpc("readAttachment", { hostPath: true, statPath }, undefined, context(dir));
+
+    await expect(check(file)).resolves.toEqual({ stat: { size: 3, mtimeMs: (await fs.stat(file)).mtimeMs } });
+    await expect(check(dir)).resolves.toMatchObject({ stat: { size: expect.any(Number) } });
+    await expect(check(path.join(dir, "missing"))).resolves.toEqual({ stat: null });
+  });
+
   it("round-trips binary bytes through unrestricted attachment paths", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "seam-host-copy-"));
     dirs.push(dir);

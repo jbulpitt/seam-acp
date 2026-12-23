@@ -136,6 +136,12 @@ async function dispatchAdapter(
 ): Promise<unknown> {
   const cwd = str(params.cwd) ?? ctx.cwd;
 
+  // `statPath`, not `path`: an older bridge refuses it ("path required") without reading anything.
+  if (method === "readAttachment" && params.hostPath === true && typeof params.statPath === "string") {
+    const stat = await fsp.stat(path.resolve(cwd, params.statPath)).catch(() => undefined);
+    return { stat: stat ? { size: stat.size, mtimeMs: stat.mtimeMs } : null };
+  }
+
   if (method === "readAttachment" && params.hostPath === true) {
     const requested = str(params.path) ?? str(params.filename);
     if (!requested) throw new Error("path required");

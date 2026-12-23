@@ -45,11 +45,13 @@ const req = (over: Partial<WatchCreateRequest> = {}): WatchCreateRequest => ({
 });
 
 /** Build an Orchestrator with a config whose command-watch policy we control. */
-function makeOrch(config: { WATCH_COMMAND_ENABLED?: boolean; WATCH_COMMAND_ALLOWLIST?: string[] } = {}) {
+function makeOrch(config: { WATCH_COMMAND_ENABLED?: boolean; WATCH_COMMAND_ALLOWLIST?: string[];
+  threadPresets?: Map<string, { location: string }> } = {}) {
   return new Orchestrator({
     logger: silent,
     config: {
       DATA_DIR: dir,
+      threadPresets: config.threadPresets,
       WATCH_COMMAND_ENABLED: config.WATCH_COMMAND_ENABLED ?? false,
       WATCH_COMMAND_ALLOWLIST: config.WATCH_COMMAND_ALLOWLIST ?? [],
     } as any,
@@ -182,5 +184,26 @@ describe("Orchestrator.createWatch guards (#60)", () => {
     orch.createWatch(record(), req({ reason: "b" }));
     expect(orch.listWatches("discord", "thread-1")).toHaveLength(2);
     expect(orch.listWatches("discord", "thread-other")).toHaveLength(0);
+  });
+});
+
+describe("Orchestrator.createWatch host (#1373)", () => {
+  const made = (over: Partial<WatchCreateRequest>, threadPresets?: Map<string, { location: string }>) => {
+    const res = makeOrch({ ...(threadPresets ? { threadPresets } : {}) }).createWatch(record(), req({ kind: "file", spec: "/srv/out.txt", ...over }));
+    if (!res.ok) throw new Error(res.error);
+    return store.getWatch(res.watchId)!;
+  };
+
+  it("records the calling agent's host on a file watch", () => {
+    expect(made({ host: "b" }).host).toBe("b");
+  });
+
+  it("falls back to the thread's host when the caller's is unknown", () => {
+    expect(made({}, new Map([["thread-1", { location: "b" }]])).host).toBe("b");
+    expect(made({}).host).toBe("local");
+  });
+
+  it("records no host for other kinds", () => {
+    expect(made({ kind: "http", spec: "https://ci/status", host: "b" }).host).toBeUndefined();
   });
 });

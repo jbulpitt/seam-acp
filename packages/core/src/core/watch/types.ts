@@ -43,6 +43,8 @@ export interface WatchEvent {
   kind: WatchKind;
   /** The observed target: a file path, a URL, or a command string. */
   spec: string;
+  /** Host a `file` watch looks on: the one its agent ran on when it was made. */
+  host?: string;
   /** Kind-specific match config. For `http`: `"status:NNN"` (fire when the
    *  response status equals NNN) or a body regex (fire when the body matches).
    *  Absent ⇒ default change-detection. Unused for `file`/`command`. */
@@ -84,6 +86,8 @@ export interface WatchEvent {
 export interface WatchCreateRequest {
   kind: WatchKind;
   spec: string;
+  /** Host of the calling agent, set by Seam and never from tool arguments. */
+  host?: string;
   match?: string;
   intervalSeconds: number;
   prompt: string;
@@ -156,6 +160,9 @@ export const WATCH_MAX_FIRES_PER_THREAD_PER_HOUR = 30;
 /** Timeout for a single `http` probe (ms). A slow endpoint must not wedge the
  *  sweep. */
 export const WATCH_HTTP_TIMEOUT_MS = 10_000;
+
+/** Timeout for one file check on another host (ms). The sweep is sequential. */
+export const WATCH_STAT_TIMEOUT_MS = 5_000;
 
 /** Timeout for a single `command` probe (ms). */
 export const WATCH_COMMAND_TIMEOUT_MS = 10_000;

@@ -15769,6 +15769,8 @@ export class Orchestrator {
     const recordedChunks = [...adoptedChunks];
     let adoptedText = "";
     let collectOnly = false;
+    let catchingUp = false;
+    const attachedFiles = new Set<string>();
     let adoptedRenderer: StreamingMessageRenderer | undefined;
     const adoptedPanel = this.attemptStatusPanel(attempt);
     if (adoptedPanel) this.attemptStatusPanels.set(attempt.id, adoptedPanel);
@@ -15788,6 +15790,11 @@ export class Orchestrator {
         {
           logger: this.logger.child({ thread: target.id, turn: attempt.id }),
           handleFence: async (fence, notice) => {
+            if (fence.lang === ATTACH_FENCE_LANG) {
+              // Text may repeat when its place in the result is unknown; a file must not.
+              if (catchingUp && attachedFiles.has(fence.content.trim())) return true;
+              attachedFiles.add(fence.content.trim());
+            }
             fenceCounter += 1;
             await this.emitClosedFence(target, fence, fenceCounter, {
               turnOrigin: attempt.spec,
@@ -15805,7 +15812,8 @@ export class Orchestrator {
             if (event.severity === "error") await this.adapter.sendMessage(target, `❗ ${formatAgentNotice(event)}`);
             return;
           case "agent-text":
-            adoptedText += event.text;
+            // The bridge's result has no link text, so it would never match there.
+            if (!event.fromLink) adoptedText += event.text;
             renderer.feed(event.text);
             return;
           case "tool-start":
@@ -15911,6 +15919,7 @@ export class Orchestrator {
         const start = adoptedText ? result.text.indexOf(adoptedText, through) : through;
         if (start >= 0) through = start + adoptedText.length;
         const unseen = result.text.slice(through);
+        catchingUp = start < 0;
         if (unseen) adoptedRenderer.feed(!adoptedText && recordedChunks.length === 0 && binding.modelFallbackNotice
           ? `${binding.modelFallbackNotice}\n\n${unseen}` : unseen);
         collectOnly = true;

@@ -4,7 +4,7 @@ import { AttachmentBuilder, EmbedBuilder, MessageFlags } from "discord.js";
 import type { ComponentEvent, IncomingMessage, ChannelRef } from "../../platforms/chat-adapter.js";
 import type { CatalogBinding } from "../../core/model-catalog/service.js";
 import { LOCAL_LOCATION, parseAgentAtLocation } from "../../core/location.js";
-import { configSetRequestError, CONFIG_SET_FIELD_NAMES, FOLDER_BOUND_NOTE, type ConfigSetFieldName, type ConfigSetRequest } from "../../core/config-apply-plan.js";
+import { configSetRequestError, CONFIG_SET_FIELD_NAMES, type ConfigSetFieldName, type ConfigSetRequest } from "../../core/config-apply-plan.js";
 import { configTarget, configOverrideFields, formatOverrideCounts, type ConfigDefaultField } from "../../core/config-target.js";
 import { FAST_MODE_RESET_NOTICE, fastModeCostWarning } from "../../core/fast-mode.js";
 import { catalogEffortChoices } from "../../platforms/discord/catalog-view.js";
@@ -1007,8 +1007,7 @@ export class ConfigUi {
     if (validated.prepared.kind === "json") {
       await i.reply((applied.pending && !request.rebuild
         ? "Config saved; applies when the current reply finishes."
-        : "Config replaced; next turn starts a fresh runtime.") +
-        (applied.startsFresh && !request.rebuild ? ` ${FOLDER_BOUND_NOTE}` : "") + rebuildNote);
+        : "Config replaced; next turn starts a fresh runtime.") + rebuildNote);
       return;
     }
     const changed = request.supplied.map((name) => `\`${name}\``).join(", ");
@@ -1016,7 +1015,6 @@ export class ConfigUi {
       `Updated ${changed}. Effective: ${configSetSummary(applied.effective, this.ports.repoDisplay)}.` +
         (applied.pending && !request.rebuild ? " Saved; applies when the current reply finishes."
           : applied.restartRequested ? " Next turn uses the new runtime configuration." : "") +
-        (applied.startsFresh && !request.rebuild ? ` ${FOLDER_BOUND_NOTE}` : "") +
         rebuildNote
     );
   }

@@ -55,13 +55,6 @@ process.stdin.on("data", (chunk) => {
         }, 20);
       } else reply();
     } else if (message.method === "session/load") {
-      // Antigravity's rule: a saved session loads only from the folder it started in.
-      const bound = process.env.FAKE_AGENT_SESSION_CWD;
-      if (bound && message.params.cwd !== bound) {
-        const details = `AGY session ${message.params.sessionId} belongs to cwd ${bound}`;
-        send({ id: message.id, error: { code: -32602, message: details, data: { details } } });
-        continue;
-      }
       if (process.env.FAKE_AGENT_WRITER_LOCK) {
         let writer;
         try { writer = JSON.parse(fs.readFileSync(process.env.FAKE_AGENT_WRITER_LOCK, "utf8")); } catch {}
@@ -93,6 +86,13 @@ process.stdin.on("data", (chunk) => {
         process.stderr.write(`${details}\n`);
         setTimeout(() => send({ id: message.id,
           error: { code: -32603, message: "Internal error", data: { details } } }), 20);
+        continue;
+      }
+      if (process.env.FAKE_AGENT_SESSION_CWD && message.params.cwd !== process.env.FAKE_AGENT_SESSION_CWD) {
+        // AGY's refusal of a conversation from another folder, as its adapter shapes it.
+        const details = `AGY session ${message.params.sessionId} belongs to cwd ${process.env.FAKE_AGENT_SESSION_CWD}`;
+        send({ id: message.id, error: { code: -32602, message: "Invalid params",
+          data: { errorKind: "session_gone", agentId: "codex", sourceKind: "session_cwd", details } } });
         continue;
       }
       if (process.env.FAKE_AGENT_LOAD_FAILURE && fs.existsSync(process.env.FAKE_AGENT_LOAD_FAILURE)) {

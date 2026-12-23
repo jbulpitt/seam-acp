@@ -789,7 +789,6 @@ export function makeAgyProfile(opts: {
     effort: { mechanism: "modelBaked", levels: [] },
     runtime: runtime.descriptor,
     sessionMetaCodec: "unknown",
-    sessionsBoundToCwd: true,
     errorClassifier: "agy",
     classifyError(error: unknown) {
       return classifyAndAttach(error, classifyAgyError(error, agentId));
@@ -1515,7 +1514,9 @@ class AgyAgent implements Agent {
     }
     if (persisted.cwd && persisted.cwd !== params.cwd) {
       const detail = `AGY session ${params.sessionId} belongs to cwd ${persisted.cwd}`;
-      throw RequestError.invalidParams(this.errorData("invalid_request", { details: detail }), detail);
+      // Nothing was sent. The controller starts fresh in the new folder (#1302).
+      throw RequestError.invalidParams(this.errorData("session_gone",
+        { details: detail, sourceKind: "session_cwd" }), detail);
     }
     const mcpServers = params.mcpServers?.length ? params.mcpServers : this.defaultMcpServers;
     const mcpHome = await prepareAgyMcpHome(params.sessionId, mcpServers, this.context.realGemini, this.context.mcpHomeRoot);

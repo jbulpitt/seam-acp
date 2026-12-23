@@ -1036,12 +1036,6 @@ export class SessionRouter {
     await pending.applying;
   }
 
-  /** This agent cannot load a saved conversation from another folder, so a folder change replaces it. */
-  cwdChangeStartsFresh(before: ConfigDescription, after: ConfigDescription): boolean {
-    return before.cwd?.value !== after.cwd?.value
-      && this.getProfile(after.agent.value, after.location.value)?.sessionsBoundToCwd === true;
-  }
-
   /** The shared idle transition for a saved selection, including retained adoption. */
   async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false): Promise<void> {
     const after = this.describeConfig(record);
@@ -1079,13 +1073,10 @@ export class SessionRouter {
     }
 
     if (cwdChanged) {
-      if (keepSessionOnCwdChange && !this.cwdChangeStartsFresh(before, after)) {
-        await this.invalidate(record.id, { clearAcpSession: false, clearStartFailure: true });
-      } else {
-        await this.invalidate(record.id, { clearAcpSession: true, clearStartFailure: true,
-          bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
-          operatorIntent: "replace-session" });
-      }
+      if (keepSessionOnCwdChange) await this.invalidate(record.id, { clearAcpSession: false, clearStartFailure: true });
+      else await this.invalidate(record.id, { clearAcpSession: true, clearStartFailure: true,
+        bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: "saved cwd changed" },
+        operatorIntent: "replace-session" });
       return;
     }
 

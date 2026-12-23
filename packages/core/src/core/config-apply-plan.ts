@@ -59,9 +59,6 @@ export interface ConfigApplySettings {
   resolveRequestedRepoPath?: (channel: ChannelRef, requested: string, location: string) => Promise<string>;
 }
 
-export const FOLDER_BOUND_NOTE =
-  "This agent can't carry a conversation to another folder, so the next turn starts a fresh one.";
-
 export const CONFIG_SET_FIELD_NAMES = [
   "agent",
   "model",
@@ -751,8 +748,7 @@ export class ConfigApplyPlan {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean;
-      startsFresh?: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean }
     | { ok: false; message: string; rollbackError: string }
   > {
     if (prepared.kind === "overlay") {
@@ -786,10 +782,8 @@ export class ConfigApplyPlan {
         await this.runtime.applySavedSelection(current, before, { keepSessionOnCwdChange: true });
         if (opts.applyName) await this.identityEffects.flush(record.id);
         const committed = this.store.get(record.id) ?? current;
-        const effective = this.router.describeConfig(committed);
-        return { ok: true, record: committed, effective, restartRequested: false,
-          pending: this.selectionPending(committed, before),
-          startsFresh: Boolean(source.acpSessionId) && this.router.cwdChangeStartsFresh(before, effective) };
+        return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false,
+          pending: this.selectionPending(committed, before) };
       } catch (err) {
         const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
         this.store.upsert(source, { source: "ConfigApplyPlan.applyPreparedConfigSet",
@@ -910,8 +904,7 @@ export class ConfigApplyPlan {
       mutationStarted = false;
       if (opts.applyName) await this.identityEffects.flush(committed.id);
       return { ok: true, record: committed, effective, restartRequested,
-        pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id),
-        startsFresh: Boolean(sessionBefore.acpSessionId) && this.router.cwdChangeStartsFresh(before, effective) };
+        pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id) };
     } catch (err) {
       let rollbackError = "";
       try {
@@ -1085,12 +1078,8 @@ export class ConfigApplyPlan {
       );
     }
 
-    const hadSession = Boolean((this.store.get(record.id) ?? record).acpSessionId);
     await this.runtime.applySavedSelection(this.store.get(record.id) ?? record, before, { reload: true, keepSessionOnCwdChange: true });
     if (this.router.hasPendingRuntimeTransition(record.id)) notes.push("Settings saved; applies when the current reply finishes.");
-    if (hadSession && this.router.cwdChangeStartsFresh(before, this.router.describeConfig(this.store.get(record.id) ?? record))) {
-      notes.push(FOLDER_BOUND_NOTE);
-    }
 
     this.settings!.store.presets.recordApplication(record.id, preset);
     await this.identityEffects.flush(record.id);

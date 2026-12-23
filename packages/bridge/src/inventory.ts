@@ -469,7 +469,6 @@ export function inventoryFromAdapters(
       brand: adapter.brand, requestedContextTier: adapter.requestedContextTier,
       effort: adapter.effort ?? null, fastMode: adapter.fastMode ?? null,
       restrictDiscordAccess: adapter.restrictDiscordAccess,
-      sessionsBoundToCwd: adapter.sessionsBoundToCwd ?? false,
       mcpServersAtSpawn: adapter.mcpServersAtSpawn ?? false, submissionSignals: adapter.submissionSignals ?? null,
       claudeSessionOptions: adapter.claudeSessionOptions,
     };

@@ -146,7 +146,7 @@ export const UNKNOWN_AGENT_IDENTITY: AgentExecutionIdentity = {
 /** Portable ACP client capabilities published by the process-owning host. */
 export type AgentClientMetadata = Pick<AgentAdapter,
   "displayName" | "defaultModel" | "brand" | "requestedContextTier" |
-  "restrictDiscordAccess" | "mcpServersAtSpawn" | "sessionsBoundToCwd" |
+  "restrictDiscordAccess" | "mcpServersAtSpawn" |
   "claudeSessionOptions" | "errorClassifier" | "sessionMetaCodec"
 > & Partial<AgentExecutionIdentity> & {
   /** Wire null preserves explicit absence across JSON; omitted is legacy. */
@@ -234,8 +234,6 @@ export interface AgentAdapter extends AgentExecutionIdentity {
    * during resume and can leave a restored session without callable tools.
    */
   readonly mcpServersAtSpawn?: boolean;
-  /** A saved session only loads from the folder it started in. */
-  readonly sessionsBoundToCwd?: boolean;
   /** Supported, opt-in SDK feed. Absent is explicitly unknown, never rejection. */
   readonly submissionSignals?: "claude_sdk";
   readonly claudeSessionOptions?: {

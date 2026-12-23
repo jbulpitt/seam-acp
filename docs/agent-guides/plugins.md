@@ -292,6 +292,11 @@ age cutoff, and defaults, named bundles and schedules are unchanged. Read all
 pages before Apply. Results distinguish saved changes, pending/next-acquisition
 runtime application and failures, retaining the underlying cause.
 
+An apply that takes longer than 10 seconds answers with the preview ID and keeps
+running; read the pages again for results. Apply does not wait for thread
+renames, which Discord can hold for minutes. A controller restart stops an apply
+in progress; its pages then read started/unconfirmed, so preview again.
+
 For example, `/seamadmin threads preview scope:channel scope-id:<project-id>
 role:worker target-effort:high` previews high effort for that project's eligible
 workers while keeping their agents and models. The MCP equivalent is

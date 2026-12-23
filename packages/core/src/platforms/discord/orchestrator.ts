@@ -1192,7 +1192,7 @@ export class Orchestrator {
       },
     });
 
-    const threadReconfigure = new ThreadReconfiguration({ config: this.config, store: this.store, router: this.router, adapter: this.adapter,
+    const threadReconfigure = new ThreadReconfiguration({ config: this.config, store: this.store, router: this.router, adapter: this.adapter, logger: this.logger,
       plan: () => this.getConfigApplyPlan(), runtime: () => this.getRuntimeTransition(),
       allowed: (actor, parent) => Orchestrator.canEditChannelPreset(this.config, actor.id, parent),
       busy: ref => {

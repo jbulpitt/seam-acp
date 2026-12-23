@@ -537,7 +537,10 @@ function migration(h: ReturnType<typeof harness>, options: { rebuild?: boolean; 
     return error;
   };
   let failures = options.signInFailsFirst ? 1 : 0;
-  const restoreOverlay = vi.fn(() => { h.described.agent.value = "claude"; return { ok: true }; });
+  const restoreOverlay = vi.fn((): { ok: boolean; error?: string } => {
+    h.described.agent.value = "claude";
+    return { ok: true };
+  });
   const migrate = vi.fn(async () => {
     // The real step refuses to run over a switch that already happened.
     if (h.described.agent.value !== "claude") {
@@ -571,14 +574,13 @@ async function runContinuation(h: ReturnType<typeof harness>) {
   await h.watcher.start(); await h.watcher.drain(); h.watcher.stop();
 }
 
-/** The bound session is gone at resume; a fresh one is `fresh-acp`. Error shape: claude-agent-acp 0.119. */
+/** The bound session is gone at resume; a fresh one is `fresh-acp`. */
 function loseSavedSession(h: ReturnType<typeof harness>) {
   const router = (h.orch as unknown as { router: { getOrStartRuntime(
     record: { acpSessionId: string }, recovery?: unknown): Promise<AgentRuntime> } }).router;
   router.getOrStartRuntime = async (record, recovery) => {
     if (recovery || record.acpSessionId) {
-      const gone = new RequestError(-32002, "Resource not found",
-        { sessionId: "1f0c2b3a-4d5e-4f60-8a9b-0c1d2e3f4a5b" });
+      const gone = RequestError.resourceNotFound("1f0c2b3a-4d5e-4f60-8a9b-0c1d2e3f4a5b");
       attachErrorClassification(gone, classifyClaudeError(gone));
       throw gone;
     }
@@ -691,6 +693,22 @@ describe("#1298 migrate_self parked on sign-in", () => {
     expect(h.store.turnAttempts.get(m.spec.id)).toMatchObject({ state: "suspended", acpSessionId: "fixture-acp",
       stalledReason: expect.stringContaining("not run without its history") });
     expect(manifests(h)).toBe(1);
+    h.store.close();
+  });
+
+  it.each([false, true])("shows a failed rollback on the sign-in card (rebuild=%s)", async rebuild => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const m = migration(h, { rebuild, signInFailsFirst: true });
+    const failed = "Overlay rollback failed: fixture disk full";
+    if (rebuild) m.restoreOverlay.mockReturnValueOnce({ ok: false, error: "fixture disk full" });
+    else {
+      // The real switch appends a failed rollback to its own error text.
+      const cause = new Error("Authentication required");
+      attachErrorClassification(cause, { agentId: "codex", errorKind: "auth_required" });
+      m.migrate.mockResolvedValueOnce({ ok: false, error: `Authentication required ${failed}`, cause });
+    }
+    await expect(h.orch.dispatchInjectTurn(m.spec)).rejects.toMatchObject(parked);
+    expect(h.messages.some(text => text.includes("Cause: ") && text.includes(failed))).toBe(true);
     h.store.close();
   });
 

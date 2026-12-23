@@ -110,11 +110,8 @@ function matchClaudeError(ctx: ClassifyContext): AdapterErrorClassification | Ad
     return classified(agentId, acpKind, { details: message, sourceKind: acpKind });
   }
   const session = /^Resource not found: ([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.exec(message);
-  // claude-agent-acp 0.119 names the missing session only in the data.
-  const named = message === "Resource not found"
-    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(data?.sessionId));
-  if (ctx.errorCode === -32002 && (named || session && session[0] === message
-      && (!data || !("uri" in data) || data.uri === session[1]))) {
+  if (ctx.errorCode === -32002 && session && session[0] === message
+      && (!data || !("uri" in data) || data.uri === session[1])) {
     return classifySharedRuntimeError(ctx)
       ?? classified(agentId, "session_gone", { details: message });
   }

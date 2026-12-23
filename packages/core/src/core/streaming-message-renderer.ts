@@ -151,6 +151,16 @@ export class StreamingMessageRenderer {
     await this.flushQueue.idle();
   }
 
+  /** Post what is buffered, closing an open fence, so the next feed starts on its own. */
+  async breakOff(): Promise<void> {
+    const open = this.fenceStream.forceClose();
+    if (open) {
+      void this.commitBuffer();
+      void this.emitFence(open);
+    }
+    await this.flush();
+  }
+
   /** Feed one chunk of streamed agent text. Runs it through the fence extractor
    *  and routes each ordered segment: prose into the flush pipeline, a fence-open
    *  commits the preceding prose, a fence-close re-emits the fence as its own

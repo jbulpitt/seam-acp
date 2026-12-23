@@ -428,6 +428,9 @@ order with `\n\n---\n\n` separators; files with the same filename stay distinct.
 When idle and the host is ready, the batch is claimed and runs once. An append
 that arrives after that claim starts a separate batch.
 
+The batch answers where its first message was sent. A message from another topic
+that joins it gets a short notice saying so.
+
 `/interrupt <prompt>` clears the pending user-message batch, cancels active work
 through the normal preemptive path and submits the replacement in the same ACP
 session. Offline replacements are durable. Schedules, wakes, handoffs and inbox

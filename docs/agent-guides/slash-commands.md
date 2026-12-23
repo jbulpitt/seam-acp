@@ -142,6 +142,10 @@ without interrupting active work. Contributions keep arrival order, separated
 by a blank line, `---`, and a blank line. An idle, ready session runs it once;
 new contributions after its claim form the next batch. Attachments are retained,
 including distinct files sharing a filename.
+A queued file is limited to 25 MB; one that cannot be kept is named in the
+thread and in the prompt, and the text is queued anyway. A batch from several
+people runs under the most restricted contributor's limits, and any of them may
+answer its questions.
 
 In the thread config editor, **Messages while busy** defaults to **Queue**:
 ordinary busy-session messages join that same batch. Choose **Interrupt** to

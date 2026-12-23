@@ -342,6 +342,16 @@ describe("Google Chat sessions use the existing host binding", () => {
     expect(h.hub.writeAttachment.mock.calls[0][3]).toEqual(Buffer.from("CHAT949_INCOMING_BYTES"));
   });
 
+  it("keeps a suspended turn's parked files through the boot sweep", async () => {
+    const h = await parkedWithFile();
+    h.hub.writeAttachment.mockRejectedValue(new Error("ENOSPC: no space left on device"));
+    h.reconnect(); await h.fired();
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("suspended")).toHaveLength(1));
+    expect(h.store.listParked()).toEqual([]);
+    await h.orch.sweepParkedFiles();
+    expect(h.stored()).toHaveLength(1);
+  });
+
   it("sweeps only the parked folders that no waiting row refers to", async () => {
     const h = await parkedWithFile();
     const waiting = h.stored();

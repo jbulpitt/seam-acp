@@ -33,8 +33,6 @@ function makeStore(initial: ParkedPrompt[]) {
   const deletes: string[] = [];
   const store = {
     listParked: () => [...rows.values()],
-    listParkedByLocation: (location: string) =>
-      [...rows.values()].filter((p) => p.location === location),
     deleteParked: (id: string) => {
       deletes.push(id);
       rows.delete(id);
@@ -153,6 +151,26 @@ describe("ParkedPromptManager (#88)", () => {
     });
     await m.rehydrate();
     expect(fired).toEqual(["a"]);
+  });
+
+  it("delivers by the host the row would run on now, not the one it was parked for", async () => {
+    const { store } = makeStore([
+      makeParked({ id: "moved", channelRef: "t1", location: "office" }),
+      makeParked({ id: "left", channelRef: "t2", location: "mac" }),
+    ]);
+    const fired: string[] = [];
+    const m = new ParkedPromptManager({
+      store,
+      hub: makeHub({ ready: new Set(["mac"]) }),
+      hostOf: (p) => p.channelRef === "t1" ? "mac" : "office",
+      onFire: async (p, consume) => {
+        fired.push(p.id);
+        consume();
+      },
+      logger: silentLogger,
+    });
+    await m.fireLocation("mac");
+    expect(fired).toEqual(["moved"]);
   });
 
   it("onBridgeReady delivers parked rows for that host", async () => {

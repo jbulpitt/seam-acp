@@ -2610,7 +2610,8 @@ export class Orchestrator {
       admissionId = msg.messageId;
       if (accepted.parked) {
         await this.editParkedNotice(accepted.parked, "🚫 Cancelled — an explicit interrupt is replacing this batch.");
-        await this.cleanupParkedAttachments(accepted.parked);
+        await this.cleanupParkedAttachments(accepted.parked).catch((err) =>
+          this.logger.warn({ err, batch: accepted.parked!.id }, "interrupted batch file cleanup failed"));
       }
     }
 

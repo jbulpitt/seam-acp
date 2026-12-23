@@ -404,6 +404,23 @@ describe("park while remote bridge offline (#88)", () => {
     expect(fs.existsSync(path.join(parkedDir, "note.txt"))).toBe(true);
   });
 
+  it("leaves the row waiting when a move to a connected host is rolled back before admission", async () => {
+    const { orch, edited } = makeOrch({ ready: true });
+    store.upsertParked({
+      id: "park-back", platform: "discord", channelRef: "thread-1", parentRef: "channel-1",
+      location: "office", kind: "bridge_offline", prompt: "run me", authorId: "u", authorName: "Alex",
+      noticeMessageId: "notice-1", attachments: [], createdUtc: new Date().toISOString(),
+    });
+    // The thread is on connected "mac" when the fire starts and back on offline "office" mid-fire.
+    vi.spyOn(orch as any, "editParkedNotice").mockImplementationOnce(async () => {
+      (orch as any).config.threadPresets.set("thread-1", { location: "office" });
+    });
+    await orch.fireParked(store.getParked("park-back")!);
+    expect(store.getParked("park-back")).not.toBeNull();
+    expect(store.turnAttempts.list("pending")).toEqual([]);
+    expect(edited.join(" ")).toContain("waiting for host **office**");
+  });
+
   it("manager + ready event fires the parked row", async () => {
     const { orch } = makeOrch({ ready: false });
     await (orch as any).handleIncomingMessage(userMsg());

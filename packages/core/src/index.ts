@@ -1626,7 +1626,7 @@ async function main(): Promise<void> {
               connectedAt: conn?.connectedAt,
               ...(conn ? { releaseSha: conn.releaseSha } : {}),
               agents,
-              waiting: store.countParkedByLocation(b.id),
+              waiting: store.listParked().filter((p) => orchestrator.parkedHost(p) === b.id).length,
             };
           });
         return {

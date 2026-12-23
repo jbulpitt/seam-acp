@@ -1062,10 +1062,11 @@ export class Orchestrator {
       adapter: this.adapter,
       logger: this.logger,
       currentUserId: (channelRef) => {
-        const id = this.currentAuthorIds.get(channelRef);
+        const id = this.currentAuthorId(channelRef);
         return id === UNKNOWN_AUTHOR_ID ? undefined : id;
       },
-      currentAnswerers: (channelRef) => this.turnAnswerers.get(channelRef)?.ids ?? [],
+      currentAnswerers: (channelRef) => this.turnAnswerers.get(channelRef)?.ids
+        ?? knownAuthorIds(this.reattachedAuthors(channelRef) ?? []),
       owner: async (row, response) => {
         const record = this.store.get(row.sessionRecordId);
         if (!record || record.acpSessionId !== row.acpSessionId) return {
@@ -5301,7 +5302,35 @@ export class Orchestrator {
    * trusts.
    */
   currentSpeaker(channelRef: string): string | undefined {
-    return this.currentSpeakerIds.get(channelRef);
+    const live = this.currentSpeakerIds.get(channelRef);
+    if (live) return live;
+    const authors = this.reattachedAuthors(channelRef);
+    const id = authors && this.limitingAuthor(authors);
+    return id && this.speaks(id) ? id : undefined;
+  }
+
+  /** Speaker identity can be off; a restriction applies either way. */
+  private speaks(id: string): boolean {
+    return this.config.SPEAKER_IDENTITY_ENABLED || isRestrictedParticipant(
+      id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
+  }
+
+  /** The thread's turn the bridge is still running after this controller stopped handling it. */
+  private reattachedTurn(channelRef: string): TurnAttempt | undefined {
+    // A turn running here has set its own people, or has none.
+    if (this.currentAuthorIds.has(channelRef) || this.activeLiveDispatch.has(this.queueChannelRef(channelRef))) return undefined;
+    const record = this.recordForChannel(channelRef);
+    if (!record?.acpSessionId) return undefined;
+    return [...this.store.turnAttempts.list("active"), ...this.store.turnAttempts.list("suspended")]
+      .filter(a => a.spec.session === "live" && a.remoteRecovery?.acpSessionId === record.acpSessionId
+        // A moved Space leaves the turn under its old home, which no longer has a session.
+        && (a.spec.target === channelRef || !this.recordForChannel(a.spec.target, a.spec.targetPlatform)))
+      .sort((a, b) => b.remoteRecovery!.delegatedUtc.localeCompare(a.remoteRecovery!.delegatedUtc))[0];
+  }
+
+  private reattachedAuthors(channelRef: string): readonly TurnAuthor[] | undefined {
+    const turn = this.reattachedTurn(channelRef);
+    return turn && this.dispatchAuthors(turn.spec);
   }
 
   private limitingAuthor(authors: readonly TurnAuthor[]): string {
@@ -5312,6 +5341,10 @@ export class Orchestrator {
   private dispatchAuthors(spec: DispatchSpec): readonly TurnAuthor[] | undefined {
     const row = spec.id.startsWith("inbound-") ? this.store.getInbound(spec.id.slice("inbound-".length)) : null;
     if (row) return row.authors ?? [{ id: row.authorId, name: row.authorName ?? null }];
+    // A live schedule runs as whoever created it.
+    if (spec.kind === "scheduled" && spec.session === "live") {
+      return [{ id: this.store.scheduledOccurrences.get(spec.id)?.row.createdBy || UNKNOWN_AUTHOR_ID, name: null }];
+    }
     return spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
   }
 
@@ -5319,11 +5352,8 @@ export class Orchestrator {
   private setTurnAuthors(channelRef: string, owner: string, authors: readonly TurnAuthor[]): void {
     const id = this.limitingAuthor(authors);
     this.currentAuthorIds.set(channelRef, id);
-    // A restriction applies with speaker identity off too.
-    if (this.config.SPEAKER_IDENTITY_ENABLED || isRestrictedParticipant(
-      id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS)) {
-      this.currentSpeakerIds.set(channelRef, id);
-    } else this.currentSpeakerIds.delete(channelRef);
+    if (this.speaks(id)) this.currentSpeakerIds.set(channelRef, id);
+    else this.currentSpeakerIds.delete(channelRef);
     this.turnAnswerers.set(channelRef, { owner, ids: knownAuthorIds(authors) });
   }
 
@@ -20222,7 +20252,10 @@ export class Orchestrator {
    * Independent of SPEAKER_IDENTITY_ENABLED. Null for injected turns.
    */
   currentAuthorId(channelRef: string): string | undefined {
-    return this.currentAuthorIds.get(channelRef);
+    const live = this.currentAuthorIds.get(channelRef);
+    if (live) return live;
+    const authors = this.reattachedAuthors(channelRef);
+    return authors && this.limitingAuthor(authors);
   }
 
   private choiceTurnOrigin(record: SessionRecord): DispatchSpec | undefined {
@@ -20231,11 +20264,8 @@ export class Orchestrator {
     }
     const active = this.activeLiveDispatch.get(record.channelRef);
     if (active) return this.store.turnAttempts.get(active)?.spec;
-    if (this.currentAuthorId(record.channelRef)) return undefined;
     // Adopted bridge turns keep their origin in the frozen attempt.
-    return this.store.turnAttempts.list("suspended").find(attempt =>
-      attempt.spec.session === "live" && attempt.spec.target === record.channelRef
-      && attempt.remoteRecovery?.acpSessionId === record.acpSessionId)?.spec;
+    return this.reattachedTurn(record.channelRef)?.spec;
   }
 
   async prepareReplyAudio(caller: McpInvocation, input: SpeechInput) {
@@ -20269,7 +20299,9 @@ export class Orchestrator {
       return attempt?.state === "active" && attempt.acpSessionId === caller.acpSessionId
         ? attempt.spec.responderUserId : undefined;
     }
-    return this.currentAuthorIds.get(caller.channelRef);
+    const turn = this.reattachedTurn(caller.channelRef);
+    if (turn?.source === "dispatch") return turn.spec.responderUserId;
+    return this.currentAuthorId(caller.channelRef);
   }
 
   /**

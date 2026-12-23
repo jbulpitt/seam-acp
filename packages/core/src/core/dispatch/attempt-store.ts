@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
-import type { DispatchResult, DispatchSpec } from "./types.js";
+import { reportBatchPrompt, type DispatchResult, type DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
 import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
@@ -335,6 +335,39 @@ export class TurnAttemptStore {
       delivery_abandoned_reason=COALESCE(delivery_abandoned_reason, ?), updated_utc=?
       WHERE id=? AND state='pending'`)
       .run(JSON.stringify(outcome), suppressedOnwardDeliveryReason(outcome), new Date().toISOString(), id).changes === 1);
+  }
+
+  /** Put waiting report-backs into the leader's turn. One transaction, so after
+   *  a crash either the leader carries their prompts or each still runs alone. */
+  batchReports(leaderId: string, memberIds: readonly string[]): TurnAttempt | null {
+    return this.db.transaction(() => {
+      const leader = this.get(leaderId);
+      if (leader?.state !== "pending" || leader.spec.reportBatch) return null;
+      const members = memberIds.map(id => this.get(id))
+        .filter((a): a is TurnAttempt => a?.state === "pending" && !a.spec.batchedInto);
+      if (members.length === 0) return null;
+      const write = this.db.prepare("UPDATE turn_attempts SET spec_json=?, updated_utc=? WHERE id=?");
+      const now = new Date().toISOString();
+      write.run(JSON.stringify({ ...leader.spec, reportBatch: members.map(a => a.id),
+        prompt: reportBatchPrompt([leader, ...members].map(a => a.spec.prompt)) }), now, leaderId);
+      for (const member of members) {
+        write.run(JSON.stringify({ ...member.spec, batchedInto: leaderId }), now, member.id);
+      }
+      return this.get(leaderId);
+    }).immediate();
+  }
+
+  /** Report-backs still waiting on the leader's turn. */
+  batchedWith(leaderId: string): TurnAttempt[] {
+    return this.readSelected(this.db.prepare(`SELECT id FROM turn_attempts
+      WHERE state='pending' AND json_extract(spec_json, '$.batchedInto')=? ORDER BY id`)
+      .all(leaderId) as { id: string }[]);
+  }
+
+  /** The leader never received the prompt: this report runs on its own again. */
+  unbatch(id: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET spec_json=json_remove(spec_json, '$.batchedInto'), updated_utc=?
+      WHERE id=? AND state='pending'`).run(new Date().toISOString(), id);
   }
 
   retireDeadOwners(): number {

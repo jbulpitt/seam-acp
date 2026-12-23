@@ -2116,6 +2116,11 @@ export class Orchestrator {
     const id = typeof channel === "string" ? channel : channel.id;
     const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
     if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
+    return this.hasUnfinishedInbound(platform, id);
+  }
+
+  /** A message's turn that has not ended, including one waiting for a person. */
+  private hasUnfinishedInbound(platform: string, id: string): boolean {
     return this.store.listInboundNonterminal(id).some(row => {
       if (row.platform !== platform || row.commandResult) return false;
       const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
@@ -8885,7 +8890,9 @@ export class Orchestrator {
   /** Admit the thread's waiting message for the caller, which holds its queue position. */
   private async admitWaitingMessage(channel: ChannelRef): Promise<void> {
     const parked = this.store.getParkedByChannel(channel.platform, channel.id);
-    if (!parked || this.intakeStopped || !this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) return;
+    // It stays held behind an unfinished turn, such as one waiting on a sign-in or Resume/Cancel.
+    if (!parked || this.intakeStopped || this.hasUnfinishedInbound(channel.platform, channel.id)
+      || !this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) return;
     try {
       await this.fireParked(parked, undefined, true);
     } catch (err) {

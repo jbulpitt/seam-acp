@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { userQueueFixture } from "./helpers/user-message-queue.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
+import * as owners from "../packages/core/src/core/dispatch/process-owner.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 
 type Fixture = Awaited<ReturnType<typeof userQueueFixture>>;
@@ -38,6 +39,22 @@ async function busyWithALine(h: Fixture) {
   job(h, 2); job(h, 3);
   const rest = h.watcher.tick();
   return async () => { h.active.resolve(); await Promise.all([first, rest]); await drain(h); };
+}
+
+/** A message's turn from an earlier boot, now waiting on Resume or Cancel. */
+function turnWaitingForAPerson(h: Fixture) {
+  const now = new Date().toISOString();
+  h.store.admitInbound({ messageId: "earlier", platform: h.channel.platform, channelRef: h.channel.id,
+    sessionRecordId: h.record.id, authorId: "42", text: "PARKED", createdUtc: now });
+  h.store.claimInbound("earlier", 0, now);
+  const spy = vi.spyOn(owners, "processOwner").mockReturnValue({ ...owners.processOwner()!, start: "0" });
+  h.store.turnAttempts.registerOwner("previous-boot");
+  spy.mockRestore();
+  const attempt = h.store.turnAttempts.claim({ id: "inbound-earlier", target: h.channel.id, prompt: "PARKED",
+    session: "live", kind: "parked", createdUtc: now }, "fixture", "previous-boot", "inbound");
+  h.store.turnAttempts.bind(attempt, "same-acp");
+  h.store.turnAttempts.startPrompt(attempt);
+  h.store.turnAttempts.markStalled("inbound-earlier", "owner registration is missing or unreadable");
 }
 
 describe.each(["discord", "google-chat"])("%s: a waiting message is the next turn (#1387)", platform => {
@@ -121,6 +138,21 @@ describe.each(["discord", "google-chat"])("%s: a waiting message is the next tur
     await wait(() => expect(h.prompts).toHaveLength(1));
     await drain(h);
     expect(turns(h)).toEqual(["TYPED_one", "REPORT_1+REPORT_2"]);
+  });
+
+  it("stays held behind a turn that waits for a person when a report arrives", async () => {
+    const h = await fixture(platform, { config: { SEAM_MIDTURN_REPLY_MODE: "queue" } });
+    turnWaitingForAPerson(h);
+    await h.command("q", "queue", "TYPED_waits");
+    await wait(() => expect(h.batchCard().panel.description).toContain("the turn ahead needs you"));
+
+    h.active.resolve();
+    job(h, 2);
+    await h.watcher.tick();
+    await h.watcher.drain();
+
+    expect(turns(h)).toEqual(["REPORT_2"]);
+    expect(h.store.getParkedByChannel(h.channel.platform, h.channel.id)?.prompt).toBe("TYPED_waits");
   });
 
   it("keeps its place across a restart", async () => {

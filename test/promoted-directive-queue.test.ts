@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { DispatchSuspendedError, enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { deferred, userQueueFixture } from "./helpers/user-message-queue.js";
 
 // #1347: a next-turn directive runs inside a report-back's queue position. That
@@ -81,8 +81,8 @@ async function reportBehindBlocker(f: Fixture) {
   return [blocked, tick];
 }
 
-async function directive(f: Fixture, id: string, label: string, second: number) {
-  await enqueue(f, id, label, second, { interrupt: { fresh: false } });
+async function directive(f: Fixture, id: string, label: string, second: number, extra: Partial<DispatchSpec> = {}) {
+  await enqueue(f, id, label, second, { interrupt: { fresh: false }, ...extra });
   const tick = f.h.watcher.tick();
   await vi.waitFor(() => expect(f.h.watcher.inFlightIdsForTarget(f.h.channel.id)).toContain(id));
   return { tick };
@@ -205,6 +205,29 @@ describe("a directive ahead of a report-back (#1347)", () => {
     await vi.waitFor(() => expect(f.h.store.turnAttempts.get("report")?.state).toBe("completed"));
     expect(f.h.store.turnAttempts.get("report")?.outcome?.error).toBeUndefined();
     await vi.waitFor(() => expect(f.host.channelQueues.has(f.h.channel.id)).toBe(false));
+  }, 15_000);
+
+  // The tick has already queued its own copy of the job behind the report.
+  it.each(["handoff", "parked"] as const)("does not start a retained %s job again", async kind => {
+    const f = await fixture("queue");
+    const inject = f.host.injectTurn;
+    let starts = 0;
+    f.host.injectTurn = async (record: unknown, prompt: string, opts: unknown) => {
+      if (!prompt.includes("URGENT_one")) return inject(record, prompt, opts);
+      starts++;
+      throw DispatchSuspendedError.defect("urgent", "the agent did not start");
+    };
+    const held = await reportBehindBlocker(f);
+    const urgent = await directive(f, "urgent", "URGENT_one", 1, { kind });
+
+    f.gap.resolve();
+    f.blocker.resolve();
+    await Promise.all([...held, urgent.tick]);
+    await f.h.watcher.drain();
+
+    expect(starts).toBe(1);
+    expect(f.h.store.turnAttempts.get("urgent")?.state).toBe("suspended");
+    await vi.waitFor(() => expect(f.h.store.turnAttempts.get("report")?.state).toBe("completed"));
   }, 15_000);
 
   // #1351: a refused row stays pending, and the promotion picked it again until the process exited.

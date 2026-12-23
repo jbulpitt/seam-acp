@@ -648,6 +648,7 @@ export class DispatchWatcher {
         .sort((a, b) => lineOrder(a.spec, b.spec) || a.id.localeCompare(b.id))[0];
       const claimed = !attempt || this.inFlight.has(attempt.id) ? null
         : await this.claimSpec(attempt.id, Symbol(attempt.id), this.fenceSequence, this.globalEpoch);
+      let used: ClaimOwnership | undefined;
       try {
         // Every way out passes here. Past the cutoff a refused row stays pending for the next
         // controller, so picking again would loop and returning would let the caller claim.
@@ -655,9 +656,12 @@ export class DispatchWatcher {
         if (!attempt) return;
         const owner = claimed?.owner ?? this.inFlight.get(attempt.id);
         if (!owner || !this.owns(owner)) return;
+        used = owner;
         await this.runSpec(attempt.id, owner.spec, owner, execute);
       } finally {
-        if (claimed && this.inFlight.get(claimed.spec.id) === claimed.owner) this.inFlight.delete(claimed.spec.id);
+        // This run uses up the claim, so a copy the tick queued behind the caller cannot start it again.
+        const spent = used ?? claimed?.owner;
+        if (spent && this.inFlight.get(spent.spec.id) === spent) this.inFlight.delete(spent.spec.id);
       }
     }
   }

@@ -2105,6 +2105,10 @@ export class Orchestrator {
     const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
     // Unclaimed: queued or awaiting boot recovery. A legacy `running` row is never replayed.
     if (!attempt) return row.state === "pending" && !this.failedSetups?.has(row.messageId);
+    return this.attemptFinishesUnaided(attempt);
+  }
+
+  private attemptFinishesUnaided(attempt: TurnAttempt): boolean {
     if (attempt.state !== "suspended") return attempt.state !== "cancelled" && attempt.state !== "completed";
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The bridge still holds it, even while disconnected or silent.
@@ -2128,11 +2132,22 @@ export class Orchestrator {
     })().catch(err => this.logger.warn({ err, attemptId: attempt.id }, "cancelled turn follow-up failed")));
   }
 
+  /** A batch turn has no inbound row, so a newer message cancels it here, and only while it waits for a person. */
+  private cancelWaitingBatchTurns(channel: ChannelRef): void {
+    for (const attempt of this.store.turnAttempts.list("suspended")) {
+      if (attempt.source !== "inbound" && attempt.spec.kind === "parked" && attempt.spec.target === channel.id
+        && (attempt.spec.targetPlatform ?? PLATFORM) === channel.platform && !this.attemptFinishesUnaided(attempt)) {
+        this.store.turnAttempts.cancel(attempt.id);
+      }
+    }
+  }
+
   /** A newer message replaces turns waiting for a person, as the interrupt path does, but keeps the waiting batch. */
   private async supersedeWaitingTurns(channel: ChannelRef): Promise<void> {
     for (const row of this.store.listInboundNonterminal(channel.id)) {
       if (row.platform === channel.platform && !row.commandResult) this.store.supersedeInbound(row.messageId);
     }
+    this.cancelWaitingBatchTurns(channel);
     await this.tryFireParked(channel.id, channel.platform);
   }
 
@@ -2811,6 +2826,8 @@ export class Orchestrator {
       }
       admissionId = msg.messageId;
     }
+
+    if (!recovered && admissionId && preemptive) this.cancelWaitingBatchTurns(msg.channel);
 
     // Same-session continuations observe this generation to detect interrupts.
     const queueRef = this.queueChannelRef(channelId, msg.channel.platform);
@@ -3701,6 +3718,16 @@ export class Orchestrator {
       if (!a && !scheduledAttempt && msg.messageId && queueFence && this.queueFenceCurrent(queueFence)) {
         if (this.store.releaseUnstartedInbound(msg.messageId, queueFence.epoch, new Date().toISOString())) {
           this.failedSetups?.add(msg.messageId);
+          // A batch queued behind it runs now; replaying this one after a restart would run it out of order.
+          if (this.store.getParkedByChannel(msg.channel.platform, msg.channel.id)?.kind === "user_queue"
+            && !this.restartCutoff && !(err instanceof DispatchSuspendedError)) {
+            this.store.supersedeInbound(msg.messageId);
+            // Nothing else reports this failure. A Google Chat message is answered in its own topic.
+            await this.adapter.sendMessage(msg.deliveryChannel ?? msg.channel,
+              `⚠️ A message couldn't start: ${err instanceof Error ? err.message : String(err)}\n` +
+              "The messages queued after it run instead. Send it again if you still want it.")
+              .catch(noticeErr => this.logger.warn({ err: noticeErr, channel: msg.channel.id }, "replaced-message notice failed"));
+          }
         }
       }
       // Setup can fail before the streaming finalizer; persist genuine unsubmitted

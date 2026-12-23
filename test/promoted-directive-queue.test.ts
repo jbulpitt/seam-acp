@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DispatchSuspendedError, enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
 import { deferred, userQueueFixture } from "./helpers/user-message-queue.js";
 
 // #1347: a next-turn directive runs inside a report-back's queue position. That

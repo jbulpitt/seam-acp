@@ -211,6 +211,8 @@ export interface SessionRecord {
   namePrefix?: string | null;
   createdUtc: string;
   updatedUtc: string;
+  /** Set on a headless worker's caller record: its tool calls are judged by this dispatch, not the thread. */
+  actingDispatchId?: string;
 }
 
 /** Status panel state shown to the user during a turn. */

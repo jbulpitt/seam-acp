@@ -207,6 +207,8 @@ export interface SeamMcpServerDeps {
   enqueueDispatch: (spec: DispatchSpec) => Promise<void>;
   /** Trusted active-turn ownership, not caller-supplied tool arguments. */
   dispatchResponderUserId?: (caller: SessionRecord) => string | undefined;
+  /** Whether work this caller starts stays restricted. */
+  restrictsWork?: (caller: SessionRecord) => boolean;
   /**
    * Create a durable chain row and pop its first hop (#25). Returns the new
    * chain id and the worker string of hop 1 (the caller then enqueues it).
@@ -2565,6 +2567,11 @@ export class SeamMcpServer {
     return textResult(JSON.stringify(outcome, null, 2), !outcome.ok);
   }
 
+  /** The one way a tool starts a dispatch: it carries the calling turn's restriction. */
+  private enqueue(caller: SessionRecord, spec: DispatchSpec): Promise<void> {
+    return this.deps.enqueueDispatch(this.deps.restrictsWork?.(caller) ? { ...spec, restricted: true } : spec);
+  }
+
   private async toolMigrateSelf(
     caller: SessionRecord,
     args: Record<string, unknown>
@@ -2602,7 +2609,7 @@ export class SeamMcpServer {
       ...(rebuild ? { rebuild: true } : {}),
       createdUtc: new Date().toISOString(),
     };
-    await this.deps.enqueueDispatch(spec);
+    await this.enqueue(caller, spec);
     this.logger.info(
       {
         dispatchId,
@@ -2740,7 +2747,7 @@ export class SeamMcpServer {
       ...(watchFeedback ? { watchFeedback: true } : {}),
       createdUtc: new Date().toISOString(),
     };
-    await this.deps.enqueueDispatch(spec);
+    await this.enqueue(caller, spec);
     this.logger.info(
       { dispatchId, from: caller.channelRef, worker, toThread, returnTo, reportBack, watchFeedback },
       "seam-mcp handoff enqueued"
@@ -2787,7 +2794,7 @@ export class SeamMcpServer {
       ...(stream !== undefined ? { stream } : {}),
       createdUtc: new Date().toISOString(),
     };
-    await this.deps.enqueueDispatch(spec);
+    await this.enqueue(caller, spec);
     this.logger.info(
       { dispatchId, from: caller.channelRef, to, reportBack },
       "seam-mcp forward enqueued"
@@ -2821,7 +2828,7 @@ export class SeamMcpServer {
       correlationId: dispatchId,
       createdUtc: new Date().toISOString(),
     };
-    await this.deps.enqueueDispatch(spec);
+    await this.enqueue(caller, spec);
     this.logger.info(
       { dispatchId, from: caller.channelRef, thread },
       "seam-mcp steer enqueued"
@@ -2859,7 +2866,7 @@ export class SeamMcpServer {
       prompt,
       originRef,
     });
-    await this.deps.enqueueDispatch(spec);
+    await this.enqueue(caller, spec);
     this.logger.info(
       { chainId, from: caller.channelRef, hops: workers.length, firstHop, originRef },
       "seam-mcp chain started"
@@ -2903,7 +2910,7 @@ export class SeamMcpServer {
       correlationId: dispatchId,
       createdUtc: new Date().toISOString(),
     };
-    await this.deps.enqueueDispatch(spec);
+    await this.enqueue(caller, spec);
     const self = target === caller.channelRef;
     this.logger.info(
       { dispatchId, actor: caller.channelRef, target, source, self },

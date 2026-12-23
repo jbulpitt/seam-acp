@@ -28,6 +28,7 @@ import { hashBridgeToken, mintBridgeToken } from "../packages/core/src/core/brid
 import { planEndpointDispatch, type IngestEndpoint } from "../packages/core/src/core/choice/endpoint.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import {
+  parseDispatchSpec,
   dispatchDirs,
   enqueueDispatchSpec,
   type DispatchSpec,
@@ -1533,5 +1534,133 @@ describe("portfolio MCP coordination across Discord guilds", () => {
       expect([...new Set(runtimeFor)]).toEqual([`discord:${worker}`, `discord:${origin}`]);
       expect(prompt).toHaveBeenCalledTimes(2);
     } finally { release(); await held; watcher.stop(); await watcher.drain(); await server.stop(); }
+  });
+});
+
+describe("dispatched work keeps the limits of the turn that started it", () => {
+  const PARTICIPANT = "200000000000000001";
+  const ADMIN = "200000000000000002";
+  const SIBLING = "1516907849349857999";
+  const NO_INGEST = "Restricted participants cannot create ingest endpoints.";
+  const NOT_ADMIN = "This tool requires a config admin.";
+
+  function fixture() {
+    const own = sessionRecord({ id: `discord:${THREAD}`, channelRef: THREAD });
+    store.upsert(own);
+    store.upsert(sessionRecord({ id: `discord:${SIBLING}`, channelRef: SIBLING }));
+    const { orch } = makeOrch(dataDir, store);
+    const o = orch as any;
+    Object.assign(o.config, { SPEAKER_IDENTITY_ENABLED: true,
+      SEAM_PARTICIPANT_USER_IDS: new Set([PARTICIPANT]), SEAM_CONFIG_ADMIN_USER_IDS: new Set([ADMIN]) });
+    const queued: DispatchSpec[] = [];
+    const server = new SeamMcpServer({
+      logger: silent,
+      resolveSession: (token: string) => token.startsWith("dispatch:") ? orch.resolveIngestJob(token) : store.get(token) ?? undefined,
+      enqueueDispatch: async (spec: DispatchSpec) => { queued.push(spec); },
+      restrictsWork: (caller: SessionRecord) => o.restrictsWork(caller),
+      resolveThread: (id: string) => store.getByChannelRef(id),
+      currentSpeakerId: (record: SessionRecord) => o.speakerFor ? o.speakerFor(record) : orch.currentSpeaker(record.channelRef),
+      configAdminUserIds: new Set([ADMIN]),
+      configParticipantUserIds: new Set([PARTICIPANT]),
+      pluginTools: { get: (name: string) => name === "admin_probe"
+        ? { access: "mutating", authorization: "config-admin", handler: async () => "ran" } : undefined },
+      createIngest: (record: SessionRecord, input: unknown) => orch.createIngest(record, input),
+    } as never);
+    const tool = async (token: string, name: string, args: object = {}): Promise<string> => {
+      const response = await (server as any).callTool(1, { name, arguments: args }, token);
+      return response.result.content.map((c: { text?: string }) => c.text ?? "").join("\n");
+    };
+    const turn = (channel: string, id?: string) => id
+      ? o.setTurnAuthors(channel, `turn-${id}`, [{ id, name: null }])
+      : o.clearTurnAuthors(channel);
+    const ingest = (token: string) => tool(token, "create_ingest", { wrapper: "score {{payload}}" });
+    /** Run a live dispatch and probe from inside its turn. */
+    const during = async <T>(spec: DispatchSpec, probe: () => Promise<T>): Promise<T> => {
+      let seen: T | undefined;
+      o.injectTurn = async () => { seen = await probe(); return { text: "", stopReason: "end_turn" }; };
+      await orch.dispatchInjectTurn(spec);
+      return seen!;
+    };
+    /** The spec as a later process reads it back from the queue. */
+    const fromDisk = (match: (spec: DispatchSpec) => boolean): DispatchSpec => {
+      const dir = path.join(dataDir, "dispatch", "pending");
+      const specs = fs.readdirSync(dir).filter(f => !f.startsWith("."))
+        .map(f => parseDispatchSpec(f.replace(/\.json$/, ""), fs.readFileSync(path.join(dir, f), "utf8")));
+      return specs.find(match)!;
+    };
+    /** Start an isolated worker from `starter`'s turn and return its caller token. */
+    const worker = async (starter: string | undefined) => {
+      turn(THREAD, starter);
+      await tool(own.id, "handoff", { worker: "specialist", prompt: "work" });
+      const spec = queued.at(-1)!;
+      store.turnAttempts.claim(spec, executionIdentity({ agent: "codex", location: "local", session: "isolated" }), "boot");
+      return isolatedBindSessionId(spec.id);
+    };
+    return { orch, o, own, queued, tool, turn, ingest, during, fromDisk, worker };
+  }
+
+  it("refuses a participant's isolated worker while an admin's turn is running", async () => {
+    const f = fixture();
+    const token = await f.worker(PARTICIPANT);
+    f.turn(THREAD, ADMIN);
+    expect(await f.ingest(token)).toContain(NO_INGEST);
+    expect(await f.tool(token, "admin_probe")).not.toBe("ran");
+  });
+
+  it("refuses a participant's isolated worker while nobody's turn is running", async () => {
+    const f = fixture();
+    const token = await f.worker(PARTICIPANT);
+    f.turn(THREAD);
+    expect(await f.ingest(token)).toContain(NO_INGEST);
+  });
+
+  it("keeps a participant's handoff to a sibling thread restricted", async () => {
+    const f = fixture();
+    f.turn(THREAD, PARTICIPANT);
+    await f.tool(f.own.id, "handoff", { worker: SIBLING, prompt: "work" });
+    f.turn(THREAD);
+    const seen = await f.during(f.queued[0]!, () => f.ingest(`discord:${SIBLING}`));
+    expect(seen).toContain(NO_INGEST);
+  });
+
+  it("keeps the report-back into the participant's thread restricted", async () => {
+    const f = fixture();
+    f.turn(THREAD, PARTICIPANT);
+    await f.tool(f.own.id, "handoff", { worker: SIBLING, prompt: "work" });
+    f.turn(THREAD);
+    await f.o.enqueueReportBack(f.queued[0]!, "done");
+    const back = f.fromDisk(spec => spec.kind === "report_back");
+    expect(await f.during(back, () => f.ingest(f.own.id))).toContain(NO_INGEST);
+  });
+
+  it("keeps a wake armed by a participant's turn restricted", async () => {
+    const f = fixture();
+    f.turn(THREAD, PARTICIPANT);
+    const armed = f.orch.scheduleWake(f.own, { delaySeconds: 3600, prompt: "continue", reason: "later" });
+    if (!armed.ok) throw new Error(armed.error);
+    f.turn(THREAD);
+    await f.orch.fireWake(store.getWake(armed.wakeId)!);
+    const woken = f.fromDisk(spec => spec.kind === "wake");
+    expect(await f.during(woken, () => f.ingest(f.own.id))).toContain(NO_INGEST);
+  });
+
+  it("gives a headless ingest worker no admin rights from its notify thread", async () => {
+    const f = fixture();
+    const spec: DispatchSpec = { id: "ingest-notify", kind: "ingest", target: THREAD, session: "isolated",
+      prompt: "submission", createdUtc: new Date().toISOString() };
+    store.turnAttempts.claim(spec, executionIdentity({ agent: "codex", location: "local", session: "isolated" }), "boot");
+    f.turn(THREAD, ADMIN);
+    expect(await f.tool(isolatedBindSessionId(spec.id), "admin_probe")).toContain(NOT_ADMIN);
+  });
+
+  it("leaves an unrestricted handoff with no speaker and no author", async () => {
+    const f = fixture();
+    f.turn(THREAD, ADMIN);
+    await f.tool(f.own.id, "handoff", { worker: SIBLING, prompt: "work" });
+    f.turn(THREAD);
+    expect(f.queued[0]).not.toHaveProperty("restricted");
+    const seen = await f.during(f.queued[0]!, async () =>
+      [f.orch.currentSpeaker(SIBLING), f.orch.currentAuthorId(SIBLING)]);
+    expect(seen).toEqual([undefined, undefined]);
   });
 });

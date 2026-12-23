@@ -387,6 +387,7 @@ export class SessionStore {
       try { this.db.exec(ddl); } catch { /* column exists */ }
     }
     this.migrateWakeFireOnStartup();
+    this.migrateRestrictedColumns();
     this.migrateInboxPriority();
     this.presets = new PresetRepository(this.db);
     try { this.db.exec("ALTER TABLE sessions ADD COLUMN name_prefix TEXT"); } catch { /* exists */ }
@@ -916,6 +917,16 @@ export class SessionStore {
       this.db.exec(
         "ALTER TABLE wake_events ADD COLUMN fire_on_startup INTEGER NOT NULL DEFAULT 0"
       );
+    }
+  }
+
+  /** Additive: wakes and watches remember they were armed by a restricted turn. */
+  private migrateRestrictedColumns(): void {
+    for (const table of ["wake_events", "watches"]) {
+      const columns = this.db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all();
+      if (!columns.some((c) => c.name === "restricted")) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0`);
+      }
     }
   }
 
@@ -2375,11 +2386,11 @@ export class SessionStore {
         `INSERT INTO wake_events
            (id, platform, channel_ref, parent_ref, fire_at_utc, prompt, reason,
             created_by, correlation_id, chain_depth, catchup_seconds,
-            fire_on_startup, created_utc)
+            fire_on_startup, created_utc, restricted)
          VALUES
            (@id, @platform, @channelRef, @parentRef, @fireAtUtc, @prompt, @reason,
             @createdBy, @correlationId, @chainDepth, @catchupSeconds,
-            @fireOnStartup, @createdUtc)
+            @fireOnStartup, @createdUtc, @restricted)
          ON CONFLICT(id) DO UPDATE SET
            fire_at_utc     = excluded.fire_at_utc,
            prompt          = excluded.prompt,
@@ -2403,6 +2414,7 @@ export class SessionStore {
         catchupSeconds: w.catchupSeconds,
         fireOnStartup: w.fireOnStartup ? 1 : 0,
         createdUtc: w.createdUtc,
+        restricted: w.restricted ? 1 : 0,
       });
   }
 
@@ -5938,12 +5950,12 @@ export class SessionStore {
            (id, platform, channel_ref, parent_ref, kind, spec, match_expr,
             interval_seconds, prompt, reason, mode, max_fires, fire_count,
             last_checked_utc, last_fired_utc, last_observed, expires_at_utc,
-            created_by, correlation_id, created_utc)
+            created_by, correlation_id, created_utc, restricted)
          VALUES
            (@id, @platform, @channelRef, @parentRef, @kind, @spec, @match,
             @intervalSeconds, @prompt, @reason, @mode, @maxFires, @fireCount,
             @lastCheckedUtc, @lastFiredUtc, @lastObserved, @expiresAtUtc,
-            @createdBy, @correlationId, @createdUtc)
+            @createdBy, @correlationId, @createdUtc, @restricted)
          ON CONFLICT(id) DO UPDATE SET
            spec             = excluded.spec,
            match_expr       = excluded.match_expr,
@@ -5979,6 +5991,7 @@ export class SessionStore {
         createdBy: w.createdBy,
         correlationId: w.correlationId,
         createdUtc: w.createdUtc,
+        restricted: w.restricted ? 1 : 0,
       });
   }
 
@@ -7221,6 +7234,7 @@ interface WakeRow {
   catchup_seconds: number;
   fire_on_startup: number;
   created_utc: string;
+  restricted: number;
 }
 
 const mapWake = (r: WakeRow): WakeEvent => ({
@@ -7237,6 +7251,7 @@ const mapWake = (r: WakeRow): WakeEvent => ({
   catchupSeconds: r.catchup_seconds,
   fireOnStartup: r.fire_on_startup !== 0,
   createdUtc: r.created_utc,
+  ...(r.restricted ? { restricted: true } : {}),
 });
 
 // --- watches schema + row mapping (#60) -------------------------------------
@@ -7288,6 +7303,7 @@ interface WatchRow {
   created_by: string;
   correlation_id: string | null;
   created_utc: string;
+  restricted: number;
 }
 
 const mapWatch = (r: WatchRow): WatchEvent => ({
@@ -7311,6 +7327,7 @@ const mapWatch = (r: WatchRow): WatchEvent => ({
   createdBy: r.created_by,
   correlationId: r.correlation_id,
   createdUtc: r.created_utc,
+  ...(r.restricted ? { restricted: true } : {}),
 });
 
 // --- agent inbox schema + row mapping (#61) ---------------------------------

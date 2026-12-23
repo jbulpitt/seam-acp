@@ -19,6 +19,7 @@ import {
   type RemoteRung1Policy,
   type ThreadIdentity,
 } from "@seam/adapters";
+import { absentLoopbackServers } from "./mcp-injection.js";
 
 const HOST_EXEC_DEFAULT_TIMEOUT_MS = 30_000;
 const HOST_EXEC_MAX_TIMEOUT_MS = 15 * 60_000;
@@ -42,6 +43,8 @@ export interface SlotSpawnConfig {
   requestedCwd?: string;
   env?: Record<string, string>;
   mcpServers?: McpServer[];
+  /** Loopback servers the controller listed that this host does not run. */
+  absentMcpServers?: string[];
   model?: string;
   modelFallbacks?: ModelFallbackPlan;
   effort?: string;
@@ -196,13 +199,20 @@ async function dispatchAdapter(
           )
         : undefined;
     const transportedMcpServers = assertTransportableRemoteMcpServers(params.mcpServers);
+    const absent = await absentLoopbackServers(transportedMcpServers);
+    const absentMcpServers = absent.map((server) => server.name);
+    if (absent.length > 0) {
+      const left = absent.map((server) => `${server.name} at ${server.address}`).join(", ");
+      console.error(`[bridge] slot ${slot}: leaving out ${left}; nothing is listening there on this host`);
+    }
+    const availableMcpServers = transportedMcpServers.filter((server) => !absentMcpServers.includes(server.name));
     const projectMcpServers = readProjectMcpServers({
       cwd: spawnCwd,
       logger: projectMcpLogger,
-      reservedNames: new Set(transportedMcpServers.map((server) => server.name)),
+      reservedNames: new Set(availableMcpServers.map((server) => server.name)),
       environment: process.env,
     });
-    const mcpServers = [...transportedMcpServers, ...projectMcpServers];
+    const mcpServers = [...availableMcpServers, ...projectMcpServers];
     const modelFallbacks = isModelFallbackPlan(params.modelFallbacks) &&
       params.modelFallbacks.agentId === (str(params.agentId) ?? agentId) &&
       params.modelFallbacks.requestedModel === str(params.model) ? params.modelFallbacks : undefined;
@@ -222,6 +232,7 @@ async function dispatchAdapter(
       ...(spawnCwd !== requestedCwd ? { requestedCwd } : {}),
       env,
       mcpServers,
+      ...(absentMcpServers.length > 0 ? { absentMcpServers } : {}),
       model: str(params.model),
       ...(modelFallbacks ? { modelFallbacks } : {}),
       effort: str(params.effort),

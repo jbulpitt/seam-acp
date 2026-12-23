@@ -319,7 +319,8 @@ function start(config: AdapterChildBootstrap): void {
     for (const input of agentInput.push(bytes.toString())) {
       const line = rewriteSessionInput(input, config.config.mcpServers ?? [],
         config.config.requestedCwd && config.config.cwd
-          ? { from: config.config.requestedCwd, to: config.config.cwd } : undefined);
+          ? { from: config.config.requestedCwd, to: config.config.cwd } : undefined,
+        config.config.absentMcpServers);
       if (!permissions.observeInput(line)) continue;
       recovery.observeInput(config.slot, line);
       observeSession(line, true);

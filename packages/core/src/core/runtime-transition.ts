@@ -10,7 +10,7 @@ import type { MutationActor } from "./config-mutation.js";
 import { ConfigApplyPlan, type TargetIdentityChanges } from "./config-apply-plan.js";
 import { parseAgentAtLocation, formatAgentAtLocation } from "./location.js";
 
-import type { AgentAdapter } from "@seam/adapters";
+import { readErrorClassification, type AgentAdapter } from "@seam/adapters";
 import {
   detectSessionReset,
   type ConfigMutationService,
@@ -840,6 +840,11 @@ export class RuntimeTransition {
     // Set when an unverifiable Fast enable forced us to throw the replacement
     // session away — the reported session id would otherwise be a dead id.
     let retiredUnverifiedSession = false;
+    let replacedMissing = false;
+    const missingNotice = "The saved conversation was missing, so a fresh conversation was started without the earlier context.";
+    // A later failure must still say the conversation was replaced.
+    const lead = () => replacedMissing ? `${missingNotice} ` : "";
+    const rethrow = (error: Error): never => { if (replacedMissing) error.message = lead() + error.message; throw error; };
 
     if (reset.sessionReset) {
       const forged = await this.forgeFreshSession(target.id, `configuration requires ${reset.resetReason}`);
@@ -851,7 +856,7 @@ export class RuntimeTransition {
       await this.retire(target.id, { clearAcpSession: false });
       const current = this.deps.store.get(target.id);
       if (!current) return { ok: false, error: "Target session disappeared while reloading model." };
-      runtime = await this.deps.router.getOrStartRuntime(current);
+      ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
       runtimeReloaded = true;
     } else if (
       plannedChanges.effort.changed &&
@@ -865,26 +870,29 @@ export class RuntimeTransition {
       await this.retire(target.id, { clearAcpSession: false });
       const current = this.deps.store.get(target.id);
       if (!current) return { ok: false, error: "Target session disappeared while reloading effort." };
-      runtime = await this.deps.router.getOrStartRuntime(current);
+      ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
       runtimeReloaded = true;
     } else {
       const current = this.deps.store.get(target.id) ?? target;
-      runtime = await this.deps.router.getOrStartRuntime(current);
+      ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
       if (modelChanged) {
         const selection = this.deps.modelCatalog.resolve(
           { agentId: nextAgentId, location },
           { model: nextModel, effort: desiredEffort }
         );
-        await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
+        await runtime.setModel(selection.raw.model, { effort: selection.raw.effort }).catch(rethrow);
       }
     }
+
+    if (replacedMissing) warnings.push(missingNotice);
+    const sessionReset = reset.sessionReset || replacedMissing;
 
     const fallbackNotice = runtime.getLastModelFallbackNotice?.();
     if (fallbackNotice && (modelChanged || runtimeReloaded || reset.sessionReset)) warnings.push(fallbackNotice);
 
     if (fastModeChanged && profile.fastMode?.applicationMode === "live" && !reset.sessionReset) {
       try { await this.applyLiveFastMode(this.deps.store.get(target.id) ?? target, nextFastMode, before.fastMode.value, actor, runtime); }
-      catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+      catch (error) { return { ok: false, error: lead() + (error instanceof Error ? error.message : String(error)) }; }
       if (nextFastMode) warnings.push(fastModeCostWarning(profile.fastMode));
     }
 
@@ -894,7 +902,7 @@ export class RuntimeTransition {
     if (catalogModel && effortTouched && desiredEffort && effortMechanism === "configOption") {
       const configId = catalogModel.effort.configId;
       if (!configId) {
-        return { ok: false, error: `Catalog is missing the config id for ${nextAgentId}/${nextModel}.` };
+        return { ok: false, error: `${lead()}Catalog is missing the config id for ${nextAgentId}/${nextModel}.` };
       }
       const rawEffort = this.deps.modelCatalog.resolve(
         { agentId: nextAgentId, location },
@@ -903,12 +911,12 @@ export class RuntimeTransition {
       const liveValues = runtime.getConfigSelectValues(configId);
       if (!rawEffort || liveValues.includes(rawEffort)) {
         if (!reset.sessionReset || plannedChanges.effort.changed) {
-          if (rawEffort) await runtime.setConfigOption(configId, rawEffort);
+          if (rawEffort) await runtime.setConfigOption(configId, rawEffort).catch(rethrow);
         }
       } else {
         return {
           ok: false,
-          error:
+          error: lead() +
             `Runtime/catalog drift: effort "${desiredEffort}" is not advertised by the live ` +
             `${nextAgentId}/${nextModel} session. Valid runtime values: ` +
             `${liveValues.length ? liveValues.join(", ") : "none"}.`,
@@ -966,9 +974,9 @@ export class RuntimeTransition {
       verification: selection.verification,
       applied: effectiveIdentity,
       changes,
-      sessionReset: reset.sessionReset,
+      sessionReset,
       ...(reset.resetReason ? { resetReason: reset.resetReason } : {}),
-      ...(reset.sessionReset &&
+      ...(sessionReset &&
       !retiredUnverifiedSession &&
       (newSessionId ?? runtime.getSessionInfo()?.sessionId)
         ? { newSessionId: newSessionId ?? runtime.getSessionInfo()!.sessionId }
@@ -1318,10 +1326,29 @@ export class RuntimeTransition {
     };
   }
 
+  /** Load the saved conversation between turns. As at turn start, replace it
+   * only when the load reports it missing; any other failure keeps it. */
+  private async startOrReplaceMissing(
+    record: SessionRecord
+  ): Promise<{ runtime: SessionControlRuntime; replacedMissing: boolean }> {
+    try {
+      return { runtime: await this.deps.router.getOrStartRuntime(record), replacedMissing: false };
+    } catch (error) {
+      if (readErrorClassification(error)?.errorKind !== "session_gone") throw error;
+      journal.warn({ err: error, sessionId: record.id, lostSessionId: record.acpSessionId },
+        "saved session is gone; recovering with fresh context");
+      // Not an operator replacement; only the start-failure cooldown is cleared.
+      const { runtime } = await this.forgeFreshSession(record.id, "saved session is missing",
+        { clearStartFailure: true });
+      return { runtime, replacedMissing: true };
+    }
+  }
+
   private async forgeFreshSession(
-    sessionId: string, cause: string
+    sessionId: string, cause: string,
+    invalidation: SessionInvalidationOptions = { operatorIntent: "replace-session" }
   ): Promise<{ record: SessionRecord; runtime: SessionControlRuntime }> {
-    await this.retire(sessionId, { operatorIntent: "replace-session" });
+    await this.retire(sessionId, invalidation);
     const current = this.deps.store.get(sessionId);
     if (!current) throw new Error("Target session disappeared while resetting.");
     this.deps.store.upsert({

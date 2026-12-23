@@ -347,6 +347,29 @@ describe.sequential("R5 native production lifecycle", () => {
     } finally { await f.close(); }
   }, 15_000);
 
+  it("posts a step's held tail before the next step (bracket that is not a link)", async () => {
+    const f = await fixture();
+    try {
+      await expect(f.runtime.prompt("capability-held-bracket")).resolves.toMatchObject({ stopReason: "end_turn" });
+      let order = "";
+      for (const event of f.events) {
+        if (event.kind === "agent-text") order += event.text;
+        else if (event.kind === "tool-start") order += "<tool>";
+      }
+      expect(order).toBe("Read items[0] first. <tool>Then finished.");
+    } finally { await f.close(); }
+  }, 15_000);
+
+  it("posts the held tail of a turn that times out", async () => {
+    const f = await fixture(5, logger, true);
+    try {
+      await expect(f.runtime.prompt("capability-held-bracket-hang", undefined, { recoveryScope: "ephemeral" }))
+        .rejects.toThrow("timeout");
+      await f.runtime.idle();
+      expect(f.events.flatMap(event => event.kind === "agent-text" ? [event.text] : []).join("")).toBe("Read items[0");
+    } finally { await f.close(); }
+  }, 20_000);
+
   it("keeps generated-image IO in the ACP application layer and reports it as a tool call (#262, #1213)", async () => {
     const f = await fixture();
     try {

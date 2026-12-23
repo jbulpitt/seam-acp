@@ -818,6 +818,22 @@ describe("adopted turns across a bridge reconnect", () => {
     expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ state: "completed", deliveryDone: true });
   });
 
+  it.each([["42", 1], ["43", 0], [null, 0]] as const)("a re-attached message from %s publishes %i choice cards", async (authorId, cards) => {
+    const h = await setup();
+    await drain();
+    const sendChoiceCard = vi.fn(async (channel: unknown) => ({ channel, id: "choice" }));
+    Object.assign(h.adapter, { sendChoiceCard });
+    Object.assign((h.orch as any).config, { SEAM_CONFIG_ADMIN_USER_IDS: new Set(["42"]), SEAM_PARTICIPANT_USER_IDS: new Set(["43"]) });
+    if (authorId) h.store.admitInbound({ messageId: "1", platform: "discord", channelRef: "thread",
+      sessionRecordId: "discord:thread", authorId, text: "work", createdUtc: new Date().toISOString() });
+    const fence = '```seam-choice\n{"title":"Next","options":[{"label":"Continue","kind":"prompt","payload":"continue"}]}\n```';
+    h.text(fence);
+    h.complete(fence);
+    await h.run;
+    expect(sendChoiceCard).toHaveBeenCalledTimes(cards);
+    expect(h.visible.join("\n").includes("Restricted participants cannot publish")).toBe(cards === 0);
+  });
+
   it("still projects Done after an intermediate adopted card edit is rejected", async () => {
     const h = await setup();
     await drain();

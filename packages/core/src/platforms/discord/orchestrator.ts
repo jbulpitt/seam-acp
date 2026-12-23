@@ -663,9 +663,8 @@ export class ChannelQueueFencedError extends Error {
 }
 
 /**
- * Appended when a long job finishes onto a card whose collector has already
- * expired (#179). The result is still shown; the controls are not, so the note
- * has to say where they went.
+ * Appended when a long job fails after its card's collector expired (#179): the
+ * controls are gone, so say where they went.
  */
 const LONG_JOB_CARD_EXPIRED_NOTE =
   "⏰ This session browser timed out while the job ran, so its buttons are gone — " +
@@ -14051,15 +14050,19 @@ export class Orchestrator {
     // delivered card. `dispose` stops the collector and blocks every later
     // settle without rendering anything, which leaves the render — and its
     // failure — visible to the fallback below.
-    if (opts.mode === "terminal" && !opts.lifecycle.settled) {
+    // Read before the dispose below: settling the card ourselves is not a timeout.
+    const timedOut = opts.lifecycle.settled;
+    if (opts.mode === "terminal" && !timedOut) {
       await opts.lifecycle.dispose(opts.reason ?? "job-complete");
     }
 
     const settled = opts.lifecycle.settled;
+    // A successful job shows only its result.
+    const expiredNote = timedOut && opts.fallback.outcome === "failed" ? LONG_JOB_CARD_EXPIRED_NOTE : "";
     let renderFailure: string | undefined;
     const noteRenderError = (err: unknown) => { renderFailure = err instanceof Error ? err.message : String(err); };
     const paint = async (view: CardView): Promise<boolean> => {
-      const shaped = completionView(view, { settled, expiredNote: LONG_JOB_CARD_EXPIRED_NOTE });
+      const shaped = completionView(view, { settled, expiredNote });
       if (!settled) {
         // `refresh` is a no-op once the card has settled, so this cannot
         // resurrect controls even if expiry lands between the check and here.

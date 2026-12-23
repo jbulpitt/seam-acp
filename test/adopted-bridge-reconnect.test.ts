@@ -222,10 +222,11 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
       params: { sessionId: "acp", update } }) + "\n" }, live);
   const text = (content: string, live = true) => update({ sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: content } }, live);
-  const complete = (output: string) => frame({ type: "recovery_result", recoveryResult: {
-    version: 1, submissionId: "submission", acpSessionId: "acp", status: "completed",
+  const complete = (output: string, failure?: { error: string; errorKind: string }) => frame({ type: "recovery_result", recoveryResult: {
+    version: 1, submissionId: "submission", acpSessionId: "acp", status: failure ? "failed" : "completed", ...failure,
     text: output, stopReason: "end_turn", finishedUtc: new Date().toISOString(),
   } });
+  const exit = () => frame({ type: "exit", code: 1, signal: null });
   const reconnect = async () => {
     socket.readyState = 3;
     socket.emit("close");
@@ -234,7 +235,7 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
     socket.deliver({ type: "hello", instanceId: "second", capabilities: { durableSlots: true } });
     await drain();
   };
-  return { orch, store, run, ready, noticeDelivered, adapter, visible, commands, text, update, complete, reconnect,
+  return { orch, store, run, ready, noticeDelivered, adapter, visible, commands, text, update, complete, exit, reconnect,
     queueDone: () => (orch as any).channelQueues.get("thread") as Promise<void> | undefined,
     reopenStore: () => {
       store.close();
@@ -376,6 +377,81 @@ describe("adoption preserves recorded stream delivery", () => {
       await h.run;
       expect(files).toEqual(["/synthetic/shot.png"]);
       expect(h.visible.map(text => text.trim())).toEqual(["opening\n\nafter restart"]);
+    });
+
+    it("sends code blocks and files in their place in the reply", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      vi.spyOn(h.orch as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+        h.visible.push(`file ${fence.content.trim()}`);
+      });
+      await drain();
+      const code = "x".repeat(1_900);
+      h.complete(`opening\n\n\`\`\`ts\n${code}\n\`\`\`\n\nmiddle\n\n\`\`\`seam-attach\nreport.pdf\n\`\`\`\n\nend`);
+      await h.run;
+      const order = ["opening", code.slice(0, 1_000), "middle", "file report.pdf", "end"]
+        .map(part => h.visible.findIndex(text => text.includes(part)));
+      expect(order).not.toContain(-1);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect(h.visible.filter(text => text.includes("report.pdf"))).toHaveLength(1);
+    });
+
+    it("posts streamed text that the completed result lacks, then the result", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      await drain();
+      h.text("before the host restarted");
+      await drain();
+      h.complete("after the host restarted");
+      await h.run;
+      expect(h.visible.join("\n")).toMatch(/^before the host restarted\s+after the host restarted$/);
+      expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+    });
+
+    it.each([
+      ["with the opening", "opening\n\nafter restart", "opening\n\nafter restart"],
+      ["without the streamed text", "", "after restart"],
+    ])("posts the text when the agent dies and its result comes %s", async (_name, partial, expected) => {
+      const h = await setup("dispatch", "full", { observed: read, queue: true });
+      vi.spyOn(h.orch, "resumeTurnManually").mockResolvedValue("Continuation requested");
+      await h.run;
+      await drain();
+      const next = (h.orch as any).queueOnChannel("thread", async () => { h.visible.push("next turn"); });
+      h.text("after restart");
+      await drain();
+      expect(h.visible).toEqual([]);
+      h.complete(partial, { error: "agent exited", errorKind: "connection_closed" });
+      await next;
+      const posted = h.visible.map(text => text.trim());
+      expect(posted.filter(text => text.includes("after restart"))).toEqual([expected]);
+      expect(posted.indexOf(expected)).toBeLessThan(posted.indexOf("next turn"));
+      expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ state: "suspended", deliveryPayload: null });
+    });
+
+    it.each(["slot exit", "lost slot", "cancel"])("posts the text before the turn is released on %s", async ending => {
+      const h = await setup("dispatch", "full", { observed: read, queue: true });
+      vi.spyOn(h.orch, "resumeTurnManually").mockResolvedValue("Continuation requested");
+      await h.run;
+      await drain();
+      const next = (h.orch as any).queueOnChannel("thread", async () => { h.visible.push("next turn"); });
+      h.text("after restart");
+      await drain();
+      if (ending === "slot exit") h.exit();
+      else if (ending === "lost slot") { h.loseSlot(); await h.orch.reconcileRemoteRecoveries(); }
+      else h.store.turnAttempts.cancel("inbound-1", "cancelled by operator");
+      await next;
+      expect(h.visible.map(text => text.trim())).toEqual(["after restart", "next turn"]);
+    });
+
+    it("leaves the text to the next re-attach when the controller stops", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      await drain();
+      h.text("after restart");
+      await drain();
+      h.orch.suspendForRestart();
+      await h.run;
+      await drain();
+      expect(h.visible).toEqual([]);
+      expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ state: "suspended", deliveryPayload: null,
+        remoteRecovery: { submissionId: "submission" } });
     });
 
     it.each([

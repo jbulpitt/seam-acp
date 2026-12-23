@@ -157,7 +157,7 @@ const paths: Array<[string, (h: Harness) => Promise<void>]> = [
     expect(saved.ok).toBe(true);
   }],
   ["named preset", async h => {
-    await h.plan.applyPresetToSession(channel, h.record(), { model: "two", disableThreadPrefix: null } as never);
+    await h.plan.applyPresetToSession(channel, h.record(), { id: "preset-1", name: "Two", model: "two", disableThreadPrefix: null } as never);
   }],
   ["config_propose card", async h => {
     expect(await h.orchestrator.proposeConfig(h.record(), { threadPreset: { model: "two" } })).toMatchObject({ ok: true });

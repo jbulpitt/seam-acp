@@ -406,6 +406,43 @@ describe("adoption preserves recorded stream delivery", () => {
       expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
     });
 
+    it("posts streamed text once when the result has only its later part", async () => {
+      const h = await setup("dispatch", "full", { observed: read });
+      await drain();
+      h.text("before the host restarted\n\n");
+      h.text("after the host restarted");
+      await drain();
+      h.complete("after the host restarted");
+      await h.run;
+      expect(h.visible.join("\n")).toBe("before the host restarted\n\nafter the host restarted");
+    });
+
+    it.each([
+      ["sends a delivered code block once while a later part keeps failing", false],
+      ["sends a code block again when its own send failed", true],
+    ])("%s", async (_name, blockFails) => {
+      const h = await setup("dispatch", "full", { observed: read });
+      const send = h.adapter.sendMessage.getMockImplementation()!;
+      let blocks = 0;
+      h.adapter.sendMessage.mockImplementation(async (...args) => {
+        const block = args[1].includes("const a = 1;");
+        if (block) blocks += 1;
+        if (args[1].includes("end of reply") || (block && blockFails)) throw new Error("Discord transport unavailable");
+        return send(...args);
+      });
+      await drain();
+      h.complete("opening\n\n```ts\nconst a = 1;\n```\n\nend of reply");
+      await h.run;
+      const recover = () => (h.orch as any).recoverRecordedDelivery(h.store.turnAttempts.get("inbound-1"),
+        { platform: "discord", id: "thread" });
+      expect(await recover()).toBe("deferred");
+      expect(blocks).toBe(blockFails ? 2 : 1);
+      h.adapter.sendMessage.mockImplementation(send);
+      expect(await recover()).toBe("delivered");
+      expect(h.visible.map(text => text.trim())).toEqual(["opening", "```ts\nconst a = 1;\n```", "end of reply"]);
+      expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+    });
+
     it.each([
       ["with the opening", "opening\n\nafter restart", "opening\n\nafter restart"],
       ["without the streamed text", "", "after restart"],

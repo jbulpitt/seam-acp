@@ -65,19 +65,19 @@ export function replyGifTools(library: () => ReplyGifLibrary | undefined): McpCo
   };
   return [
     { ...common, descriptor: {
-      name: "gif_search", description: "Browse ranked curated GIFs without posting. Filters intersect. Use a result ID in a seam-gif block.",
+      name: "gif_search", description: "Browse ranked curated GIFs without posting. Filters intersect. Use a result ID in a seam-gif block at the end of the reply.",
       inputSchema: { type: "object", additionalProperties: false, properties: {
         ...properties, limit: { type: "integer", minimum: 1, maximum: 10, default: 4 },
       } },
     }, instruction: "gif_search({query, emotion?, limit?}) lists GIF choices without posting.",
     handle: ({ args }) => call("search", args) },
     { ...common, descriptor: {
-      name: "gif_pick", description: "Select one curated GIF for a reply. Random by default or by emotion, best match for a query. Copy the returned reply block into the response to display it.",
+      name: "gif_pick", description: "Select one curated GIF for a reply. Random by default or by emotion, best match for a query. Put the returned reply block at the very end of the response, after all text.",
       inputSchema: { type: "object", additionalProperties: false, properties: {
         ...properties, random: { type: "boolean", description: "Randomize among matching GIFs even with a query." },
         id: { ...string, description: "Exact ID from gif_search. Use alone." },
       } },
-    }, instruction: "gif_pick({}) picks randomly. Add emotion, query, random or excludeIds. Copy its reply block only when a GIF is wanted.",
+    }, instruction: "gif_pick({}) picks randomly. Add emotion, query, random or excludeIds. Only when a GIF is wanted, put its reply block at the very end of your message.",
     handle: ({ args }) => call("pick", args) },
   ];
 }
@@ -85,7 +85,7 @@ export function replyGifTools(library: () => ReplyGifLibrary | undefined): McpCo
 export function replyGifFence(library: () => ReplyGifLibrary | undefined): FenceContribution {
   return {
     tag: "seam-gif",
-    instruction: "To show a selected GIF, put just its returned ID in a seam-gif fenced block.",
+    instruction: "To show a selected GIF, put just its returned ID in a seam-gif fenced block at the very end of your message, after all text. It posts where the block is.",
     async handle({ fence, output }, { logger }) {
       const url = library()?.url(fence.content.trim());
       if (!url) return output.sendText("That GIF is no longer available in the catalog.");

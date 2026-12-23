@@ -87,11 +87,13 @@ describe("durable attempt status-card projection (#576)", () => {
     expect(new Set([cancelled?.action, suspended?.action, superseded?.action, failed?.action]).size).toBe(4);
   });
 
-  it("says interrupted only for a cancellation the person's newer message caused", () => {
-    const cancelled = { ...base(), state: "cancelled" as const };
-    expect(projectAttemptCard(cancelled, cancelled, true))
-      .toEqual({ state: "Interrupted", action: "Stopped for a newer message" });
-    expect(projectAttemptCard(cancelled, cancelled)?.state).toBe("Failed");
+  it("says interrupted only for a turn stored as replaced by a newer message", () => {
+    const cancelled = (error: string) => ({ ...base(), state: "cancelled" as const,
+      outcome: { id: "inbound-1", target: "worker", status: "failed" as const, error, finishedUtc: "2026-09-23T06:48:12.685Z" } });
+    const replaced = cancelled("replaced by a newer message");
+    expect(projectAttemptCard(replaced, replaced)).toEqual({ state: "Interrupted", action: "Stopped for a newer message" });
+    const stopped = cancelled("cancelled by operator");
+    expect(projectAttemptCard(stopped, stopped)).toEqual({ state: "Failed", action: "Cancelled" });
   });
 
   it("refuses to infer a terminal card from the same active generation", () => {

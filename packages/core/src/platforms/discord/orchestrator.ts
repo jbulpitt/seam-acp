@@ -23,6 +23,7 @@ import {
   DispatchSuspendedError,
   inboundAttemptId,
   OPERATOR_SESSION_REPLACED_REASON,
+  REPLACED_BY_NEWER_MESSAGE_REASON,
   runningIdentity,
   type SettledUnstartedAttempt,
   type TurnAttempt,
@@ -2120,12 +2121,6 @@ export class Orchestrator {
 
   /** Messages whose setup failed in this process. Their rows wait for the next boot, so nothing is running them. */
   private readonly failedSetups = new Set<string>();
-  /** Attempts a person's newer message stopped. Only changes how their card reads. */
-  private readonly interruptedAttempts = new Set<string>();
-
-  private cardProjection(latest: TurnAttempt | null, invocation: Pick<TurnAttempt, "generation" | "ownerBoot">) {
-    return projectAttemptCard(latest, invocation, !!latest && this.interruptedAttempts.has(latest.id));
-  }
 
   /** Work that is running, or that Seam will finish by itself. Anything else unfinished waits for a person. */
   private hasWorkInProgress(channel: ChannelRef): boolean {
@@ -2172,7 +2167,7 @@ export class Orchestrator {
     for (const attempt of this.store.turnAttempts.list("suspended")) {
       if (attempt.source !== "inbound" && attempt.spec.kind === "parked" && attempt.spec.target === channel.id
         && (attempt.spec.targetPlatform ?? PLATFORM) === channel.platform && !this.attemptFinishesUnaided(attempt)) {
-        this.store.turnAttempts.cancel(attempt.id);
+        this.store.turnAttempts.cancel(attempt.id, REPLACED_BY_NEWER_MESSAGE_REASON);
       }
     }
   }
@@ -2815,7 +2810,7 @@ export class Orchestrator {
     // Offline-bridge parking replaces the row instead.
     if ((msg.raw || msg.messageId) && preemptive && msg.userMessageAction !== "interrupt" && !this.wouldParkForOfflineBridge(msg)) {
       this.lastUserMessageAt.set(channelId, Date.now());
-      this.store.cancelUnstartedUserBatches(msg.channel.platform, channelId);
+      this.store.cancelUnstartedUserBatches(msg.channel.platform, channelId, REPLACED_BY_NEWER_MESSAGE_REASON);
       await this.clearParkedForChannel(
         channelId,
         "🚫 Cancelled — a newer message is running instead.", msg.channel.platform
@@ -2899,11 +2894,6 @@ export class Orchestrator {
       // Queue links include finalization and delivery after the prompt ends.
       // Only cancel an active prompt; queue new messages behind its post-turn tail.
       const promptInFlight = this.router.isBusy(record.id);
-      // Admitting this message may already have cancelled it, so look at the turn rather than at a cancel() result.
-      const running = this.activeLiveDispatch.get(queueRef) ?? this.liveTurnByChannel.get(channel.id);
-      if (running && (promptInFlight || this.store.turnAttempts.get(running)?.state === "cancelled")) {
-        this.interruptedAttempts.add(running);
-      }
       if (!promptInFlight) {
         this.logger.info(
           { channelId, sessionId: record.id },
@@ -3125,7 +3115,7 @@ export class Orchestrator {
   private async renderPersistedAttemptCard(attempt: TurnAttempt): Promise<void> {
     const latest = this.store.turnAttempts.get(attempt.id);
     if (!latest?.statusCard) return;
-    const projection = this.cardProjection(latest, latest);
+    const projection = projectAttemptCard(latest, latest);
     if (!projection) return;
     try {
       const panel = this.attemptStatusPanels.get(latest.id) ?? this.attemptStatusPanel(latest);
@@ -3191,7 +3181,7 @@ export class Orchestrator {
         if (!terminalCardState(status.state)) this.store.turnAttempts.saveStatusCardState(attempt, status.snapshot());
         const latest = this.store.turnAttempts.get(attempt.id);
         if ((latest?.state === "completed" && latest.deliveryDone) || latest?.state === "cancelled") {
-          const projection = this.cardProjection(latest, attempt);
+          const projection = projectAttemptCard(latest, attempt);
           if (projection) { status.setState(projection.state); status.setAction(projection.action); }
         }
       },
@@ -4142,7 +4132,7 @@ export class Orchestrator {
     };
     const settleAttemptCard = async (): Promise<void> => {
       if (!humanAttempt) return;
-      const projection = this.cardProjection(
+      const projection = projectAttemptCard(
         this.store.turnAttempts.get(humanAttempt.id),
         humanAttempt
       );
@@ -8237,7 +8227,10 @@ export class Orchestrator {
           this.logger.warn({ err, id: parked.id }, "queued-message notice failed to post"));
       }
       this.onParkedChange?.();
-      await this.tryFireParked(msg.channel.id, msg.channel.platform);
+      // The card already names an away host; calling on would only repeat that edit.
+      if (this.isChannelBusy(msg.channel) || this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) {
+        await this.tryFireParked(msg.channel.id, msg.channel.platform);
+      }
     } catch (error) {
       // Once admitted, the manifest owns these bytes through reconnect/restart.
       if (!this.store.getInbound(msg.messageId)) await deleteParkedAttachmentDir(this.config.DATA_DIR, contributionId);
@@ -8246,8 +8239,9 @@ export class Orchestrator {
   }
 
   private queuedNoticeText(channel: ChannelRef, host: string): string {
-    const wait = !this.bridgeHub?.isBridgeReady(host) ? `waiting for **${this.parkedHostLabel(host)}** to reconnect`
-      : this.isChannelBusy(channel) ? "waiting for the current reply to finish" : "runs next";
+    // Busy first: nothing edits the card if the host returns while a reply is still running.
+    const wait = this.isChannelBusy(channel) ? "waiting for the current reply to finish"
+      : !this.bridgeHub?.isBridgeReady(host) ? `waiting for **${this.parkedHostLabel(host)}** to reconnect` : "runs next";
     // Outside Queue mode an ordinary message does not join.
     const join = this.messagesWhileBusy(channel) === "queue" ? "send" : "queue";
     return `📥 Queued — ${wait}. Anything else you ${join} joins it.`;
@@ -8487,7 +8481,7 @@ export class Orchestrator {
       const fields = this.promptField(prompt);
       const p: StructuredPanel = {
         color: PARKED_COLOR,
-        title: description.startsWith("📥 Queued") ? "📥 Queued" : "📥 Parked",
+        title: "📥 Queued",
         description,
         fields,
         ...(parked ? { actions: queuedBatchActions(parked) } : {}),
@@ -8664,7 +8658,8 @@ export class Orchestrator {
         { id: parked.id, channel: parked.channelRef },
         "parked: thread became busy before enqueue; not firing"
       );
-      await this.editParkedNotice(parked, "📥 Queued — waiting for the current reply to finish.");
+      // Re-read: an append since would leave this card's buttons out of date.
+      await this.editParkedNotice(this.store.getParked(parked.id) ?? parked, "📥 Queued — waiting for the current reply to finish.");
       return;
     }
 
@@ -9631,7 +9626,7 @@ export class Orchestrator {
       channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
       authorId: i.user.id, authorName: i.user.globalName || i.user.username, authorIsBot: false,
       text: prompt, userMessageAction: action });
-    await replyToInteraction(i, action === "queue" ? "📥 Queued. It runs as soon as the agent is free."
+    await replyToInteraction(i, action === "queue" ? "📥 Queued. The waiting card shows what it's waiting for."
       : "Interrupt accepted — your message replaces any current reply. Messages that were waiting will not run.");
   }
 
@@ -10112,10 +10107,11 @@ export class Orchestrator {
       catch (readErr) { throw DispatchSuspendedError.from(readErr, spec.id, "reading the attempt row failed"); }
       if (current?.state === "cancelled") {
         // An unstarted claim that settled itself on the way out (#559) must
-        // keep its suspension class. Operator cancel uses a different reason
-        // and still becomes the terminal turn error below.
+        // keep its suspension class. A person's cancel, or their newer message,
+        // uses its own reason and still becomes the terminal turn error below.
         if (err instanceof DispatchSuspendedError && !current.promptStarted && !current.acpSessionId
-          && current.outcome?.error !== "cancelled by operator") {
+          && current.outcome?.error !== "cancelled by operator"
+          && current.outcome?.error !== REPLACED_BY_NEWER_MESSAGE_REASON) {
           throw err;
         }
         let completionPending = false;
@@ -10957,7 +10953,7 @@ export class Orchestrator {
       } finally {
         // A parked invocation no longer owns the card's clock. Resume reuses it.
         if (statusPanel && !result) {
-          const projection = attempt ? this.cardProjection(this.store.turnAttempts.get(attempt.id), attempt) : null;
+          const projection = attempt ? projectAttemptCard(this.store.turnAttempts.get(attempt.id), attempt) : null;
           if (projection) {
             await this.awaitBoundedDispatchSettlement(spec.id, "status-card-settle",
               statusPanel.finalize(projection.state, projection.action));
@@ -15532,7 +15528,7 @@ export class Orchestrator {
       const attemptId = liveDispatchId ?? liveId;
       if (attemptId) {
         const attempt = this.store.turnAttempts.get(attemptId);
-        cancelled = this.store.turnAttempts.cancel(attemptId);
+        cancelled = this.store.turnAttempts.cancel(attemptId, REPLACED_BY_NEWER_MESSAGE_REASON);
         starting = cancelled && attempt?.promptStarted === false;
       }
     } else if (!opts?.preserveDispatch) {
@@ -16186,7 +16182,7 @@ export class Orchestrator {
       unsubscribeSettled();
       const latest = this.store.turnAttempts.get(attempt.id);
       const projection = latest?.state === "cancelled" && latest.generation === attempt.generation
-        ? this.cardProjection(latest, attempt) : null;
+        ? projectAttemptCard(latest, attempt) : null;
       // Cancellation wins before result adoption; settle this generation's card.
       const cardSettlement = adoptedPanel && projection
         ? this.awaitBoundedDispatchSettlement(attempt.id, "status-card-settle",

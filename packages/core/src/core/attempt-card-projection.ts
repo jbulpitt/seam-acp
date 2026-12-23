@@ -1,4 +1,4 @@
-import type { TurnAttempt } from "./dispatch/attempt-store.js";
+import { REPLACED_BY_NEWER_MESSAGE_REASON, type TurnAttempt } from "./dispatch/attempt-store.js";
 import type { TurnState } from "./types.js";
 import { isStatelessHandoffWorker } from "./dispatch/types.js";
 
@@ -28,14 +28,15 @@ function action(prefix: string, detail?: string): string {
  */
 export function projectAttemptCard(
   latest: TurnAttempt | null,
-  invocation: Pick<TurnAttempt, "generation" | "ownerBoot">,
-  interrupted = false,
+  invocation: Pick<TurnAttempt, "generation" | "ownerBoot">
 ): AttemptCardProjection | null {
   if (!latest) return null;
 
   if (latest.state === "cancelled") {
-    if (interrupted) return { state: "Interrupted", action: "Stopped for a newer message" };
     const reason = latest.outcome?.error;
+    if (reason === REPLACED_BY_NEWER_MESSAGE_REASON) {
+      return { state: "Interrupted", action: "Stopped for a newer message" };
+    }
     return {
       state: "Failed",
       action: reason && reason !== "cancelled by operator"

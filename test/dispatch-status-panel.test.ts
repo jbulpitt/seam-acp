@@ -464,13 +464,13 @@ describe("dispatchInjectTurn: status panel ON (default)", () => {
       await vi.advanceTimersByTimeAsync(7_000);
       expect(claim).toHaveBeenCalledTimes(1);
       expect(settled).toBe(false);
-      expect(calls.editPanel.every(({ panel }) => panel.title === "📥 Queued · Working")).toBe(true);
+      expect(calls.editPanel.every(({ panel }) => panel.title === "📥 Queued messages · Working")).toBe(true);
 
       releaseOutput();
       const result = await turn;
 
       const finalPanel = calls.editPanel[calls.editPanel.length - 1]!.panel;
-      expect(finalPanel.title).toBe("📥 Queued · Done");
+      expect(finalPanel.title).toBe("📥 Queued messages · Done");
       expect(finalPanel.color).toBe(0x57f287);
       expect(finalPanel.fields.find((field) => field.name === "Action")?.value).toBe("end_turn");
       expect(result.output).toBe(answer);

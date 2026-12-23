@@ -67,7 +67,7 @@ export async function executeGoogleChatCommand(
     await deps.submitUserMessage({ channel, messageId: command.messageId, deliveryChannel: command.deliveryChannel,
       text: command.args, attachments: command.attachments, authorId: command.user.id,
       authorName: command.user.name, authorIsBot: false, userMessageAction: command.command });
-    await deps.respond(channel, command.command === "queue" ? "📥 Queued. It runs as soon as the agent is free."
+    await deps.respond(channel, command.command === "queue" ? "📥 Queued. The waiting card shows what it's waiting for."
       : "Interrupt accepted — your message replaces any current reply. Messages that were waiting will not run.");
     return { command: command.command, channel };
   }

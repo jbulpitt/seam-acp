@@ -38,9 +38,41 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     const h = await fixture(platform); h.setReady(false);
     await h.command("q", "queue", "LATER"); const card = h.batchCard();
     expect(card.panel.description).toContain("to reconnect. Anything else you queue joins it.");
+    await h.command("q2", "queue", "MORE");
+    expect(h.output.editPanel.mock.calls.filter(([ref]: any[]) => ref.id === card.messageId)).toHaveLength(1);
     h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
     await wait(() => expect(h.panels.get(card.messageId)?.panel).toMatchObject({ title: "▶️ Started",
       description: "▶️ Your waiting messages have started." }));
+  });
+
+  it("keeps a turn that was cancelled first as cancelled when a newer message follows", async () => {
+    const h = await fixture(platform);
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    const attempt = h.store.turnAttempts.list("active")[0]!;
+    h.store.turnAttempts.cancel(attempt.id);
+    await h.command("i", "interrupt", "INSTEAD");
+    expect(h.store.turnAttempts.get(attempt.id)?.outcome?.error).toBe("cancelled by operator");
+    await wait(() => expect([...h.panels.values()].some(({ panel }) =>
+      panel.title === "Failed" || panel.author === "Failed")).toBe(true));
+  });
+
+  it("stores why a newer message stopped the reply", async () => {
+    const h = await fixture(platform);
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    const attempt = h.store.turnAttempts.list("active")[0]!;
+    await h.command("i", "interrupt", "INSTEAD");
+    expect(h.store.turnAttempts.get(attempt.id)?.outcome?.error).toBe("replaced by a newer message");
+  });
+
+  it("does not keep naming a host that came back while a reply was running", async () => {
+    const h = await fixture(platform);
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    h.setReady(false);
+    await h.command("q", "queue", "LATER"); const card = h.batchCard();
+    expect(card.panel.description).toBe("📥 Queued — waiting for the current reply to finish. Anything else you queue joins it.");
+    // Still away when the reply ends: now the card names the host.
+    h.active.resolve();
+    await wait(() => expect(h.panels.get(card.messageId)?.panel.description).toContain("to reconnect"));
   });
 
   it("shows Interrupt and Cancel, and cancels only the shown waiting batch while active work continues", async () => {

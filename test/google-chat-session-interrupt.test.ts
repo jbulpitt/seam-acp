@@ -199,7 +199,7 @@ describe("Google Chat session Space priority interrupts", () => {
     await (restarted as any).recoverInboundOutput();
     expect(h.output.editPanel).toHaveBeenCalledExactlyOnceWith({ channel: { platform: "google-chat", id: reply.id }, id: "old-card" },
       expect.objectContaining({ title: expect.not.stringContaining("Working"),
-        fields: expect.arrayContaining([expect.objectContaining({ name: "Action", value: expect.stringContaining("Cancelled") })]) }));
+        fields: expect.arrayContaining([expect.objectContaining({ name: "Action", value: expect.stringContaining("Stopped for a newer message") })]) }));
     expect(await readLiveMarker(h.record.repoPath, attempt.id)).toBeNull();
     await (restarted as any).recoverInboundOutput();
     expect(h.output.editPanel).toHaveBeenCalledOnce();

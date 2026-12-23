@@ -43,6 +43,8 @@ export interface WakeEvent {
    *  (D1 — one-shot; there is no fire-on-every-boot mode). */
   fireOnStartup: boolean;
   createdUtc: string;
+  /** Armed by a restricted turn, so the wake runs as one. */
+  restricted?: boolean;
 }
 
 /** Caller-supplied shape for scheduling a wake. `id`, `fireAtUtc`, `chainDepth`,

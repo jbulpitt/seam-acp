@@ -49,6 +49,8 @@ export interface DispatchSpec {
   files?: Array<{ filename: string; storageName: string; storageId: string; authorName?: string }>;
   /** The people whose queued words this turn carries; its permissions are the most limited one's. */
   authors?: TurnAuthor[];
+  /** Started by a restricted turn: it runs, and its tool calls are judged, as one. */
+  restricted?: boolean;
   prompt: string;
   session: DispatchSessionMode;
   /** Run next after the active turn; any session reset waits for this dispatch. */
@@ -274,6 +276,7 @@ export const DispatchSpecSchema = z.object({
   })) }).optional(),
   files: z.array(z.object({ filename: z.string(), storageName: z.string(), storageId: z.string(), authorName: z.string().optional() })).optional(),
   authors: z.array(z.object({ id: z.string(), name: z.string().nullable() })).optional(),
+  restricted: z.boolean().optional(),
   prompt: z.string().min(1, "prompt is required"),
   session: z.enum(["live", "isolated"]).default("live"),
   interrupt: z.object({ fresh: z.boolean() }).optional(),
@@ -415,6 +418,7 @@ export function parseDispatchSpec(id: string, raw: string): DispatchSpec {
     ...(d.voiceNotes ? { voiceNotes: d.voiceNotes } : {}),
     ...(d.files ? { files: d.files } : {}),
     ...(d.authors ? { authors: d.authors } : {}),
+    ...(d.restricted ? { restricted: true } : {}),
     prompt: d.prompt,
     session: d.session,
     ...(d.model ? { model: d.model } : {}),

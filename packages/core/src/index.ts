@@ -969,6 +969,7 @@ async function main(): Promise<void> {
       },
       enqueueDispatch: (spec) => enqueueDispatchSpec(config.DATA_DIR, spec, store.turnAttempts),
       dispatchResponderUserId: (caller) => orchestrator.dispatchResponderUserId(caller),
+      restrictsWork: (caller) => orchestrator.restrictsWork(caller),
       resolveThread: (threadId, platform) => platform ? store.getByChannel(platform, threadId) : store.getByChannelRef(threadId),
       getThreadLiveState: (threadId, platform) =>
         chatAdapter.getThreadLiveState!({ platform: platform ?? store.getByChannelRef(threadId)?.platform ?? "discord", id: threadId }),
@@ -1156,7 +1157,7 @@ async function main(): Promise<void> {
       // author), so with the flag off a locked channel keeps refusing everyone.
       configAdminUserIds: config.SEAM_CONFIG_ADMIN_USER_IDS,
       configParticipantUserIds: config.SEAM_PARTICIPANT_USER_IDS,
-      currentSpeakerId: (record) => orchestrator.currentSpeaker(record.channelRef),
+      currentSpeakerId: (record) => orchestrator.speakerFor(record),
       hostToolsEnabled: (record) =>
         areHostToolsEnabled(config, record.parentRef ?? undefined),
       hostExec: async (_record, input) => {

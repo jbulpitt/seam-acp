@@ -1090,10 +1090,11 @@ export class Orchestrator {
       adapter: this.adapter,
       logger: this.logger,
       currentUserId: (channelRef) => {
-        const id = this.currentAuthorIds.get(channelRef);
+        const id = this.currentAuthorId(channelRef);
         return id === UNKNOWN_AUTHOR_ID ? undefined : id;
       },
-      currentAnswerers: (channelRef) => this.turnAnswerers.get(channelRef)?.ids ?? [],
+      currentAnswerers: (channelRef) => this.turnAnswerers.get(channelRef)?.ids
+        ?? knownAuthorIds(this.reattachedAuthors(channelRef) ?? []),
       owner: async (row, response) => {
         const record = this.store.get(row.sessionRecordId);
         if (!record || record.acpSessionId !== row.acpSessionId) return {
@@ -5335,7 +5336,35 @@ export class Orchestrator {
    * trusts.
    */
   currentSpeaker(channelRef: string): string | undefined {
-    return this.currentSpeakerIds.get(channelRef);
+    const live = this.currentSpeakerIds.get(channelRef);
+    if (live) return live;
+    const authors = this.reattachedAuthors(channelRef);
+    const id = authors && this.limitingAuthor(authors);
+    return id && this.speaks(id) ? id : undefined;
+  }
+
+  /** Speaker identity can be off; a restriction applies either way. */
+  private speaks(id: string): boolean {
+    return this.config.SPEAKER_IDENTITY_ENABLED || isRestrictedParticipant(
+      id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
+  }
+
+  /** The thread's turn the bridge is still running after this controller stopped handling it. */
+  private reattachedTurn(channelRef: string): TurnAttempt | undefined {
+    // A turn running here has set its own people, or has none.
+    if (this.currentAuthorIds.has(channelRef) || this.activeLiveDispatch.has(this.queueChannelRef(channelRef))) return undefined;
+    const record = this.recordForChannel(channelRef);
+    if (!record?.acpSessionId) return undefined;
+    return [...this.store.turnAttempts.list("active"), ...this.store.turnAttempts.list("suspended")]
+      .filter(a => a.spec.session === "live" && a.remoteRecovery?.acpSessionId === record.acpSessionId
+        // A moved Space leaves the turn under its old home, which no longer has a session.
+        && (a.spec.target === channelRef || !this.recordForChannel(a.spec.target, a.spec.targetPlatform)))
+      .sort((a, b) => b.remoteRecovery!.delegatedUtc.localeCompare(a.remoteRecovery!.delegatedUtc))[0];
+  }
+
+  private reattachedAuthors(channelRef: string): readonly TurnAuthor[] | undefined {
+    const turn = this.reattachedTurn(channelRef);
+    return turn && this.dispatchAuthors(turn.spec);
   }
 
   private limitingAuthor(authors: readonly TurnAuthor[]): string {
@@ -5344,8 +5373,13 @@ export class Orchestrator {
 
   /** A queued turn without recorded contributors fails closed. An ordinary message's are on its admission. */
   private dispatchAuthors(spec: DispatchSpec): readonly TurnAuthor[] | undefined {
+    if (spec.restricted) return [{ id: UNKNOWN_AUTHOR_ID, name: null }];
     const row = spec.id.startsWith("inbound-") ? this.store.getInbound(spec.id.slice("inbound-".length)) : null;
     if (row) return row.authors ?? [{ id: row.authorId, name: row.authorName ?? null }];
+    // A live schedule runs as whoever created it.
+    if (spec.kind === "scheduled" && spec.session === "live") {
+      return [{ id: this.store.scheduledOccurrences.get(spec.id)?.row.createdBy || UNKNOWN_AUTHOR_ID, name: null }];
+    }
     return spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
   }
 
@@ -5353,11 +5387,8 @@ export class Orchestrator {
   private setTurnAuthors(channelRef: string, owner: string, authors: readonly TurnAuthor[]): void {
     const id = this.limitingAuthor(authors);
     this.currentAuthorIds.set(channelRef, id);
-    // A restriction applies with speaker identity off too.
-    if (this.config.SPEAKER_IDENTITY_ENABLED || isRestrictedParticipant(
-      id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS)) {
-      this.currentSpeakerIds.set(channelRef, id);
-    } else this.currentSpeakerIds.delete(channelRef);
+    if (this.speaks(id)) this.currentSpeakerIds.set(channelRef, id);
+    else this.currentSpeakerIds.delete(channelRef);
     this.turnAnswerers.set(channelRef, { owner, ids: knownAuthorIds(authors) });
   }
 
@@ -5365,6 +5396,24 @@ export class Orchestrator {
     this.currentSpeakerIds.delete(channelRef);
     this.currentAuthorIds.delete(channelRef);
     this.turnAnswerers.delete(channelRef);
+  }
+
+  /** Whose limits a tool call runs under. A headless worker answers from its own dispatch, never from the thread. */
+  authorFor(record: SessionRecord): string | undefined {
+    if (!record.actingDispatchId) return this.currentAuthorId(record.channelRef);
+    return this.store.turnAttempts.get(record.actingDispatchId)?.spec.restricted ? UNKNOWN_AUTHOR_ID : undefined;
+  }
+
+  speakerFor(record: SessionRecord): string | undefined {
+    return record.actingDispatchId ? this.authorFor(record) : this.currentSpeaker(record.channelRef);
+  }
+
+  /** Whether work started here stays restricted. `origin` is the dispatch whose output asked for it. */
+  restrictsWork(record: SessionRecord, origin?: DispatchSpec): boolean {
+    const authors = origin && this.dispatchAuthors(origin);
+    const author = origin ? authors && this.limitingAuthor(authors) : this.authorFor(record);
+    return Boolean(author) && isRestrictedParticipant(
+      author!, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
   }
 
   // --- slash commands ---
@@ -7710,7 +7759,8 @@ export class Orchestrator {
    */
   scheduleWake(
     record: SessionRecord,
-    req: WakeScheduleRequest
+    req: WakeScheduleRequest,
+    origin?: DispatchSpec
   ):
     | { ok: true; wakeId: string; fireAtUtc: string; chainDepth: number }
     | { ok: false; error: string } {
@@ -7780,6 +7830,7 @@ export class Orchestrator {
       catchupSeconds: WAKE_DEFAULT_CATCHUP_SECONDS,
       fireOnStartup,
       createdUtc: new Date(nowMs).toISOString(),
+      ...(this.restrictsWork(record, origin) ? { restricted: true } : {}),
     };
     this.store.upsertWake(wake);
     this.logger.info(
@@ -7878,6 +7929,7 @@ export class Orchestrator {
       kind: "handoff",
       correlationId: dispatchId,
       createdUtc: new Date().toISOString(),
+      ...(this.restrictsWork(caller) ? { restricted: true } : {}),
     };
     await enqueueDispatchSpec(this.config.DATA_DIR, spec, this.store.turnAttempts);
 
@@ -8052,6 +8104,7 @@ export class Orchestrator {
       kind: "wake",
       wakeChainDepth: wake.chainDepth,
       correlationId: wake.id,
+      ...(wake.restricted ? { restricted: true } : {}),
       createdUtc: new Date().toISOString(),
     };
     await this.admitTriggeredDispatch(spec, consume);
@@ -9638,7 +9691,8 @@ export class Orchestrator {
    */
   createWatch(
     record: SessionRecord,
-    req: WatchCreateRequest
+    req: WatchCreateRequest,
+    origin?: DispatchSpec
   ):
     | { ok: true; watchId: string; expiresAtUtc: string; intervalSeconds: number }
     | { ok: false; error: string } {
@@ -9754,6 +9808,7 @@ export class Orchestrator {
       createdBy: record.id,
       correlationId: null,
       createdUtc: new Date(nowMs).toISOString(),
+      ...(this.restrictsWork(record, origin) ? { restricted: true } : {}),
     };
     this.store.upsertWatch(watch);
     this.logger.info(
@@ -9824,6 +9879,7 @@ export class Orchestrator {
       session: "live",
       kind: "watch",
       correlationId: watch.id,
+      ...(watch.restricted ? { restricted: true } : {}),
       createdUtc: new Date().toISOString(),
     };
     await this.admitTriggeredDispatch(spec, consume);
@@ -9860,6 +9916,7 @@ export class Orchestrator {
       session: "live",
       kind: "watch",
       correlationId: watch.id,
+      ...(watch.restricted ? { restricted: true } : {}),
       createdUtc: new Date().toISOString(),
     };
     await this.admitTriggeredDispatch(spec, consume);
@@ -11409,6 +11466,7 @@ export class Orchestrator {
       const effort = preset?.effort ?? spec.effort;
       const synthetic: SessionRecord = {
         id: spec.id,
+        actingDispatchId: spec.id,
         platform: PLATFORM,
         channelRef: notifyId ?? spec.correlationId ?? spec.id,
         parentRef: endpoint?.authoringParentRef ?? null,
@@ -11900,6 +11958,7 @@ export class Orchestrator {
       originThreadRef: spec.target,
       ...(spec.targetPlatform ? { originPlatform: spec.targetPlatform } : {}),
       ...(spec.prompt ? { originPrompt: spec.prompt } : {}),
+      ...(spec.restricted ? { restricted: true } : {}),
       createdUtc: new Date().toISOString(),
     };
     const enqueued = await this.claimAndEnqueueReportBack(correlation, reportSpec, {
@@ -12052,6 +12111,7 @@ export class Orchestrator {
       ...(routedReturnTo ? { returnTo: routedReturnTo } : {}),
       ...(result.reportBack !== undefined ? { reportBack: result.reportBack } : {}),
       ...(routedChainId ? { chainId: routedChainId } : {}),
+      ...(attempt?.spec.restricted ? { restricted: true } : {}),
     };
 
     // ORDER IS LOAD-BEARING. The onward side effect must be durably claimed
@@ -12151,6 +12211,7 @@ export class Orchestrator {
         prompt: output,
         originRef: plan.originRef,
       });
+      if (spec.restricted) next.restricted = true;
       const artifact = await dispatchArtifactState(this.config.DATA_DIR, plan.dispatchId,
         (id) => this.store.isDispatchCompleted(id));
       if (!artifact) await enqueueDispatchSpec(this.config.DATA_DIR, next, this.store.turnAttempts);
@@ -12164,7 +12225,7 @@ export class Orchestrator {
     const body = error
       ? `The chain broke at a hop: ${error}\n\n--- partial output ---\n${output}`
       : output;
-    await this.enqueueChainDelivery(plan.originRef, chainId, body, plan.dispatchId);
+    await this.enqueueChainDelivery(plan.originRef, chainId, body, plan.dispatchId, spec.restricted);
     this.store.completeChain(chainId, error ? "failed" : "completed");
     this.logger.info(
       { chainId, originRef: plan.originRef, failed: Boolean(error) },
@@ -12181,7 +12242,8 @@ export class Orchestrator {
     originRef: string,
     chainId: string,
     body: string,
-    deliveryId: string = randomUUID()
+    deliveryId: string = randomUUID(),
+    restricted?: boolean
   ): Promise<void> {
     const id = deliveryId;
     const wrapped = [
@@ -12203,6 +12265,7 @@ export class Orchestrator {
       correlationId: chainId,
       kind: "report_back",
       ...(chainPrompt ? { originPrompt: chainPrompt } : {}),
+      ...(restricted ? { restricted: true } : {}),
       createdUtc: new Date().toISOString(),
     };
     const enqueued = await this.claimAndEnqueueReportBack(chainId, spec, {
@@ -20160,7 +20223,7 @@ export class Orchestrator {
     // JSON body, arm the wake, replace the block with a short confirmation. Same
     // path as the `schedule_wake` MCP tool — the tool is just sugar over this.
     if (fence.lang === WAKE_FENCE_LANG) {
-      await this.emitWakeFence(channel, fence);
+      await this.emitWakeFence(channel, fence, opts.turnOrigin);
       return;
     }
 
@@ -20168,7 +20231,7 @@ export class Orchestrator {
     // JSON body, register the watch for THIS thread, replace the block with a
     // confirmation. Same path as the `watch_create` MCP tool.
     if (fence.lang === WATCH_FENCE_LANG) {
-      await this.emitWatchFence(channel, fence);
+      await this.emitWatchFence(channel, fence, opts.turnOrigin);
       return;
     }
 
@@ -20327,7 +20390,7 @@ export class Orchestrator {
    * one-line confirmation so the thread shows the wake was set. On any parse or
    * validation failure, post a short note rather than rendering raw JSON.
    */
-  private async emitWakeFence(channel: ChannelRef, fence: CompletedFence): Promise<void> {
+  private async emitWakeFence(channel: ChannelRef, fence: CompletedFence, origin?: DispatchSpec): Promise<void> {
     const record = this.store.getByChannel(channel.platform, channel.id);
     if (!record) {
       await this.adapter
@@ -20348,7 +20411,7 @@ export class Orchestrator {
       delaySeconds: Number(parsed.delaySeconds),
       reason: typeof parsed.reason === "string" ? parsed.reason : "",
       prompt: typeof parsed.prompt === "string" ? parsed.prompt : "",
-    });
+    }, origin);
     if (!result.ok) {
       await this.adapter.sendMessage(channel, `_(Wake not scheduled: ${result.error})_`).catch(() => {});
       return;
@@ -20370,7 +20433,10 @@ export class Orchestrator {
    * Independent of SPEAKER_IDENTITY_ENABLED. Null for injected turns.
    */
   currentAuthorId(channelRef: string): string | undefined {
-    return this.currentAuthorIds.get(channelRef);
+    const live = this.currentAuthorIds.get(channelRef);
+    if (live) return live;
+    const authors = this.reattachedAuthors(channelRef);
+    return authors && this.limitingAuthor(authors);
   }
 
   private choiceTurnOrigin(record: SessionRecord): DispatchSpec | undefined {
@@ -20379,11 +20445,8 @@ export class Orchestrator {
     }
     const active = this.activeLiveDispatch.get(record.channelRef);
     if (active) return this.store.turnAttempts.get(active)?.spec;
-    if (this.currentAuthorId(record.channelRef)) return undefined;
     // Adopted bridge turns keep their origin in the frozen attempt.
-    return this.store.turnAttempts.list("suspended").find(attempt =>
-      attempt.spec.session === "live" && attempt.spec.target === record.channelRef
-      && attempt.remoteRecovery?.acpSessionId === record.acpSessionId)?.spec;
+    return this.reattachedTurn(record.channelRef)?.spec;
   }
 
   async prepareReplyAudio(caller: McpInvocation, input: SpeechInput) {
@@ -20417,7 +20480,9 @@ export class Orchestrator {
       return attempt?.state === "active" && attempt.acpSessionId === caller.acpSessionId
         ? attempt.spec.responderUserId : undefined;
     }
-    return this.currentAuthorIds.get(caller.channelRef);
+    const turn = this.reattachedTurn(caller.channelRef);
+    if (turn?.source === "dispatch") return turn.spec.responderUserId;
+    return this.currentAuthorId(caller.channelRef);
   }
 
   /**
@@ -20468,7 +20533,7 @@ export class Orchestrator {
     const agent = identity?.agent || record.agentId;
     const location = identity?.location || resolveThreadLocation(this.config, record.channelRef);
     const actor = { id: `agent:${record.id}`, name: `Agent ${agent}@${location} (thread ${record.channelRef})` };
-    const result = await this.commitChoiceSelection(card, orderedIndices, actor, payload, "agent");
+    const result = await this.commitChoiceSelection(card, orderedIndices, actor, payload, "agent", this.restrictsWork(record));
     if (!result.ok) return result;
     return { ok: true, dispatchId: result.dispatchId, card: await this.choiceReview(record, this.store.getChoiceCard(card.id)!) };
   }
@@ -20521,7 +20586,7 @@ export class Orchestrator {
     const refusal = agentChoiceRefusal(origin ?? this.choiceTurnOrigin(record));
     if (refusal) return { ok: false, error: refusal };
     const authors = origin && this.dispatchAuthors(origin);
-    const authorId = origin ? authors && this.limitingAuthor(authors) : this.currentAuthorId(record.channelRef);
+    const authorId = origin ? authors && this.limitingAuthor(authors) : this.authorFor(record);
     if (
       isChoiceAuthoringRefused(
         authorId,
@@ -20545,7 +20610,7 @@ export class Orchestrator {
       ? null
       : opts?.authorId !== undefined
         ? opts.authorId
-        : this.currentAuthorId(record.channelRef);
+        : this.authorFor(record);
     if (
       isChoiceAuthoringRefused(
         authorId,
@@ -20575,7 +20640,7 @@ export class Orchestrator {
     | { ok: true; liveId: string; guildId: string; channelName: string }
     | { ok: false; error: string }
   > {
-    const authorId = this.currentAuthorId(record.channelRef);
+    const authorId = this.authorFor(record);
     if (!this.liveHelpManager) {
       return { ok: false, error: "Live help is not wired on this deployment." };
     }
@@ -20609,6 +20674,7 @@ export class Orchestrator {
       this.choiceResults?.bindSession(dispatchId, dispatchId);
       return {
         id: dispatchId,
+        actingDispatchId: dispatchId,
         platform: PLATFORM,
         channelRef: isDiscordSnowflake(spec.target) ? spec.target : spec.correlationId ?? dispatchId,
         parentRef: endpoint?.authoringParentRef ?? null,
@@ -20624,7 +20690,9 @@ export class Orchestrator {
       };
     }
     const record = this.store.getByChannel(PLATFORM, attempt.spec.target);
-    return record ? { ...record, id: sessionId, acpSessionId: attempt.acpSessionId ?? "" } : undefined;
+    return record
+      ? { ...record, id: sessionId, acpSessionId: attempt.acpSessionId ?? "", actingDispatchId: dispatchId }
+      : undefined;
   }
 
   async createIngest(
@@ -20640,7 +20708,7 @@ export class Orchestrator {
       }
     | { ok: false; error: string }
   > {
-    const authorId = this.currentAuthorId(record.channelRef);
+    const authorId = this.authorFor(record);
     if (
       isChoiceAuthoringRefused(
         authorId,
@@ -20783,7 +20851,7 @@ export class Orchestrator {
       ? null
       : opts?.authorId !== undefined
         ? opts.authorId
-        : this.currentAuthorId(record.channelRef);
+        : this.authorFor(record);
     if (
       isChoiceAuthoringRefused(
         authorId,
@@ -21410,7 +21478,8 @@ export class Orchestrator {
   }
 
   private async commitChoiceSelection(
-    card: ChoiceCard, indices: number[], actor: { id: string; name: string }, payload = "", source: "discord" | "agent" = "discord"
+    card: ChoiceCard, indices: number[], actor: { id: string; name: string }, payload = "", source: "discord" | "agent" = "discord",
+    fromRestrictedTurn = false
   ): Promise<{ ok: true; dispatchId: string } | { ok: false; error: string; phase: "validation" | "claim" | "publication" }> {
     if (card.select && !choiceSelectionInRange(indices.length, card.select)) {
       return { ok: false, error: choiceConfirmNudge(card.select), phase: "validation" };
@@ -21431,6 +21500,12 @@ export class Orchestrator {
       optionIndex: indices[0]!, ...(card.select ? { optionIndices: indices } : {}) });
     if (!claimed.ok) return { ok: false, error: claimed.reason === "already-clicked" ? "You already used this card."
       : claimed.reason === "exhausted" ? "This card is already taken." : "This card is closed.", phase: "claim" };
+    // The card's prompts were written by an unrestricted turn; only typed text is the clicker's own.
+    const typed = !card.select && card.options[indices[0]!]?.kind === "custom";
+    if (fromRestrictedTurn || (typed && source === "discord" && isRestrictedParticipant(
+      actor.id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS))) {
+      planned.spec.restricted = true;
+    }
     try {
       await enqueueDispatchSpec(this.config.DATA_DIR, planned.spec, this.store.turnAttempts);
       this.store.setChoiceClickDelivery(card.id, actor.id, planned.dispatchId);
@@ -21476,7 +21551,7 @@ export class Orchestrator {
    * confirmation. Same guards as `watch_create` (including the command gate). On
    * any parse/validation failure, post a short note rather than raw JSON.
    */
-  private async emitWatchFence(channel: ChannelRef, fence: CompletedFence): Promise<void> {
+  private async emitWatchFence(channel: ChannelRef, fence: CompletedFence, origin?: DispatchSpec): Promise<void> {
     const record = this.store.getByChannel(channel.platform, channel.id);
     if (!record) {
       await this.adapter
@@ -21506,7 +21581,7 @@ export class Orchestrator {
       mode: parsed.mode === "each" ? "each" : "once",
       maxFires: parsed.maxFires === undefined ? undefined : Number(parsed.maxFires),
       expiresInSeconds: Number(parsed.expiresInSeconds),
-    });
+    }, origin);
     if (!result.ok) {
       await this.adapter.sendMessage(channel, `_(Watch not registered: ${result.error})_`).catch(() => {});
       return;

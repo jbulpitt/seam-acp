@@ -35,6 +35,14 @@ async function earlierTurn(h: Harness) {
     inboundMessageId: "earlier", acpSessionId: "same-acp", startedUtc: now, promptStarted: true });
   return attempt;
 }
+/** A fired batch whose turn sent its prompt in an earlier boot. It has no inbound row of its own. */
+function earlierBatchTurn(h: Harness) {
+  const attempt = h.store.turnAttempts.claim({ id: "parked-earlier", target: h.channel.id, targetPlatform: h.channel.platform,
+    prompt: "BATCH", session: "live", kind: "parked", createdUtc: new Date().toISOString() }, "fixture", "previous-boot");
+  h.store.turnAttempts.bind(attempt, "same-acp");
+  h.store.turnAttempts.startPrompt(attempt);
+  return attempt;
+}
 const suspend = (h: Harness) => h.store.turnAttempts.suspend("inbound-earlier", "previous-boot");
 const state = (h: Harness) => ({ attempt: h.store.turnAttempts.get("inbound-earlier")!.state,
   row: h.store.getInbound("earlier")!.state });
@@ -72,6 +80,33 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     expect(h.store.listOpenChoiceCards(platform, h.channel.id)).toHaveLength(1);
     await expectTakeover(h);
     expect(h.store.listOpenChoiceCards(platform, h.channel.id)).toHaveLength(0);
+  });
+
+  it("replaces a batch turn parked on sign-in and retires its card (#1327)", async () => {
+    const h = await fixture(platform);
+    (h.output as any).sendChoiceCard = vi.fn(async (channel: unknown) => ({ channel, id: "signin-card" }));
+    earlierBatchTurn(h);
+    h.store.turnAttempts.markStalled("parked-earlier", reauthStalledReason({ errorKind: "auth_required" }));
+    await (h.host as any).postReauthCard(h.channel.id, "parked-earlier", { errorKind: "auth_required" });
+    expect(h.store.listOpenChoiceCards(platform, h.channel.id)).toHaveLength(1);
+    await h.message("next", "NEXT");
+    await wait(() => expect(h.prompts).toHaveLength(1));
+    expect(h.store.turnAttempts.get("parked-earlier")!.state).toBe("cancelled");
+    await wait(() => expect(h.store.listOpenChoiceCards(platform, h.channel.id)).toHaveLength(0));
+  });
+
+  // Passes without the fix too: only a batch turn that waits for a person may be replaced.
+  it.each(["reconnecting", "held by its bridge"])("keeps a batch turn that is %s", async how => {
+    const h = await fixture(platform);
+    const attempt = earlierBatchTurn(h);
+    if (how === "held by its bridge") {
+      h.store.turnAttempts.recordRemoteRecovery(attempt, { version: 1, location: "remote", slot: 1,
+        submissionId: "submission", acpSessionId: "same-acp", delegatedUtc: new Date().toISOString() });
+    }
+    h.store.turnAttempts.suspend("parked-earlier", "previous-boot");
+    await h.message("next", "NEXT");
+    await wait(() => expect(h.prompts).toHaveLength(1));
+    expect(h.store.turnAttempts.get("parked-earlier")!.state).toBe("suspended");
   });
 
   it("replaces a turn suspended with Resume or Cancel", async () => {

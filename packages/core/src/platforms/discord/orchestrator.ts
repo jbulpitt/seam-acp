@@ -5061,7 +5061,8 @@ export class Orchestrator {
       if (humanAttempt && humanOutcomeOwned && !humanDelivered) {
         await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
           ? GROK_DISABLED_MESSAGE : `The turn failed before its response was delivered.${
-          readErrorClassification(err)?.errorKind === "output_overflow" ? ` ${errMsg}` : ""
+          readErrorClassification(err)?.errorKind === "output_overflow"
+            || bootErrorClassification(err)?.sourceKind === "session_kept" ? ` ${errMsg}` : ""
         }`);
         // A captured successful output must remain deliverable even if a
         // later Discord/status operation failed.
@@ -7164,7 +7165,9 @@ export class Orchestrator {
             "saved session is gone; recovering with fresh context");
           await this.adapter.sendMessage({ platform: record.platform, id: record.channelRef,
             ...(record.parentRef ? { parentId: record.parentRef } : {}) },
-          `The agent reports that saved session \`${lostSessionId}\` no longer exists. Starting a fresh conversation without the earlier context.\nCause: ${classification.details ?? (err instanceof Error ? err.message : String(err))}`);
+          classification.sourceKind === "session_status"
+            ? "The saved conversation was missing, so a fresh conversation is starting without the earlier context."
+            : `The agent reports that saved session \`${lostSessionId}\` no longer exists. Starting a fresh conversation without the earlier context.\nCause: ${classification.details ?? (err instanceof Error ? err.message : String(err))}`);
           // No prompt was submitted. Retire the failed acquisition and clear
           // only the conversation the adapter definitively reported missing.
           await this.router.invalidate(record.id, { clearStartFailure: true });

@@ -22,6 +22,8 @@ import type { SessionExecutables } from "./saved-session-executables.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeAgent = path.resolve(here, "../fixtures/fake-acp-agent.mjs");
 export const SAVED_SESSION = "saved-conversation";
+/** The `notFound` cases' saved id: Claude's classifier only reads UUIDs. */
+export const NOT_FOUND_SESSION = "11111111-2222-4333-8444-555555555555";
 
 export async function savedSessionHost(options: {
   agentFixture?: string;
@@ -34,6 +36,9 @@ export async function savedSessionHost(options: {
   /** What a gated prompt says once released. */
   finalText?: string;
   sessionGone?: boolean;
+  /** A "not found" load answer, with what `session/status` then says. Claude's
+   * wording and classifier unless `codex`. */
+  notFound?: { status: "saved" | "missing" | "unsupported"; oldWording?: boolean; codex?: boolean };
   legacy?: boolean;
   oldAuthDisarm?: boolean;
   authFailure?: boolean;
@@ -137,7 +142,10 @@ export async function savedSessionHost(options: {
       ...(options.authToolFirst ? { FAKE_AGENT_AUTH_TOOL_FIRST: "1" } : {}),
       ...(options.connectionFailure ? { FAKE_AGENT_CONNECTION_FAILURE: connectionFailure } : {}),
       ...(options.writerLock ? { FAKE_AGENT_WRITER_LOCK: path.join(root, "session.writer") } : {}),
-      ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}) },
+      ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}),
+      ...(options.notFound ? { FAKE_AGENT_NOT_FOUND: NOT_FOUND_SESSION, FAKE_AGENT_STATUS: options.notFound.status,
+        ...(options.notFound.oldWording ? { FAKE_AGENT_NOT_FOUND_OLD: "1" } : {}),
+        ...(options.notFound.codex ? { FAKE_AGENT_NOT_FOUND_CODEX: "1" } : {}) } : {}) },
     onFrame: frame => socket.deliver(frame), onStderr: () => {} });
   slots = makeSlots();
   let mux = makeMux({ id: "fixture" });
@@ -148,10 +156,13 @@ export async function savedSessionHost(options: {
   const now = new Date().toISOString();
   const threadRef = options.threadRef ?? "fixture-thread";
   const record = { id: `discord:${threadRef}`, platform: "discord", channelRef: threadRef,
-    parentRef: null, agentId: "codex", acpSessionId: SAVED_SESSION, repoPath: root,
+    parentRef: null, agentId: "codex", acpSessionId: options.notFound ? NOT_FOUND_SESSION : SAVED_SESSION, repoPath: root,
     configJson: "{}", createdUtc: now, updatedUtc: now };
   store.upsert(record);
-  const profile = { id: "codex", defaultModel: "default", classifyError: classifyCodexError,
+  // The Claude cases keep the fixture's "codex" id, so the classifier is told that id too.
+  const classifyError = options.notFound && !options.notFound.codex
+    ? (error: unknown) => classifyClaudeError(error, "codex") : classifyCodexError;
+  const profile = { id: "codex", defaultModel: "default", classifyError,
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
   const catalog = fixtureModelCatalog([profile]);
   const routers: SessionRouter[] = [];

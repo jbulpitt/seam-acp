@@ -39,6 +39,7 @@ import {
   SEAM_AGY_STDOUT_FALLBACK_META,
   permitsAgyStdoutFallback,
   attachErrorClassification,
+  classified,
   errorData,
   errorMessage,
   redactProbeText,
@@ -1039,6 +1040,32 @@ export class AgentRuntime {
       });
   }
 
+  /** Claude's wrapper says "Resource not found" for a missing conversation and
+   * also when Claude exits cleanly while starting (#1308). `session/status`
+   * looks for the transcript on the agent's host, so only its answer counts. */
+  private async checkMissingSession(error: unknown, sessionId: string): Promise<void> {
+    const { code, message } = error as { code?: unknown; message?: string };
+    if (code !== -32002
+      || (errorData(error)?.sessionId !== sessionId && message !== `Resource not found: ${sessionId}`)) return;
+    let missing = false;
+    try {
+      await Promise.race([
+        this.requireConnection().request("session/status", { sessionId }),
+        withTimeout(15_000, "session/status timed out"),
+      ]);
+    } catch (statusError) {
+      const status = (statusError as { code?: unknown }).code;
+      // No such method: this agent can't confirm, so its own classifier decides.
+      if (status === -32601) return;
+      missing = status === -32002;
+      if (!missing) this.logger.warn({ err: statusError, sessionId }, "session/status failed; keeping the saved session");
+    }
+    attachErrorClassification(error as object, missing
+      ? classified(this.profile.id, "session_gone", { details: message, sourceKind: "session_status" })
+      : classified(this.profile.id, "unclassified",
+        { details: "session/status did not report the saved session missing", sourceKind: "session_kept" }));
+  }
+
   private async loadSessionUnclassified(opts: Parameters<AgentRuntime["loadSession"]>[0]): Promise<SessionInfo> {
     const conn = this.requireConnection();
     const meta: Record<string, unknown> = {
@@ -1075,6 +1102,9 @@ export class AgentRuntime {
       } finally {
         if (timer) clearTimeout(timer);
       }
+    } catch (error) {
+      await this.checkMissingSession(error, opts.sessionId);
+      throw error;
     } finally {
       this.loadReplayInProgress = false;
     }

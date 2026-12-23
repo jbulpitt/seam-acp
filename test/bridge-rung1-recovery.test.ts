@@ -528,13 +528,17 @@ describe("#1365 text either side of a tool call", () => {
   const tool = update({ sessionUpdate: "tool_call", toolCallId: "call", title: "run" });
   const subagentTool = update({ sessionUpdate: "tool_call", toolCallId: "child", title: "read",
     _meta: { claudeCode: { parentToolUseId: "agent-call" } } });
+  const copilotSubagentTool = update({ sessionUpdate: "tool_call", toolCallId: "child", title: "run",
+    kind: "execute", status: "pending", rawInput: { command: "run" },
+    _meta: { "github.com/copilot": { agentId: "agent-id" } } });
 
   it.each([
     ["has none", [say("Calling it."), tool, say("Done.")], "Calling it.\n\nDone."],
     ["has one newline", [say("Calling it.\n"), tool, say("Done.")], "Calling it.\n\nDone."],
     ["already has one", [say("Calling it.\n"), tool, say("\n## Done")], "Calling it.\n\n## Done"],
     ["split by the provider", [say("Half a sen"), say("tence.")], "Half a sentence."],
-    ["is being written while a subagent runs a tool", [say("Half a sen"), subagentTool, say("tence.")], "Half a sentence."],
+    ["is being written while a Claude subagent runs a tool", [say("Half a sen"), subagentTool, say("tence.")], "Half a sentence."],
+    ["is being written while a Copilot subagent runs a tool", [say("Half a sen"), copilotSubagentTool, say("tence.")], "Half a sentence."],
     ["starts with the tool", [tool, say("Done.")], "Done."],
   ])("when the text %s", (_name, frames, reply) => {
     const h = harness();

@@ -387,9 +387,11 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       const params = record(message.params);
       if (message.method === "session/update" && params?.sessionId === state.acpSessionId) {
         const update = record(params.update);
-        // A subagent's tools run while the main agent is still writing. Claude marks its calls.
+        // A subagent's tools run while the main agent is still writing. Claude and Copilot mark its calls.
+        const meta = record(update?._meta);
         if (update?.sessionUpdate === "tool_call" && state.text
-          && !record(record(update._meta)?.claudeCode)?.parentToolUseId) state.toolCalled = true;
+          && !record(meta?.claudeCode)?.parentToolUseId
+          && !record(meta?.["github.com/copilot"])?.agentId) state.toolCalled = true;
         progress(slot, state, params.update);
       }
 

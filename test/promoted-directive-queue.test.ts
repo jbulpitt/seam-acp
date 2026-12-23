@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
 import { deferred, userQueueFixture } from "./helpers/user-message-queue.js";
 
 // #1347: a next-turn directive runs inside a report-back's queue position. That
@@ -81,8 +82,8 @@ async function reportBehindBlocker(f: Fixture) {
   return [blocked, tick];
 }
 
-async function directive(f: Fixture, id: string, label: string, second: number) {
-  await enqueue(f, id, label, second, { interrupt: { fresh: false } });
+async function directive(f: Fixture, id: string, label: string, second: number, extra: Partial<DispatchSpec> = {}) {
+  await enqueue(f, id, label, second, { interrupt: { fresh: false }, ...extra });
   const tick = f.h.watcher.tick();
   await vi.waitFor(() => expect(f.h.watcher.inFlightIdsForTarget(f.h.channel.id)).toContain(id));
   return { tick };
@@ -109,24 +110,18 @@ async function personMessage(f: Fixture, mode: Mode) {
 }
 
 /** Let the report-back take the thread, then finish it. */
-async function runToGapAndFinish(f: Fixture, batchWaiting = false) {
+async function runToGapAndFinish(f: Fixture, personFirst = false) {
   f.blocker.resolve();
-  await finishFromGap(f, batchWaiting);
+  await finishFromGap(f, personFirst);
 }
 
 /** Hold the report-back's gap open long enough for anything else to start. */
-async function finishFromGap(f: Fixture, batchWaiting = false) {
+async function finishFromGap(f: Fixture, personFirst = false) {
   await vi.waitFor(() => expect(f.events).toContain("report:between"));
   await new Promise(resolve => setTimeout(resolve, 500));
-  expect(f.events).not.toContain("start:waiting");
-  if (batchWaiting) expect(f.h.store.getParkedByChannel("discord", f.h.channel.id)?.prompt).toBe("WAITING");
+  // A queued or interrupting message has already had its turn here (#1387, #1388).
+  expect(f.events.includes("start:waiting")).toBe(personFirst);
   f.gap.resolve();
-  if (batchWaiting) {
-    // The freed thread turns the batch into a dispatch, and this watcher does not poll.
-    await vi.waitFor(() =>
-      expect(f.h.store.turnAttempts.list("pending").some(row => row.spec.kind === "parked")).toBe(true));
-    await f.h.watcher.tick();
-  }
   await vi.waitFor(() => expect(f.events).toContain("end:waiting"), { timeout: 5_000 });
 }
 
@@ -142,13 +137,14 @@ describe("a directive ahead of a report-back (#1347)", () => {
     const next = waiting === "scheduled prompt" ? await scheduledPrompt(f) : await personMessage(f, mode);
     const urgent = await directive(f, "urgent", "URGENT_one", 1);
 
-    await runToGapAndFinish(f, waiting === "person's message" && mode === "queue");
+    const personFirst = waiting === "person's message" && mode === "queue";
+    await runToGapAndFinish(f, personFirst);
     await Promise.all([...held, urgent.tick, next.run]);
     await f.h.watcher.drain();
 
-    expect(turns(f)).toEqual([
-      "start:URGENT_one", "end:URGENT_one", "start:report", "end:report", "start:waiting", "end:waiting",
-    ]);
+    const behind = ["start:URGENT_one", "end:URGENT_one", "start:report", "end:report"];
+    const message = ["start:waiting", "end:waiting"];
+    expect(turns(f)).toEqual(personFirst ? [...message, ...behind] : [...behind, ...message]);
     const completed = await vi.waitFor(() => {
       const rows = f.h.store.turnAttempts.list("completed");
       expect(rows).toHaveLength(3);
@@ -179,7 +175,7 @@ describe("a directive ahead of a report-back (#1347)", () => {
     await vi.waitFor(() => expect(f.host.channelQueues.has(f.h.channel.id)).toBe(false));
   }, 15_000);
 
-  it("cancels a running directive for a new message, then runs the report-back and the message", async () => {
+  it("cancels a running directive for a new message, then runs the message and the report-back", async () => {
     const results: Record<string, { cancelled?: boolean }> = {};
     const f = await fixture("interrupt", results);
     const running = f.held.URGENT_one = deferred();
@@ -198,18 +194,41 @@ describe("a directive ahead of a report-back (#1347)", () => {
     });
     await f.h.message("waiting-message", "WAITING");
 
-    await finishFromGap(f);
+    await finishFromGap(f, true);
     await Promise.all([...held, urgent.tick]);
     await f.h.watcher.drain();
 
     expect(turns(f)).toEqual([
-      "start:URGENT_one", "end:URGENT_one", "start:report", "end:report", "start:waiting", "end:waiting",
+      "start:URGENT_one", "end:URGENT_one", "start:waiting", "end:waiting", "start:report", "end:report",
     ]);
     expect(f.h.router.abortTurn).toHaveBeenCalledOnce();
     expect(f.h.store.turnAttempts.get("urgent")?.state).toBe("cancelled");
     await vi.waitFor(() => expect(f.h.store.turnAttempts.get("report")?.state).toBe("completed"));
     expect(f.h.store.turnAttempts.get("report")?.outcome?.error).toBeUndefined();
     await vi.waitFor(() => expect(f.host.channelQueues.has(f.h.channel.id)).toBe(false));
+  }, 15_000);
+
+  // The tick has already queued its own copy of the job behind the report.
+  it.each(["handoff", "parked"] as const)("does not start a retained %s job again", async kind => {
+    const f = await fixture("queue");
+    const inject = f.host.injectTurn;
+    let starts = 0;
+    f.host.injectTurn = async (record: unknown, prompt: string, opts: unknown) => {
+      if (!prompt.includes("URGENT_one")) return inject(record, prompt, opts);
+      starts++;
+      throw DispatchSuspendedError.defect("urgent", "the agent did not start");
+    };
+    const held = await reportBehindBlocker(f);
+    const urgent = await directive(f, "urgent", "URGENT_one", 1, { kind });
+
+    f.gap.resolve();
+    f.blocker.resolve();
+    await Promise.all([...held, urgent.tick]);
+    await f.h.watcher.drain();
+
+    expect(starts).toBe(1);
+    expect(f.h.store.turnAttempts.get("urgent")?.state).toBe("suspended");
+    await vi.waitFor(() => expect(f.h.store.turnAttempts.get("report")?.state).toBe("completed"));
   }, 15_000);
 
   // #1351: a refused row stays pending, and the promotion picked it again until the process exited.

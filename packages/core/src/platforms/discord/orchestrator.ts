@@ -16218,8 +16218,8 @@ export class Orchestrator {
       if (adoptedRenderer) {
         await adoptedRenderer.whenIdle();
         // The runtime shows a compaction notice as state, not text, but the result keeps it.
-        const reply = adoptedText && !result.text.includes(adoptedText)
-          ? result.text.replace(/Compacting\.\.\./g, "") : result.text;
+        const plain = result.text.replace(/Compacting\.\.\./g, "");
+        const reply = !result.text.includes(adoptedText) && plain.includes(adoptedText) ? plain : result.text;
         const covered = coveredThrough(reply, recordedChunks);
         // The text rendered since the restart ends the reply, so match its last occurrence.
         const start = adoptedText ? reply.lastIndexOf(adoptedText) : covered;

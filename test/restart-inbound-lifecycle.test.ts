@@ -1504,4 +1504,13 @@ describe("#1326 a streamed reply across a controller restart", () => {
     await t.finish("intro\n\nbefore compaction\n\nCompacting...after compaction\n\n");
     expect(["intro", "before compaction", "after compaction", "Compacting"].map(t.count)).toEqual([1, 1, 1, 0]);
   });
+
+  it("keeps the agent's own Compacting... when the reply is posted from the result", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    await t.crash();
+    await t.live({ kind: "agent-text", text: "not in the result" });
+    await t.finish("intro\n\nthe label says Compacting... here\n\n");
+    expect(t.count("the label says Compacting... here")).toBe(1);
+  });
 });

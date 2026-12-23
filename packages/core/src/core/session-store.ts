@@ -4,7 +4,7 @@ import { ContextBudgetStore } from "./context-budget-store.js";
 import { ActionCardStore } from "./action-cards/store.js";
 import { TurnAttemptStore, inboundAttemptId } from "./dispatch/attempt-store.js";
 import type { DispatchSpec } from "./dispatch/types.js";
-import { authorLabel, BATCH_SEPARATOR, mergeAuthors, parkedAuthors, type TurnAuthor } from "./turn-authors.js";
+import { authorLabel, BATCH_SEPARATOR, mergeAuthors, parkedAuthors, quoteLabels, type TurnAuthor } from "./turn-authors.js";
 import { ScheduledOccurrenceStore } from "./scheduled-prompts/occurrence-store.js";
 import { GoogleChatSpaceStore } from "../platforms/google-chat/space-store.js";
 import fs from "node:fs";
@@ -2561,10 +2561,10 @@ export class SessionStore {
         const shared = authors.length > 1;
         // Once a second person joins, every part carries its author.
         const kept = shared && before.length === 1
-          ? old.prompt.split(BATCH_SEPARATOR).map(part => `${authorLabel(before[0]!)}\n${part}`).join(BATCH_SEPARATOR)
+          ? quoteLabels(old.prompt).split(BATCH_SEPARATOR).map(part => `${authorLabel(before[0]!)}\n${part}`).join(BATCH_SEPARATOR)
           : old.prompt;
         merged = { ...old, authors,
-          prompt: `${kept}${BATCH_SEPARATOR}${shared ? `${authorLabel(added[0]!)}\n${p.prompt || "(attachment only)"}` : p.prompt}`,
+          prompt: `${kept}${BATCH_SEPARATOR}${shared ? `${authorLabel(added[0]!)}\n${quoteLabels(p.prompt) || "(attachment only)"}` : p.prompt}`,
           attachments: [...old.attachments, ...p.attachments], revision: (old.revision ?? 0) + 1,
         };
       }

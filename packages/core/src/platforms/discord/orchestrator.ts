@@ -35,7 +35,7 @@ import { MessageFlags, EmbedBuilder, ButtonBuilder, ActionRowBuilder, ButtonStyl
 import type { Logger } from "../../lib/logger.js";
 import { raceDeadline, type DeadlineClock } from "../../lib/shutdown-budget.js";
 import type { Config } from "../../config.js";
-import { authorLabel, knownAuthorIds, limitingAuthorId, mergeAuthors, parkedAuthors, sharedTurnRule, type TurnAuthor } from "../../core/turn-authors.js";
+import { authorLabel, knownAuthorIds, limitingAuthorId, mergeAuthors, parkedAuthors, quoteLabels, sharedTurnRule, type TurnAuthor } from "../../core/turn-authors.js";
 import {
   resolveChannelPreset,
   areHostToolsEnabled,
@@ -5307,6 +5307,11 @@ export class Orchestrator {
     return limitingAuthorId(authors, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
   }
 
+  /** A queued turn without recorded contributors fails closed. */
+  private dispatchAuthors(spec: DispatchSpec): readonly TurnAuthor[] | undefined {
+    return spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
+  }
+
   /** The turn runs under its most limited contributor, and any contributor may answer it. */
   private setTurnAuthors(channelRef: string, owner: string, authors: readonly TurnAuthor[]): void {
     const id = this.limitingAuthor(authors);
@@ -8231,7 +8236,7 @@ export class Orchestrator {
     // Whoever presses the button joins the contributors, so it can only narrow the limits.
     const written = parkedAuthors(batch);
     const text = written.length === 1 && written[0]!.id !== evt.userId
-      ? `${authorLabel(written[0]!)}\n${batch.prompt}` : batch.prompt;
+      ? `${authorLabel(written[0]!)}\n${quoteLabels(batch.prompt)}` : batch.prompt;
     const input = { messageId, channel: { platform: batch.platform, id: batch.channelRef,
       ...(batch.parentRef ? { parentId: batch.parentRef } : {}) },
       authorId: evt.userId, authorName: evt.userName, authorIsBot: false, text,
@@ -10099,7 +10104,6 @@ export class Orchestrator {
       }
       throw err;
     } finally {
-      if (this.turnAnswerers.get(spec.target)?.owner === spec.id) this.clearTurnAuthors(spec.target);
       this.dispatchAcquisitions.delete(phase);
     }
   }
@@ -10270,8 +10274,7 @@ export class Orchestrator {
       Boolean(spec.watchFeedback && seamMcp)
     );
     const choiceRefusal = agentChoiceRefusal(spec);
-    // A queued turn without recorded contributors fails closed.
-    const authors = spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
+    const authors = this.dispatchAuthors(spec);
     const authorId = authors && this.limitingAuthor(authors);
     const restricted = !!authorId && isRestrictedParticipant(
       authorId, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
@@ -10766,8 +10769,6 @@ export class Orchestrator {
       // Track live work for the explicit operator-cancel path.
       const isLiveDispatch = effectiveSession === "live";
       if (isLiveDispatch) this.activeLiveDispatch.set(this.queueChannelRef(spec.target, spec.targetPlatform), spec.id);
-      // Set here, after any dispatch run first; the caller releases it once output is delivered.
-      if (isLiveDispatch && authors) this.setTurnAuthors(spec.target, spec.id, authors);
       // Both kinds carry an HTTP waiter that must be settled when the turn ends.
       // #224 live ingest additionally treats "no declared result" as success:
       // the POST was a handoff, so the answer belongs in the thread, not in a
@@ -10787,6 +10788,9 @@ export class Orchestrator {
       let dispatchSpeechOrdinal = 0;
       if (dispatchSpeech) this.voiceConsoleSpeechByChannel.set(spec.target, dispatchSpeech);
       let result: InjectTurnResult | undefined;
+      // Tools look authors up by the session's current home, which can move while a batch waits.
+      const authorsRef = (this.store.get(record.id) ?? record).channelRef;
+      if (isLiveDispatch && authors) this.setTurnAuthors(authorsRef, spec.id, authors);
       try {
         result = await this.injectTurn(record, promptForExecution, {
           session: effectiveSession,
@@ -10893,6 +10897,8 @@ export class Orchestrator {
         }
         // The turn is over — no more `schedule_wake` calls can nest under it.
         if (isWake) this.activeWakeDepth.delete(spec.target);
+        // Cleared before the queue releases, so the next turn cannot run as these authors.
+        if (this.turnAnswerers.get(authorsRef)?.owner === spec.id) this.clearTurnAuthors(authorsRef);
         // No longer interruptible — the turn has ended.
         if (isLiveDispatch && this.activeLiveDispatch.get(this.queueChannelRef(spec.target, spec.targetPlatform)) === spec.id) {
           this.activeLiveDispatch.delete(this.queueChannelRef(spec.target, spec.targetPlatform));
@@ -20342,9 +20348,11 @@ export class Orchestrator {
       ...link };
   }
 
+  /** `origin` is the turn that wrote the card, when its output can post after the next turn starts. */
   async createChoice(
     record: SessionRecord,
-    specInput: unknown
+    specInput: unknown,
+    origin?: DispatchSpec
   ): Promise<
     | ({
         ok: true;
@@ -20355,9 +20363,10 @@ export class Orchestrator {
       } & MessageLink)
     | { ok: false; error: string }
   > {
-    const refusal = agentChoiceRefusal(this.choiceTurnOrigin(record));
+    const refusal = agentChoiceRefusal(origin ?? this.choiceTurnOrigin(record));
     if (refusal) return { ok: false, error: refusal };
-    const authorId = this.currentAuthorId(record.channelRef);
+    const authors = origin && this.dispatchAuthors(origin);
+    const authorId = origin ? authors && this.limitingAuthor(authors) : this.currentAuthorId(record.channelRef);
     if (
       isChoiceAuthoringRefused(
         authorId,
@@ -20747,7 +20756,7 @@ export class Orchestrator {
     // token stays in the tool result.
     const wantedIngress = Boolean(parsed.spec.ingress);
     const specForPublish = wantedIngress ? { ...parsed.spec, ingress: undefined } : parsed.spec;
-    const result = await this.createChoice(record, specForPublish);
+    const result = await this.createChoice(record, specForPublish, turnOrigin);
     if (!result.ok) {
       await this.adapter.sendMessage(channel, `_(Choice card not published: ${result.error})_`).catch(() => {});
       return;

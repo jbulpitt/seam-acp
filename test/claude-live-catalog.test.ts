@@ -121,7 +121,7 @@ describe("verified Fable 5.2 canonical selection", () => {
     const candidate = await profile.catalog!.fetch();
     const row = candidate.models.find(model => model.id === "claude-fable-5-2");
     expect(row).toMatchObject({ id: "claude-fable-5-2", runtimeId: "claude-fable-5-2",
-      default: false, context: { native: 1_000_000 }, applicationMode: "freshSession" });
+      default: false, context: { native: 1_000_000 }, applicationMode: "reload" });
     expect(row!.bindings).toContainEqual(expect.objectContaining({ rawModel: "claude-fable-5-2" }));
     expect(candidate.models.filter(model => model.default).map(model => model.id)).toEqual(["default"]);
   });
@@ -951,6 +951,7 @@ describe("#232 QA fixtures — direct regressions", () => {
       defaultModel: models[0]!.modelId,
       models: () => models,
       adapterVersion: 4,
+      applicationMode: "reload",
     }).fetch();
     const published = candidate.models[0]!;
     // The binding runtime spawns and setModel()s with.

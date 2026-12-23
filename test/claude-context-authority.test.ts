@@ -55,7 +55,7 @@ async function ordinaryTurn(capacity: "catalog" | "acp" | "unknown" | "wrong-hos
     effortMechanism: "meta", credentialScope: "default",
   });
   const candidate = await manifestCatalogSource({ provider: "anthropic", defaultModel: model,
-    models: () => rows }).fetch();
+    applicationMode: "reload", models: () => rows }).fetch();
   const catalog = fixtureModelCatalog([profile]);
   vi.spyOn(catalog, "model").mockImplementation((binding, id) =>
     capacity !== "unknown" && binding.agentId === "claude" && binding.location === "local"

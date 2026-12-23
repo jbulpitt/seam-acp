@@ -28,7 +28,7 @@ const bareProfile = (defaultModel: string) =>
 
 describe("AgentAdapter.describe()", () => {
   it("uses the current adapter contract version", () => {
-    expect(AGENT_ADAPTER_VERSION).toBe(4);
+    expect(AGENT_ADAPTER_VERSION).toBe(5);
   });
 
   it("keeps describe non-authoritative while Claude catalog owns full context data", async () => {

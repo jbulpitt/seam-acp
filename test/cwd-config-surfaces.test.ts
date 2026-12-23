@@ -307,7 +307,8 @@ describe("#207 stale REPOS_ROOT session cwd vs thread overlay", () => {
     const { i } = slashI({ strings: { path: "seam-acp", scope: "thread" } });
     await (orch as any).cmdRepo(i);
     const rec = store.get(`discord:${THREAD}`)!;
-    expect(rec.repoPath).toBe(dir);
+    // Choosing a thread repo drops the old row value (#1283).
+    expect(rec.repoPath).toBeNull();
     expect(threadPresets.get(THREAD)?.cwd?.value).toBe(selected);
     expect(router.describeConfig(rec).cwd).toEqual({
       value: selected,
@@ -337,7 +338,7 @@ describe("#207 stale REPOS_ROOT session cwd vs thread overlay", () => {
     expect(router.describeConfig(store.get(`discord:${THREAD}`)!).cwd.value).toBe(first);
     await (orch as any).cmdRepo(slashI({ strings: { path: "other", scope: "thread" } }).i);
     const rec = store.get(`discord:${THREAD}`)!;
-    expect(rec.repoPath).toBe(dir);
+    expect(rec.repoPath).toBeNull();
     expect(router.describeConfig(rec).cwd).toEqual({
       value: second,
       source: "thread preset",
@@ -345,21 +346,21 @@ describe("#207 stale REPOS_ROOT session cwd vs thread overlay", () => {
     expect(router.planRuntimeSpawn(rec).cwd).toBe(second);
   });
 
-  it("an explicit session-scope repo still wins over a later thread overlay", async () => {
+  it("a later thread-scope selection replaces an earlier explicit session repo (#1283)", async () => {
     const sessionRepo = path.resolve(dir, "alpha");
     const threadRepo = path.resolve(dir, "beta");
     const { orch, router, store } = makeOrch();
     await (orch as any).cmdRepo(slashI({ strings: { path: "alpha", scope: "session" } }).i);
+    expect(store.get(`discord:${THREAD}`)!.repoPath).toBe(sessionRepo);
     await (orch as any).cmdRepo(slashI({ strings: { path: "beta", scope: "thread" } }).i);
     const rec = store.get(`discord:${THREAD}`)!;
-    expect(rec.repoPath).toBe(sessionRepo);
-    expect(store.readConfig(rec).sessionCwdExplicit).toBe(true);
+    expect(rec.repoPath).toBeNull();
+    expect(store.readConfig(rec).sessionCwdExplicit).toBeUndefined();
     expect(router.describeConfig(rec).cwd).toEqual({
-      value: sessionRepo,
-      source: "session config",
+      value: threadRepo,
+      source: "thread preset",
     });
-    expect(router.planRuntimeSpawn(rec).cwd).toBe(sessionRepo);
-    expect(router.planRuntimeSpawn(rec).cwd).not.toBe(threadRepo);
+    expect(router.planRuntimeSpawn(rec).cwd).toBe(threadRepo);
   });
 
   it("an explicit session pin to REPOS_ROOT still wins over a thread overlay", async () => {

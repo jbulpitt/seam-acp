@@ -8131,6 +8131,7 @@ export class Orchestrator {
           await this.recordParkedNotice(parked, ref);
         }
       }
+      msg.onAdmitted?.();
       // The batch answers in one place. Say so to someone who wrote somewhere else.
       const here = msg.deliveryChannel ?? msg.channel;
       const elsewhere = here.id !== (parked.deliveryChannel ?? msg.channel).id;
@@ -8139,7 +8140,6 @@ export class Orchestrator {
         await this.adapter.sendMessage(here, text).catch(err =>
           this.logger.warn({ err, id: parked.id }, "queued-message notice failed to post"));
       }
-      msg.onAdmitted?.();
       this.onParkedChange?.();
       await this.tryFireParked(msg.channel.id, msg.channel.platform);
     } catch (error) {

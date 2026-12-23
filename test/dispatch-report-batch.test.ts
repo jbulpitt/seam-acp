@@ -128,6 +128,30 @@ describe("waiting report-backs share a turn (#1383)", () => {
       { state: "Done", action: "Delivered in one turn with other reports" });
   });
 
+  it("does not pull later reports ahead of what queued behind the report's place", async () => {
+    const h = setup();
+    const { orch, watcher } = await h.boot();
+    const queueTurn = (name: string, task = async () => { h.prompts.push(name); }) =>
+      (orch as any).queueOnChannel("lead", task) as Promise<void>;
+    let release!: () => void;
+    const running = queueTurn("typed", () => new Promise<void>(resolve => {
+      release = () => { h.prompts.push("typed"); resolve(); };
+    }));
+    h.queue(report(1));
+    const reports = watcher.tick();
+    await vi.waitFor(() => expect((orch as any).channelQueueMeta.get((orch as any).queueChannelRef("lead")).queued).toBe(2));
+    // A typed message, scheduled prompt or card click all take a place this way.
+    const behind = queueTurn("typed 2");
+    h.queue(report(2), report(3));
+    release();
+    await Promise.all([running, reports, behind]);
+    await h.drain(watcher);
+
+    expect(h.prompts.map(p => p.startsWith("typed") ? p : h.reportsIn(p)))
+      .toEqual(["typed", ["c1"], "typed 2", ["c2", "c3"]]);
+    for (const n of [1, 2, 3]) expect(h.settled(n)).toEqual(h.ok(n));
+  });
+
   it("sends one waiting report exactly as before", async () => {
     const h = setup();
     const { watcher } = await h.boot();

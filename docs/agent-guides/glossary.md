@@ -138,8 +138,9 @@ means a fresh task session, without adopting that thread's conversation.
 thread, except the inline specialist result described below. Worker returns
 to that same worker do not enqueue a self-report. Report-backs waiting in line
 when one's turn starts are delivered in that turn, oldest first, each in its own
-block. Output streaming and `stream:false` concern presentation, not
-live/isolated context.
+block, unless a message, scheduled prompt or click already queued behind that
+turn; that goes before the later reports. Output streaming and `stream:false`
+concern presentation, not live/isolated context.
 
 - **`handoff`:** assigns work. A thread target wakes/queues a live turn; a named
   preset or agent target runs isolated. Thread-worker results report back to

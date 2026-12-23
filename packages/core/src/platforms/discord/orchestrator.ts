@@ -640,6 +640,8 @@ interface ChannelQueueFence {
   epoch: number;
   /** Let the next queued task start while this one finishes its wrap-up. */
   release?: () => void;
+  /** Nothing has queued on the thread behind this place. */
+  isLast?: () => boolean;
 }
 
 interface ChannelQueueMeta {
@@ -3003,7 +3005,8 @@ export class Orchestrator {
     }
     let releaseLink!: () => void;
     const released = new Promise<void>((resolve) => { releaseLink = resolve; });
-    const fence: ChannelQueueFence = { channelId, epoch, release: () => releaseLink() };
+    const fence: ChannelQueueFence = { channelId, epoch, release: () => releaseLink(),
+      isLast: () => this.channelQueues.get(channelId) === link };
     const result = existing.then(async () => {
       this.assertQueueFence(fence);
       meta.runtimeIdleSinceMs = undefined;
@@ -10559,7 +10562,8 @@ export class Orchestrator {
         // on token refresh and strand in-flight work — the defect this fixes.
       });
       // Here, as the turn starts, so it takes in what arrived while this one waited.
-      const batched = spec.kind === "report_back" && effectiveSession === "live" && !isResume
+      // A message, schedule or click queued behind it still goes before later reports.
+      const batched = spec.kind === "report_back" && effectiveSession === "live" && !isResume && queueFence?.isLast?.()
         ? this.dispatchWatcher?.batchReportBacks(spec) : undefined;
       this.store.turnAttempts.registerOwner(this.attemptBoot);
       const attempt = this.store.turnAttempts.claim(spec, identity, this.attemptBoot, "dispatch", operatorResume);

@@ -758,6 +758,8 @@ export function makeAgyProfile(opts: {
       models: () => models,
       effort: { mechanism: "modelBaked", choices: ["default"] },
       adapterVersion: AGENT_ADAPTER_VERSION,
+      // The conversation is agy's own cascade; each turn passes `--model`.
+      applicationMode: "reload",
       source: opts.staticModels?.length
         ? enriched ? "validated-manifest+agy-session-language-server" : "validated-manifest+agy-models"
         : enriched ? "agy-models+session-language-server" : "agy-models",
@@ -1528,13 +1530,11 @@ class AgyAgent implements Agent {
       if (catalog.length === 0) throw new Error("AGY model catalog is unavailable");
       const modelId = persisted.modelId ??
         readInitialModelId(catalog, this.initialSettingsFile, this.defaultModel);
-      // A persisted id must still exist in the exact current catalog; deleting this
-      // check would pass a stale/unknown id to AGY or silently substitute a model.
-      if (!modelId || !catalog.some((entry) => entry.modelId === modelId)) {
-        throw RequestError.invalidParams(this.errorData(
-          modelId ? "model_not_found" : "invalid_request",
-          { details: modelId ? `unknown AGY model ${modelId}` : "AGY session has no model selection" },
-        ));
+      // An id that left the catalog still loads, so a model change can replace it;
+      // `prompt` refuses it otherwise.
+      if (!modelId) {
+        throw RequestError.invalidParams(this.errorData("invalid_request",
+          { details: "AGY session has no model selection" }));
       }
       const legacyProgress = persisted.cascadeId && !persisted.cwd && !persisted.modelId
         ? conversationMaxStepIndex(persisted.cascadeId, path.join(this.context.agyHome, "conversations"))

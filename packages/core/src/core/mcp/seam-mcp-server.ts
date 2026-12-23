@@ -758,8 +758,10 @@ const TOOLS = [
       "An agent or host switch ALWAYS creates a fresh session and drops that thread's conversation context. " +
       "An explicit cwd uses the repo picker's host validation and replaces the session's repo pin; a running turn finishes " +
       "unchanged before the next turn starts a fresh session. Read resetPending in the outcome. " +
-      "Model switches follow the adapter-owned catalog: live and reload preserve context, while " +
-      "freshSession creates a new ACP session. Read the reported outcome. Effort never resets the ACP session: config-option " +
+      "A model-only switch keeps the conversation on Copilot (applied live) and on Claude and Antigravity " +
+      "(the runtime restarts and loads the same session). Codex, Ollama Cloud and Grok start a fresh session " +
+      "and drop it, as does Claude while Fast mode is on. Read the reported outcome. " +
+      "Effort never resets the ACP session: config-option " +
       "agents update live, while meta/spawn-argument agents (including Claude) reload their runtime " +
       "with context preserved. Codex Fast changes apply live, keeping the ACP session and context, " +
       "and increase quota/credit usage. Claude Fast changes forge a fresh session and spend paid " +

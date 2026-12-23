@@ -1033,3 +1033,70 @@ describe("#250 production dispatch lifecycle (synthetic transport, no providers)
     expect(order).toEqual(["active dispatch", "human", "report-back"]);
   }, 15_000);
 });
+
+describe("#1326 a streamed handoff across a controller restart", () => {
+  const drain = async () => { for (let i = 0; i < 30; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+
+  it("posts what was read and not posted, once and in order", async () => {
+    const h = setup();
+    let onEvent!: (event: any) => Promise<void>;
+    let onRecoveryEvent!: (event: any) => Promise<void>;
+    (h.runtime as any).onEvent = (handler: typeof onEvent) => { onEvent = handler; };
+    h.router.adoptRecoveryRuntime.mockImplementation(() => ({
+      onEvent(handler: typeof onRecoveryEvent) { onRecoveryEvent = handler; },
+      idle: async () => {}, watchInFlightHang: async () => {},
+    }) as any);
+    const visible: string[] = [];
+    const nonces = new Set<string>();
+    h.adapter.sendMessage.mockImplementation((async (channel: any, text: string, delivery?: { nonce?: string }) => {
+      if (!delivery?.nonce || !nonces.has(delivery.nonce)) visible.push(text);
+      if (delivery?.nonce) nonces.add(delivery.nonce);
+      return { channel, id: `sent-${visible.length}` };
+    }) as any);
+    h.adapter.findMessageByNonce.mockImplementation((async (channel: any, nonce: string) => nonces.has(nonce)
+      ? { status: "found", message: { channel, id: "found" } } : { status: "absent" }) as any);
+    h.spec.stream = true;
+    h.spec.returnTo = undefined;
+    const first = h.orch.dispatchInjectTurn(h.spec).catch(() => {});
+    await h.started;
+    h.store.turnAttempts.recordRemoteRecovery(h.store.turnAttempts.get(h.spec.id)!, { version: 1,
+      location: "remote-one", slot: 19, submissionId: "handoff-submission", acpSessionId: "recorded-acp",
+      delegatedUtc: new Date().toISOString() });
+    // Long enough to post on its own; the next part stays buffered.
+    const posted = `alpha ${"x".repeat(900)}`;
+    await onEvent({ kind: "agent-text", text: `${posted}\n\n` });
+    await drain();
+    await onEvent({ kind: "agent-text", text: "bravo buffered\n\n" });
+    const holdOutput = vi.fn(() => 50);
+    const child = Object.assign(new EventEmitter(), { kill: vi.fn(), detach: vi.fn() });
+    const adopt = vi.fn(() => child);
+    const hub = { slotHealthFor: () => [], muxFor: () => ({ holdOutput, adopt,
+      sendCmd: vi.fn(async () => ({ health: [{ slot: 19, alive: true, outputAckedThrough: 41,
+        recovery: { version: 1, owner: "bridge", submissionId: "handoff-submission", acpSessionId: "recorded-acp",
+          rung: 1, phase: "executing", retry: 0, budget: 3, remaining: 3, disposition: "none",
+          updatedUtc: new Date().toISOString() } }] })) }) };
+    h.orch.setBridgeHub(hub as any);
+    h.orch.suspendForRestart();
+    await onEvent({ kind: "agent-text", text: "charlie after cutoff\n\n" });
+    h.release();
+    await first;
+    expect(holdOutput).toHaveBeenCalledWith(19);
+
+    const restarted = h.makeOrch();
+    cleanups.push(() => restarted.stopSentinelWatcher());
+    restarted.setBridgeHub(hub as any);
+    const adoption = (restarted as any).adoptRemoteRecoveryOwned(h.store.turnAttempts.get(h.spec.id)) as Promise<boolean>;
+    await drain();
+    expect(adopt).toHaveBeenCalledWith(19, { allowAppTraffic: true, afterSeq: 50 });
+    await onRecoveryEvent({ kind: "agent-text", text: "delta live\n\n" });
+    child.emit("remoteRecoveryResult", { version: 1, submissionId: "handoff-submission", acpSessionId: "recorded-acp",
+      status: "completed", text: `${posted}\n\nbravo buffered\n\ncharlie after cutoff\n\ndelta live\n\n`,
+      stopReason: "end_turn", finishedUtc: new Date().toISOString() });
+    await adoption;
+    await vi.waitFor(() => expect(h.store.turnAttempts.get(h.spec.id)?.deliveryDone).toBe(true));
+    const reply = visible.join("\n");
+    const parts = [posted, "bravo buffered", "charlie after cutoff", "delta live"];
+    expect(parts.map(part => reply.split(part).length - 1)).toEqual([1, 1, 1, 1]);
+    expect(parts.map(part => reply.indexOf(part))).toEqual(parts.map(part => reply.indexOf(part)).sort((a, b) => a - b));
+  });
+});

@@ -387,7 +387,7 @@ describe("controller Grok off switch", () => {
     const store = new ModelCatalogStore(path.join(h.dir, "catalog.db"));
     cleanups.push(() => store.close());
     const source = manifestCatalogSource({ provider: "synthetic", backend: "fixture", credentialProfile: "test",
-      defaultModel: "default", source: "fixture", adapterVersion: 1,
+      defaultModel: "default", source: "fixture", adapterVersion: 1, applicationMode: "freshSession",
       models: () => [{ modelId: "default", name: "Synthetic model" }] });
     const fetch = vi.fn(() => source.fetch());
     const all = ["grok", "copilot"].map(agentId => ({ agentId, location: "offline-host" }));

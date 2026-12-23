@@ -153,6 +153,20 @@ export interface TurnAttempt {
  */
 export type SuspensionClass = "shutdown" | "superseded" | "retryable" | "defect";
 
+export interface StreamHandoff {
+  from: number;
+  fences: { after: number; key: string }[];
+  submissionId?: string;
+  text?: string;
+  /** Chunks of `text` that Seam wrote for resource links. */
+  links?: string[];
+  /** Last output frame behind `text`. */
+  seq?: number | null;
+}
+
+// A turn started before the handoff existed has none yet.
+const STREAM_HANDOFF = `COALESCE(stream_handoff_json, '{"from":0,"fences":[]}')`;
+
 /** Not a worker failure. Callers must retain the logical job and emit nothing
  * onward. Also fences obsolete callbacks after a replacement/cancel winner. */
 export class DispatchSuspendedError extends Error {
@@ -274,6 +288,7 @@ export class TurnAttemptStore {
       "ALTER TABLE turn_attempts ADD COLUMN reply_audio_json TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN automatic_reauth_proof TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN resume_lookup_json TEXT",
+      "ALTER TABLE turn_attempts ADD COLUMN stream_handoff_json TEXT",
     ]) {
       try { db.exec(ddl); } catch (err) {
         if (!(err instanceof Error) || !err.message.includes("duplicate column name")) throw err;
@@ -912,6 +927,38 @@ export class TurnAttemptStore {
       .run(nonce, channel, JSON.stringify({ kind: "messages", texts, stream: { delivered } }),
         now, now, a.id, a.generation, a.ownerBoot);
     return { nonce: deliveryChunkNonce(nonce, index), index };
+  }
+
+  /** A new prompt: its streamed parts start at `from`. */
+  startStreamHandoff(id: string, from: number): void {
+    this.db.prepare("UPDATE turn_attempts SET stream_handoff_json=? WHERE id=?")
+      .run(JSON.stringify({ from, fences: [] }), id);
+  }
+
+  /** Raw agent text read so far, saved by a stopping controller for the next one. */
+  saveStreamText(id: string, submissionId: string, text: string, links: string[], seq?: number): void {
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_set(${STREAM_HANDOFF},
+      '$.submissionId', ?, '$.text', ?, '$.links', json(?), '$.seq', ?) WHERE id=?`)
+      .run(submissionId, text, JSON.stringify(links), seq ?? null, id);
+  }
+
+  /** A fence or file already sent; `after` is the number of text parts recorded before it. */
+  recordPostedFence(id: string, key: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_insert(${STREAM_HANDOFF}, '$.fences[#]',
+      json_object('after', COALESCE(json_array_length(delivery_payload_json, '$.texts'), 0), 'key', ?))
+      WHERE id=?`).run(key, id);
+  }
+
+  streamHandoff(id: string): StreamHandoff | undefined {
+    const row = this.db.prepare("SELECT stream_handoff_json AS json FROM turn_attempts WHERE id=?")
+      .get(id) as { json: string | null } | undefined;
+    return row?.json ? JSON.parse(row.json) as StreamHandoff : undefined;
+  }
+
+  /** Saved text is used once; a later crash falls back to the final result. */
+  dropStreamText(id: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET stream_handoff_json=json_remove(stream_handoff_json, '$.text', '$.seq')
+      WHERE id=? AND stream_handoff_json IS NOT NULL`).run(id);
   }
 
   /** Successful sends advance only the contiguous delivered prefix. */

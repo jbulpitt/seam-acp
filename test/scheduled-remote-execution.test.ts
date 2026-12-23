@@ -91,7 +91,7 @@ function setup(location = REMOTE, agentId = "agy") {
   const localSpawn = vi.fn(spawn), remoteSpawn = vi.fn(spawn), localDelete = vi.fn(async () => {});
   const profile = { id: agentId, displayName: "Synthetic", defaultModel: MODEL,
     catalog: manifestCatalogSource({ provider: "synthetic", backend: "fixture", credentialProfile: "test",
-      defaultModel: MODEL, source: "fixture", adapterVersion: 1,
+      defaultModel: MODEL, source: "fixture", adapterVersion: 1, applicationMode: "freshSession",
       models: () => [MODEL, OVERRIDE_MODEL].map(modelId => ({ modelId, name: modelId })) }),
     classifyError: classifyAgyError,
     effort: { mechanism: "spawnArgs", levels: ["high"] }, spawn: localSpawn,

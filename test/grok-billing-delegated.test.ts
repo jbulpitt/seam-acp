@@ -39,7 +39,7 @@ async function fixture(profileId: string, code: number, message: string, status:
   const logs: any[] = [], connections: Array<{ close(): void }> = [], streams: PassThrough[] = [];
   const logger = pino({ level: "warn" }, { write(line) { logs.push(JSON.parse(line)); } }) as any;
   const profile = makeGrokProfile({ id: profileId, defaultModel: "fixture-model", cliPath: "/fixture/never-spawned" });
-  profile.catalog = manifestCatalogSource({ provider: "fixture", defaultModel: "fixture-model", adapterVersion: 1,
+  profile.catalog = manifestCatalogSource({ provider: "fixture", defaultModel: "fixture-model", adapterVersion: 1, applicationMode: "freshSession",
     models: () => [{ modelId: "fixture-model", name: "Fixture" }] });
   profile.sessionManager = { deleteSession: vi.fn(async () => {}) } as any;
   const requests = path.join(cwd, 'provider.ndjson');

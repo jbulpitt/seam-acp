@@ -1545,16 +1545,21 @@ export class SessionRouter {
       Date.parse(record.updatedUtc), retained,
       capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined);
     const current = this.describeConfig(record);
+    // A changed default is nobody's choice, so only a set model, effort or folder is compared.
+    const differs = (field: "model" | "effort" | "cwd", was: string) =>
+      current[field].source !== "default" && was !== (current[field].value ?? "");
     const startedCwd = started?.cwd || current.cwd.value;
-    const cwdChanged = startedCwd !== current.cwd.value;
-    if (started && (cwdChanged || started.agent !== current.agent.value || started.location !== current.location.value
-      || started.model !== current.model.value || started.effort !== (current.effort.value ?? ""))) {
+    const cwdChanged = differs("cwd", startedCwd);
+    const modelChanged = !!started && differs("model", started.model);
+    const effortChanged = !!started && differs("effort", started.effort);
+    if (started && (cwdChanged || modelChanged || effortChanged
+      || started.agent !== current.agent.value || started.location !== current.location.value)) {
       const before = { ...current,
-        cwd: { ...current.cwd, value: startedCwd },
+        cwd: cwdChanged ? { ...current.cwd, value: startedCwd } : current.cwd,
         agent: { ...current.agent, value: started.agent },
         location: { ...current.location, value: started.location },
-        model: { ...current.model, value: started.model },
-        effort: { ...current.effort, value: started.effort || null },
+        model: modelChanged ? { ...current.model, value: started.model } : current.model,
+        effort: effortChanged ? { ...current.effort, value: started.effort || null } : current.effort,
       };
       this.queueRuntimeTransition(record.id, async keepSessionOnCwdChange => {
         const saved = this.store.get(record.id) ?? record;

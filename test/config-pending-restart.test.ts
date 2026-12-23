@@ -651,3 +651,21 @@ it("starts a fresh conversation in a folder saved mid-reply when AGY refuses the
     expect(h.notices.map(row => row.text)).toContainEqual(expect.stringContaining("belongs to the old folder"));
   } finally { await f.close(); }
 }, 35_000);
+
+it("keeps a running reply's conversation when only the default model changes", async () => {
+  const f = await restartFixture();
+  const { h } = f;
+  try {
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked");
+    // The catalog's default moves, as a redeploy or a CLI update would move it.
+    const spy = vi.mocked(f.catalog.model);
+    const model = spy.getMockImplementation()!;
+    spy.mockImplementation((binding, id) => model(binding, id === "default" ? "new" : id));
+    const cold = f.makeRouter();
+    const retained = f.attach(cold, turn);
+    expect(cold.describeConfig(h.store.get(h.record.id)!).model).toEqual({ value: "new", source: "default" });
+    expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(false);
+    await f.finish(cold, retained, turn);
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe(turn.session);
+  } finally { await f.close(); }
+}, 35_000);

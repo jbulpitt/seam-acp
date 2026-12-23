@@ -110,7 +110,7 @@ async function fixture(count = 3, profileCapabilities: Record<string, Pick<Agent
   const adapter = { configParentChannels: async () => [{ id: "200", name: "A", guildId: "300", guildName: "A" }, { id: "201", name: "B", guildId: "301", guildName: "B" }],
     configurationThread: vi.fn(async ({ id }: { id: string }) => meta.get(id)),
     getThreadLiveState: vi.fn(async ({ id }: { id: string }) => live.get(id)) };
-  const service = new ThreadReconfiguration({ store, router, config, adapter: adapter as never,
+  const service = new ThreadReconfiguration({ store, router, config, logger, adapter: adapter as never,
     runtime: () => facades.runtime, plan: () => facades.plan, allowed: (who, parent) => who.id === actor.id && !denied.has(parent),
     busy: id => occupied.has(id) });
   const preview = async (request: BulkRequest = { scope: "all", targetModel: "new" }): Promise<BulkPlan> => ({
@@ -254,6 +254,39 @@ describe("bulk thread configuration production facade", () => {
     expect((await h.preview({ ...filtered.request, presetScope: undefined })).rows).toEqual([]);
     expect(starts).not.toHaveBeenCalled(); expect(h.store.listConfigMutations()).toEqual([]);
     expect(fs.readFileSync(h.config.CHANNEL_PRESETS_FILE!, "utf8")).toBe(bytes);
+  });
+  it.each([
+    { selector: "role", request: { role: "qa" } },
+    { selector: "agent", request: { agent: "codex" } },
+    { selector: "model", request: { model: "new" } },
+    { selector: "preset", request: { preset: "named-id", presetScope: "200" } },
+  ])("asks Discord only about threads that match the stored $selector", async ({ request }) => {
+    const h = await fixture(10);
+    expect(h.plan.applyTargetIdentity(h.row("1003"), { agent: "codex", model: "new", effort: "low" }, actor).ok).toBe(true);
+    h.store.presets.recordApplication(h.row("1004").id, { id: "named-id", name: "Named", projectRef: "200" });
+    h.adapter.configurationThread.mockClear(); h.adapter.getThreadLiveState.mockClear();
+    const p = await h.preview({ scope: "all", targetEffort: "high", ...request });
+    const matched = p.rows.map(r => r.before.id).sort();
+    expect(matched.length).toBeGreaterThan(0); expect(matched.length).toBeLessThan(10);
+    expect(h.adapter.configurationThread.mock.calls.map(([v]) => v.id).sort()).toEqual(matched);
+    expect(h.adapter.getThreadLiveState.mock.calls.map(([v]) => v.id).sort()).toEqual(matched);
+  });
+  it("looks threads up five at a time and keeps the stored order", async () => {
+    const h = await fixture(12); let active = 0; let most = 0;
+    h.adapter.configurationThread.mockImplementation(async ({ id }) => {
+      most = Math.max(most, ++active);
+      await new Promise(done => setTimeout(done, Number(id) % 3));
+      active--; return h.meta.get(id);
+    });
+    const p = await h.preview();
+    expect(most).toBe(5);
+    expect(p.rows.map(r => r.before.id)).toEqual(h.store.listSessionsUncapped().map(r => r.channelRef));
+  });
+  it("does not make apply wait for a held thread rename", async () => {
+    const h = await fixture(2); const p = await h.preview();
+    h.identity.mockImplementation(() => new Promise<void>(() => {}));
+    const result = await h.service.apply(actor, p);
+    expect(result.map(r => r.status)).toEqual(["changed", "changed"]);
   });
   it("excludes unauthorized metadata, includes quiet threads and reports archive/gone/read failures without inventing preset membership", async () => {
     const h = await fixture(6); h.denied.add("201"); h.live.set("1000", { archived: true, locked: false });

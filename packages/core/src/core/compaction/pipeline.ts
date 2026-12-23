@@ -156,7 +156,7 @@ function chunkEvents(
 }
 
 /** Bounded-concurrency map. Preserves order. */
-async function mapLimit<T, R>(
+export async function mapLimit<T, R>(
   items: T[],
   limit: number,
   fn: (item: T, index: number) => Promise<R>

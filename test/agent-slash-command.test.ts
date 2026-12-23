@@ -62,6 +62,9 @@ describe("an agent's own slash command (#1382)", () => {
     try {
       const previous = h.makeRouter();
       await typist(h, previous)("warm up");
+      // Unacknowledged output replays on adoption; wait for the ack so the list cannot come from that.
+      await vi.waitFor(() => expect(h.commands.some(frame => frame.action === "ackOutput")).toBe(true),
+        { timeout: 5_000 });
       await previous.disposeAll();
       expect(JSON.parse(h.store.get(h.record.id)!.configJson!).advertisedCommands)
         .toEqual({ sessionId: SAVED_SESSION, names: ["review"] });

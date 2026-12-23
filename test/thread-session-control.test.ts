@@ -219,6 +219,7 @@ function harness(opts: {
     queueRuntimeTransition: resolution.queueRuntimeTransition.bind(resolution),
     applySavedRuntimeSelection: resolution.applySavedRuntimeSelection.bind(resolution),
     hasPendingRuntimeTransition: resolution.hasPendingRuntimeTransition.bind(resolution),
+    holdRuntimeTransition: resolution.holdRuntimeTransition.bind(resolution),
     planRuntimeSpawn: resolution.planRuntimeSpawn.bind(resolution),
     bindRecordLocation: resolution.bindRecordLocation.bind(resolution),
   });

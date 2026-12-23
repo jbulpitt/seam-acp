@@ -2741,7 +2741,8 @@ export class SessionStore {
       const parked = this.deleteParkedByChannel(input.platform, input.channelRef);
       this.cancelUnstartedUserBatches(input.platform, input.channelRef, REPLACED_BY_NEWER_MESSAGE_REASON);
       // What the released messages do not include goes on waiting.
-      if (expected?.rest) this.upsertParked(expected.rest);
+      // The card may have moved since the caller read the batch.
+      if (expected?.rest) this.upsertParked({ ...expected.rest, noticeMessageId: parked?.noticeMessageId ?? null });
       return { parked };
     })();
   }

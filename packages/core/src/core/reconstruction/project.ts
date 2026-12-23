@@ -5,6 +5,8 @@ import {
   type LogicalReconstructionMessage,
 } from "./types.js";
 
+const TURN_STATES = ["Working", "Done", "Failed", "Interrupted", "Timed out", "Waiting", "Monitoring"];
+const ENDED_STATES = ["Done", "Failed", "Interrupted"];
 const HARNESS_BLOCK = /<seam-harness\b[^>]*>[\s\S]*?<\/seam-harness>/gi;
 const HARNESS_UNCLOSED = /<seam-harness\b[^>]*>[\s\S]*$/gi;
 
@@ -16,20 +18,25 @@ function deliveredPrompt(post: MessagePageItem): {
   text: string; authorName: string; responseEndTimestampMs?: number;
 } | undefined {
   for (const embed of post.embeds ?? []) {
-    // "📥 Parked" is what queued-message cards were titled before.
-    const prefix = [...Object.values(DISPATCH_PANEL_TITLES), "📥 Parked"].find(title => embed.title?.startsWith(`${title} · `));
+    // The "📥" titles are what queued-message cards had before.
+    const prefix = [...Object.values(DISPATCH_PANEL_TITLES), "📥 Queued messages", "📥 Parked"]
+      .find(title => embed.title?.startsWith(`${title} · `));
     if (embed.title?.startsWith("⏰ Running scheduled: ") && embed.fields.some(field => field.name === "Schedule")) {
       return { text: "[Scheduled prompt text was not recorded in this Discord card.]",
         authorName: `scheduled — ${embed.title.slice("⏰ Running scheduled: ".length)}` };
     }
-    if (!prefix) continue;
+    // A started waiting message's card has a plain turn title. Unlike a live turn's, it names a prompt.
+    const released = embed.title
+      ? TURN_STATES.includes(embed.title) && ["Repo", "Action", "Prompt"].every(name => embed.fields.some(f => f.name === name))
+      : embed.description?.startsWith("💬 ");
+    if (!prefix && !released) continue;
     const lines = embed.description?.split("\n") ?? [];
     const text = embed.fields.find(field => field.name === "Prompt")?.value
       ?? lines.find(line => line.startsWith("💬 "))?.slice("💬 ".length);
     const source = embed.fields.find(field => field.name === "From")?.value
       ?? lines.find(line => line.startsWith("↩ "))?.slice("↩ ".length);
-    const kind = prefix.slice(prefix.indexOf(" ") + 1).toLowerCase();
-    const terminal = [" · Done", " · Failed", " · Interrupted"].some(end => embed.title?.endsWith(end));
+    const kind = prefix ? prefix.slice(prefix.indexOf(" ") + 1).toLowerCase() : "queued messages";
+    const terminal = ENDED_STATES.some(state => prefix ? embed.title?.endsWith(` · ${state}`) : embed.title === state);
     return {
       text: text?.trim() || "[Prompt text was not recorded in this Discord card.]",
       authorName: `${kind}${source ? ` from ${source}` : ""}${text?.trim() ? " (Discord prompt excerpt)" : ""}`,

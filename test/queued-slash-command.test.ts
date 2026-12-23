@@ -77,6 +77,7 @@ describe.each(["discord", "google-chat"])("%s: a queued slash command (#1389)", 
     const h = await fixture(platform);
     await busy(h);
     for (const [id, text] of [["a", "one"], ["b", "/review"], ["c", "three"]] as const) await h.message(id, text);
+    await h.moved();
     await h.click(h.batchCard(), "Interrupt");
     await settle(h, 4);
     expect(turns(h).slice(1)).toEqual([joined("one"), "/review", joined("three")]);
@@ -140,6 +141,7 @@ describe("a queued slash command (#1389)", () => {
     const h = await fixture("discord");
     await busy(h);
     for (const [id, text] of [["a", "one"], ["b", "/review"]] as const) await h.message(id, text);
+    await h.moved();
     const hold = deferred(), held = deferred();
     const prompt = h.runtime.prompt.getMockImplementation()!;
     h.runtime.prompt.mockImplementation(async text => {
@@ -158,7 +160,7 @@ describe("a queued slash command (#1389)", () => {
     await settle(h, 2);
   }, 20_000);
 
-  const STARTING = "Your earlier message is just starting. This one runs next.";
+  const STARTING = "The earlier message is just starting. This one runs next.";
   /** Holds the next turn while its agent is starting. */
   function holdStart(h: Fixture) {
     const start = deferred(), starting = deferred();
@@ -173,13 +175,13 @@ describe("a queued slash command (#1389)", () => {
     const h = await fixture("discord");
     await busy(h);
     await h.message("a", "one");
-    await h.message("b", "/review");
+    await h.message("b", "/review"); await h.moved();
     const { start, starting } = holdStart(h);
     h.active.resolve();
     await vi.waitFor(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
     const running = picked ? h.watcher.tick() : undefined;
     if (picked) await starting.promise;
-    await vi.waitFor(() => expect(card(h)).toBe("📥 Queued"));
+    await vi.waitFor(() => expect(card(h)).toMatch(/^⏳ /));
     expect(await h.click(h.batchCard(), "Interrupt", presser)).toEqual([STARTING]);
     expect(h.batchCard().batch.prompt).toBe("/review");
     start.resolve();

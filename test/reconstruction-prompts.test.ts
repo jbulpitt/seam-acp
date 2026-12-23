@@ -78,6 +78,17 @@ describe("Rebuild delivered prompt boundaries", () => {
     expect(renderLogicalMessage(messages[0]!)).toContain("forward from source thread");
   });
 
+  it.each([
+    ["full", { title: "Done", fields: [{ name: "Repo", value: "pronoa" }, { name: "Action", value: "end_turn" },
+      { name: "Prompt", value: "waiting words" }] }],
+    ["simple", { fields: [], description: "💬 waiting words" }],
+  ])("reads a started waiting message from its %s card, which has a plain title", async (_style, card) => {
+    const { messages } = await project([row(1, "", card as Card), row(2, "answer")]);
+    expect(messages.map(m => m.role)).toEqual(["prompt", "assistant"]);
+    expect(messages[0]?.text).toBe("waiting words");
+    expect(renderLogicalMessage(messages[0]!)).toContain("queued messages");
+  });
+
   it("does not accept a foreign bot's dispatch-shaped card", async () => {
     const foreign = prompt(1);
     foreign.author.id = "other-bot";

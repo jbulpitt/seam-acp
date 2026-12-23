@@ -206,16 +206,17 @@ describe("Discord restart replay through real admission", () => {
 
     expect((await loadParkedAttachmentBytes(h.dir, first.id, first.attachments[0]!, true))?.toString()).toBe("N_BYTES");
     const batch = h.store.getParkedByChannel("discord", h.channel.id)!;
-    expect(batch).toMatchObject({ id: first.id, kind: first.kind, noticeMessageId: first.noticeMessageId,
-      authorId: "42", authorName: "Tester",
+    expect(batch).toMatchObject({ id: first.id, kind: first.kind, authorId: "42", authorName: "Tester",
       prompt: "[From Tester (id 42)]\nNEWER_REQUEST\n\n---\n\n[From OtherTester (id 43)]\nMISSED_REQUEST" });
     expect(batch.deliveryChannel).toEqual(first.deliveryChannel);
     expect(batch.attachments).toHaveLength(2);
     expect((await loadParkedAttachmentBytes(h.dir, batch.id, batch.attachments[1]!, true))?.toString()).toBe("M_BYTES");
     expect(h.store.getInbound("200")).toMatchObject({ state: "completed", authorId: "42", authorName: "Tester" });
     expect(h.store.getInbound("100")).toMatchObject({ state: "completed", authorId: "43", authorName: "OtherTester" });
-    expect(h.output.sendPanel).toHaveBeenCalledTimes(notices);
-    expect(h.output.editPanel).toHaveBeenLastCalledWith(expect.objectContaining({ id: first.noticeMessageId }), expect.anything());
+    // The card moves below the message that joined.
+    await h.moved();
+    expect(h.output.sendPanel).toHaveBeenCalledTimes(notices + 1);
+    expect(h.output.deleteMessage).toHaveBeenLastCalledWith(expect.objectContaining({ id: first.noticeMessageId }));
     expect(h.prompts).toEqual([]);
 
     h.setReady(true); await h.manager.drain();

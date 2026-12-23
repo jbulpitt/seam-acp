@@ -38,10 +38,13 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     const h = await fixture(platform); h.setReady(false);
     await h.command("q", "queue", "LATER"); const card = h.batchCard();
     expect(card.panel.title).toMatch(/^⏳ Waiting for .+ to reconnect$/);
-    await h.command("q2", "queue", "MORE");
-    expect(h.output.editPanel.mock.calls.filter(([ref]: any[]) => ref.id === card.messageId)).toHaveLength(1);
+    await h.command("q2", "queue", "MORE"); await h.moved();
+    const current = h.batchCard();
+    expect(current.messageId).not.toBe(card.messageId);
+    // The new card already names the host, so nothing edits it.
+    expect(h.output.editPanel).not.toHaveBeenCalled();
     h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
-    await wait(() => expect(h.panels.get(card.messageId)?.panel).toMatchObject({ title: "▶️ Started",
+    await wait(() => expect(h.panels.get(current.messageId)?.panel).toMatchObject({ title: "▶️ Started",
       description: "▶️ Your waiting messages have started." }));
   });
 
@@ -105,7 +108,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     const file = (s: string) => [{ filename: "same.txt", contentType: "text/plain", size: s.length, url: `data:text/plain;base64,${Buffer.from(s).toString("base64")}` }];
     await h.message("b", "FIRST", "topic-a", [...file("one"), { filename: "payload.bin", contentType: "application/octet-stream", size: 6,
       url: `data:application/octet-stream;base64,${Buffer.from("binary").toString("base64")}` }]);
-    await h.message("c", "SECOND", "topic-b", file("two"));
+    await h.message("c", "SECOND", "topic-b", file("two")); await h.moved();
     const card = h.batchCard();
     await Promise.all([h.click(card, "Interrupt", "42", "first-click"), h.click(card, "Interrupt", "43", "second-click")]);
     await h.click(card, "Interrupt", "42", "first-click");
@@ -127,7 +130,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
   it("ignores an old revision, a claimed card, and an unauthorized user", async () => {
     const h = await fixture(platform); h.setReady(false);
     await h.command("q1", "queue", "FIRST"); const old = h.batchCard();
-    await h.command("q2", "queue", "SECOND");
+    await h.command("q2", "queue", "SECOND"); await h.moved();
     await h.click(old, "Interrupt"); await h.click(old, "Cancel");
     expect(h.store.getParked(old.batch.id)?.prompt).toBe("FIRST\n\n---\n\nSECOND");
     const current = h.batchCard();
@@ -147,7 +150,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     await h.command("q", "queue", "OFFLINE_BATCH");
     await h.command("mode", "queue-mode", "on");
     await h.message("file", "WITH_FILE", "topic-a", [{ filename: "offline.bin", contentType: "application/octet-stream", size: 4,
-      url: "data:application/octet-stream;base64,ZmlsZQ==" }]);
+      url: "data:application/octet-stream;base64,ZmlsZQ==" }]); await h.moved();
     const card = h.batchCard(); await h.click(card, "Interrupt");
     await h.command("later", "queue", "LATER");
     await wait(() => expect(h.store.getParkedByChannel(platform, h.channel.id)?.prompt).toBe("OFFLINE_BATCH\n\n---\n\nWITH_FILE\n\n---\n\nLATER"));

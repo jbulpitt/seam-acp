@@ -3148,7 +3148,7 @@ export class Orchestrator {
       model: identity?.model ?? described?.model.value ?? attempt.spec.model ?? "",
       repoDisplay: this.repoDisplay(identity?.cwd ?? described?.cwd.value ?? record?.repoPath ?? ""),
       effort: identity?.effort ?? described?.effort?.value ?? undefined,
-      ...(attempt.source === "dispatch" ? { titlePrefix: this.dispatchPanelTitle(attempt.spec.kind, !!attempt.spec.chainId) } : {}),
+      ...(attempt.source === "dispatch" ? this.dispatchTitlePrefix(attempt.spec) : {}),
     });
     if (!saved) {
       status.startedUtc = Date.parse(attempt.remoteRecovery?.delegatedUtc ?? attempt.spec.createdUtc);
@@ -8369,7 +8369,7 @@ export class Orchestrator {
     }
     // Interrupting now would drop released messages that have not started yet.
     if (action.action === "interrupt" && this.store.hasUnstartedUserBatch(batch.platform, batch.channelRef)) {
-      await evt.replyEphemeral("Your earlier message is just starting. This one runs next.");
+      await evt.replyEphemeral("The earlier message is just starting. This one runs next.");
       return;
     }
     // Whoever presses the button joins the contributors, so it can only narrow the limits.
@@ -8850,7 +8850,12 @@ export class Orchestrator {
       createdUtc: new Date().toISOString(),
     };
     const admitted = this.store.admitParkedBatch(parked, spec,
-      rest ? () => { consume(); this.store.upsertParked(rest); } : consume);
+      rest ? () => {
+        // The card may have moved since `parked` was read.
+        const noticeMessageId = this.store.getParkedByChannel(parked.platform, parked.channelRef)!.noticeMessageId;
+        consume();
+        this.store.upsertParked({ ...rest, noticeMessageId });
+      } : consume);
     if (!admitted) {
       const updated = this.store.getParked(parked.id);
       if (updated) await this.fireParked(updated, consume, holdingQueue);
@@ -8983,10 +8988,7 @@ export class Orchestrator {
   }
 
   private parkedCancelMessage(parked: ParkedPrompt): string {
-    if (parked.kind === "user_queue") {
-      return "📥 Cancelled the queued prompt.";
-    }
-    return `📥 Cancelled the parked prompt that was waiting for **${this.parkedHostLabel(parked.location)}**.`;
+    return `Cancelled your waiting message${(parked.parts?.length ?? 1) > 1 ? "s" : ""}.`;
   }
 
   private async clearParkedForChannel(
@@ -12568,8 +12570,9 @@ export class Orchestrator {
    *  so the panel header reads "📨 Handoff · Working" → "📨 Handoff · Done". A
    *  hop carrying a chainId reads as "🔗 Chain" regardless of its kind, mirroring
    *  {@link dispatchKindLabel}. */
-  private dispatchPanelTitle(kind: DelegationKind | undefined, chained: boolean): string {
-    return dispatchPanelTitle(kind, chained);
+  private dispatchTitlePrefix(spec: Pick<DispatchSpec, "kind" | "chainId">): { titlePrefix?: string } {
+    const titlePrefix = dispatchPanelTitle(spec.kind, !!spec.chainId);
+    return titlePrefix ? { titlePrefix } : {};
   }
 
   /** Human label for a dispatch kind, used in the start indicator. A hop
@@ -12790,7 +12793,7 @@ export class Orchestrator {
       model: resolved.model,
       repoDisplay,
       ...(resolved.effort ? { effort: resolved.effort } : {}),
-      titlePrefix: this.dispatchPanelTitle(spec.kind, !!spec.chainId),
+      ...this.dispatchTitlePrefix(spec),
       ...(origin ? { origin } : {}),
       style: visuals.style,
       brandIconURL: visuals.icon,
@@ -15744,15 +15747,15 @@ export class Orchestrator {
     // dispose). Involuntary deaths (onDead, SIGTERM) do not take this path.
     await this.clearAllTurnMarkers("cancelled");
     const killed = await this.router.killAll();
-    const parkedNote =
-      parked.length === 0
-        ? ""
-        : ` Also cleared ${parked.length} parked prompt${parked.length === 1 ? "" : "s"}.`;
+    // One row per thread can hold several messages.
+    const messages = parked.reduce((count, batch) => count + (batch.parts?.length ?? 1), 0);
+    const cancelled = `${messages} waiting message${messages === 1 ? "" : "s"}`;
+    const parkedNote = parked.length === 0 ? "" : ` Also cancelled ${cancelled}.`;
     await replyToInteraction(i,
       killed === 0
         ? parked.length === 0
           ? "No active sessions to kill."
-          : `📥 Cleared ${parked.length} parked prompt${parked.length === 1 ? "" : "s"} waiting for offline hosts.`
+          : `Cancelled ${cancelled}.`
         : `🔪 Force-killed ${killed} active session(s) — including this thread. Each resumes on its next message.${parkedNote}`
     );
   }

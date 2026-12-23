@@ -133,7 +133,7 @@ describe("Google Chat session Space priority interrupts", () => {
     expect(h.store.turnAttempts.get(`inbound-${first.messageId}`)?.state).toBe("cancelled");
     const card = h.store.turnAttempts.get(`inbound-${first.messageId}`)!.statusCard!;
     await vi.waitFor(() => expect(h.output.editPanel.mock.calls.some(([ref, panel]) =>
-      ref.id === card.messageId && JSON.stringify(panel).includes("Cancelled") && !panel.title.includes("Working"))).toBe(true));
+      ref.id === card.messageId && JSON.stringify(panel).includes("Stopped for a newer message") && panel.title.includes("Interrupted"))).toBe(true));
     const cards = h.api.request.mock.calls.filter(([, request]) => request.method === "POST" && request.data?.cardsV2);
     expect(cards.map(([, request]) => request.data.thread?.name)).toEqual(aInThread
       ? ["spaces/session-home/threads/topic", undefined] : [undefined, "spaces/session-home/threads/topic"]);
@@ -199,7 +199,7 @@ describe("Google Chat session Space priority interrupts", () => {
     await (restarted as any).recoverInboundOutput();
     expect(h.output.editPanel).toHaveBeenCalledExactlyOnceWith({ channel: { platform: "google-chat", id: reply.id }, id: "old-card" },
       expect.objectContaining({ title: expect.not.stringContaining("Working"),
-        fields: expect.arrayContaining([expect.objectContaining({ name: "Action", value: expect.stringContaining("Cancelled") })]) }));
+        fields: expect.arrayContaining([expect.objectContaining({ name: "Action", value: expect.stringContaining("Stopped for a newer message") })]) }));
     expect(await readLiveMarker(h.record.repoPath, attempt.id)).toBeNull();
     await (restarted as any).recoverInboundOutput();
     expect(h.output.editPanel).toHaveBeenCalledOnce();

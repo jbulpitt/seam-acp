@@ -447,7 +447,7 @@ describe("park while remote bridge offline (#88)", () => {
     await orch.fireParked(store.getParked("park-back")!);
     expect(store.getParked("park-back")).not.toBeNull();
     expect(store.turnAttempts.list("pending")).toEqual([]);
-    expect(edited.join(" ")).toContain("waiting for host **office**");
+    expect(edited.join(" ")).toContain("waiting for **office** to reconnect");
   });
 
   it("manager + ready event fires the parked row", async () => {
@@ -703,9 +703,9 @@ describe("/seam queue (#89)", () => {
     expect(row?.prompt).toBe("do this next");
     expect(row?.kind).toBe("user_queue");
     expect(sent.join(" ")).toMatch(/Queued/);
-    expect(sent.join(" ")).toMatch(/waiting for the session and its host/);
-    expect(sent.join(" ")).toMatch(/New queued messages append/);
-    expect(q.reply).toMatch(/Queued/);
+    expect(sent.join(" ")).toMatch(/waiting for the current reply to finish/);
+    expect(sent.join(" ")).toMatch(/Anything else you queue joins it/);
+    expect(q.reply).toBe("📥 Queued. The waiting card shows what it's waiting for.");
   });
 
   it("second /seam queue appends to the same batch and updates its notice", async () => {

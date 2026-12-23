@@ -199,7 +199,7 @@ export function observeCanaryMessages(
   const nonceSeen = botMessages.some((message) => message.content.includes(nonce));
   const toolSeen = /\bTool\s*:\s*\S/i.test(statusText)
     || TOOL_ACTIVITY_EMOJIS.some((emoji) => statusText.includes(`\`${emoji}`));
-  if (statusHeads.some((head) => /^(?:.*?·\s*)?(?:❌\s*)?Failed\b/i.test(head))) {
+  if (statusHeads.some((head) => /^(?:.*?·\s*)?(?:❌\s*)?(?:Failed|Interrupted)\b/i.test(head))) {
     return { state: "failed", nonceSeen, toolSeen, cause: failureCause(botMessages) };
   }
   if (statusHeads.some((head) => /^(?:.*?·\s*)?(?:⏱️\s*)?(?:Timed out|Timeout)\b/i.test(head))) {

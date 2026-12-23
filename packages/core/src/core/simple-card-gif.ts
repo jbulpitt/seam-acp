@@ -14,6 +14,7 @@ import type { StructuredPanel, TurnState } from "./types.js";
 export const SIMPLE_CARD_GIF_TERMINAL: ReadonlySet<TurnState> = new Set([
   "Done",
   "Failed",
+  "Interrupted",
   "Timed out",
 ]);
 

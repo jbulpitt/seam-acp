@@ -10,6 +10,7 @@ const COLOR_BY_STATE: Record<StatusPanel["state"], number> = {
   Done: 0x57f287,      // green
   Failed: 0xed4245,    // red
   "Timed out": 0x95a5a6, // grey
+  Interrupted: 0x95a5a6,
   Waiting: 0x5865f2,   // blurple
   Monitoring: 0x1abc9c, // teal — resting, background work pending
 };

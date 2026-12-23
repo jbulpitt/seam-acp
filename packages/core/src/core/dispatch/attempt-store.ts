@@ -58,6 +58,9 @@ export const inboundAttemptId = (messageId: string): string => `inbound-${messag
 export const UNSTARTED_SUPERSEDED_REASON =
   "settled without prompting: a later attempt on this target completed";
 
+/** Stored cancel reason when a person's newer message takes a turn's place; its card reads Interrupted. */
+export const REPLACED_BY_NEWER_MESSAGE_REASON = "replaced by a newer message";
+
 /** Terminal cancellation chosen by the operator action that replaced the ACP
  * conversation. It records why recovery is no longer owed without claiming
  * that any output was delivered. */

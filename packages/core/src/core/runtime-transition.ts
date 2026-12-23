@@ -465,10 +465,12 @@ export class RuntimeTransition {
     const overlayKey = threadPresetKey(current.platform, current.channelRef);
     const overlayBefore = this.deps.mutation.readThreadPresetEntry(overlayKey);
     const requeue = this.deps.router.holdRuntimeTransition(current.id);
-    // Restoring the overlay queues a switch back; the thread never left, so drop it.
+    // The restore's reload queues a switch back from a target the thread never ran on.
+    // Drop it, and compare against the original settings so a change made meanwhile applies.
     const restoreOverlay = () => {
       const restored = this.deps.mutation.restoreThreadPresetEntry(overlayKey, overlayBefore);
       requeue();
+      this.queueSavedSelection(snapshot, before);
       return restored;
     };
     const desiredEffort = prepared.effort;
@@ -1000,6 +1002,7 @@ export class RuntimeTransition {
         overlayBefore
       );
       requeue();
+      this.queueSavedSelection(sessionBefore, describedBefore);
       this.store.upsert({ ...sessionBefore, updatedUtc: new Date().toISOString() });
       const now = this.store.get(sessionBefore.id) ?? sessionBefore;
       const described = this.router.describeConfig(now);

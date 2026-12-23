@@ -269,35 +269,53 @@ describe("committed agent and location selection follows a warm runtime", () => 
 });
 
 describe("a rolled-back switch keeps the thread's conversation", () => {
+  // The fault needs a pinned agent: with none, the restore reads the agent the switch wrote to the row.
+  const claudePin = { agent: { value: "claude" } };
   const served = async (h: Awaited<ReturnType<typeof fixture>>) => {
     const runtime = await h.next() as any;
     return [runtime.options.profile.id, runtime.sessionId, h.record().acpSessionId];
   };
-
-  it.each([false, true])("migrate_self that cannot sign in, then a message, then sign-in (rebuild=%s)", async rebuild => {
-    const h = await fixture();
+  const stageMigration = async (h: Awaited<ReturnType<typeof fixture>>) => {
     const transition = h.orchestrator.getRuntimeTransition();
     const prepared = await transition.prepareSelfMigration(h.record(), { agent: "codex", manifest: "MANIFEST" });
     if (!prepared.ok) throw new Error(prepared.error);
     h.orchestrator.setSelfMigrationHandler((target, migration) => transition.executeSelfMigration(target, migration));
+    const run = (rebuild: boolean) => h.orchestrator.dispatchInjectTurn({ id: "migrate-1", target: channel.id,
+      prompt: "MANIFEST", session: "live", kind: "migrate_self", createdUtc: new Date().toISOString(), stream: false,
+      migration: prepared.migration, ...(rebuild ? { rebuild: true } : {}) });
+    return { transition, migration: prepared.migration, run };
+  };
+
+  it.each([false, true])("migrate_self that cannot sign in, then a message, then sign-in (rebuild=%s)", async rebuild => {
+    const h = await fixture(claudePin);
+    const { transition, migration, run } = await stageMigration(h);
     // Plain fails starting the replacement; rebuild fails after it started.
     if (!rebuild) signedOut.add("codex");
     else Object.assign(h.orchestrator, { reconstructSessionFromDiscord: async () => { throw new Error("Authentication required"); } });
 
-    await expect(h.orchestrator.dispatchInjectTurn({ id: "migrate-1", target: channel.id, prompt: "MANIFEST",
-      session: "live", kind: "migrate_self", createdUtc: new Date().toISOString(), stream: false,
-      migration: prepared.migration, ...(rebuild ? { rebuild: true } : {}) })).rejects.toThrow(/Authentication required/);
-
+    await expect(run(rebuild)).rejects.toThrow(/Authentication required/);
     expect(await served(h)).toEqual(["claude", "retained-acp", "retained-acp"]);
 
     // The sign-in click runs the same staged switch again.
     signedOut.clear();
-    expect(await transition.executeSelfMigration(h.record(), prepared.migration)).toMatchObject({ ok: true });
+    expect(await transition.executeSelfMigration(h.record(), migration)).toMatchObject({ ok: true });
     expect((await served(h))[0]).toBe("codex");
   });
 
-  it("an agent switch whose reply fails after it applied", async () => {
+  it("still follows a channel change made while a rebuild was failing", async () => {
     const h = await fixture();
+    const { run } = await stageMigration(h);
+    Object.assign(h.orchestrator, { reconstructSessionFromDiscord: async () => {
+      expect(h.mutation.applyChannelOverlay({ channelId: channel.parentId, changes: { agent: "codex" }, actor }).ok).toBe(true);
+      throw new Error("rebuild failed");
+    } });
+
+    await expect(run(true)).rejects.toThrow(/rebuild failed/);
+    expect(await served(h)).toEqual(["codex", "fresh-codex", "fresh-codex"]);
+  });
+
+  it("an agent switch whose reply fails after it applied", async () => {
+    const h = await fixture(claudePin);
     const respond = vi.fn(async (_message: string) => {}).mockRejectedValueOnce(new Error("Unknown interaction"));
     const result = await h.orchestrator.getRuntimeTransition()
       .applyAgentChange(channel, h.record(), "codex", actor, respond);

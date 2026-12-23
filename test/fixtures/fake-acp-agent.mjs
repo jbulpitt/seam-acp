@@ -41,6 +41,12 @@ process.stdin.on("data", (chunk) => {
     if (message.method === "initialize") {
       send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
     } else if (message.method === "session/new") {
+      // One-shot sign-in refusal at session start, for staging a switch that cannot happen yet.
+      if (process.env.FAKE_AGENT_NEW_AUTH_FAILURE && fs.existsSync(process.env.FAKE_AGENT_NEW_AUTH_FAILURE)) {
+        fs.unlinkSync(process.env.FAKE_AGENT_NEW_AUTH_FAILURE);
+        send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
+        continue;
+      }
       currentModeId = "agent";
       const reply = () => send({ id: message.id, result: { sessionId: process.env.FAKE_AGENT_NEW_SESSION_ID ?? "s1", ...modes() } });
       if (process.env.FAKE_AGENT_NEW_GATE && !fs.existsSync(process.env.FAKE_AGENT_NEW_GATE)) {

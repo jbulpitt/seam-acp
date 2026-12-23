@@ -10292,14 +10292,17 @@ export class Orchestrator {
     // already has that context. Replaying them on "continue" would fight its memory.
     const prepareRun = async (queueFence?: ChannelQueueFence) => {
       this.assertQueueFence(queueFence);
-      if (this.restartCutoff) {
-        throw DispatchSuspendedError.shutdown(spec.id, "restart cutoff reached before the turn started");
-      }
+      const assertBeforeCutoff = () => {
+        if (this.restartCutoff) {
+          throw DispatchSuspendedError.shutdown(spec.id, "restart cutoff reached before the turn started");
+        }
+      };
+      assertBeforeCutoff();
       if (effectiveSession === "live" && !isResume && !spec.interrupt && queueFence) {
         // A directive borrows this queue position; only this dispatch may release it.
         const borrowed = { ...queueFence, release: undefined };
         await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
-          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed));
+          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff);
       }
       const readinessAgent = spec.agentId
         ?? (spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef)?.agentId ?? spec.preset

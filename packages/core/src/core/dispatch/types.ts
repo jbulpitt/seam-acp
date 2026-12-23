@@ -53,6 +53,8 @@ export interface DispatchSpec {
   /** Started by a restricted turn: it runs, and its tool calls are judged, as one. */
   restricted?: boolean;
   prompt: string;
+  /** `prompt` is one person's queued slash command: it goes without the preamble if the agent advertises it. */
+  agentCommand?: boolean;
   session: DispatchSessionMode;
   /** Run next after the active turn; any session reset waits for this dispatch. */
   interrupt?: { fresh: boolean };
@@ -301,6 +303,7 @@ export const DispatchSpecSchema = z.object({
   authors: z.array(z.object({ id: z.string(), name: z.string().nullable() })).optional(),
   restricted: z.boolean().optional(),
   prompt: z.string().min(1, "prompt is required"),
+  agentCommand: z.boolean().optional(),
   session: z.enum(["live", "isolated"]).default("live"),
   interrupt: z.object({ fresh: z.boolean() }).optional(),
   model: z.string().min(1).optional(),
@@ -443,6 +446,7 @@ export function parseDispatchSpec(id: string, raw: string): DispatchSpec {
     ...(d.authors ? { authors: d.authors } : {}),
     ...(d.restricted ? { restricted: true } : {}),
     prompt: d.prompt,
+    ...(d.agentCommand ? { agentCommand: true } : {}),
     session: d.session,
     ...(d.model ? { model: d.model } : {}),
     ...(d.effort ? { effort: d.effort } : {}),

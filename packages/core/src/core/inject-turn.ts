@@ -33,6 +33,8 @@ export function isSessionRecord(target: InjectTarget): target is SessionRecord {
 }
 
 export interface InjectTurnOptions {
+  /** Live turns: sent alone, in place of the prompt, when the session's agent advertises it. */
+  agentCommand?: string;
   /**
    * How the ACP session is acquired.
    * - `"live"` — reuse the target's persistent session via

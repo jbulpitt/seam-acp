@@ -147,6 +147,9 @@ A queued file is limited to 25 MB; one that cannot be kept is named in the
 thread and in the prompt, and the text is queued anyway. A batch from several
 people runs under the most restricted contributor's limits, and any of them may
 answer its questions.
+A waiting slash command that the agent advertises is never combined with other
+messages: those before it run as one turn, it runs alone without the preamble,
+and those after it run next.
 
 In the thread config editor, **Messages while busy** defaults to **Queue**:
 ordinary busy-session messages join that same batch. Choose **Interrupt** to

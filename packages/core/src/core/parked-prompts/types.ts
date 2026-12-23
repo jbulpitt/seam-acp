@@ -31,6 +31,18 @@ export interface ParkedAttachment {
   authorName?: string;
 }
 
+/** One message of a waiting batch, kept so a slash command can take its own turn. */
+export interface ParkedPart {
+  /** The contribution's id; its files are stored under it. */
+  id: string;
+  text: string;
+  author: TurnAuthor;
+  /** Typed by one person with nothing attached. */
+  commandable: boolean;
+  /** Who released it with Interrupt, if not its author; they can only narrow its limits. */
+  releasedBy?: TurnAuthor;
+}
+
 export interface ParkedPrompt {
   id: string;
   platform: string;
@@ -54,4 +66,6 @@ export interface ParkedPrompt {
   revision?: number;
   /** First contribution owns replies, independently of the session binding. */
   deliveryChannel?: ChannelRef;
+  /** The queued messages in order. Absent on rows that were not built by queueing. */
+  parts?: ParkedPart[];
 }

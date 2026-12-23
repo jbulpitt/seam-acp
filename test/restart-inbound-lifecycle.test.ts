@@ -570,6 +570,8 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       acpSessionId: "recorded-acp",
       delegatedUtc: "2026-09-22T12:00:00.000Z",
     })).toBe(true);
+    attempts.prepareStreamDelivery(attempt, "worker", "before restart", 0);
+    attempts.acknowledgeStreamDelivery(attempt, 0);
     expect(attempts.suspendBoot("pre-restart-owner")).toBe(1);
 
     const alreadyVisible = "before restart\n\n";
@@ -656,7 +658,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(attempts.get("inbound-1")).toMatchObject({
       state: "completed",
       deliveryDone: true,
-      deliveryPayload: { kind: "messages", texts: visible },
+      deliveryPayload: { kind: "messages", texts: ["before restart", ...visible] },
       outcome: { output: alreadyVisible + resumedText },
     });
     expect(h.adapter.editPanel).toHaveBeenCalledWith(

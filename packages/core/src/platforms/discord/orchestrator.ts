@@ -678,13 +678,12 @@ const LONG_JOB_CARD_EXPIRED_NOTE =
 const fenceKey = (fence: CompletedFence): string => `${fence.lang}\n${fence.content}`;
 const withoutInlineLinks = (text: string): string => text.replace(/🔗 \[[^\]]*\]\([^)]*\)/g, "");
 
-/** How far into `text` the parts reach, matched in order. Stops at the first one missing. */
+/** How far into `text` the posted parts reach, matched in order. A part not found is skipped. */
 function coveredThrough(text: string, parts: readonly string[]): number {
   let through = 0;
   for (const part of parts) {
     const at = text.indexOf(part, through);
-    if (at < 0) break;
-    through = at + part.length;
+    if (at >= 0) through = at + part.length;
   }
   return through;
 }

@@ -188,10 +188,7 @@ import {
   type AttachOutcome,
 } from "../../core/session-attach.js";
 import { renderCatalogEvidenceLines } from "../../core/catalog-evidence-render.js";
-import {
-  DispatchWatcher,
-  type DispatchTargetFence,
-} from "../../core/dispatch/watcher.js";
+import { DispatchWatcher } from "../../core/dispatch/watcher.js";
 import {
   CONTINUE_PROMPT,
   TURN_RESUME_MAX_AGE_SECONDS,
@@ -817,6 +814,9 @@ export function modelSelectionConfirmationPanel(
 // Discord's hard limit per message is 2000 chars; 1900 leaves headroom
 // for the optional `_(notice)_` paragraph and a tiny safety margin.
 const ORCH_INLINE_FENCE_MAX = 1900;
+/** How long a reply waits in place for an attached file's host, and how long the file waits in all. */
+const ATTACH_INLINE_WAIT_MS = 30_000;
+const ATTACH_WAIT_MS = 15 * 60_000;
 
 /** Resolved leaf access; group/command retain the full slash path. */
 export type SlashGateOptions = {
@@ -869,6 +869,11 @@ export class Orchestrator {
   private readonly replyAudioDeliveries = new Map<string, Promise<boolean>>();
   private readonly attemptBoot = randomUUID();
   private restartCutoff = false;
+  private readonly restartAbort = new AbortController();
+  /** Per thread, the files still waiting for their host, in order. */
+  private readonly lateAttaches = new Map<string, Promise<void>>();
+  /** Replies being redelivered at boot, which must not wait for a host: running turns re-attach after them. */
+  private readonly redeliveredAtBoot = new WeakSet<DispatchSpec>();
   /** Raw text of each streaming reply, so a restart can hand over what was never posted. */
   private readonly turnText = new Map<string, { chunks: string[]; links: string[]; seq?: number }>();
   private turnTextSettled?: () => void;
@@ -991,6 +996,10 @@ export class Orchestrator {
   private readonly activeWakeDepth = new Map<string, number>();
   /** The live dispatch currently executing on each target, for explicit operator cancellation. */
   private readonly activeLiveDispatch = new Map<string, string>();
+  /** Messages that aborted a turn and have not reached their place in the queue yet, each with its abort. */
+  private readonly interruptingMessages = new Map<string, Promise<unknown>>();
+  /** The live turn each thread's recovery adoption holds the queue for, by queue ref. */
+  private readonly adoptedTurns = new Map<string, string>();
   /** Exact Voice Console artifact currently inside the ordinary user-turn
    *  pipeline, plus ids fenced by Package A's durable quarantine recovery. */
   private readonly activeThreadVoiceDispatch = new Map<string, string>();
@@ -2116,6 +2125,11 @@ export class Orchestrator {
     const id = typeof channel === "string" ? channel : channel.id;
     const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
     if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
+    return this.hasUnfinishedInbound(platform, id);
+  }
+
+  /** A message's turn that has not ended, including one waiting for a person. */
+  private hasUnfinishedInbound(platform: string, id: string): boolean {
     return this.store.listInboundNonterminal(id).some(row => {
       if (row.platform !== platform || row.commandResult) return false;
       const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
@@ -2872,23 +2886,7 @@ export class Orchestrator {
     const queueRef = this.queueChannelRef(channelId, msg.channel.platform);
     if (preemptive) this.channelGenerations.set(queueRef, (this.channelGenerations.get(queueRef) ?? 0) + 1);
 
-    let interruptedDispatchFence: DispatchTargetFence | undefined;
-    const resumeQueuedDispatches = async (): Promise<void> => {
-      const fence = interruptedDispatchFence;
-      if (!fence || !this.dispatchWatcher) return;
-      interruptedDispatchFence = undefined;
-      try {
-        await this.dispatchWatcher.recoverTarget(fence);
-      } catch (err) {
-        this.logger.warn({ err, channelId }, "queued dispatch recovery after user interrupt failed");
-      } finally {
-        this.dispatchWatcher.releaseTargetFence(fence);
-        void this.dispatchWatcher.tick().catch((err) =>
-          this.logger.warn({ err, channelId }, "queued dispatch tick after user interrupt failed")
-        );
-      }
-    };
-
+    let aborting: Promise<void> | undefined;
     if (preemptive && this.channelQueues.has(this.queueChannelRef(channelId, msg.channel.platform))) {
       const channel = msg.channel;
       record ??= this.router.ensureSessionRecord({
@@ -2907,41 +2905,37 @@ export class Orchestrator {
         );
       } else {
         this.logger.info({ channelId, sessionId: record.id }, "new message arrived while turn active; aborting running turn");
-        interruptedDispatchFence = this.dispatchWatcher?.fenceTarget(this.queueChannelRef(channelId, msg.channel.platform));
-        try {
+        const sessionId = record.id;
+        aborting = (async () => {
           // Clear the superseded turn's marker before abort so a crash cannot replay it.
           await this.clearTurnMarkersForChannel(channelId, "cancelled", {
             cancelLiveOnly: true, platform: msg.channel.platform,
           });
           // Escalate to a force-kill if the turn ignores the graceful cancel, so
           // a hung turn can't block the new message behind it forever.
-          await this.router.abortTurn(record.id, { force: true });
-        } catch (err) {
-          await resumeQueuedDispatches();
-          throw err;
-        }
+          await this.router.abortTurn(sessionId, { force: true });
+        })();
       }
     }
 
-    if (msg.userMessageAction === "interrupt" && admissionId) this.store.markInboundInterruptApplied(admissionId);
-
-    // Park offline bridges after interruption, before runtime acquisition.
-    // Recover fenced dispatches on exit so interrupted work is not stranded.
-    let parked = false;
-    try {
-      parked = await this.tryParkForOfflineBridge(msg, admissionId);
-    } catch (err) {
-      await resumeQueuedDispatches();
-      throw err;
-    }
-    if (parked) {
+    const parking = (async () => {
+      if (aborting) await aborting;
+      if (msg.userMessageAction === "interrupt" && admissionId) this.store.markInboundInterruptApplied(admissionId);
+      // Park offline bridges after interruption, before runtime acquisition.
+      return this.tryParkForOfflineBridge(msg, admissionId);
+    })();
+    // A dispatch that reaches the queue first runs this message before itself. It waits for the
+    // abort and the park check, however they end: a parked message is no longer there to claim.
+    if (aborting && admissionId) this.interruptingMessages.set(admissionId, parking.then(() => {}, () => {}));
+    if (await parking) {
+      if (admissionId) this.interruptingMessages.delete(admissionId);
       releaseInterruptAdmission?.();
-      await resumeQueuedDispatches();
       return;
     }
 
     const turn = this.queueOnChannel(this.queueChannelRef(channelId, msg.channel.platform), async (fence) => {
       if (this.restartCutoff) return;
+      if (admissionId) this.interruptingMessages.delete(admissionId);
       if (
         admissionId &&
         !this.store.claimInbound(admissionId, fence.epoch, new Date().toISOString())
@@ -2965,7 +2959,6 @@ export class Orchestrator {
       }
     });
     releaseInterruptAdmission?.();
-    await resumeQueuedDispatches();
     await turn;
   }
 
@@ -3516,6 +3509,8 @@ export class Orchestrator {
    */
   closeAdmission(): void {
     this.stopIntake();
+    // Before anything drains: a file waiting for its host would hold the drain open.
+    this.restartAbort?.abort(new Error("Seam restarted while waiting for the host to reconnect; ask for the file again"));
     if (this.gatewayClosed) return;
     this.gatewayClosed = true;
     this.logger.info(
@@ -4735,7 +4730,8 @@ export class Orchestrator {
       );
       const seamMcp = sessionHasSeamMcp(this.router.reuseMcpServers(record.id));
       const seamFences = true; // live user-turn loop runs emitClosedFence
-      const canAuthorChoice =
+      // Known, and not a restricted participant.
+      const unrestricted =
         Boolean(authorId) &&
         !isRestrictedParticipant(
           authorId!,
@@ -4743,13 +4739,19 @@ export class Orchestrator {
           this.config.SEAM_CONFIG_ADMIN_USER_IDS
         );
       extraRules.push(
-        ...choiceAuthoringRules({ fence: seamFences && canAuthorChoice, mcp: seamMcp && canAuthorChoice })
+        ...choiceAuthoringRules({ fence: seamFences && unrestricted, mcp: seamMcp && unrestricted })
       );
       // Add local time and a valid gap from the last update to the new preamble.
       // Resume prompts bypass it; gaps of one second or less are omitted.
       const nowMs = Date.now();
       const lastTurnMs = Date.parse(record.updatedUtc ?? "");
-      let promptText = humanResume ? msg.text : withHarnessPreamble(msg.text, extraRules, speaker, {
+      // An agent reads its command only at the start of the prompt, so it goes without the preamble;
+      // the next ordinary message carries it again. Only one person's typed (admitted) message without
+      // attachments is a command: agents lose either the command or the file. Never a restricted
+      // participant's: some commands change things for everyone on the host.
+      const agentCommand = admission?.attachments.length === 0 && !msg.authors && unrestricted
+        && msg.text.startsWith("/") && activeRuntime.advertisesCommand(msg.text);
+      let promptText = humanResume || agentCommand ? msg.text : withHarnessPreamble(msg.text, extraRules, speaker, {
         inboxAwareness: this.config.SEAM_INBOX_PREAMBLE_ENABLED,
         seamMcp,
         hostTools: areHostToolsEnabled(this.config, record.parentRef ?? undefined),
@@ -8614,13 +8616,15 @@ export class Orchestrator {
    */
   async fireParked(
     parked: ParkedPrompt,
-    consume = () => this.store.deleteParked(parked.id)
+    consume = () => this.store.deleteParked(parked.id),
+    /** The caller holds the thread's queue position and will run this next. */
+    holdingQueue = false
   ): Promise<void> {
     const latest = this.store.getParkedByChannel(parked.platform, parked.channelRef);
     if (!latest || latest.id !== parked.id) return;
     parked = latest;
     // Leave the row cancellable while the thread is busy.
-    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
+    if (!holdingQueue && this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
       this.logger.info(
         { id: parked.id, channel: parked.channelRef },
         "parked: thread still busy; not firing"
@@ -8728,7 +8732,7 @@ export class Orchestrator {
     }
     // Cancellation or replacement during attachment transfer must still win.
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
-    if (this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
+    if (!holdingQueue && this.channelQueues.has(this.queueChannelRef(parked.channelRef, parked.platform))) {
       this.logger.info(
         { id: parked.id, channel: parked.channelRef },
         "parked: thread became busy before enqueue; not firing"
@@ -8756,6 +8760,8 @@ export class Orchestrator {
       authors,
       ...(responder === UNKNOWN_AUTHOR_ID ? {} : { responderUserId: responder }),
       session: "live",
+      // A person typed it: the thread's next turn, ahead of waiting dispatches.
+      interrupt: { fresh: false },
       kind: "parked",
       correlationId: parked.id,
       createdUtc: new Date().toISOString(),
@@ -8763,7 +8769,7 @@ export class Orchestrator {
     const admitted = this.store.admitParkedBatch(parked, spec, consume);
     if (!admitted) {
       const updated = this.store.getParked(parked.id);
-      if (updated) await this.fireParked(updated, consume);
+      if (updated) await this.fireParked(updated, consume, holdingQueue);
       return;
     }
     try { await enqueueDispatchSpec(this.config.DATA_DIR, admitted); }
@@ -8875,6 +8881,19 @@ export class Orchestrator {
       await this.fireParked(parked);
     } catch (err) {
       this.logger.error({ id: parked.id, err, channel: channelRef }, "tryFireParked failed");
+    }
+  }
+
+  /** Admit the thread's waiting message for the caller, which holds its queue position. */
+  private async admitWaitingMessage(channel: ChannelRef): Promise<void> {
+    const parked = this.store.getParkedByChannel(channel.platform, channel.id);
+    // It stays held behind an unfinished turn, such as one waiting on a sign-in or Resume/Cancel.
+    if (!parked || this.intakeStopped || this.hasUnfinishedInbound(channel.platform, channel.id)
+      || !this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) return;
+    try {
+      await this.fireParked(parked, undefined, true);
+    } catch (err) {
+      this.logger.error({ id: parked.id, err, channel: channel.id }, "waiting message could not be started");
     }
   }
 
@@ -10340,11 +10359,36 @@ export class Orchestrator {
         }
       };
       assertBeforeCutoff();
-      if (effectiveSession === "live" && !isResume && !spec.interrupt && queueFence) {
-        // A directive borrows this queue position; only this dispatch may release it.
+      if (effectiveSession === "live" && queueFence) {
+        // What goes ahead borrows this queue position; only this dispatch may release it.
         const borrowed = { ...queueFence, release: undefined };
-        await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
-          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff);
+        // First a message that interrupted a turn, then a waiting message, then a directive.
+        const runInterrupting = async () => {
+          const next = () => this.store.listInboundNonterminal(spec.target)
+            .find(r => r.state === "pending" && this.interruptingMessages.has(r.messageId));
+          for (let row = next(); row; row = next()) {
+            // Until the abort returns, it would take a new turn for the old one and kill it,
+            // and until the park check, it could take a message that belongs to an offline host.
+            await this.interruptingMessages.get(row.messageId);
+            this.interruptingMessages.delete(row.messageId);
+            await this.startRecoveredInbound(row, false, borrowed);
+            assertBeforeCutoff();
+          }
+        };
+        // A resumed turn or a waiting message lets only an interrupting message go first.
+        if (isResume || spec.kind === "parked") await runInterrupting();
+        else await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
+          (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff, {
+            refill: async () => {
+              await runInterrupting();
+              // With the host away, wait before looking, so a message parked for it still goes first.
+              if (this.bridgeHub && !this.bridgeHub.isBridgeReady(workerLocation)) {
+                await this.waitForTurnHost(spec.id, workerLocation, phase);
+              }
+              await this.admitWaitingMessage(bindingTarget);
+            },
+            personOnly: Boolean(spec.interrupt),
+          });
       }
       const readinessAgent = spec.agentId
         ?? (spec.preset ? this.store.getPresetByNameScoped(spec.preset, record.parentRef)?.agentId ?? spec.preset
@@ -15642,7 +15686,9 @@ export class Orchestrator {
     const markerId = this.liveTurnByChannel.get(channelRef);
     const markerAttempt = markerId ? this.store.turnAttempts.get(markerId) : undefined;
     const liveId = markerAttempt && this.platformForAttempt(markerAttempt) !== platform ? undefined : markerId;
-    const liveDispatchId = this.activeLiveDispatch.get(this.queueChannelRef(channelRef, platform));
+    const queueRef = this.queueChannelRef(channelRef, platform);
+    // An adopted turn sets no live marker; its adoption names it instead.
+    const liveDispatchId = this.activeLiveDispatch.get(queueRef) ?? this.adoptedTurns.get(queueRef);
     if (opts?.cancelLiveOnly) {
       const attemptId = liveDispatchId ?? liveId;
       if (attemptId) {
@@ -15684,13 +15730,16 @@ export class Orchestrator {
       );
       if (!this.store.turnAttempts.get(m.id)) cancelled = true;
     }
-    if (opts?.cancelLiveOnly && liveDispatchId) {
-      const settled = await this.dispatchWatcher
-        ?.cancelRunning({ id: liveDispatchId })
-        .catch((err) =>
-          this.logger.warn({ err, channelRef, dispatch: liveDispatchId }, "active dispatch cancellation failed")
-        );
-      cancelled = Boolean(settled?.length) || cancelled;
+    if (opts?.cancelLiveOnly) {
+      // An interrupt cancels the running turn only; waiting dispatches stay in line.
+      if (liveDispatchId) {
+        const settled = await this.dispatchWatcher
+          ?.cancelRunning({ id: liveDispatchId })
+          .catch((err) =>
+            this.logger.warn({ err, channelRef, dispatch: liveDispatchId }, "active dispatch cancellation failed")
+          );
+        cancelled = Boolean(settled?.length) || cancelled;
+      }
     } else if (!opts?.preserveDispatch) {
       const settled = await this.dispatchWatcher
         ?.cancelRunning({ target: this.queueChannelRef(channelRef, platform) })
@@ -15978,7 +16027,9 @@ export class Orchestrator {
     this.adoptingRemoteResults.add(attempt.id);
     const run = () => this.adoptRemoteRecoveryOwned(attempt);
     if (attempt.spec.session === "live") {
-      void this.queueOnChannel(this.queueChannelRef(attempt.spec.target, this.platformForAttempt(attempt)), async (fence) => {
+      const queueRef = this.queueChannelRef(attempt.spec.target, this.platformForAttempt(attempt));
+      void this.queueOnChannel(queueRef, async (fence) => {
+        this.adoptedTurns.set(queueRef, attempt.id);
         while (!this.restartCutoff) {
           const current = this.store.turnAttempts.get(attempt.id);
           if (!current || current.state !== "suspended" || current.generation !== attempt.generation) return;
@@ -16029,6 +16080,7 @@ export class Orchestrator {
       }).catch((err) => {
         this.logger.warn({ err, attempt: attempt.id }, "remote recovery queue ownership failed");
       }).finally(() => {
+        if (this.adoptedTurns.get(queueRef) === attempt.id) this.adoptedTurns.delete(queueRef);
         this.adoptingRemoteResults.delete(attempt.id);
       });
       return true;
@@ -16925,12 +16977,13 @@ export class Orchestrator {
    * Recovery assumes one controller per DATA_DIR to avoid duplicate continuations. */
   async recoverInterruptedTurns(): Promise<void> {
     this.loadResumeLookupRetries();
-    // A pre-prompt Cancel may commit while its controller is exiting.
-    for (const attempt of this.store.turnAttempts.list("cancelled")) {
-      const state = attempt.statusCardState?.status.input.state;
-      if (attempt.source === "dispatch" && !attempt.promptStarted && (state === "Working" || state === "Waiting")) {
-        await this.renderPersistedAttemptCard(attempt);
-      }
+    // A controller can stop between a job finishing and its card's last edit.
+    // Not awaited: many edits are slow, and admission does not depend on them.
+    const unpainted = this.store.turnAttempts.listUnpaintedCards();
+    if (unpainted.length > 0) {
+      this.trackContinuation((async () => {
+        for (const attempt of unpainted) await this.renderPersistedAttemptCard(attempt);
+      })());
     }
     await this.recoverScheduledOutput();
     const enabled = this.config.SEAM_TURN_RESUME_ENABLED === true;
@@ -17388,6 +17441,7 @@ export class Orchestrator {
         }
         if (occurrence.settled && this.store.turnAttempts.isDeliveryDispositionTerminal(attempt.id)) continue;
         this.store.scheduledOccurrences.settle(attempt.id);
+        this.redeliveredAtBoot.add(attempt.spec);
         try {
           await this.deliverScheduledCompletion(occurrence, attempt);
         } catch (err) {
@@ -17414,6 +17468,7 @@ export class Orchestrator {
       if (!row || row.channelRef !== a.spec.target) continue;
       const channel = this.inboundMessage(row).channel;
       if (await this.checkResumePreconditions(channel) !== "ok") continue;
+      this.redeliveredAtBoot.add(a.spec);
       try {
         const resolution = await this.recoverRecordedDelivery(a, channel);
         if (resolution === "deferred") continue;
@@ -20371,10 +20426,10 @@ export class Orchestrator {
         .catch(() => {});
       return;
     }
-    const sendFile = (file: Parameters<NonNullable<ChatAdapter["sendFile"]>>[1]) => {
-      const target = this.deliveryForChannel(channel, opts.delivery?.inboundMessageId).channel;
-      return opts.delivery ? this.adapter.sendFile!(target, file, opts.delivery) : this.adapter.sendFile!(target, file);
-    };
+    // Resolved now: a file posted after a wait still belongs to this reply.
+    const target = this.deliveryForChannel(channel, opts.delivery?.inboundMessageId).channel;
+    const sendFile = (file: Parameters<NonNullable<ChatAdapter["sendFile"]>>[1]) =>
+      opts.delivery ? this.adapter.sendFile!(target, file, opts.delivery) : this.adapter.sendFile!(target, file);
     const reqPath = (fence.content.split("\n").find((l) => l.trim()) ?? "").trim();
     if (!reqPath) return;
     const record = this.store.getByChannel(channel.platform, channel.id);
@@ -20384,46 +20439,93 @@ export class Orchestrator {
     const job = opts.job ?? (ran?.session === "isolated" ? ran : undefined);
     const preferredRoot = opts.preferredRoot ?? ran?.cwd;
     if (this.bridgeHub && (job || record)) {
-      try {
-        const cwd = job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
-        const bridgeId = job ? normalizeLocation(job.location)
-          : this.bridgeHub.sessionBridgeId(record!.id) ?? this.router.describeConfig(record!).location.value;
-        let ferried: { bytes: Buffer; filename: string; size: number } | null = null;
-        if (this.config.ATTACH_ALLOW_ANY_PATH && this.bridgeHub.muxFor(bridgeId)) {
-          // The operator allowed any readable path; the host's user permissions are the limit.
-          const file = await this.bridgeHub.readHostFile(
-            bridgeId,
-            path.isAbsolute(reqPath) ? reqPath : path.resolve(cwd, reqPath)
-          );
-          ferried = { bytes: Buffer.from(file.bytesBase64, "base64"), filename: file.filename, size: file.size };
-        } else {
-          ferried = await (job ? this.bridgeHub.readAttachmentOn(bridgeId, cwd, reqPath)
-            : this.bridgeHub.readAttachmentForSession(record!.id, cwd, reqPath));
-        }
-        if (ferried) {
-          const MAX = 25 * 1024 * 1024;
-          if (ferried.size > MAX) {
-            await this.adapter
-              .sendMessage(channel, `_(Can't attach \`${ferried.filename}\` — ${ferried.size} B exceeds the 25 MB limit.)_${note}`)
-              .catch(() => {});
-            return;
-          }
-          await sendFile({
-            data: ferried.bytes,
-            filename: ferried.filename,
-            mimeType: mimeTypeForFilename(ferried.filename),
-          });
-          return;
-        }
-      } catch (err) {
+      const hub = this.bridgeHub;
+      let host = "";
+      const failed = async (err: unknown): Promise<void> => {
         this.logger.warn({ err, reqPath, session: record?.id }, "remote seam-attach ferry failed");
         const cause = err instanceof Error ? err.message : String(err);
         await this.adapter
           .sendMessage(channel, `_(couldn't read \`${reqPath}\` from the host: ${cause})_${note}`)
           .catch(() => opts.onUnsent?.());
+      };
+      /** "local" leaves the path to this controller's own disk. */
+      let deliver: (waitMs: number) => Promise<"done" | "local" | "away">;
+      try {
+        const cwd = job?.cwd ?? (preferredRoot || this.effectiveCwd(record!));
+        const bound = job ? undefined : hub.sessionBridgeId(record!.id);
+        host = job ? normalizeLocation(job.location) : bound ?? this.router.describeConfig(record!).location.value;
+        const read = async (): Promise<{ bytes: Buffer; filename: string; size: number } | null> => {
+          if (this.config.ATTACH_ALLOW_ANY_PATH && hub.muxFor(host)) {
+            // The operator allowed any readable path; the host's user permissions are the limit.
+            const file = await hub.readHostFile(host, path.isAbsolute(reqPath) ? reqPath : path.resolve(cwd, reqPath));
+            return { bytes: Buffer.from(file.bytesBase64, "base64"), filename: file.filename, size: file.size };
+          }
+          // A remote session this controller has not bound yet still reads from its own host.
+          return job || (!bound && !isLocalLocation(host))
+            ? hub.readAttachmentOn(host, cwd, reqPath)
+            : hub.readAttachmentForSession(record!.id, cwd, reqPath);
+        };
+        // The local host's disk is this one, so only an any-path read has to go through its bridge.
+        const needsBridge = !isLocalLocation(host) || Boolean(this.config.ATTACH_ALLOW_ANY_PATH);
+        deliver = async waitMs => {
+          try {
+            const found = await this.readFromHost(host, needsBridge, read, waitMs);
+            if (found === "away") return "away";
+            const ferried = found.file;
+            if (!ferried) return "local";
+            const MAX = 25 * 1024 * 1024;
+            if (ferried.size > MAX) {
+              await this.adapter
+                .sendMessage(channel, `_(Can't attach \`${ferried.filename}\` — ${ferried.size} B exceeds the 25 MB limit.)_${note}`)
+                .catch(() => {});
+              return "done";
+            }
+            await sendFile({
+              data: ferried.bytes,
+              filename: ferried.filename,
+              mimeType: mimeTypeForFilename(ferried.filename),
+            });
+          } catch (err) {
+            await failed(err);
+          }
+          return "done";
+        };
+      } catch (err) {
+        return failed(err);
+      }
+      // Behind a file still waiting in this thread, this one goes to the back of that line.
+      const ahead = this.lateAttaches?.get(channel.id);
+      const atBoot = opts.turnOrigin !== undefined && this.redeliveredAtBoot?.has(opts.turnOrigin);
+      const outcome = ahead ? "away" : await deliver(atBoot ? 0 : ATTACH_INLINE_WAIT_MS);
+      if (outcome === "done") return;
+      if (outcome === "away") {
+        const where = this.parkedHostLabel(host);
+        if (!ahead || !hub.isBridgeReady(host)) await this.adapter
+          .sendMessage(channel, `_(\`${reqPath}\` will be posted here when **${where}** reconnects.)_${note}`)
+          .catch(err => this.logger.warn({ err, reqPath }, "seam-attach waiting notice failed to post"));
+        const until = Date.now() + ATTACH_WAIT_MS - ATTACH_INLINE_WAIT_MS;
+        const next: Promise<void> = (this.lateAttaches.get(channel.id) ?? Promise.resolve()).then(async () => {
+          const late = await deliver(Math.max(0, until - Date.now()));
+          if (late === "done") return;
+          if (late === "local" && isLocalLocation(host)) return this.attachFromDisk(channel, reqPath, preferredRoot, sendFile, opts);
+          await failed(new Error(late === "away"
+            ? `**${where}** did not reconnect within ${ATTACH_WAIT_MS / 60_000} minutes`
+            : `**${where}** returned no file`));
+        }).finally(() => {
+          if (this.lateAttaches.get(channel.id) === next) this.lateAttaches.delete(channel.id);
+        });
+        this.lateAttaches.set(channel.id, next);
+        this.trackContinuation(next);
         return;
       }
     }
+    await this.attachFromDisk(channel, reqPath, preferredRoot, sendFile, opts);
+  }
+
+  private async attachFromDisk(channel: ChannelRef, reqPath: string, preferredRoot: string | null | undefined,
+    sendFile: (file: Parameters<NonNullable<ChatAdapter["sendFile"]>>[1]) => Promise<unknown>,
+    opts: { notice?: string; onUnsent?: () => void }): Promise<void> {
+    const note = opts.notice ? `\n\n${opts.notice}` : "";
     const resolved = await this.resolveAllowedHostFile(reqPath, {
       preferredRoot: preferredRoot || null,
     });
@@ -20460,6 +20562,29 @@ export class Orchestrator {
       await this.adapter
         .sendMessage(channel, `_(Failed to read \`${reqPath}\` for attachment.)_${note}`)
         .catch(() => opts.onUnsent?.());
+    }
+  }
+
+  /** Read from a host, waiting while its bridge is away. "away" once `waitMs` has passed. */
+  private async readFromHost<T>(host: string, needsBridge: boolean, read: () => Promise<T | null>,
+    waitMs: number): Promise<{ file: T | null } | "away"> {
+    const hub = this.bridgeHub!;
+    const deadline = Date.now() + waitMs;
+    const known = isLocalLocation(host) || Boolean(this.config.bridgePresets?.has(host));
+    for (;;) {
+      try {
+        const file = await read();
+        if (file || !needsBridge || !known || hub.isBridgeReady(host)) return { file };
+      } catch (err) {
+        if (!known || (!(err instanceof BridgeUnreachableError) && hub.isBridgeReady(host))) throw err;
+        this.logger.warn({ err, host }, "seam-attach: the host's bridge is away; waiting for it");
+      }
+      if (Date.now() >= deadline) return "away";
+      // A closing socket can still count as ready, so pause before asking again.
+      await new Promise(resolve => setTimeout(resolve, Math.min(1_000, Math.max(0, deadline - Date.now()))));
+      const result = await waitUntilBridgeReady(hub, host,
+        { deadlineMs: deadline - Date.now(), signal: this.restartAbort?.signal });
+      if (result === "timeout") return "away";
     }
   }
 

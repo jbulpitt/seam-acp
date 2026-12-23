@@ -5307,8 +5307,10 @@ export class Orchestrator {
     return limitingAuthorId(authors, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS);
   }
 
-  /** A queued turn without recorded contributors fails closed. */
+  /** A queued turn without recorded contributors fails closed. An ordinary message's are on its admission. */
   private dispatchAuthors(spec: DispatchSpec): readonly TurnAuthor[] | undefined {
+    const row = spec.id.startsWith("inbound-") ? this.store.getInbound(spec.id.slice("inbound-".length)) : null;
+    if (row) return row.authors ?? [{ id: row.authorId, name: row.authorName ?? null }];
     return spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
   }
 

@@ -17044,13 +17044,25 @@ export class Orchestrator {
       if (!message && attempt.deliveryPayload && attempt.deliveryNonce && attempt.deliveryStartedUtc) {
         const parts = await this.deliveryParts(attempt.deliveryPayload, attempt.deliveryNonce);
         if (!parts.length || !this.adapter.findMessageByNonce) throw new Error("The final reply has no nonce-backed attachment destination.");
+        const sinceMs = Date.parse(attempt.deliveryStartedUtc) - 300_000;
         let found: DeliveryNonceLookup = { status: "absent" };
         // Code blocks and files have no nonce, so use the last text message.
         for (const part of parts.reverse()) {
-          found = await this.adapter.findMessageByNonce(channel, part.nonce, Date.parse(attempt.deliveryStartedUtc) - 300_000);
+          found = await this.adapter.findMessageByNonce(channel, part.nonce, sinceMs);
           if (found.status !== "absent") break;
         }
-        if (found.status !== "found") throw new Error(found.status === "indeterminate" ? found.reason : "The final Discord reply was not found for its speech attachment.");
+        if (found.status === "absent") {
+          // A reply of only blocks or files has no text message, so the audio gets its own.
+          if (!this.adapter.sendFile) throw new Error("The final Discord reply was not found for its speech attachment.");
+          const nonce = deliveryNonce(`reply-audio-${attemptId}`);
+          found = await this.adapter.findMessageByNonce(channel, nonce, sinceMs);
+          if (found.status === "indeterminate") throw new Error(found.reason);
+          const posted = found.status === "found" ? found.message
+            : await this.adapter.sendFile(channel, { ...file, speech: true }, { nonce, enforceNonce: true });
+          this.store.turnAttempts.markReplyAudioDelivered(attemptId, audio.requestKey, posted.id);
+          return true;
+        }
+        if (found.status === "indeterminate") throw new Error(found.reason);
         message = found.message;
       }
       if (!message) throw new Error("Prepared speech has no recorded final Discord reply.");

@@ -265,7 +265,7 @@ describe("park while remote bridge offline (#88)", () => {
       channel: { parentId: "channel-1", isThread: () => true },
     }, acknowledged => (orch as any).cmdCancel(acknowledged));
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
-    expect(reply).toMatch(/Cancelled your waiting message\./);
+    expect(reply).toMatch(/Cancelled the waiting message\./);
     expect(reply).toMatch(/\*\*mac\*\*/);
   });
 
@@ -284,7 +284,7 @@ describe("park while remote bridge offline (#88)", () => {
       channel: { parentId: "channel-1", isThread: () => true },
     });
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
-    expect(reply).toMatch(/Cancelled your waiting message\./);
+    expect(reply).toMatch(/Cancelled the waiting message\./);
   });
 
   it("cmdKill scope:all clears every parked row", async () => {

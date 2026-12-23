@@ -39,8 +39,6 @@ describe.each(["discord", "google-chat"])("%s waiting card moves below a new mes
     const { posting, release } = holdNextCard(h);
     await h.message("second", "SECOND"); await posting;
     await h.message("third", "THIRD"); await h.message("fourth", "FOURTH");
-    // The old card is still up during the move, and pressing it changes nothing.
-    expect((await h.click(first, "Cancel")).join(" ")).toContain("no longer waiting");
     release(); await h.moved();
 
     expect(waitingCards(h)).toHaveLength(1);
@@ -50,6 +48,24 @@ describe.each(["discord", "google-chat"])("%s waiting card moves below a new mes
     expect(row(h)?.prompt).toBe("FIRST\n\n---\n\nSECOND\n\n---\n\nTHIRD\n\n---\n\nFOURTH");
     await h.click(h.batchCard(), "Cancel");
     expect(row(h)).toBeNull();
+  });
+
+  // What a restart mid-move leaves behind: the old card is the recorded one.
+  it("keeps the old card's buttons working until the new one is recorded", async () => {
+    const { h, first } = await waitingBehindReply(platform);
+    const { posting, release } = holdNextCard(h);
+    await h.message("second", "SECOND"); await posting;
+    const during = h.batchCard();
+    expect(during.messageId).toBe(first.messageId);
+    const pressed = h.click(during, "Cancel");
+    await vi.waitFor(() => expect(row(h)).toBeNull());
+    // Buttons drawn before the second message joined are refused.
+    expect((await h.click(first, "Cancel")).join(" ")).toContain("no longer waiting");
+    release(); await h.moved(); await pressed;
+
+    expect(h.panels.has(first.messageId)).toBe(false);
+    expect([...h.panels.values()].filter(({ panel }) => panel.title === "🚫 Cancelled")).toHaveLength(1);
+    expect(waitingCards(h)).toHaveLength(0);
   });
 
   it("keeps the old card working when the new one cannot be posted", async () => {
@@ -86,6 +102,16 @@ describe.each(["discord", "google-chat"])("%s waiting card moves below a new mes
     expect(h.panels.has(first.messageId)).toBe(false);
     expect(waitingCards(h)).toHaveLength(0);
   });
+});
+
+it("gives the new card current buttons when a message from another topic arrives mid-move", async () => {
+  const { h } = await waitingBehindReply("google-chat");
+  const { posting, release } = holdNextCard(h);
+  await h.message("second", "SECOND"); await posting;
+  await h.message("third", "THIRD", "topic-b");
+  release(); await h.moved();
+  await h.click(h.batchCard(), "Cancel");
+  expect(row(h)).toBeNull();
 });
 
 it("keeps the moved card on messages left behind by a command when the batch starts mid-move", async () => {

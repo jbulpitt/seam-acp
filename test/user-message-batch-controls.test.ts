@@ -41,8 +41,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     await h.command("q2", "queue", "MORE"); await h.moved();
     const current = h.batchCard();
     expect(current.messageId).not.toBe(card.messageId);
-    // The new card already names the host, so nothing edits it.
-    expect(h.output.editPanel).not.toHaveBeenCalled();
+    expect(h.output.editPanel.mock.calls.filter(([ref]: any[]) => ref.id === card.messageId)).toHaveLength(1);
     h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
     await wait(() => expect(h.panels.get(current.messageId)?.panel).toMatchObject({ title: "▶️ Started",
       description: "▶️ Your waiting messages have started." }));

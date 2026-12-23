@@ -246,7 +246,7 @@ describe("a queued slash command (#1389)", () => {
     const h = await fixture("discord");
     const { release, reached } = await holdAt(h);
     await h.message("a", "one");
-    await h.message("b", "/review");
+    await h.message("b", "/review"); await h.moved();
     expect(await h.click(h.batchCard(), "Interrupt")).toEqual([ACCEPTED]);
     await reached.promise;
     expect(await h.click(await redrawn(h), "Interrupt")).toEqual([STARTING]);
@@ -273,7 +273,7 @@ describe("a queued slash command (#1389)", () => {
     const h = await fixture("discord");
     await busy(h);
     await h.message("a", "one");
-    await h.message("b", "/review");
+    await h.message("b", "/review"); await h.moved();
     const { hold, held } = holdPrompt(h, "one");
     await h.click(h.batchCard(), "Interrupt");
     await held.promise;
@@ -301,7 +301,7 @@ describe("a queued slash command (#1389)", () => {
     await vi.waitFor(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
     const running = h.watcher.tick();
     await held.promise;
-    await h.message("b", "two");
+    await h.message("b", "two"); await h.moved();
     expect(await h.click(h.batchCard(), "Interrupt")).toEqual([ACCEPTED]);
     hold.resolve();
     await running;

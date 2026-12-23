@@ -8289,7 +8289,8 @@ export class Orchestrator {
       // A message under the card moves the card below it. One from elsewhere only updates it.
       const moves = Boolean(parked.noticeMessageId) && !elsewhere;
       if (parked.noticeMessageId) {
-        if (!moves) await this.editParkedNotice(parked, notice);
+        // Not waiting for a move: the recorded card's buttons must work until a new one is recorded.
+        await this.writeParkedNotice(parked, parked.noticeMessageId, notice);
       } else {
         const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, notice, parked.prompt, parked);
         if (ref) {
@@ -8655,16 +8656,18 @@ export class Orchestrator {
     if (!batch || !old) return;
     const notice = this.queuedNotice(channel, this.parkedHost(batch));
     const ref = await this.postParkedNotice(batch.deliveryChannel ?? channel, notice, batch.prompt, batch);
-    if (!ref) {
-      // The old card stays, with buttons for what is waiting now.
-      const latest = this.store.getParked(batch.id);
-      if (latest) await this.writeParkedNotice(latest, old, notice);
-      return;
-    }
+    // The old card stays, and its buttons are already current.
+    if (!ref) return;
     this.movedNotices.set(old, ref.id);
     // Whatever row holds the old card now: a command may have split the batch while this posted.
     const latest = this.store.getParkedByChannel(channel.platform, channel.id);
-    if (latest?.noticeMessageId === old) this.store.setParkedNotice(latest.id, ref.id);
+    if (latest?.noticeMessageId === old) {
+      this.store.setParkedNotice(latest.id, ref.id);
+      // Messages may have joined while it posted.
+      if (latest.revision !== batch.revision) {
+        await this.writeParkedNotice(latest, ref.id, this.queuedNotice(channel, this.parkedHost(latest)));
+      }
+    }
     try {
       if (!this.adapter.deleteMessage) throw new Error("this platform cannot delete messages");
       await this.adapter.deleteMessage(this.parkedNoticeRef(batch, old));
@@ -8999,7 +9002,7 @@ export class Orchestrator {
   }
 
   private parkedCancelMessage(parked: ParkedPrompt): string {
-    return `Cancelled your waiting message${(parked.parts?.length ?? 1) > 1 ? "s" : ""}.`;
+    return `Cancelled the waiting message${(parked.parts?.length ?? 1) > 1 ? "s" : ""}.`;
   }
 
   private async clearParkedForChannel(

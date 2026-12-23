@@ -245,6 +245,16 @@ describe("#474 SessionRouter: copilot@remote-a still plans; copilot@local does n
     );
   });
 
+  it("the deny wrapper plans a retained turn as it was started, not as saved (#1273)", () => {
+    const router = makeRouter(new Map(), []);
+    const plan = router.planRuntimeSpawn(makeRecord({ agentId: "claude" }), true, {
+      version: 2, agent: "copilot", location: "remote-a", session: "live",
+      model: "copilot", effort: "", cwd: "/repo", config: "",
+    });
+    expect(plan.agentId).toBe("copilot");
+    expect(plan.location).toBe("remote-a");
+  });
+
   it("planRuntimeSpawn still resolves copilot for an remote-a thread", () => {
     const threadPresets = new Map<string, ThreadPreset>([
       [FHR_COPILOT_THREADS[0], { agent: { value: "copilot" }, location: "remote-a" }],
@@ -318,7 +328,7 @@ describe("#474 wiring is not decoration — index.ts actually installs the gates
 
   it("the router wrapper still contains the execution-boundary assert", () => {
     const src = fs.readFileSync(path.join(repoRoot, "packages/core/src/core/location.ts"), "utf8");
-    expect(src).toMatch(/router\.planRuntimeSpawn = \(record, retained\)[\s\S]*const plan = origPlan\(record, retained\);[\s\S]*assertAgentLocationAllowed\(plan\.agentId, plan\.location/);
+    expect(src).toMatch(/router\.planRuntimeSpawn = \(record, retained, started\)[\s\S]*const plan = origPlan\(record, retained, started\);[\s\S]*assertAgentLocationAllowed\(plan\.agentId, plan\.location/);
   });
 
   it("denied copy names the setting and does not substitute", () => {

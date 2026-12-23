@@ -952,3 +952,55 @@ describe("MCP create_choice / cancel_choice", () => {
     await server.stop();
   });
 });
+
+describe("a person's click and the clicker's limits", () => {
+  let dir: string;
+  let store: SessionStore;
+  let orch: Orchestrator;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-choice-click-"));
+    store = new SessionStore(path.join(dir, "t.db"));
+    orch = new Orchestrator({
+      logger: silent,
+      config: { DATA_DIR: dir, DISCORD_ALLOWED_USER_IDS: new Set(["1", "2"]),
+        SEAM_PARTICIPANT_USER_IDS: new Set(["1"]) } as any,
+      adapter: { async editChoiceCard() {} } as any,
+      router: testSessionRouter({ listProfiles: () => [] }) as any,
+      store,
+      renderer: {} as any,
+    });
+    store.upsert(record());
+    store.insertChoiceCard(makeCard());
+  });
+  afterEach(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const click = async (over: Partial<ChoiceInteraction> & { customId: string }): Promise<DispatchSpec> => {
+    const evt = mockChoiceEvt(over);
+    await (orch as any).handleChoiceCardInteraction(evt);
+    expect(evt.ephemeral).toEqual([]);
+    const pending = path.join(dir, "dispatch", "pending");
+    const [file] = fs.readdirSync(pending).filter((f) => f.endsWith(".json"));
+    return JSON.parse(fs.readFileSync(path.join(pending, file!), "utf8")) as DispatchSpec;
+  };
+
+  it("adds no limits for a restricted participant's plain click", async () => {
+    const spec = await click({ customId: makeChoiceCustomId("cid1", 0), kind: "button" });
+    expect(spec).not.toHaveProperty("restricted");
+  });
+
+  it("restricts the turn when a restricted participant typed text into it", async () => {
+    const spec = await click({ customId: makeChoiceModalId("cid1", 1), kind: "modal",
+      fields: { payload: "rename the thread" } });
+    expect(spec.restricted).toBe(true);
+  });
+
+  it("leaves text typed by anyone else as it was", async () => {
+    const spec = await click({ userId: "2", customId: makeChoiceModalId("cid1", 1), kind: "modal",
+      fields: { payload: "rename the thread" } });
+    expect(spec).not.toHaveProperty("restricted");
+  });
+});

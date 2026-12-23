@@ -33,7 +33,7 @@ const drain = async () => {
 async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", style: "full" | "simple" = "full",
   options: { armed?: boolean; queue?: boolean; disconnected?: boolean; adoptionUnavailable?: boolean;
     attached?: boolean; terminalResult?: "completed" | "failed"; activityAgeMs?: number;
-    watchdogSeconds?: number; hangProbe?: () => unknown; kind?: "handoff";
+    watchdogSeconds?: number; hangProbe?: () => unknown; kind?: "handoff"; restricted?: boolean;
     stream?: { texts: string[]; delivered: number; visible?: number } } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-adopt-reconnect-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -56,7 +56,8 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   }
   store.turnAttempts.registerOwner("old-controller");
   const attempt = store.turnAttempts.claim({ id: "inbound-1", target: "thread",
-    prompt: "work", session: "live", kind: source === "schedule" ? "scheduled" : options.kind ?? "parked", createdUtc: now },
+    prompt: "work", session: "live", kind: source === "schedule" ? "scheduled" : options.kind ?? "parked", createdUtc: now,
+    ...(options.restricted ? { restricted: true } : {}) },
   "identity", "old-controller", source);
   store.turnAttempts.bind(attempt, "acp");
   store.turnAttempts.bindStatusCard(attempt, { channelId: "thread", messageId: "card" });
@@ -953,6 +954,20 @@ describe("adopted turns across a bridge reconnect", () => {
     { requestId: 1, signal: new AbortController().signal });
     await vi.waitFor(() => expect(h.store.listOpenElicitations()[0]?.authorizedUserId).toBe("42"));
     elicitations.detach();
+    await finish(h);
+  });
+
+  it("a re-attached restricted dispatch stays restricted, and so does a wake it arms", async () => {
+    const h = await setup("dispatch", "full", { kind: "handoff", restricted: true });
+    await drain();
+    Object.assign((h.orch as any).config, { SEAM_CONFIG_ADMIN_USER_IDS: new Set(["42"]),
+      SEAM_PARTICIPANT_USER_IDS: new Set(["43"]) });
+    const record = h.store.get("discord:thread")!;
+    expect(await h.orch.createIngest(record, {})).toEqual(
+      { ok: false, error: "Restricted participants cannot create ingest endpoints." });
+    const armed = h.orch.scheduleWake(record, { delaySeconds: 3600, prompt: "continue", reason: "later" });
+    if (!armed.ok) throw new Error(armed.error);
+    expect(h.store.getWake(armed.wakeId)?.restricted).toBe(true);
     await finish(h);
   });
 

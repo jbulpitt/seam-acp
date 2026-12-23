@@ -21346,8 +21346,9 @@ export class Orchestrator {
       optionIndex: indices[0]!, ...(card.select ? { optionIndices: indices } : {}) });
     if (!claimed.ok) return { ok: false, error: claimed.reason === "already-clicked" ? "You already used this card."
       : claimed.reason === "exhausted" ? "This card is already taken." : "This card is closed.", phase: "claim" };
-    // A person's click is their turn; an agent's selection carries its own turn's limits.
-    if (fromRestrictedTurn || (source === "discord" && isRestrictedParticipant(
+    // The card's prompts were written by an unrestricted turn; only typed text is the clicker's own.
+    const typed = !card.select && card.options[indices[0]!]?.kind === "custom";
+    if (fromRestrictedTurn || (typed && source === "discord" && isRestrictedParticipant(
       actor.id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS))) {
       planned.spec.restricted = true;
     }

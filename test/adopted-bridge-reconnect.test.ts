@@ -666,7 +666,7 @@ describe("adopted delivery retry", () => {
       expect(h.visible).toEqual(["retained final answer"]);
       expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({
         state: "completed", generation: 1, acpSessionId: "acp", deliveryDone: true,
-        deliveryNonce: pending.deliveryNonce, deliveryPayload: pending.deliveryPayload, outcome: pending.outcome,
+        deliveryNonce: pending.deliveryNonce, deliveryPayload: { ...pending.deliveryPayload, stream: { delivered: 1 } }, outcome: pending.outcome,
       });
       if (source === "schedule") expect(h.store.scheduledOccurrences.get("inbound-1")?.settled).toBe(true);
       vi.setSystemTime(Date.now() + 60_000);

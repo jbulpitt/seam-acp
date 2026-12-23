@@ -168,6 +168,28 @@ describe.each(["discord", "google-chat"])("%s queued turns keep their authors", 
     expect(card).toHaveBeenCalledOnce();
   });
 
+  it("restricts a queued turn that recorded no authors", async () => {
+    const h = await fixture(platform);
+    const card = vi.fn(async (channel: unknown) => ({ channel, id: "choice-card" }));
+    Object.assign(h.output, { sendChoiceCard: card });
+    const choice = { title: "Next", options: [{ label: "Go", kind: "prompt", payload: "go" }] };
+    let during: { speaker: string | undefined; ok: boolean } | undefined;
+    duringBatch(h, async () => {
+      const made = await h.host.createChoice(h.store.get(h.record.id)!, choice);
+      during = { speaker: h.host.currentSpeaker(h.channel.id), ok: made.ok };
+    });
+    h.active.resolve();
+    await h.activeEnded.promise;
+    const spec = { id: "parked-no-authors", kind: "parked" as const, session: "live" as const, target: h.channel.id,
+      targetPlatform: h.channel.platform, prompt: "OLD_BATCH", createdUtc: new Date().toISOString() };
+    h.store.turnAttempts.admit(spec);
+    await h.watcher.tick();
+    await wait(() => expect(during).toEqual({ speaker: UNKNOWN_AUTHOR_ID, ok: false }));
+    // A card posted after the turn is judged the same way.
+    await (h.host as any).emitChoiceFence(h.channel, { lang: "seam-choice", content: JSON.stringify(choice) }, spec);
+    expect(card).not.toHaveBeenCalled();
+  });
+
   it("names a lone admin to the tools that check who is speaking", async () => {
     const h = await fixture(platform, { SPEAKER_IDENTITY_ENABLED: true });
     let seen: ReturnType<typeof identity> | undefined;

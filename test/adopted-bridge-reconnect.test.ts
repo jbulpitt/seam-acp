@@ -33,7 +33,7 @@ const drain = async () => {
 async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", style: "full" | "simple" = "full",
   options: { armed?: boolean; queue?: boolean; disconnected?: boolean; adoptionUnavailable?: boolean;
     attached?: boolean; terminalResult?: "completed" | "failed"; activityAgeMs?: number;
-    watchdogSeconds?: number; hangProbe?: () => unknown;
+    watchdogSeconds?: number; hangProbe?: () => unknown; kind?: "handoff";
     stream?: { texts: string[]; delivered: number; visible?: number } } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-adopt-reconnect-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -56,7 +56,7 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   }
   store.turnAttempts.registerOwner("old-controller");
   const attempt = store.turnAttempts.claim({ id: "inbound-1", target: "thread",
-    prompt: "work", session: "live", kind: source === "schedule" ? "scheduled" : "parked", createdUtc: now },
+    prompt: "work", session: "live", kind: source === "schedule" ? "scheduled" : options.kind ?? "parked", createdUtc: now },
   "identity", "old-controller", source);
   store.turnAttempts.bind(attempt, "acp");
   store.turnAttempts.bindStatusCard(attempt, { channelId: "thread", messageId: "card" });
@@ -894,6 +894,73 @@ describe("adopted turns across a bridge reconnect", () => {
     await h.run;
     expect(sendChoiceCard).toHaveBeenCalledTimes(cards);
     expect(h.visible.join("\n").includes("Restricted participants cannot publish")).toBe(cards === 0);
+  });
+
+  // #1333: nothing is in memory for a re-attached turn; the lookups the agent's tools use read it back.
+  const people = async (source: "inbound" | "schedule" | "dispatch", authorId: string | null, kind?: "handoff") => {
+    const h = await setup(source, "full", { kind });
+    await drain();
+    Object.assign((h.orch as any).config, { SPEAKER_IDENTITY_ENABLED: true,
+      SEAM_CONFIG_ADMIN_USER_IDS: new Set(["42"]), SEAM_PARTICIPANT_USER_IDS: new Set(["43", "user"]) });
+    if (source === "inbound" && authorId) h.store.admitInbound({ messageId: "1", platform: "discord", channelRef: "thread",
+      sessionRecordId: "discord:thread", authorId, text: "work", createdUtc: new Date().toISOString() });
+    return { h, record: h.store.get("discord:thread")! };
+  };
+  const finish = async (h: Awaited<ReturnType<typeof setup>>) => {
+    h.text("done");
+    h.complete("done");
+    await h.run;
+  };
+
+  it.each([["inbound", "43", "43"], ["schedule", null, "user"], ["inbound", null, "unknown"]] as const)(
+    "a re-attached %s turn by %s stays limited as %s, and only until it ends", async (source, authorId, expected) => {
+      const { h, record } = await people(source, authorId);
+      // The config and plugin-tool gates (rename_thread among them) read the speaker.
+      expect(h.orch.currentSpeaker("thread")).toBe(expected);
+      expect(await h.orch.createIngest(record, {})).toEqual(
+        { ok: false, error: "Restricted participants cannot create ingest endpoints." });
+      await finish(h);
+      expect(h.orch.currentSpeaker("thread")).toBeUndefined();
+      expect(h.orch.currentAuthorId("thread")).toBeUndefined();
+    });
+
+  it.each([["42", true], ["43", false], [null, false]] as const)(
+    "create_choice in a re-attached message from %s is allowed: %s", async (authorId, allowed) => {
+      const { h, record } = await people("inbound", authorId);
+      const sendChoiceCard = vi.fn(async (channel: unknown) => ({ channel, id: "choice" }));
+      Object.assign(h.adapter, { sendChoiceCard });
+      // The tool passes no origin turn, unlike a fence.
+      const result = await h.orch.createChoice(record,
+        { title: "Next", options: [{ label: "Continue", kind: "prompt", payload: "continue" }] });
+      expect(result).toMatchObject(allowed ? { ok: true }
+        : { ok: false, error: "Restricted participants cannot publish choice cards." });
+      expect(sendChoiceCard).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      await finish(h);
+    });
+
+  it("a re-attached admin turn keeps the admin as speaker and as the question's answerer", async () => {
+    const { h, record } = await people("inbound", "42");
+    // A locked channel allows a change only for an admin speaker.
+    expect(h.orch.currentSpeaker("thread")).toBe("42");
+    expect(h.orch.dispatchResponderUserId(record)).toBe("42");
+    Object.assign(h.adapter, {
+      sendElicitationCard: async (channel: unknown) => ({ channel, id: "question" }),
+      editElicitationCard: async () => {},
+    });
+    const elicitations = (h.orch as any).elicitations;
+    void elicitations.create(record, { mode: "form", sessionId: "acp", message: "Which one?",
+      requestedSchema: { type: "object", properties: { answer: { type: "string" } } } },
+    { requestId: 1, signal: new AbortController().signal });
+    await vi.waitFor(() => expect(h.store.listOpenElicitations()[0]?.authorizedUserId).toBe("42"));
+    elicitations.detach();
+    await finish(h);
+  });
+
+  it("a re-attached handoff still has no human author", async () => {
+    const { h } = await people("dispatch", null, "handoff");
+    expect(h.orch.currentAuthorId("thread")).toBeUndefined();
+    expect(h.orch.currentSpeaker("thread")).toBeUndefined();
+    await finish(h);
   });
 
   it("still projects Done after an intermediate adopted card edit is rejected", async () => {

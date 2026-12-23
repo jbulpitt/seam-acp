@@ -280,6 +280,33 @@ describe("Google Chat stateful Space dispatch", () => {
     expect(h.host.currentSpeaker(h.b.channelRef)).toBeUndefined();
   });
 
+  it.each(["a later message", "the same message restarted"])(
+    "keeps a participant's limits when a recovered turn ends late, with %s", async next => {
+      const h = await fixture();
+      (h.host as any).config.SEAM_PARTICIPANT_USER_IDS = new Set(["42"]);
+      // Each prompt is held on its own, so the recovered turn can end after the next one starts.
+      const held: Array<ReturnType<typeof hold>> = [];
+      cleanups.push(async () => { for (const gate of held) gate.resolve(); });
+      (await h.router.getOrStartRuntime(h.b) as any).prompt = async () => {
+        const gate = hold(); held.push(gate); await gate.promise;
+        return { stopReason: "end_turn" };
+      };
+      if (next === "a later message") (h.host as any).startRecoveredInbound = vi.fn();
+      const stuck = h.inbound("STUCK_TASK").catch(() => {});
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      expect(await h.host.recoverChannel(h.b.channelRef, "force")).toMatchObject({ ok: true });
+      if (next === "a later message") void h.inbound("NEXT_TASK").catch(() => {});
+      await vi.waitFor(() => expect(held).toHaveLength(2));
+
+      held[0]!.resolve(); await stuck;
+
+      expect(h.host.currentSpeaker(h.b.channelRef)).toBe("42");
+      expect(h.host.currentAuthorId(h.b.channelRef)).toBe("42");
+      // The turn that owns them still clears them when it ends.
+      held[1]!.resolve();
+      await vi.waitFor(() => expect(h.host.currentAuthorId(h.b.channelRef)).toBeUndefined());
+    });
+
   it("keeps a Chat collision's FIFO and product Cancel separate from Discord", async () => {
     const h = await fixture(), id = "123456789012345678";
     const discord = h.session(id, "discord"), chat = h.session(id);

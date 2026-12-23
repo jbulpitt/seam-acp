@@ -1739,6 +1739,24 @@ describe("dispatched work keeps the limits of the turn that started it", () => {
       expect(armed.map(a => a.restricted)).toEqual([true]);
     });
 
+  it.each([
+    ["an isolated worker", "isolated", false, "b"],
+    ["a headless job", undefined, true, "b"],
+    ["a live reply", "live", false, "a"],
+  ] as const)("records the host for a seam-watch block from %s (#1373)", async (_who, session, asJob, host) => {
+    const f = fixture();
+    f.o.config.threadPresets = new Map([[THREAD, { location: "a" }]]);
+    const turnOrigin: DispatchSpec = { id: "watching-turn", target: THREAD, prompt: "work",
+      session: session ?? "isolated", kind: "handoff", createdUtc: new Date().toISOString() };
+    if (session) {
+      store.turnAttempts.claim(turnOrigin, executionIdentity({ agent: "codex", location: "b", session }), "boot");
+    }
+    await f.o.emitClosedFence({ platform: "discord", id: THREAD },
+      { lang: "seam-watch", content: JSON.stringify(watchRequest()) }, 1,
+      { turnOrigin, ...(asJob ? { job: { location: "b", cwd: "/repo" } } : {}) });
+    expect(store.listWatchesByChannel("discord", THREAD).map(watch => watch.host)).toEqual([host]);
+  });
+
   it("holds a participant's isolated worker to every author gate while an admin's turn is running", async () => {
     const f = fixture();
     const token = await f.worker(PARTICIPANT);

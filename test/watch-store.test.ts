@@ -115,3 +115,46 @@ describe("SessionStore watches (#60)", () => {
     expect(store.countWatchesByChannel("discord", "thread-1")).toBe(0);
   });
 });
+
+describe("SessionStore.pinWatchHosts (#1373)", () => {
+  const hosts: Record<string, string> = { "thread-local": "local", "thread-remote": "b" };
+  const pinned = (over: Partial<WatchEvent>) => {
+    store.upsertWatch(makeWatch(over));
+    store.pinWatchHosts((channelRef) => hosts[channelRef]!);
+    return store.getWatch("watch-1")!;
+  };
+
+  it("round-trips the host of a file watch", () => {
+    store.upsertWatch(makeWatch({ host: "b" }));
+    expect(store.getWatch("watch-1")!.host).toBe("b");
+  });
+
+  it("leaves a local thread's watch and its baseline as they were", () => {
+    expect(pinned({ channelRef: "thread-local", lastObserved: "exists:1:2" }))
+      .toMatchObject({ host: "local", lastObserved: "exists:1:2" });
+  });
+
+  it.each(["absent", "exists:1:2"])("moves a remote thread's watch to its host, dropping '%s'", (seen) => {
+    expect(pinned({ channelRef: "thread-remote", lastObserved: seen }))
+      .toMatchObject({ host: "b", lastObserved: null });
+  });
+
+  it("leaves a recorded host and other kinds alone", () => {
+    expect(pinned({ channelRef: "thread-remote", host: "c", lastObserved: "exists:1:2" }))
+      .toMatchObject({ host: "c", lastObserved: "exists:1:2" });
+    store.deleteWatch("watch-1");
+    const http = pinned({ channelRef: "thread-remote", kind: "http", spec: "https://x", lastObserved: "200:5" });
+    expect(http.host).toBeUndefined();
+    expect(http.lastObserved).toBe("200:5");
+  });
+});
+
+describe("SessionStore watch check errors (#1373)", () => {
+  it("keeps the latest check's error until a check succeeds", () => {
+    store.upsertWatch(makeWatch());
+    store.markWatchChecked("watch-1", "2026-01-01T00:00:00.000Z", null, "bridge \"b\" is not connected");
+    expect(store.getWatch("watch-1")!.lastError).toBe('bridge "b" is not connected');
+    store.markWatchChecked("watch-1", "2026-01-01T00:00:15.000Z", "absent");
+    expect(store.getWatch("watch-1")!.lastError).toBeUndefined();
+  });
+});

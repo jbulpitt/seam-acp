@@ -34,8 +34,9 @@ export interface WatchManagerStore {
   /** Every live watch, oldest first — the sweeper's work list. */
   listAllWatches(): WatchEvent[];
   /** Record that a watch was evaluated at `checkedUtc`, persisting the new
-   *  change-detection snapshot (`observed`, may be null to keep the prior one). */
-  markWatchChecked(id: string, checkedUtc: string, observed: string | null): void;
+   *  change-detection snapshot (`observed`, may be null to keep the prior one)
+   *  and why the check failed, if it did. */
+  markWatchChecked(id: string, checkedUtc: string, observed: string | null, error?: string): void;
   /** A non-terminal `each` fire: bump `fireCount` + `lastFiredUtc`. */
   incrementWatchFire(id: string, firedUtc: string): void;
   deleteWatch(id: string): void;
@@ -175,7 +176,7 @@ export class WatchManager {
 
     // A fired observation belongs to its admitted dispatch, not the next check.
     if (result.error || !result.fired) {
-      this.store.markWatchChecked(watch.id, nowIso, result.observed);
+      this.store.markWatchChecked(watch.id, nowIso, result.observed, result.error);
     }
 
     if (result.error) {

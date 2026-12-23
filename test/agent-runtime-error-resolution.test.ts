@@ -5,7 +5,7 @@ import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { ReauthParked } from "../packages/core/src/core/reauth-negotiation.js";
 import type { ClaudeCredentialFacts } from "../packages/core/src/core/claude-oauth-contention.js";
 import { DEFAULT_ERROR_RULES } from "../packages/core/src/core/error-resolution-rules.js";
-import { isRetryableBootAcquisitionError } from "../packages/core/src/core/dispatch/acquisition-phase.js";
+import { BootAcquisitionExhaustedError, isRetryableBootAcquisitionError } from "../packages/core/src/core/dispatch/acquisition-phase.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
 import { fastProviderRetryClock } from "./helpers/provider-retry-clock.js";
 
@@ -219,6 +219,22 @@ describe("#441 real runtime boundary to pure resolver (no providers)", () => {
     expect(request).toHaveBeenCalledExactlyOnceWith("session/status", { sessionId });
     expect(readErrorClassification(thrown)).toMatchObject({ errorKind: "unclassified", sourceKind: "session_kept" });
     expect(isRetryableBootAcquisitionError(thrown)).toBe(true);
+  });
+
+  it("leaves the agent's stderr out of the message for a kept conversation", async () => {
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    const original = RequestError.resourceNotFound(sessionId);
+    const { runtime } = fixture(original, classifyClaudeError);
+    Object.assign(runtime, { stderrRing: Array.from({ length: 40 }, (_, i) => `stderr line ${i} ${"x".repeat(200)}`),
+      connection: { loadSession: vi.fn().mockRejectedValue(original),
+        request: vi.fn().mockResolvedValue({ status: "saved" }) } });
+    const thrown = await runtime.loadSession({ sessionId, cwd: "/fixture" }).catch(error => error);
+    expect(thrown.message.length).toBeGreaterThan(3000);
+    const exhausted = new BootAcquisitionExhaustedError(6, thrown);
+    expect(exhausted.message).toContain(original.message);
+    expect(exhausted.message).not.toContain("agent stderr");
+    expect(exhausted.message.length).toBeLessThan(400);
+    expect(exhausted.cause).toBe(thrown);
   });
 
   const missingId = "11111111-2222-4333-8444-555555555555";

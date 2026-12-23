@@ -253,7 +253,10 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     expect(h.prompts[0]).not.toContain("FAILS");
     // A pending row is what the next boot replays.
     await wait(() => expect(h.store.listInboundNonterminal(h.channel.id).filter(row => row.state === "pending")).toEqual([]));
-    expect(h.posted.some(post => (post as { text?: string }).text?.includes("couldn't start: setup failed"))).toBe(true);
+    // One message for the failure, in the topic the failed message came from.
+    const notices = h.posted.filter(post => post.text?.includes("setup failed"));
+    expect(notices.map(post => post.channel.id)).toEqual([platform === "google-chat" ? "home.topic-a" : h.channel.id]);
+    expect(notices[0]!.text).toContain("couldn't start: setup failed");
   });
 
   it("does not count a row left behind by an earlier cancellation", async () => {

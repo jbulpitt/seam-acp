@@ -3695,7 +3695,8 @@ export class Orchestrator {
           if (this.store.getParkedByChannel(msg.channel.platform, msg.channel.id)?.kind === "user_queue"
             && !this.restartCutoff && !(err instanceof DispatchSuspendedError)) {
             this.store.supersedeInbound(msg.messageId);
-            await this.adapter.sendMessage(msg.channel,
+            // Nothing else reports this failure. A Google Chat message is answered in its own topic.
+            await this.adapter.sendMessage(msg.deliveryChannel ?? msg.channel,
               `⚠️ A message couldn't start: ${err instanceof Error ? err.message : String(err)}\n` +
               "The messages queued after it run instead. Send it again if you still want it.")
               .catch(noticeErr => this.logger.warn({ err: noticeErr, channel: msg.channel.id }, "replaced-message notice failed"));

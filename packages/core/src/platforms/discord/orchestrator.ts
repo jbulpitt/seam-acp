@@ -1638,7 +1638,7 @@ export class Orchestrator {
 
     this.autocomplete.register(null, "workflows", "resume", "opaque", async (ctx) => {
       if (!ctx.channelId) return [];
-      const rows = await this.collectInterruptedRows(ctx.channelId);
+      const rows = await this.collectInterruptedRows(ctx.channelId, ctx.channelId, "resume");
       return tokenAutocompleteChoices(rows.filter(row => interruptedRowActions(row).includes("resume"))
         .map(row => ({ id: row.id, label: workflowActionLabel("resume", row, new Date()) })), ctx.focusedValue);
     });
@@ -17409,12 +17409,18 @@ export class Orchestrator {
     const rows: InterruptedTurnRow[] = [];
     const seen = new Set<string>();
     const inScope = (target: string) => !channelRef || target === channelRef;
-    for (const state of ["completed", "suspended"] as const) {
-      for (const attempt of this.store.turnAttempts.listWorkflowAttempts(state, channelRef, attemptId)) {
+    // A finished turn never offers Resume, and reading them is the slow part.
+    if (action !== "resume") {
+      for (const attempt of this.store.turnAttempts.listWorkflowCompletions(channelRef, attemptId)) {
         seen.add(attempt.id);
-        const row = this.interruptedAttemptRow(attempt, displayChannelRef);
-        if (row) rows.push(row);
+        const row = interruptedRowForCompletedAttempt(attempt);
+        if (row) rows.push({ ...row, channelRef: attempt.spec.target });
       }
+    }
+    for (const attempt of this.store.turnAttempts.listWorkflowAttempts("suspended", channelRef, attemptId)) {
+      seen.add(attempt.id);
+      const row = this.interruptedAttemptRow(attempt, displayChannelRef);
+      if (row) rows.push(row);
     }
     for (const e of this.store.listDelegationsByStatus(["interrupted", "abandoned"], channelRef)) {
       if ((attemptId && e.id !== attemptId) || seen.has(e.id)

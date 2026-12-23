@@ -1485,8 +1485,8 @@ export class SessionRouter {
   private startedIdentity(record: SessionRecord, location: string, slot: number | undefined,
     acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): ExecutionIdentity | null {
     if (slot === undefined || !submissionId) return null;
-    const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot, submissionId);
-    if (!attempt || attempt.acpSessionId !== acpSessionId || attempt.spec.target !== record.channelRef) return null;
+    const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot, acpSessionId, submissionId);
+    if (!attempt || attempt.spec.target !== record.channelRef) return null;
     const identity = parseExecutionIdentity(attempt.identity);
     if (identity?.location !== location) return null;
     // The attempt is recorded before its process starts, and migrate_self switches after that.
@@ -1505,7 +1505,7 @@ export class SessionRouter {
   retainedSlotSession(location: string, slot: BridgeSlotHealth): SessionRecord | null | undefined {
     let identity = slot.session;
     if (!identity && isRemoteRecoverySnapshot(slot.recovery)) {
-      const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot.slot);
+      const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot.slot, slot.recovery.acpSessionId);
       const execution = attempt && parseExecutionIdentity(attempt.identity);
       if (attempt?.spec.session === "live" && execution && execution.location === location
         && attempt.remoteRecovery?.acpSessionId === slot.recovery.acpSessionId) {

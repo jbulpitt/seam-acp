@@ -243,8 +243,8 @@ afterEach(() => {
 describe("slash autocomplete responders", () => {
   it("workflow resume offers only this thread's currently resumable attempts", async () => {
     const { orch } = makeOrch();
-    (orch as any).collectInterruptedRows = async (channel: string) => {
-      expect(channel).toBe("thread-1");
+    (orch as any).collectInterruptedRows = async (...args: unknown[]) => {
+      expect(args).toEqual(["thread-1", "thread-1", "resume"]);
       return [
         { id: "resumable", startedUtc: new Date().toISOString(), actions: ["resume", "abandon"] },
         { id: "no-resume", actions: ["abandon"] },

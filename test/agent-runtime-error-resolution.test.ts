@@ -186,10 +186,12 @@ describe("#441 real runtime boundary to pure resolver (no providers)", () => {
     const agentId = "claude-office";
     const { runtime, logger, prompt } = fixture(original, error => classifyClaudeError(error, agentId), agentId);
     const load = vi.fn().mockRejectedValue(original);
-    Object.assign(runtime, { connection: { loadSession: load, prompt },
+    const request = vi.fn().mockRejectedValue(new RequestError(-32002, "Resource not found", { sessionId }));
+    Object.assign(runtime, { connection: { loadSession: load, prompt, request },
       stderrRing: ["synthetic resume diagnostics"] });
     const thrown = await runtime.loadSession({ sessionId, cwd: "/fixture" }).catch(error => error);
     expect(load).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId, cwd: "/fixture" }));
+    expect(request).toHaveBeenCalledExactlyOnceWith("session/status", { sessionId });
     expect(prompt).not.toHaveBeenCalled();
     expect(thrown).toMatchObject({ code: -32002, cause: original,
       data: { uri: sessionId, errorKind: "session_gone", agentId } });
@@ -203,8 +205,22 @@ describe("#441 real runtime boundary to pure resolver (no providers)", () => {
     });
     expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({
       agentId, operation: "session/load", errorKind: "session_gone", errorCode: -32002,
-      errorMessage: original.message, errorData: { uri: sessionId },
+      errorMessage: original.message, errorData: expect.objectContaining({ uri: sessionId }),
     }), "adapter error classified");
+  });
+
+  it.each([
+    ["has no such method", RequestError.methodNotFound("session/status")],
+    ["fails", new RequestError(-32603, "Internal error", { details: "EACCES" })],
+  ])("keeps the conversation when session/status %s", async (_name, statusError) => {
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    const original = new RequestError(-32002, "Resource not found", { sessionId });
+    const { runtime } = fixture(original, classifyClaudeError);
+    Object.assign(runtime, { connection: { loadSession: vi.fn().mockRejectedValue(original),
+      request: vi.fn().mockRejectedValue(statusError) } });
+    const thrown = await runtime.loadSession({ sessionId, cwd: "/fixture" }).catch(error => error);
+    expect(readErrorClassification(thrown)).toMatchObject({ errorKind: "unclassified" });
+    expect(isRetryableBootAcquisitionError(thrown)).toBe(true);
   });
 
   it("leaves a successful prompt unchanged and emits no failure metric", async () => {

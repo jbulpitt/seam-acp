@@ -34,6 +34,8 @@ export async function savedSessionHost(options: {
   /** What a gated prompt says once released. */
   finalText?: string;
   sessionGone?: boolean;
+  /** Claude's "Resource not found" on load, with what `session/status` then says. */
+  notFound?: { status: "saved" | "missing"; oldWording?: boolean };
   legacy?: boolean;
   oldAuthDisarm?: boolean;
   authFailure?: boolean;
@@ -137,7 +139,9 @@ export async function savedSessionHost(options: {
       ...(options.authToolFirst ? { FAKE_AGENT_AUTH_TOOL_FIRST: "1" } : {}),
       ...(options.connectionFailure ? { FAKE_AGENT_CONNECTION_FAILURE: connectionFailure } : {}),
       ...(options.writerLock ? { FAKE_AGENT_WRITER_LOCK: path.join(root, "session.writer") } : {}),
-      ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}) },
+      ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}),
+      ...(options.notFound ? { FAKE_AGENT_NOT_FOUND: SAVED_SESSION, FAKE_AGENT_STATUS: options.notFound.status,
+        ...(options.notFound.oldWording ? { FAKE_AGENT_NOT_FOUND_OLD: "1" } : {}) } : {}) },
     onFrame: frame => socket.deliver(frame), onStderr: () => {} });
   slots = makeSlots();
   let mux = makeMux({ id: "fixture" });

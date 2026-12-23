@@ -70,6 +70,14 @@ process.stdin.on("data", (chunk) => {
         }
         fs.writeFileSync(process.env.FAKE_AGENT_WRITER_LOCK, JSON.stringify({ pid: process.pid, session: message.params.sessionId }));
       }
+      // claude-agent-acp's "not found", sent for a missing conversation and for an early Claude exit.
+      if (process.env.FAKE_AGENT_NOT_FOUND === message.params.sessionId) {
+        const id = message.params.sessionId;
+        send({ id: message.id, error: process.env.FAKE_AGENT_NOT_FOUND_OLD
+          ? { code: -32002, message: `Resource not found: ${id}`, data: { uri: id } }
+          : { code: -32002, message: "Resource not found", data: { sessionId: id } } });
+        continue;
+      }
       if (process.env.FAKE_AGENT_MISSING_SESSION === message.params.sessionId) {
         const details = `no rollout found for session ${message.params.sessionId}`;
         process.stderr.write(`${details}\n`);
@@ -91,6 +99,10 @@ process.stdin.on("data", (chunk) => {
           if (fs.existsSync(process.env.FAKE_AGENT_LOAD_GATE)) { clearInterval(timer); reply(); }
         }, 20);
       } else reply();
+    } else if (message.method === "session/status") {
+      send(process.env.FAKE_AGENT_STATUS === "saved" ? { id: message.id, result: { status: "saved" } }
+        : { id: message.id, error: { code: -32002, message: "Resource not found",
+          data: { sessionId: message.params.sessionId } } });
     } else if (message.method === "session/set_mode") {
       currentModeId = message.params.modeId;
       send({ id: message.id, result: {} });

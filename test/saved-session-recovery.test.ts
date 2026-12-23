@@ -29,6 +29,38 @@ describe("saved conversations survive load failures and settlement", () => {
     expect(result.newSlot).toBe(result.slot);
   }, 20_000);
 
+  describe("Claude's \"Resource not found\" (#1308)", () => {
+    const acquire = (h: Awaited<ReturnType<typeof savedSessionHost>>) =>
+      (h.makeOrchestrator(h.makeRouter()) as any).acquireRecordedRuntime(h.record, "fixture-turn");
+
+    it.each([false, true])("starts fresh when session/status also says missing; oldWording=%s", async oldWording => {
+      const h = await savedSessionHost({ ...executables, notFound: { status: "missing", oldWording } });
+      try {
+        await acquire(h);
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe("replacement-conversation");
+        expect(h.notices.map(notice => notice.text)).toEqual([
+          "The saved conversation was missing, so a fresh conversation is starting without the earlier context."]);
+        expect((await h.requests()).filter(r => r.method === "session/status").map(r => r.params.sessionId))
+          .toEqual([SAVED_SESSION]);
+      } finally { await h.close(); }
+    }, 20_000);
+
+    // Claude exiting while it starts looks the same to the caller.
+    it.each([false, true])("keeps a stored conversation and retries the load; oldWording=%s", async oldWording => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const sleep = vi.fn(async (ms: number) => { vi.setSystemTime(Date.now() + ms); });
+      const h = await savedSessionHost({ ...executables, notFound: { status: "saved", oldWording }, recoverySleep: sleep });
+      try {
+        await expect(acquire(h)).rejects.toThrow("Resource not found");
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe(SAVED_SESSION);
+        const requests = await h.requests();
+        expect(requests.filter(r => r.method === "session/load").length).toBeGreaterThan(1);
+        expect(requests.filter(r => r.method === "session/new")).toEqual([]);
+        expect(h.notices.filter(notice => notice.text.includes("fresh conversation"))).toEqual([]);
+      } finally { await h.close(); }
+    }, 30_000);
+  });
+
   describe("missing sessions", () => {
     let host: Awaited<ReturnType<typeof savedSessionHost>>;
     let router: ReturnType<typeof host.makeRouter>;

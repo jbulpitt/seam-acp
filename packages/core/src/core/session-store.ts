@@ -2662,6 +2662,14 @@ export class SessionStore {
     return admit();
   }
 
+  /** End one older message the way `admitInbound` does when a newer one replaces it. */
+  supersedeInbound(messageId: string): void {
+    this.turnAttempts.cancel(inboundAttemptId(messageId));
+    this.db.prepare(`UPDATE inbound_admissions SET state='completed', updated_utc=?
+      WHERE message_id=? AND state IN ('pending','running') AND command_result_json IS NULL`)
+      .run(new Date().toISOString(), messageId);
+  }
+
   cancelUnstartedUserBatches(platform: string, channelRef: string): number {
     const ids = this.db.prepare(`SELECT id FROM turn_attempts
       WHERE state IN ('pending','active') AND prompt_started=0

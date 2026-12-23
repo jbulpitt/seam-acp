@@ -1255,6 +1255,7 @@ export class Orchestrator {
         this.logger.warn({ err, attemptId: id }, "permission cleanup after turn failed")));
       // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
       const gone = this.store.turnAttempts.get(id);
+      if (gone?.state === "cancelled" && gone.source === "inbound") this.finishCancelledInbound(gone);
       if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
         this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
           `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
@@ -1268,6 +1269,11 @@ export class Orchestrator {
         if (attempt && !attempt.promptStarted) await this.renderPersistedAttemptCard(attempt);
       }).catch(err => this.logger.warn({ err, attempt: id }, "terminal status-card settlement failed")));
     });
+
+    this.router.onSessionReplaced?.(channel => this.trackContinuation(
+      new Promise<void>(resolve => setImmediate(resolve))
+        .then(() => this.tryFireParked(channel.id, channel.platform))
+        .catch(err => this.logger.warn({ err, channelId: channel.id }, "waiting batch after session replacement failed"))));
 
     this.autocomplete.register("config", "tts", "voice", "canonical", (ctx) =>
       toAutocompleteChoices(geminiTtsVoiceChoices(ctx.focusedValue))
@@ -2061,7 +2067,57 @@ export class Orchestrator {
     const id = typeof channel === "string" ? channel : channel.id;
     const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
     if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
-    return this.store.listInboundNonterminal(id).some(row => row.platform === platform && !row.commandResult);
+    return this.store.listInboundNonterminal(id).some(row => {
+      if (row.platform !== platform || row.commandResult) return false;
+      const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
+      return attempt ? attempt.state !== "cancelled" : !this.failedSetups?.has(row.messageId);
+    });
+  }
+
+  /** Messages whose setup failed in this process. Their rows wait for the next boot, so nothing is running them. */
+  private readonly failedSetups = new Set<string>();
+
+  /** Work that is running, or that Seam will finish by itself. Anything else unfinished waits for a person. */
+  private hasWorkInProgress(channel: ChannelRef): boolean {
+    if (this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform))
+      || this.store.hasUnstartedUserBatch(channel.platform, channel.id)) return true;
+    return this.store.listInboundNonterminal(channel.id).some(row => row.platform === channel.platform
+      && !row.commandResult && this.finishesUnaided(row));
+  }
+
+  private finishesUnaided(row: InboundAdmission): boolean {
+    const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
+    // Unclaimed: queued or awaiting boot recovery. A legacy `running` row is never replayed.
+    if (!attempt) return row.state === "pending" && !this.failedSetups?.has(row.messageId);
+    if (attempt.state !== "suspended") return attempt.state !== "cancelled";
+    if (isAwaitingReauth(attempt.stalledReason)) return false;
+    // The bridge still holds it, even while disconnected or silent.
+    if (attempt.remoteRecovery) return true;
+    const lookup = attempt.resumeLookupFailure;
+    if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < 15 * 60_000;
+    return !attempt.stalledReason || attempt.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX);
+  }
+
+  /** A cancelled turn frees its thread: close its admission and start what was waiting. */
+  private finishCancelledInbound(attempt: TurnAttempt): void {
+    this.store.settleInboundExecution(attempt.id.slice("inbound-".length));
+    const channel = { platform: this.platformForAttempt(attempt), id: attempt.spec.target };
+    // A running turn settles its own card. Read now, before a replacement joins the queue.
+    const running = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
+    this.trackContinuation((async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (!running && attempt.promptStarted) await this.renderPersistedAttemptCard(attempt);
+      // A session replacement is still in progress here; the router reports when it has finished.
+      if (attempt.outcome?.error !== OPERATOR_SESSION_REPLACED_REASON) await this.tryFireParked(channel.id, channel.platform);
+    })().catch(err => this.logger.warn({ err, attemptId: attempt.id }, "cancelled turn follow-up failed")));
+  }
+
+  /** A newer message replaces turns waiting for a person, as the interrupt path does, but keeps the waiting batch. */
+  private async supersedeWaitingTurns(channel: ChannelRef): Promise<void> {
+    for (const row of this.store.listInboundNonterminal(channel.id)) {
+      if (row.platform === channel.platform && !row.commandResult) this.store.supersedeInbound(row.messageId);
+    }
+    await this.tryFireParked(channel.id, channel.platform);
   }
 
   private queueEpoch(channelRef: string): number {
@@ -2632,12 +2688,18 @@ export class Orchestrator {
     const busyMode = !msg.userMessageAction && waiting ? this.messagesWhileBusy(msg.channel)
       : this.config.SEAM_MIDTURN_REPLY_MODE === "inbox" ? "inbox" : "interrupt";
     if (msg.userMessageAction === "queue" || (msg.userMessageAction !== "interrupt" &&
-        ((busyMode === "queue" && waiting) || (!recovered && !preemptive && parkedPrompt && msg.messageId &&
-          /^\d+$/.test(msg.messageId) && this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
+        // A turn waiting for a person is not something to queue behind.
+        ((busyMode === "queue" && waiting && (!!parkedPrompt || this.hasWorkInProgress(msg.channel))) ||
+          (!recovered && !preemptive && parkedPrompt && msg.messageId && /^\d+$/.test(msg.messageId) &&
+            this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
       await this.appendQueuedUserMessage(msg);
       // The running turn may be waiting for this very answer. Close its question so the turn can end.
       const asking = !msg.userMessageAction && preemptive && this.store.getByChannel(msg.channel.platform, channelId);
       if (asking) await this.elicitations.cancelForSession(asking.id, "superseded", "Answered in a new message, which runs next.");
+      // Behind a turn that waits for a person the batch would never run.
+      if (!msg.userMessageAction && preemptive && busyMode === "queue" && !this.hasWorkInProgress(msg.channel)) {
+        await this.supersedeWaitingTurns(msg.channel);
+      }
       return;
     }
 
@@ -3587,15 +3649,23 @@ export class Orchestrator {
     try {
       await this.executeIncomingMessage(msg, queueFence, scheduledAttempt, operatorResume);
     } catch (err) {
-      const a = scheduledAttempt ? this.store.turnAttempts.get(scheduledAttempt.id)
+      let a = scheduledAttempt ? this.store.turnAttempts.get(scheduledAttempt.id)
         : msg.messageId ? this.store.turnAttempts.get(inboundAttemptId(msg.messageId)) : null;
+      // A refused resume needs a person; unmarked, it would read as work still coming.
+      if (!scheduledAttempt && a?.state === "suspended" && !a.stalledReason && !a.remoteRecovery
+        && err instanceof DispatchSuspendedError && err.suspension === "defect") {
+        this.store.turnAttempts.markStalled(a.id, err.reason);
+        a = this.store.turnAttempts.get(a.id);
+      }
       if (a?.state === "suspended" && a.stalledUtc && !isAwaitingReauth(a.stalledReason)) {
         await this.notifyParkedTurn(a).catch(noticeErr => this.logger.warn({ err: noticeErr, attempt: a.id }, "parked-turn notice failed"));
       }
       // Only this current invocation can prove setup failed before an execution claim.
       // Missing attempt metadata alone is neither terminal-result nor replay proof.
       if (!a && !scheduledAttempt && msg.messageId && queueFence && this.queueFenceCurrent(queueFence)) {
-        this.store.releaseUnstartedInbound(msg.messageId, queueFence.epoch, new Date().toISOString());
+        if (this.store.releaseUnstartedInbound(msg.messageId, queueFence.epoch, new Date().toISOString())) {
+          this.failedSetups?.add(msg.messageId);
+        }
       }
       // Setup can fail before the streaming finalizer; persist genuine unsubmitted
       // failures while leaving shutdown and strict-resume refusals nonterminal.
@@ -16492,8 +16562,16 @@ export class Orchestrator {
           continue;
         }
         if (isAwaitingReauth(a.stalledReason)) continue;
-        if (a.state !== "suspended" || (a.promptStarted && !enabled)) continue;
-        if (await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel) !== "ok") continue;
+        if (a.state !== "suspended") continue;
+        const blocked = a.promptStarted && !enabled ? "automatic resume is off"
+          : await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel);
+        if (blocked !== "ok") {
+          // An unreachable thread is retried by the lookup timer; the rest need a person.
+          if (blocked !== "unreachable" && !a.stalledReason) {
+            this.store.turnAttempts.markStalled(a.id, `not resumed after a restart (${blocked})`);
+          }
+          continue;
+        }
       } else if (row.state !== "pending" || (row.preemptive && live.some(m => m.channelRef === row.channelRef))) {
         // Legacy ambiguous execution is inventory, not original-task replay.
         continue;

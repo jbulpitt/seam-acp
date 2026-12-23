@@ -493,6 +493,13 @@ export class SessionRouter {
     this.askUser = fn;
   }
 
+  private sessionReplaced?: (channel: { platform: string; id: string }) => void;
+
+  /** Called after an operator's replacement has retired a session that had work recorded on it. */
+  onSessionReplaced(listener: (channel: { platform: string; id: string }) => void): void {
+    this.sessionReplaced = listener;
+  }
+
   setElicitationHandlers(handlers: {
     create: ElicitUserFn;
     complete: CompleteElicitationFn;
@@ -1135,8 +1142,9 @@ export class SessionRouter {
     // others) reconnect HTTP MCP with the header from session/new. A later
     // start reuses it (reuseToken). Revoke only when the session row is gone.
     const outgoing = this.store.get(sessionId);
+    let settled: string[] = [];
     if (opts?.operatorIntent === "replace-session" && outgoing?.acpSessionId) {
-      const settled = this.store.turnAttempts.settleOperatorSessionReplacement(
+      settled = this.store.turnAttempts.settleOperatorSessionReplacement(
         outgoing.channelRef,
         outgoing.acpSessionId
       );
@@ -1182,6 +1190,7 @@ export class SessionRouter {
     if (opts?.clearStartFailure) {
       this.lastStartFailure.delete(sessionId);
     }
+    if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef });
   }
 
   /** Cleanly abort the active turn for a session without terminating the agent process. */

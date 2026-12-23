@@ -146,7 +146,8 @@ including distinct files sharing a filename.
 In the thread config editor, **Messages while busy** defaults to **Queue**:
 ordinary busy-session messages join that same batch. Choose **Interrupt** to
 replace the running turn instead. In Queue, ordinary messages also append while a batch is already waiting. Idle messages
-run normally. Changing this setting keeps ACP context, active work and pending
+run normally. A turn waiting for a person (sign-in, or Resume/Cancel) is not
+busy: a new message replaces it, and a waiting batch still runs. Changing this setting keeps ACP context, active work and pending
 text. The named field `queue-mode:on|off|default` on `/seam config set` uses
 that same setting: `on` queues, `off` interrupts, and `default` clears the
 thread override. It combines with other named fields; channel scope refuses it.
@@ -171,8 +172,7 @@ batch, cancels active work using the normal preemptive path, then runs the
 replacement in the same session. It works in either mode, runs immediately
 when idle, and retains the replacement durably if the host is offline.
 Schedules, wakes, handoffs and cooperative inbox items keep their independent
-lifecycles. In default Interrupt mode, ordinary messages keep their existing
-preemptive behavior.
+lifecycles. In Interrupt mode, ordinary messages replace the running turn.
 
 **Workflows:** `/seam workflows` acknowledges before reading the inventory or
 cancelling an item. The default inventory is this thread, newest first;

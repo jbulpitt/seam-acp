@@ -252,9 +252,10 @@ describe("ParkedPromptManager (#88)", () => {
     const m = new ParkedPromptManager({
       store,
       hub: makeHub({ ready: new Set(["mac"]) }),
-      onFire: async () => {
+      onFire: async (_row, consume) => {
         started += 1;
         await gate;
+        consume();
       },
       logger: silentLogger,
     });
@@ -264,5 +265,31 @@ describe("ParkedPromptManager (#88)", () => {
     release();
     await first;
     expect(started).toBe(1);
+  });
+
+  it("delivers a row that arrives while a pass for its host is still running", async () => {
+    const { store, rows } = makeStore([makeParked()]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const fired: string[] = [];
+    const m = new ParkedPromptManager({
+      store,
+      hub: makeHub({ ready: new Set(["mac"]) }),
+      onFire: async (row, consume) => {
+        fired.push(row.id);
+        await gate;
+        consume();
+      },
+      logger: silentLogger,
+    });
+    const first = m.fireLocation("mac");
+    await new Promise((r) => setImmediate(r));
+    rows.set("park-2", makeParked({ id: "park-2", channelRef: "thread-2" }));
+    await m.fireLocation("mac");
+    release();
+    await first;
+    expect(fired).toEqual(["park-1", "park-2"]);
   });
 });

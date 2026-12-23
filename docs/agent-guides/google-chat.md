@@ -413,7 +413,8 @@ deployment's terms of service or privacy policy.
 ## Messages while busy, queue and interrupt
 
 Queue mode is the default: ordinary messages wait while the session is busy or
-has a waiting batch. `/queue-mode off` switches the session to Interrupt mode and
+has a waiting batch. A turn waiting for a person (sign-in, or Resume/Cancel) is
+not busy: a new message replaces it, and a waiting batch still runs. `/queue-mode off` switches the session to Interrupt mode and
 `/queue-mode on` switches it back. Bare `/queue-mode`
 shows the effective mode with Enable Queue and Disable Queue buttons. Changing
 mode preserves ACP context, active work and already queued contributions. Without

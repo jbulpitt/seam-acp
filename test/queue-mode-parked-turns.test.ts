@@ -1,0 +1,175 @@
+// Queue mode must not hold a message behind a turn that only a person can move.
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionStore } from "../packages/core/src/core/session-store.js";
+import { writeLiveMarker } from "../packages/core/src/core/dispatch/turn-resume.js";
+import { reauthStalledReason } from "../packages/core/src/core/reauth-negotiation.js";
+import { userQueueFixture } from "./helpers/user-message-queue.js";
+
+type Harness = Awaited<ReturnType<typeof userQueueFixture>>;
+const fixtures: Harness[] = [];
+afterEach(async () => {
+  for (const fixture of fixtures.splice(0).reverse()) await fixture.close();
+  vi.restoreAllMocks();
+});
+const wait = (check: () => void) => vi.waitFor(check, { timeout: 2000, interval: 10 });
+const pending = (h: Harness) => h.store.getParkedByChannel(h.channel.platform, h.channel.id);
+
+async function fixture(platform: string, config: Record<string, unknown> = {}) {
+  const h = await userQueueFixture(platform, false, { config: { SEAM_MIDTURN_REPLY_MODE: "queue", ...config } });
+  fixtures.push(h);
+  return h;
+}
+
+/** An admitted message whose turn sent its prompt in an earlier boot, as the store holds it. */
+async function earlierTurn(h: Harness) {
+  const now = new Date().toISOString();
+  h.store.admitInbound({ messageId: "earlier", platform: h.channel.platform, channelRef: h.channel.id,
+    sessionRecordId: h.record.id, authorId: "42", text: "PARKED", createdUtc: now });
+  h.store.claimInbound("earlier", 0, now);
+  const attempt = h.store.turnAttempts.claim({ id: "inbound-earlier", target: h.channel.id, prompt: "PARKED",
+    session: "live", kind: "parked", createdUtc: now }, "fixture", "previous-boot", "inbound");
+  h.store.turnAttempts.bind(attempt, "same-acp");
+  h.store.turnAttempts.startPrompt(attempt);
+  await writeLiveMarker(h.dir, { id: attempt.id, kind: "live", channelRef: h.channel.id, sessionRecordId: h.record.id,
+    inboundMessageId: "earlier", acpSessionId: "same-acp", startedUtc: now, promptStarted: true });
+  return attempt;
+}
+const suspend = (h: Harness) => h.store.turnAttempts.suspend("inbound-earlier", "previous-boot");
+const state = (h: Harness) => ({ attempt: h.store.turnAttempts.get("inbound-earlier")!.state,
+  row: h.store.getInbound("earlier")!.state });
+
+async function queueBehind(h: Harness, text: string) {
+  await h.command("q", "queue", text);
+  await wait(() => expect(pending(h)?.prompt).toBe(text));
+  expect(h.prompts).toHaveLength(0);
+}
+async function runFiredBatch(h: Harness) {
+  await wait(() => expect(h.store.turnAttempts.list("pending").some(a => a.spec.kind === "parked")).toBe(true));
+  await h.watcher.tick();
+  await wait(() => expect(h.prompts).toHaveLength(1));
+}
+async function expectTakeover(h: Harness) {
+  await h.message("next", "NEXT");
+  await wait(() => expect(h.prompts).toHaveLength(1));
+  expect(h.prompts[0]).toContain("NEXT");
+  expect(pending(h)).toBeNull();
+  expect(state(h)).toEqual({ attempt: "cancelled", row: "completed" });
+}
+function replaceSession(h: Harness) {
+  (h.router as any).store = h.store;
+  return h.router.invalidate(h.record.id, { clearAcpSession: true, operatorIntent: "replace-session",
+    bindingChange: { source: "test", cause: "agent switch" } });
+}
+
+describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a person", platform => {
+  it("replaces a turn parked on sign-in and retires its card", async () => {
+    const h = await fixture(platform);
+    (h.output as any).sendChoiceCard = vi.fn(async (channel: unknown) => ({ channel, id: "signin-card" }));
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
+    await (h.host as any).postReauthCard(h.channel.id, "inbound-earlier", { errorKind: "auth_required" });
+    expect(h.store.listOpenChoiceCards(platform, h.channel.id)).toHaveLength(1);
+    await expectTakeover(h);
+    expect(h.store.listOpenChoiceCards(platform, h.channel.id)).toHaveLength(0);
+  });
+
+  it("replaces a turn suspended with Resume or Cancel", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", "owner registration is missing or unreadable");
+    await expectTakeover(h);
+  });
+
+  it.each(["archived thread", "automatic resume off"])("replaces a turn not resumed at boot: %s", async cause => {
+    const h = await fixture(platform, cause === "automatic resume off" ? { SEAM_TURN_RESUME_ENABLED: false } : {});
+    await earlierTurn(h);
+    suspend(h);
+    if (cause === "archived thread") h.output.getThreadLiveState.mockResolvedValue({ locked: false, archived: true });
+    await h.host.recoverInterruptedTurns();
+    expect(h.store.turnAttempts.get("inbound-earlier")!.stalledReason).toContain("not resumed after a restart");
+    h.output.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
+    await expectTakeover(h);
+  });
+
+  it("does not wait behind a message that failed during setup", async () => {
+    const h = await fixture(platform);
+    vi.spyOn(h.host as any, "bindThreadRecord").mockRejectedValueOnce(new Error("setup failed"));
+    await h.message("broken", "FAILS");
+    await wait(() => expect(h.store.listInboundNonterminal(h.channel.id).map(row => row.state)).toEqual(["pending"]));
+    expect(h.host.isChannelBusy(h.channel)).toBe(false);
+    await h.message("next", "NEXT");
+    await wait(() => expect(h.prompts).toHaveLength(1));
+    expect(h.prompts[0]).toContain("NEXT");
+    expect(pending(h)).toBeNull();
+  });
+
+  it("does not count a row left behind by an earlier cancellation", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    const other = new SessionStore(path.join(h.dir, "seam.db")); // no listeners, as before this fix
+    expect(other.turnAttempts.cancel("inbound-earlier")).toBe(true);
+    other.close();
+    expect(state(h)).toEqual({ attempt: "cancelled", row: "running" });
+    expect(h.host.isChannelBusy(h.channel)).toBe(false);
+    await h.message("next", "NEXT");
+    await wait(() => expect(h.prompts).toHaveLength(1));
+  });
+
+  it("finishes the message and runs the waiting batch after the card's Cancel", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", "owner registration is missing or unreadable");
+    await queueBehind(h, "WAITS");
+    await (h.host as any).performWorkflowAction("cancel", "inbound-earlier", h.channel.id);
+    expect(state(h)).toEqual({ attempt: "cancelled", row: "completed" });
+    await runFiredBatch(h);
+    expect(h.prompts[0]).toContain("WAITS");
+  });
+
+  it("finishes the message and runs the waiting batch after an agent switch", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", "owner registration is missing or unreadable");
+    await queueBehind(h, "WAITS");
+    await replaceSession(h);
+    expect(state(h)).toEqual({ attempt: "cancelled", row: "completed" });
+    await runFiredBatch(h);
+    expect(h.prompts[0]).toContain("WAITS");
+  });
+
+  it("finishes the message after /seam cancel on a parked turn", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
+    h.activeEnded.resolve(); // the fixture's abort waits for a running prompt; there is none
+    await h.host.cancelChannel(h.channel);
+    expect(state(h)).toEqual({ attempt: "cancelled", row: "completed" });
+    expect(h.host.isChannelBusy(h.channel)).toBe(false);
+  });
+
+  it("keeps a waiting batch when a new message replaces the parked turn", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
+    await queueBehind(h, "WAITS");
+    await h.message("next", "NEXT");
+    await runFiredBatch(h);
+    expect(h.prompts[0]).toContain("WAITS\n\n---\n\nNEXT");
+    expect(state(h)).toEqual({ attempt: "cancelled", row: "completed" });
+  });
+
+  // Passes without the fix too: it guards against replacing work the bridge still holds.
+  it.each(["disconnected", "silent past the watchdog"])("keeps a bridge-owned turn that is %s", async how => {
+    const h = await fixture(platform);
+    const attempt = await earlierTurn(h);
+    expect(h.store.turnAttempts.recordRemoteRecovery(attempt, { version: 1, location: "remote", slot: 1,
+      submissionId: "submission", acpSessionId: "same-acp", delegatedUtc: new Date().toISOString() })).toBe(true);
+    suspend(h);
+    if (how !== "disconnected") h.store.turnAttempts.markStalled(attempt.id, "the outcome is unknown");
+    await h.message("next", "NEXT");
+    await wait(() => expect(pending(h)?.prompt).toBe("NEXT"));
+    expect(state(h)).toEqual({ attempt: "suspended", row: "running" });
+    expect(h.prompts).toHaveLength(0);
+  });
+});

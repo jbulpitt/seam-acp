@@ -308,3 +308,104 @@ describe("StreamingMessageRenderer ordering around fences", () => {
     expect(sent.map((m) => m.trim())).toEqual(["Intro.", "```ts\nconst x = 1;\n```", "Done."]);
   });
 });
+
+describe("StreamingMessageRenderer keeps feed order while sends are slow (#1332)", () => {
+  const block = "\n```seam-attach\nchart.png\n```\n";
+  const pause = () => new Promise(resolve => setTimeout(resolve, 30));
+
+  /** The first send hangs until released, so later work queues behind it. */
+  function slowFirstSend() {
+    const sent: string[] = [];
+    let release!: (error?: Error) => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      release = error => error ? reject(error) : resolve();
+    });
+    let calls = 0;
+    const r = new StreamingMessageRenderer(async text => {
+      if (calls++ === 0) await gate;
+      sent.push(text.trim());
+    }, {
+      idleFlushMs: 5,
+      handleFence: async () => { sent.push("BLOCK"); return true; },
+    });
+    return { r, sent, release };
+  }
+
+  it("does not let an idle drain queued before a block take the text after it", async () => {
+    const { r, sent, release } = slowFirstSend();
+    r.feed("Earlier message.");
+    void r.flush();
+    r.feed("Before the block.");
+    await pause();
+    r.feed(block);
+    r.feed("After the block.");
+    release();
+    await r.finalize();
+    expect(sent).toEqual(["Earlier message.", "Before the block.", "BLOCK", "After the block."]);
+  });
+
+  it("does not let an idle drain queued before a tool call take the text after it", async () => {
+    const { r, sent, release } = slowFirstSend();
+    r.feed("Earlier message.");
+    void r.flush();
+    r.feed("Before the tool call.");
+    await pause();
+    void r.flush();
+    r.feed("After the tool call.");
+    release();
+    await r.finalize();
+    expect(sent).toEqual(["Earlier message.", "Before the tool call.", "After the tool call."]);
+  });
+
+  it("does not let an over-the-cap drain queued before a block take the text after it", async () => {
+    const { r, sent, release } = slowFirstSend();
+    r.feed("Earlier message.");
+    void r.flush();
+    r.feed("word ".repeat(400));
+    r.feed(block);
+    r.feed("After the block.");
+    release();
+    await r.finalize();
+    expect(sent.map(text => text.startsWith("word") ? "long" : text))
+      .toEqual(["Earlier message.", "long", "long", "BLOCK", "After the block."]);
+    expect(sent.join(" ").match(/word/g)).toHaveLength(400);
+  });
+
+  it("merges small pieces that wait behind a slow send", async () => {
+    const { r, sent, release } = slowFirstSend();
+    r.feed("Earlier message.");
+    void r.flush();
+    for (const piece of ["One. ", "Two. ", "Three."]) {
+      r.feed(piece);
+      await pause();
+    }
+    release();
+    await r.finalize();
+    expect(sent).toEqual(["Earlier message.", "One. Two. Three."]);
+  });
+
+  it("sends a failed drain's text once, still ahead of the block and later text", async () => {
+    const { r, sent, release } = slowFirstSend();
+    const first = "first ".repeat(200).trim();
+    const second = "second ".repeat(150).trim();
+    r.feed(`${first}\n\n${second}`);
+    await pause();
+    r.feed(block);
+    r.feed("After the block.");
+    release(new Error("Missing Access"));
+    await r.finalize();
+    expect(sent).toEqual([first, second, "BLOCK", "After the block."]);
+  });
+
+  it("sends a failed commit's text once, ahead of the text after the next block", async () => {
+    const sent: string[] = [];
+    let calls = 0;
+    const r = new StreamingMessageRenderer(async text => {
+      if (calls++ === 0) throw new Error("Missing Access");
+      sent.push(text.replace(/\s+/g, " ").trim());
+    }, { handleFence: async () => { sent.push("BLOCK"); return true; } });
+    r.feed(`Before.${block}Between.${block}After.`);
+    await r.finalize();
+    expect(sent).toEqual(["BLOCK", "Before. Between.", "BLOCK", "After."]);
+  });
+});

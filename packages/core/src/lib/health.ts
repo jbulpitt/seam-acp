@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Logger } from "./logger.js";
 import { raceDeadline, type DeadlineClock } from "./shutdown-budget.js";
+import { keepIdleConnections, releaseIdleConnections } from "./http-keep-alive.js";
 import type { DisabledFeature } from "../config.js";
 import type { BootObservation } from "./boot-observation.js";
 
@@ -125,9 +126,12 @@ export function startHealthServer(
     res.end("seam-acp is running. See /health");
   }) as HealthServer;
 
+  keepIdleConnections(server);
+
   server.closeIngress = () => {
     if (!ingressOpen) return;
     ingressOpen = false;
+    releaseIdleConnections(server);
     logger.info({ outstanding: inFlight.size }, "health ingress closed; /mcp and /ingest refused");
   };
 

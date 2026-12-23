@@ -142,9 +142,9 @@ export interface DispatchWatcherStartOpts {
   waitForInitialDispatches?: boolean;
 }
 
-/** Waiting jobs: a person's message first, then a directive, then the rest; oldest first within each. */
+/** A cut-off turn resumes first, then a person's message, a directive and the rest; oldest first within each. */
 function lineOrder(a: DispatchSpec, b: DispatchSpec): number {
-  const rank = (s: DispatchSpec) => s.kind === "parked" ? 0 : s.interrupt ? 1 : 2;
+  const rank = (s: DispatchSpec) => s.resume ? 0 : s.kind === "parked" ? 1 : s.interrupt ? 2 : 3;
   return rank(a) - rank(b) || (a.createdUtc ?? "").localeCompare(b.createdUtc ?? "");
 }
 

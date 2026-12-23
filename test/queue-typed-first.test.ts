@@ -53,6 +53,23 @@ describe.each(["discord", "google-chat"])("%s: a waiting message is the next tur
     expect(h.maxConcurrent()).toBe(1);
   });
 
+  it("does not split or cancel a running report group, and goes before the next one", async () => {
+    const h = await fixture(platform);
+    const finish = await busyWithALine(h);
+    const prompt = h.runtime.prompt.getMockImplementation()!;
+    h.runtime.prompt.mockImplementation(async text => {
+      if (text.includes("REPORT_2")) {
+        job(h, 4); job(h, 5);
+        await h.message("a", "TYPED_one");
+      }
+      return prompt(text);
+    });
+    await finish();
+    expect(turns(h)).toEqual(["REPORT_1", "REPORT_2+REPORT_3", "TYPED_one", "REPORT_4+REPORT_5"]);
+    expect(h.router.abortTurn).not.toHaveBeenCalled();
+    for (const n of [2, 3]) expect(h.store.turnAttempts.get(`job-${n}`)?.state).toBe("completed");
+  });
+
   it("also goes first when typed during the turn that just jumped the line", async () => {
     const h = await fixture(platform);
     const finish = await busyWithALine(h);

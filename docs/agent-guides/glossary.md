@@ -155,7 +155,8 @@ concern presentation, not live/isolated context.
   idle thread nor queues a turn or automatic report-back. `priority:true`
   changes how the note is presented at `poll_inbox`, not that delivery mode.
   With `interrupt:true`, it instead queues the next live turn ahead of pending
-  dispatches, preserves running work and reports back to the caller.
+  dispatches, preserves running work and reports back to the caller. A person's
+  waiting message still goes first.
   `fresh:true` resets context only when that directive starts.
 - **`steer`:** queues a separate live course-correction turn after running and
   already queued work, with automatic report-back. It preserves context; it

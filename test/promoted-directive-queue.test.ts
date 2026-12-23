@@ -109,24 +109,18 @@ async function personMessage(f: Fixture, mode: Mode) {
 }
 
 /** Let the report-back take the thread, then finish it. */
-async function runToGapAndFinish(f: Fixture, batchWaiting = false) {
+async function runToGapAndFinish(f: Fixture, personFirst = false) {
   f.blocker.resolve();
-  await finishFromGap(f, batchWaiting);
+  await finishFromGap(f, personFirst);
 }
 
 /** Hold the report-back's gap open long enough for anything else to start. */
-async function finishFromGap(f: Fixture, batchWaiting = false) {
+async function finishFromGap(f: Fixture, personFirst = false) {
   await vi.waitFor(() => expect(f.events).toContain("report:between"));
   await new Promise(resolve => setTimeout(resolve, 500));
-  expect(f.events).not.toContain("start:waiting");
-  if (batchWaiting) expect(f.h.store.getParkedByChannel("discord", f.h.channel.id)?.prompt).toBe("WAITING");
+  // A queue-mode message has already had its turn here (#1387).
+  expect(f.events.includes("start:waiting")).toBe(personFirst);
   f.gap.resolve();
-  if (batchWaiting) {
-    // The freed thread turns the batch into a dispatch, and this watcher does not poll.
-    await vi.waitFor(() =>
-      expect(f.h.store.turnAttempts.list("pending").some(row => row.spec.kind === "parked")).toBe(true));
-    await f.h.watcher.tick();
-  }
   await vi.waitFor(() => expect(f.events).toContain("end:waiting"), { timeout: 5_000 });
 }
 
@@ -142,13 +136,14 @@ describe("a directive ahead of a report-back (#1347)", () => {
     const next = waiting === "scheduled prompt" ? await scheduledPrompt(f) : await personMessage(f, mode);
     const urgent = await directive(f, "urgent", "URGENT_one", 1);
 
-    await runToGapAndFinish(f, waiting === "person's message" && mode === "queue");
+    const personFirst = waiting === "person's message" && mode === "queue";
+    await runToGapAndFinish(f, personFirst);
     await Promise.all([...held, urgent.tick, next.run]);
     await f.h.watcher.drain();
 
-    expect(turns(f)).toEqual([
-      "start:URGENT_one", "end:URGENT_one", "start:report", "end:report", "start:waiting", "end:waiting",
-    ]);
+    const behind = ["start:URGENT_one", "end:URGENT_one", "start:report", "end:report"];
+    const message = ["start:waiting", "end:waiting"];
+    expect(turns(f)).toEqual(personFirst ? [...message, ...behind] : [...behind, ...message]);
     const completed = await vi.waitFor(() => {
       const rows = f.h.store.turnAttempts.list("completed");
       expect(rows).toHaveLength(3);

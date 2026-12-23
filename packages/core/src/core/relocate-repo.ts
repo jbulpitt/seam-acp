@@ -85,8 +85,21 @@ export interface RelocateApplyResult {
   warnings: string[];
 }
 
+/** Resolve symlinks above the last folder, which may not exist yet. */
+function withRealParent(p: string): string {
+  const parent = path.dirname(p);
+  if (parent === p) return p;
+  try {
+    // `.native` also returns the on-disk letter case, like the adapter's realpath.
+    return path.join(fs.realpathSync.native(parent), path.basename(p));
+  } catch {
+    return path.join(withRealParent(parent), path.basename(p));
+  }
+}
+
 export function claudeProjectSlug(cwd: string): string {
-  return claudeSlug(normalizeFullPath(cwd));
+  // Claude names the folder after its process cwd, which has symlinks resolved.
+  return claudeSlug(withRealParent(normalizeFullPath(cwd)));
 }
 
 export function grokSessionsDir(grokHome: string, cwd: string): string {

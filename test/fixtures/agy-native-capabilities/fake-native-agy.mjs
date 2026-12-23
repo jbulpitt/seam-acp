@@ -123,6 +123,8 @@ const scenarioFile = prompt === "ok" || isModelsCommand
     ? "turn-subagent-image.json"
   : prompt.includes("capability-correction")
     ? "turn-correction.json"
+  : prompt.includes("capability-held-bracket")
+    ? "turn-held-bracket.json"
   : prompt.includes("capability-turn-one") || prompt === "r5-closing"
     ? "turn-one.json"
     : prompt.includes("capability-turn-two")

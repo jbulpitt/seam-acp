@@ -1,0 +1,70 @@
+{
+  "scenario": "turn-held-bracket",
+  "conversationId": "99999999-9999-4999-8999-999999999999",
+  "updates": [
+    {
+      "status": "CASCADE_RUN_STATUS_RUNNING"
+    },
+    {
+      "mainTrajectoryUpdate": {
+        "stepsUpdate": {
+          "indices": [
+            1
+          ],
+          "steps": [
+            {
+              "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+              "status": "CORTEX_STEP_STATUS_DONE",
+              "plannerResponse": {
+                "thinking": "",
+                "modifiedResponse": "Read items[0] first. "
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "mainTrajectoryUpdate": {
+        "stepsUpdate": {
+          "indices": [
+            2
+          ],
+          "steps": [
+            {
+              "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+              "status": "CORTEX_STEP_STATUS_DONE",
+              "runCommand": {
+                "command": "printf synthetic",
+                "stdout": "synthetic"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "mainTrajectoryUpdate": {
+        "stepsUpdate": {
+          "indices": [
+            3
+          ],
+          "steps": [
+            {
+              "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+              "status": "CORTEX_STEP_STATUS_DONE",
+              "plannerResponse": {
+                "thinking": "",
+                "modifiedResponse": "Then finished."
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "status": "CASCADE_RUN_STATUS_IDLE",
+      "fullyIdle": true
+    }
+  ]
+}

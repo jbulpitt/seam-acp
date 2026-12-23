@@ -2249,6 +2249,11 @@ class AgyAgent implements Agent {
     cwd: string,
   ): Promise<void> {
     if (!this.conn) return;
+    if (event.kind === "content" || event.kind === "tool-start" || event.kind === "generated-image") {
+      // A later step has started, so an earlier step's held tail goes out first.
+      await this.flushHeld(event.sessionId, heldText, "agent_message_chunk", cwd, event.stepIndex);
+      await this.flushHeld(event.sessionId, heldThinking, "agent_thought_chunk", cwd, event.stepIndex);
+    }
     if (event.kind === "usage") {
       await this.conn.sessionUpdate({
         sessionId: event.sessionId,
@@ -2407,15 +2412,18 @@ class AgyAgent implements Agent {
     });
   }
 
-  /** Emit any text held back as a potentially-partial pattern. */
+  /** Emit any text held back as a potentially-partial pattern, for steps below `before`. */
   private async flushHeld(
     sessionId: string,
     held: Map<number, string>,
     updateType: "agent_thought_chunk" | "agent_message_chunk",
     cwd: string,
+    before = Infinity,
   ): Promise<void> {
     if (!this.conn) return;
-    for (const tail of held.values()) {
+    for (const [idx, tail] of held) {
+      if (idx >= before) continue;
+      held.delete(idx);
       if (!tail) continue;
       const { textWithoutImages, imagesToEmit } =
         updateType === "agent_message_chunk"
@@ -2442,7 +2450,6 @@ class AgyAgent implements Agent {
         update: { sessionUpdate: updateType, content: { type: "text", text: transformed } },
       });
     }
-    held.clear();
   }
 }
 

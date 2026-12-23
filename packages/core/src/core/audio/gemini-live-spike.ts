@@ -1,11 +1,11 @@
 /**
  * Live-help spike: one-shot Gemini Live WS. Not production.
- * Studio BidiGenerateContent, gemini-3.1-flash-live-preview.
+ * Studio BidiGenerateContent, gemini-4-live.
  * Wait for setupComplete before sending (first-frame JSON can be junk).
  */
 import { WebSocket } from "ws";
 
-export const GEMINI_LIVE_MODEL = "gemini-3.1-flash-live-preview";
+export const GEMINI_LIVE_MODEL = "gemini-4-live";
 const SETUP_TIMEOUT_MS = 12_000;
 const REPLY_TIMEOUT_MS = 45_000;
 const CHUNK_BYTES = 3200; // 100ms of 16 kHz mono s16le

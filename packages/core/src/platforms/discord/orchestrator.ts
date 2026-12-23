@@ -8632,8 +8632,10 @@ export class Orchestrator {
     if (this.isChannelBusy({ platform, id: channelRef })) {
       const waiting = this.store.getParkedByChannel(platform, channelRef);
       if (waiting?.kind === "user_queue" && !this.intakeStopped && !this.hasWorkInProgress({ platform, id: channelRef })) {
-        await this.editParkedNotice(waiting,
-          "📥 Queued — the turn ahead needs you. Use its card, or send another message to run this now.");
+        // In the other modes a new message discards this batch.
+        const queues = this.messagesWhileBusy({ platform, id: channelRef }) === "queue";
+        await this.editParkedNotice(waiting, "📥 Queued — the turn ahead needs you. Use its card"
+          + (queues ? ", or send another message to run this now." : " to continue or cancel it."));
       }
       return;
     }
@@ -15547,7 +15549,14 @@ export class Orchestrator {
     if (pre === "unreachable") { this.recordAutomaticResumeLookupFailure(current, lookupError); return; }
     this.store.turnAttempts.resolveResumeLookupFailure(current);
     this.resumeLookupRetries?.delete(id);
-    if (pre !== "ok") { await this.notifyParkedTurn(current); return; }
+    if (pre !== "ok") {
+      if (current.source === "inbound" && !current.remoteRecovery
+        && (!current.stalledReason || current.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))) {
+        this.store.turnAttempts.markStalled(id, `not resumed after a restart (${pre})`);
+      }
+      await this.notifyParkedTurn(this.store.turnAttempts.get(id) ?? current);
+      return;
+    }
     const refusal = await this.continueSuspendedTurn(id, false);
     if (refusal) this.logger.info({ attempt: id, refusal }, "lookup recovered; continuation remains suspended");
   }

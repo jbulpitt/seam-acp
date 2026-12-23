@@ -3,7 +3,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { writeLiveMarker } from "../packages/core/src/core/dispatch/turn-resume.js";
-import { acceptReauthWait, reauthStalledReason } from "../packages/core/src/core/reauth-negotiation.js";
+import { acceptReauthWait, ReauthParked, reauthStalledReason } from "../packages/core/src/core/reauth-negotiation.js";
 import { userQueueFixture } from "./helpers/user-message-queue.js";
 
 type Harness = Awaited<ReturnType<typeof userQueueFixture>>;
@@ -163,13 +163,69 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     expect(h.prompts[0]).toContain("NEXT");
   });
 
-  it("says the turn ahead needs a person when a batch waits behind it", async () => {
+  it("says the running turn now needs a person, then runs the batch with the next message", async () => {
     const h = await fixture(platform);
+    (h.output as any).sendChoiceCard = vi.fn(async (channel: unknown) => ({ channel, id: "signin-card" }));
+    h.runtime.prompt.mockImplementationOnce(async text => {
+      h.prompts.push(text);
+      h.began.resolve();
+      await h.active.promise;
+      throw new ReauthParked({ action: "park", reason: "Authentication required",
+        park: { errorKind: "auth_required" } }, new Error("Authentication required"));
+    });
+    await h.message("first", "WORKS");
+    await h.began.promise;
+    await h.message("next", "NEXT");
+    await wait(() => expect(pending(h)?.prompt).toBe("NEXT"));
+    expect(h.batchCard().panel.description).not.toContain("needs you");
+    h.active.resolve();
+    await wait(() => expect(h.batchCard().panel.description).toContain("send another message to run this now"));
+    await h.message("third", "THIRD");
+    await wait(() => expect(h.store.turnAttempts.list("pending").some(a => a.spec.kind === "parked")).toBe(true));
+    await h.watcher.tick();
+    await wait(() => expect(h.prompts).toHaveLength(2));
+    expect(h.prompts[1]).toContain("NEXT\n\n---\n\nTHIRD");
+  });
+
+  it("does not offer a new message where it would discard the batch", async () => {
+    const h = await fixture(platform, { SEAM_MIDTURN_REPLY_MODE: "abort" });
     await earlierTurn(h);
     h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
     await queueBehind(h, "WAITS");
     await wait(() => expect(h.batchCard().panel.description).toContain("the turn ahead needs you"));
-    expect(h.batchCard().panel.actions).toBeDefined();
+    expect(h.batchCard().panel.description).not.toContain("send another message");
+  });
+
+  it("replaces a turn whose thread turns out to be archived on a later lookup", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    suspend(h);
+    h.output.getThreadLiveState.mockRejectedValue(new Error("temporary failure"));
+    await h.host.recoverInterruptedTurns();
+    expect(h.store.turnAttempts.get("inbound-earlier")).toMatchObject({ stalledReason: null, resumeLookupFailure: { waiting: true } });
+    h.output.getThreadLiveState.mockResolvedValue({ locked: false, archived: true });
+    (h.host as any).resumeLookupRetries.get("inbound-earlier").nextCheck = 0;
+    (h.host as any).retryResumeLookups();
+    await wait(() => expect(h.store.turnAttempts.get("inbound-earlier")!.stalledReason).toContain("not resumed after a restart"));
+    h.output.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
+    await expectTakeover(h);
+  });
+
+  it("does not take a finished turn beside a parked one for work in progress", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
+    const now = new Date().toISOString();
+    h.store.admitInbound({ messageId: "done", platform, channelRef: h.channel.id, sessionRecordId: h.record.id,
+      authorId: "42", text: "DONE", createdUtc: now, preemptive: false });
+    h.store.claimInbound("done", 0, now);
+    const done = h.store.turnAttempts.claim({ id: "inbound-done", target: h.channel.id, prompt: "DONE",
+      session: "live", kind: "parked", createdUtc: now }, "fixture", "previous-boot", "inbound");
+    h.store.turnAttempts.bind(done, "done-acp");
+    h.store.turnAttempts.startPrompt(done);
+    h.store.turnAttempts.complete(done, { id: done.id, target: h.channel.id, status: "completed", output: "done", finishedUtc: now });
+    expect(h.store.getInbound("done")!.state).toBe("running");
+    await expectTakeover(h);
   });
 
   it("does not wait behind a message that failed during setup", async () => {

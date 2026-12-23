@@ -1899,6 +1899,8 @@ class AgyAgent implements Agent {
     let translator: AgyNativeTranslator | undefined;
     const replies = new Map<number, string>();
     const subagentImages = new Set<string>();
+    const heldText = new Map<number, string>();
+    const heldThinking = new Map<number, string>();
 
     try {
       const ls = await discoverAgyLs({
@@ -1950,8 +1952,6 @@ class AgyAgent implements Agent {
       }
       runRef.streaming = true;
 
-      const heldText = new Map<number, string>();
-      const heldThinking = new Map<number, string>();
       // High-water mark from prior turns. The LS replays every step at or
       // below this on subscribe — skip them so the user doesn't see the entire
       // previous conversation repeated. Anything strictly above is new.
@@ -2023,7 +2023,7 @@ class AgyAgent implements Agent {
             }
 
             if (sup?.indices && sup.steps) {
-              for (let i = 0; i < sup.indices.length; i++) {
+              for (const i of [...sup.indices.keys()].sort((a, b) => sup.indices![a]! - sup.indices![b]!)) {
                 const idx = sup.indices[i];
                 const step = sup.steps[i];
                 if (idx === undefined || step === undefined) continue;
@@ -2169,6 +2169,10 @@ class AgyAgent implements Agent {
       if (cancelAbort.signal.aborted && runRef.userCancelled) return { stopReason: "cancelled" };
       throw err;
     } finally {
+      // A turn that timed out or whose CLI died left before the flush above.
+      const unsent = (error: unknown): void => console.error("[agy] held text not sent:", error);
+      await this.flushHeld(params.sessionId, heldText, "agent_message_chunk", sess.cwd).catch(unsent);
+      await this.flushHeld(params.sessionId, heldThinking, "agent_thought_chunk", sess.cwd).catch(unsent);
       await runRef.close();
       if (schemaFile) {
         await fs.unlink(schemaFile).catch(() => {});

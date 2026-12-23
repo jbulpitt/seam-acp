@@ -176,6 +176,11 @@ if (trace?.scenario === "turn-subagent-image") {
     steps[3].plannerResponse.modifiedResponse = "done\n```seam-attach\nred.jpg\n```\n";
   }
 }
+if (prompt === "capability-held-bracket-hang") {
+  // Stops after the unfinished bracket and never goes idle.
+  trace.updates = trace.updates.slice(0, 2);
+  trace.holdOpen = true;
+}
 if (isContinuation && prompt === "capability-turn-two") {
   // The interrupted fixture already emitted step 7; resumed work follows it.
   for (const update of trace.updates) {

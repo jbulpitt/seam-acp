@@ -202,6 +202,8 @@ export async function savedSessionHost(options: {
     .trim().split("\n").map(line => JSON.parse(line));
   return { root, db, record, store, get mux() { return mux; }, server, get slots() { return slots; }, get client() { return client; },
     catalog, commands, inputFailures, notices, makeRouter, makeOrchestrator, requests,
+    /** The bridge socket drops and stays down until `reconnectController`. */
+    disconnectBridge: () => socket.close(),
     reconnectController(cold = false) {
       socket.close();
       if (cold) mux = makeMux({ id: "fixture" });

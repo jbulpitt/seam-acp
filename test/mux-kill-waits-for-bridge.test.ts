@@ -1,4 +1,4 @@
-/** A kill asked for while the bridge is away reaches it first on reconnect (#1406). */
+/** A person's kill asked for while the bridge is away reaches it first on reconnect (#1406). */
 import { createServer, type Server } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
@@ -32,20 +32,23 @@ async function bridge() {
 const tick = () => new Promise((done) => setTimeout(done, 50));
 
 describe("a kill while the bridge is away", () => {
-  it("is sent before anything else when the bridge returns, once", async () => {
+  it("is sent before anything else when the bridge returns, once, only if a person asked", async () => {
     const mux = makeMux({ id: "test-bridge" } as never);
     const first = await bridge();
     mux.attach(first.serverWs);
     const stopped = mux.spawn() as ReturnType<typeof mux.spawn> & { slot: number };
     const next = mux.spawn() as ReturnType<typeof mux.spawn> & { slot: number };
+    const timedOut = mux.spawn() as ReturnType<typeof mux.spawn> & { slot: number };
     first.serverWs.close();
     await tick();
 
     stopped.stdin!.write("cancel\n");
     next.stdin!.write("next prompt\n");
+    mux.holdKill(stopped.slot);
     stopped.kill();
-    expect(mux.wasKilled(stopped.slot)).toBe(true);
-    expect(mux.wasKilled(next.slot)).toBe(false);
+    timedOut.kill();
+    expect(mux.killHeld(stopped.slot)).toBe(true);
+    expect(mux.killHeld(timedOut.slot)).toBe(false);
 
     const second = await bridge();
     mux.attach(second.serverWs);

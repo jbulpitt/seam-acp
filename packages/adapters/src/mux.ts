@@ -443,23 +443,25 @@ export function makeMux(opts: {
     }
   }
 
-  /** Slots asked to stop. Slot numbers are never reused. */
-  const killedSlots = new Set<number>();
-  /** Kills asked for while the bridge was away. */
+  /** Slots a person stopped: their kill waits for an absent bridge. Numbers are never reused. */
+  const stoppedSlots = new Set<number>();
   const unsentKills = new Set<number>();
 
   function send(msg: MuxMsg) {
-    const killed = msg.type === "kill" ? msg.slot : undefined;
-    if (killed !== undefined) killedSlots.add(killed);
     if (bridgeWs?.readyState === WebSocket.OPEN) {
       bridgeWs.send(JSON.stringify(msg));
-    } else if (killed !== undefined) {
-      unsentKills.add(killed);
+    } else if (msg.type === "kill" && msg.slot !== undefined && stoppedSlots.has(msg.slot)) {
+      unsentKills.add(msg.slot);
     }
   }
 
-  function wasKilled(slot: number): boolean {
-    return killedSlots.has(slot);
+  /** Call before the kill: any other kill is dropped while the bridge is away. */
+  function holdKill(slot: number): void {
+    stoppedSlots.add(slot);
+  }
+
+  function killHeld(slot: number): boolean {
+    return stoppedSlots.has(slot);
   }
 
   function flushQueues() {
@@ -894,6 +896,7 @@ export function makeMux(opts: {
     // A getter inside Object.assign is copied as its value at this moment,
     // which froze `killed` at false (same defect as #609).
     Object.defineProperty(fake, "killed", { enumerable: true, get: () => killed });
+    Object.assign(fake, { holdKill: () => holdKill(slot) });
 
     slots.set(slot, {
       stdout: stdoutPT,
@@ -1131,5 +1134,5 @@ export function makeMux(opts: {
     return entry?.fake === child && !entry.killed && entry.holdStdin;
   }
 
-  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn, holdOutput, wasKilled };
+  return { attach, spawn, adopt, sendCmd, rpc, sendFrame, helloAck, connected, releaseStdin, isBound, isPendingSpawn, holdOutput, holdKill, killHeld };
 }

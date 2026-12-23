@@ -610,7 +610,7 @@ describe("Voice Console cancel coexistence", () => {
     expect(cancelVisibleTurn).toHaveBeenCalledOnce();
     expect(cancelBindingSpeech).toHaveBeenCalledWith("thread-1");
     expect(stopAllForGlobalCancel).not.toHaveBeenCalled();
-    expect(abortTurn).toHaveBeenCalledWith("discord:thread-1", { force: true });
+    expect(abortTurn).toHaveBeenCalledWith("discord:thread-1", { force: true, byPerson: true });
     expect(store.listThreadVoiceSegments("tv_cancel_guard")[0]).toMatchObject({
       state: "pending",
       transcript: "must survive ACP cancellation",

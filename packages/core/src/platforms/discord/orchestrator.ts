@@ -2913,7 +2913,7 @@ export class Orchestrator {
           });
           // Escalate to a force-kill if the turn ignores the graceful cancel, so
           // a hung turn can't block the new message behind it forever.
-          await this.router.abortTurn(sessionId, { force: true });
+          await this.router.abortTurn(sessionId, { force: true, byPerson: Boolean(msg.messageId || msg.raw) });
         })();
       }
     }
@@ -15623,7 +15623,7 @@ export class Orchestrator {
       return;
     }
 
-    const outcome = await this.router.abortTurn(record.id, { force: true });
+    const outcome = await this.router.abortTurn(record.id, { force: true, byPerson: true });
     const parkedNote = parked ? ` ${this.parkedCancelMessage(parked)}` : "";
     await replyToInteraction(i,
       outcome === "idle"
@@ -16380,6 +16380,7 @@ export class Orchestrator {
       const current = id === attempt.id ? this.store.turnAttempts.get(id) : undefined;
       if (current?.state !== "cancelled" || current.generation !== attempt.generation) return;
       // Explicit cancellation ends the owned slot and releases this FIFO waiter.
+      mux.holdKill?.(binding.slot);
       void this.stopLingeringSlot(binding.location, binding.slot).finally(() => finishAdoption());
     });
 
@@ -16926,8 +16927,8 @@ export class Orchestrator {
       this.logger.warn({ location, slot }, "a lingering slot did not stop within 10s");
     } catch (err) {
       if (err instanceof DispatchSuspendedError) throw err;
-      // With the bridge away, the mux holds this kill until it returns.
-      if (err instanceof BridgeUnreachableError && mayStop()) mux.sendFrame({ slot, type: "kill" });
+      // With the bridge away, the mux keeps a person's kill until it returns.
+      if (err instanceof BridgeUnreachableError && mux.killHeld?.(slot)) mux.sendFrame({ slot, type: "kill" });
       this.logger.warn({ err, location, slot }, "could not confirm a lingering slot stopped");
     }
     return false;

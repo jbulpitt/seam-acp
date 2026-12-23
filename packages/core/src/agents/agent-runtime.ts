@@ -653,6 +653,11 @@ export class AgentRuntime {
     this.connectClient(child, true, true);
   }
 
+  /** A person stopped this turn: its kill waits for an absent bridge. */
+  holdKill(): void {
+    (this.child as { holdKill?: () => void } | undefined)?.holdKill?.();
+  }
+
   /** Release a completed adopted prompt without sending cancel or killing twice. */
   releaseRecovery(retainChild = false): void {
     this.promptInFlight = false;

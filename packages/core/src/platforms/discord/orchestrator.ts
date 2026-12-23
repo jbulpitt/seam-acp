@@ -5976,7 +5976,10 @@ export class Orchestrator {
     let budgetIdentity: ContextBudgetIdentity | undefined;
     let budgetRecord: SessionRecord | undefined;
     const handler: AgentEventHandler = async (event) => {
-      if (opts.lifecycle && !opts.lifecycle.isCurrent()) return;
+      if (opts.lifecycle && !opts.lifecycle.isCurrent()) {
+        if (this.restartCutoff && event.kind === "agent-text") opts.onCutoffText?.(event);
+        return;
+      }
       if (event.kind === "submission-evidence") {
         opts.lifecycle?.onSubmissionEvidence?.(event.evidence);
         return;
@@ -10910,6 +10913,7 @@ export class Orchestrator {
             }
             statusPanel?.handleEvent(event);
           },
+          onCutoffText: (event) => { if (attempt) this.hearStreamText(attempt.id, event); },
           // Drain trailing text that lands after the prompt RPC resolves, so the
           // done-file holds the whole answer rather than a truncated one.
           awaitIdle: true,

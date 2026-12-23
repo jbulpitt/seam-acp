@@ -104,6 +104,8 @@ export interface InjectTurnOptions {
   /** Additional per-event handling, called after the primitive's own text
    *  capture and file routing. */
   onEvent?: AgentEventHandler;
+  /** Text still in the pipe at the restart cutoff, for the next controller. */
+  onCutoffText?: (event: { text: string; fromLink?: true }) => void;
 
   /** Extra bindings for this turn's child logger (e.g. `{ scheduled: "run" }`). */
   logContext?: Record<string, unknown>;

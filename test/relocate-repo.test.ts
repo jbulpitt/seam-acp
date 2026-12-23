@@ -196,7 +196,7 @@ describe("collect + apply against sqlite, presets, dispatch, fs", () => {
 });
 
 describe("vendor encodings", () => {
-  it("slug Claude the same way the adapter does (slash → dash)", () => {
+  it("slug Claude the same way the adapter does", () => {
     expect(claudeProjectSlug("/home/operator/Projects/foo")).toBe("-home-operator-Projects-foo");
   });
 

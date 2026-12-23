@@ -14,6 +14,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { claudeProjectSlug as claudeSlug } from "@seam/adapters";
 import { isWithinRoot, normalizeFullPath } from "./path-utils.js";
 
 export type RelocateSurface =
@@ -85,7 +86,7 @@ export interface RelocateApplyResult {
 }
 
 export function claudeProjectSlug(cwd: string): string {
-  return normalizeFullPath(cwd).replace(/\//g, "-");
+  return claudeSlug(normalizeFullPath(cwd));
 }
 
 export function grokSessionsDir(grokHome: string, cwd: string): string {
@@ -400,19 +401,8 @@ function collectDispatchHits(dispatchDir: string, from: string, to: string): Rel
 }
 
 function resolveClaudeProjectDir(claudeDir: string, cwd: string): string | null {
-  const projectsRoot = path.join(claudeDir, "projects");
-  const computed = path.join(projectsRoot, claudeProjectSlug(cwd));
-  if (fs.existsSync(computed)) return computed;
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(projectsRoot);
-  } catch {
-    return null;
-  }
-  const norm = (s: string) => s.toLowerCase().replace(/\./g, "-").replace(/-+/g, "-");
-  const target = norm(claudeProjectSlug(cwd));
-  const match = entries.find((e) => norm(e) === target);
-  return match ? path.join(projectsRoot, match) : null;
+  const dir = path.join(claudeDir, "projects", claudeProjectSlug(cwd));
+  return fs.existsSync(dir) ? dir : null;
 }
 
 function fileContainsPath(file: string, from: string): boolean {

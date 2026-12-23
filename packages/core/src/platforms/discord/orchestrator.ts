@@ -1268,7 +1268,7 @@ export class Orchestrator {
 
   /** Shared commit path for mutation writes and the raw preset-file watcher. */
   reloadPresets() {
-    return this.getConfigApplyPlan().reloadPresets(() => {
+    const reloaded = this.getConfigApplyPlan().reloadPresets(() => {
       const before = new Map(this.config.channelPresets);
       const result = reloadChannelPresets(this.config, this.config.CHANNEL_PRESETS_FILE, this.logger);
       if (result.ok) this.identityEffects.presetsCommitted(new Set(
@@ -1277,6 +1277,9 @@ export class Orchestrator {
       ));
       return result;
     });
+    // A thread moved off an offline host may have waiting work that can run now.
+    if (reloaded.ok) void this.parkedManager?.rehydrate();
+    return reloaded;
   }
 
   async loadPlugins(): Promise<void> { await Promise.all([this.identityEffects.ready, this.cardVisualsReady, this.scheduleUi.ready, this.configUi.ready, this.presetsUi.ready, this.sessionBrowserReady, this.threadReconfigureReady]); }
@@ -6080,6 +6083,11 @@ export class Orchestrator {
         }
       }
       rt.onEvent(handler);
+      if (opts.stageFiles) {
+        const host = this.router.runtimeLocation(record.id) ?? liveConfig.location.value;
+        await waitForHost(host);
+        prompt += await opts.stageFiles(host);
+      }
       const outcome = await runPrompt(rt);
       if (outcome === "timeout") {
         return settle({
@@ -8233,10 +8241,15 @@ export class Orchestrator {
     }
   }
 
+  /** A waiting message follows its thread's current host, like any next message. */
+  parkedHost(parked: Pick<ParkedPrompt, "channelRef">): string {
+    return resolveThreadLocation(this.config, parked.channelRef);
+  }
+
   /**
-   * ParkedPromptManager `onFire`: thread still postable, ferry staged files
-   * onto the host via `writeAttachment`, announce, then enqueue a live turn
-   * on the same host. Admission consumes the row, then releases staged files.
+   * ParkedPromptManager `onFire`: thread still postable, announce, then enqueue
+   * a live turn carrying the parked files. Admission consumes the row, then
+   * releases staged files.
    */
   async fireParked(
     parked: ParkedPrompt,
@@ -8295,18 +8308,15 @@ export class Orchestrator {
     }
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
-    const record = this.router.ensureSessionRecord({
+    // Creates the record with its parent channel, which the turn's spec does not carry.
+    this.router.ensureSessionRecord({
       platform: parked.platform,
       channelRef: parked.channelRef,
       ...(parked.parentRef ? { parentRef: parked.parentRef } : {}),
       cwd: this.config.REPOS_ROOT,
     });
-    // Same host as park time — never fall back to @local if the thread
-    // preset moved (D4 / #85). startRuntime still re-reads the preset;
-    // this pins the in-memory session→bridge map for the inject.
-    bindSessionLocation(this.bridgeHub, record.id, parked.location);
-    const cwd = this.effectiveCwd(record);
     const pathLines: string[] = [];
+    const files: NonNullable<DispatchSpec["files"]> = [];
     const voiceNotes: NonNullable<DispatchSpec["voiceNotes"]>["attachments"] = [];
     for (const a of parked.attachments) {
       const bytes = await loadParkedAttachmentBytes(this.config.DATA_DIR, parked.id, a, !!parked.revision);
@@ -8320,25 +8330,7 @@ export class Orchestrator {
           url: `data:${a.mime};base64,${bytes.toString("base64")}` });
         continue;
       }
-      try {
-        if (!this.bridgeHub) throw new Error("bridge hub is not ready");
-        const result = await this.bridgeHub.writeAttachment(
-          parked.location,
-          cwd,
-          a.storageName ?? a.filename,
-          bytes
-        );
-        const written = result?.path;
-        pathLines.push(
-          written
-            ? `- \`${a.filename}\` → \`${written}\``
-            : `- \`${a.filename}\` — host did not return a path`
-        );
-      } catch (err) {
-        this.logger.warn({ err, filename: a.filename, id: parked.id }, "parked: writeAttachment failed");
-        if (parked.revision) throw err;
-        pathLines.push(`- \`${a.filename}\` — could not be transferred to the agent host`);
-      }
+      files.push({ filename: a.filename, storageName: a.storageName ?? a.filename, data: bytes.toString("base64") });
     }
     let prompt = parked.prompt;
     if (pathLines.length > 0) {
@@ -8351,9 +8343,12 @@ export class Orchestrator {
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
     const queued = parked.kind === "user_queue";
+    const host = this.parkedHost(parked);
+    const hostLabel = this.parkedHostLabel(host);
+    const reconnected = host === parked.location;
     const runningText = queued
       ? "▶️ queued prompt"
-      : `▶️ Running parked prompt (host **${this.parkedHostLabel(parked.location)}** reconnected).`;
+      : `▶️ Running parked prompt (host **${hostLabel}**${reconnected ? " reconnected" : ""}).`;
     if (parked.noticeMessageId) {
       await this.editParkedNotice(parked, runningText);
     } else {
@@ -8363,7 +8358,7 @@ export class Orchestrator {
           queued ? "▶️ queued prompt" : "▶️ Running parked prompt",
           queued
             ? "Running the prompt that was waiting."
-            : `Host **${this.parkedHostLabel(parked.location)}** reconnected — running the prompt that was waiting.`,
+            : `Host **${hostLabel}**${reconnected ? " reconnected" : ""} — running the prompt that was waiting.`,
           PARKED_COLOR
         );
       } catch (err) {
@@ -8396,11 +8391,11 @@ export class Orchestrator {
       target: parked.channelRef,
       targetPlatform: parked.platform,
       ...(parked.deliveryChannel ? { deliveryChannel: parked.deliveryChannel } : {}),
-      prompt: prompt || (voiceNotes.length ? "_Queued voice note:_" : prompt),
+      prompt: prompt || (voiceNotes.length ? "_Queued voice note:_" : files.length ? "_Queued file:_" : prompt),
+      ...(files.length ? { files } : {}),
       ...(voiceNotes.length ? { voiceNotes: { speakerLabel: parked.authorName ?? "user", attachments: voiceNotes } } : {}),
       session: "live",
       kind: "parked",
-      location: parked.location,
       correlationId: parked.id,
       createdUtc: new Date().toISOString(),
     };
@@ -8414,10 +8409,29 @@ export class Orchestrator {
     catch (err) { this.logger.warn({ err, id: spec.id }, "trigger dispatch admitted; ingress publication failed"); }
     await this.cleanupParkedAttachments(parked).catch(() => {});
     this.logger.info(
-      { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: parked.location },
+      { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: host },
       "parked: fired (dispatch enqueued)"
     );
     this.onParkedChange?.();
+  }
+
+  /** A failed write keeps the turn unsent, with its cause, for Resume or Cancel. */
+  private async stageTurnFiles(spec: DispatchSpec, cwd: string, host: string): Promise<string> {
+    const lines: string[] = [];
+    for (const file of spec.files ?? []) {
+      try {
+        if (!this.bridgeHub) throw new Error("bridge hub is not ready");
+        const written = await this.bridgeHub.writeAttachment(host, cwd, file.storageName, Buffer.from(file.data, "base64"));
+        if (!written?.path) throw new Error("host did not return a path");
+        lines.push(`- \`${file.filename}\` → \`${written.path}\``);
+      } catch (err) {
+        this.logger.warn({ err, filename: file.filename, id: spec.id, host }, "parked: writeAttachment failed");
+        throw DispatchSuspendedError.defect(spec.id,
+          `could not write \`${file.filename}\` to ${this.parkedHostLabel(host)}: ${err instanceof Error ? err.message : String(err)}`, err);
+      }
+    }
+    return `\n\n_The following file${lines.length === 1 ? " was" : "s were"} ` +
+      `uploaded and saved to the agent's filesystem:_\n${lines.join("\n")}`;
   }
 
   private parkedSupersededByNewerUser(parked: ParkedPrompt): boolean {
@@ -8461,7 +8475,7 @@ export class Orchestrator {
       );
       return;
     }
-    if (!this.bridgeHub?.isBridgeReady(parked.location)) {
+    if (!this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) {
       return;
     }
     try {
@@ -10506,6 +10520,10 @@ export class Orchestrator {
             : {}),
           ...(lifecycle ? { lifecycle } : {}),
           ...isolatedSpawn,
+          // A started turn already has its files' paths.
+          ...(!isResume && spec.files
+            ? { stageFiles: (host: string) => this.stageTurnFiles(spec, this.effectiveCwd(record), host) }
+            : {}),
           outputTo: target,
           ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),
           timeoutMs: this.config.TURN_TIMEOUT_SECONDS * 1000,

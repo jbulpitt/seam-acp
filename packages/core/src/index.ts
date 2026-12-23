@@ -1485,6 +1485,7 @@ async function main(): Promise<void> {
     // #89: a reconnect must not fire a `/seam queue` row while that thread's
     // current turn is still running (D5/D9 — park stays cancellable).
     isChannelBusy: (id, platform) => orchestrator.isChannelBusy({ platform, id }),
+    hostOf: (parked) => orchestrator.parkedHost(parked),
   });
   orchestrator.setParkedManager(parkedManager);
   parkedManager.start();

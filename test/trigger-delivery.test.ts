@@ -50,7 +50,7 @@ function fixture() {
   const writeAttachment = vi.fn(async () => ({ path: "/repo/.seam-attachments/note.txt" }));
   const hub = { isBridgeReady: () => true, onBridgeReady: () => () => {}, markSessionBridge: () => {}, writeAttachment };
   orch.setBridgeHub(hub as any);
-  return { orch, fetch, hub, writeAttachment };
+  return { orch, adapter, fetch, hub, writeAttachment };
 }
 
 function wake(startup = false): WakeEvent {
@@ -242,8 +242,10 @@ describe("trigger lookup and durable dispatch ownership", () => {
     expect(fs.readFileSync(filename, "utf8")).toBe("important");
     await t.run();
     expect(fs.existsSync(filename)).toBe(false);
-    expect(store.turnAttempts.get(t.id)?.spec.prompt).toContain("/repo/.seam-attachments/note.txt");
-    expect(f.writeAttachment).toHaveBeenCalledWith("local", dir, "note.txt", Buffer.from("important"));
+    expect(store.turnAttempts.get(t.id)?.spec.files).toEqual([
+      { filename: "note.txt", storageName: "note.txt", data: Buffer.from("important").toString("base64") },
+    ]);
+    expect(f.writeAttachment).not.toHaveBeenCalled();
   });
 
   it.each(["cancel", "replace", "newer message", "busy"])("parked %s during transfer is not dispatched", async action => {
@@ -251,12 +253,11 @@ describe("trigger lookup and durable dispatch ownership", () => {
     const t = trigger("parked", f);
     const attachment = await saveParkedAttachment(dir, "park-1", { filename: "note.txt", mime: "text/plain", bytes: Buffer.from("important") });
     store.upsertParked({ ...parked(), attachments: [attachment] });
-    f.writeAttachment.mockImplementationOnce(async () => {
+    vi.mocked(f.adapter.editPanel).mockImplementationOnce(async () => {
       if (action === "cancel") await (f.orch as any).clearParkedForChannel(target.id);
       else if (action === "replace") store.upsertParked({ ...parked(), id: "new-park" });
       else if (action === "newer message") (f.orch as any).lastUserMessageAt.set(target.id, Date.now());
       else (f.orch as any).channelQueues.set(target.id, Promise.resolve());
-      return { path: "/repo/.seam-attachments/note.txt" };
     });
     await t.run();
     expect(store.turnAttempts.list("pending")).toEqual([]);

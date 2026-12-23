@@ -370,7 +370,7 @@ describe("park while remote bridge offline (#88)", () => {
     expect(pending).toEqual([]);
   });
 
-  it("fire enqueues a live parked dispatch on the same host after writeAttachment", async () => {
+  it("fire enqueues a live parked dispatch that carries its file, unwritten", async () => {
     const rpc = vi.fn(async () => ({ path: "/Users/alex/proj/.seam-attachments/note.txt" }));
     const { orch } = makeOrch({ ready: true, rpc });
     const parkedDir = path.join(dir, "parked-attachments", "park-fire");
@@ -391,21 +391,18 @@ describe("park while remote bridge offline (#88)", () => {
       createdUtc: new Date().toISOString(),
     });
     await orch.fireParked(store.getParked("park-fire")!);
-    expect(rpc).toHaveBeenCalledWith(
-      "mac",
-      "/repo",
-      "note.txt",
-      expect.any(Buffer)
-    );
+    expect(rpc).not.toHaveBeenCalled();
     const dirs = dispatchDirs(dir);
     const pending = await readdir(dirs.pending);
     expect(pending).toHaveLength(1);
     const spec = JSON.parse(fs.readFileSync(path.join(dirs.pending, pending[0]!), "utf8"));
     expect(spec.kind).toBe("parked");
     expect(spec.session).toBe("live");
-    expect(spec.location).toBe("mac");
-    expect(spec.prompt).toContain("use the note");
-    expect(spec.prompt).toContain("/Users/alex/proj/.seam-attachments/note.txt");
+    expect(spec.location).toBeUndefined();
+    expect(spec.prompt).toBe("use the note");
+    expect(spec.files).toEqual([
+      { filename: "note.txt", storageName: "note.txt", data: Buffer.from("hi").toString("base64") },
+    ]);
   });
 
   it("manager + ready event fires the parked row", async () => {
@@ -723,7 +720,7 @@ describe("/seam queue (#89)", () => {
     expect(spec.kind).toBe("parked");
     expect(spec.session).toBe("live");
     expect(spec.prompt).toBe("run me now");
-    expect(spec.location).toBe("mac");
+    expect(spec.location).toBeUndefined();
   });
 
   it("offline @bridge parks; does not start a runtime", async () => {

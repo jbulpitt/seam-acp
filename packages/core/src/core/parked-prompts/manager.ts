@@ -2,8 +2,8 @@
  * ParkedPromptManager — event-driven delivery for #88.
  *
  * No timer: D3 has no due time. Subscribe to `BridgeHub.onBridgeReady` and
- * fire every parked row for that host. On start, fire any row whose host is
- * already ready (boot rehydrate after `npm run redeploy`).
+ * fire every parked row whose thread is now on that host. On start, and when a
+ * thread moves, fire any row whose host is already ready.
  *
  * Dispatch admission consumes the row atomically; delivery belongs to the queue.
  */
@@ -29,6 +29,8 @@ export interface ParkedPromptManagerOpts {
    * empty after a restart).
    */
   isChannelBusy?: (channelRef: string, platform: string) => boolean;
+  /** The host a row would run on now. Absent ⇒ the host it was parked for. */
+  hostOf?: (parked: ParkedPrompt) => string;
 }
 
 export class ParkedPromptManager {
@@ -37,6 +39,7 @@ export class ParkedPromptManager {
   private readonly onFire: ParkedPromptManagerOpts["onFire"];
   private readonly logger: Logger;
   private readonly isChannelBusy?: ParkedPromptManagerOpts["isChannelBusy"];
+  private readonly hostOf: NonNullable<ParkedPromptManagerOpts["hostOf"]>;
   private offReady?: () => void;
   private readonly firing = new Set<string>();
   private readonly activeFires = new Set<Promise<void>>();
@@ -48,6 +51,7 @@ export class ParkedPromptManager {
     this.onFire = opts.onFire;
     this.logger = opts.logger;
     this.isChannelBusy = opts.isChannelBusy;
+    this.hostOf = opts.hostOf ?? ((parked) => parked.location);
   }
 
   start(): void {
@@ -83,7 +87,7 @@ export class ParkedPromptManager {
     if (this.stopped) return;
     try {
       const pending = this.store.listParked();
-      const locations = new Set(pending.map((p) => p.location));
+      const locations = new Set(pending.map((p) => this.hostOf(p)));
       for (const loc of locations) {
         if (this.hub.isBridgeReady(loc)) await this.fireLocation(loc);
       }
@@ -113,7 +117,7 @@ export class ParkedPromptManager {
   private async fireLocationInner(location: string): Promise<void> {
     try {
       if (!this.hub.isBridgeReady(location)) return;
-      const rows = this.store.listParkedByLocation(location);
+      const rows = this.store.listParked().filter((p) => this.hostOf(p) === location);
       for (const parked of rows) {
         if (this.isChannelBusy?.(parked.channelRef, parked.platform)) {
           this.logger.info(

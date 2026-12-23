@@ -305,7 +305,7 @@ describe("one channel configuration resolution", () => {
     const result = await h.runtime.executeSelfMigration(before, staged.migration);
     expect(start).toHaveBeenCalledTimes(1);
     if (fail) {
-      expect(result).toEqual({ ok: false, error: "provider load failed" });
+      expect(result).toEqual({ ok: false, error: "provider load failed", cause: expect.any(Error) });
       expect(store.get(before.id)).toEqual(before);
       expect(h.mutation.readThreadPresetEntry(channel.id)).toEqual(overlay);
     } else {

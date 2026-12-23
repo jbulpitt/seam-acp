@@ -158,6 +158,50 @@ describe("a queued slash command (#1389)", () => {
     await settle(h, 2);
   }, 20_000);
 
+  const STARTING = "Your earlier message is just starting. This one runs next.";
+  /** Holds the next turn while its agent is starting. */
+  function holdStart(h: Fixture) {
+    const start = deferred(), starting = deferred();
+    h.router.getOrStartRuntime.mockImplementationOnce(async () => { starting.resolve(); await start.promise; return h.runtime; });
+    return { start, starting };
+  }
+  it.each([
+    ["before the watcher picks it up", false, "42"],
+    ["while its agent is starting", true, "42"],
+    ["by someone else, while its agent is starting", true, "43"],
+  ])("keeps the released message when Interrupt is pressed %s", async (_when, picked, presser) => {
+    const h = await fixture("discord");
+    await busy(h);
+    await h.message("a", "one");
+    await h.message("b", "/review");
+    const { start, starting } = holdStart(h);
+    h.active.resolve();
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
+    const running = picked ? h.watcher.tick() : undefined;
+    if (picked) await starting.promise;
+    await vi.waitFor(() => expect(card(h)).toBe("📥 Queued"));
+    expect(await h.click(h.batchCard(), "Interrupt", presser)).toEqual([STARTING]);
+    expect(h.batchCard().batch.prompt).toBe("/review");
+    start.resolve();
+    await running;
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("one"), "/review"]);
+  }, 20_000);
+
+  it("keeps the released message when Interrupt is pressed on a newer card", async () => {
+    const h = await fixture("discord");
+    await busy(h);
+    await h.message("a", "one");
+    const { start } = holdStart(h);
+    h.active.resolve();
+    await vi.waitFor(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
+    await h.message("b", "two");
+    expect(await h.click(h.batchCard(), "Interrupt", "43")).toEqual([STARTING]);
+    start.resolve();
+    await settle(h, 3);
+    expect(turns(h).slice(1)).toEqual([joined("one"), joined("two")]);
+  }, 20_000);
+
   it("is not sent again when its cut-off turn resumes", async () => {
     simulateRetiredOwnerProcess();
     const before = await fixture("discord");

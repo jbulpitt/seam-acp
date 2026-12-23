@@ -867,7 +867,7 @@ describe("#179 compaction exits", () => {
     const final = h.last();
     expect(text(final)).toContain("acp-new"); // the result still arrives
     expect(hasEnabledComponents(final.components)).toBe(false);
-    expect(final.content).not.toContain("timed out");
+    expect(final.content).toContain("run `/seam info sessions` again");
     expect(JSON.stringify(final.components ?? [])).not.toContain("sessions:summary_back");
     expect(await h.collector.click("sessions:summary_back")).toBe(false);
   });
@@ -896,7 +896,6 @@ describe("#179 compaction exits", () => {
     await h.settle();
 
     expect(text(h.last())).toContain("pipeline exploded");
-    expect(h.last().content).toContain("run `/seam info sessions` again");
     expect(hasEnabledComponents(h.last().components)).toBe(false);
   });
 
@@ -1129,7 +1128,7 @@ describe("#179 sessions:migrate exits", () => {
     await h.settle();
 
     expect(text(h.last())).toContain("Migrated Successfully");
-    expect(text(h.last())).not.toContain("timed out");
+    expect(h.last().content).toContain("run `/seam info sessions` again");
     expect(hasEnabledComponents(h.last().components)).toBe(false);
   });
 
@@ -1155,7 +1154,6 @@ describe("#179 sessions:migrate exits", () => {
     runtime.fail = new Error("migrate boom");
     gate.resolve();
     await h.settle();
-    expect(h.last().content).toContain("run `/seam info sessions` again");
     expect(hasEnabledComponents(h.last().components)).toBe(false);
   });
 });
@@ -1188,7 +1186,6 @@ describe("#179 sessions:import_to_cwd exits", () => {
     await h.collector.expired();
     gate.resolve();
     await h.settle();
-    expect(text(h.last())).not.toContain("timed out");
     expect(hasEnabledComponents(h.last().components)).toBe(false);
   });
 

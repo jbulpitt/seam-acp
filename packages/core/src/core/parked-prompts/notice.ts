@@ -1,0 +1,22 @@
+/**
+ * What the waiting message's card says. A waiting card names its reason in the
+ * title and keeps its buttons; `text` is for what the person has to know.
+ */
+export type ParkedNotice =
+  | { waiting: true; title: string; text?: string }
+  | { waiting: false; title: string; text: string };
+
+export const WAITING_FOR_REPLY: ParkedNotice = { waiting: true, title: "⏳ Waiting for the last reply to finish" };
+export const STARTING_NEXT: ParkedNotice = { waiting: true, title: "⏳ Starting next" };
+export const waitingForHost = (host: string, text?: string): ParkedNotice =>
+  ({ waiting: true, title: `⏳ Waiting for ${host} to reconnect`, ...(text ? { text } : {}) });
+export const waitingForYou = (text: string): ParkedNotice => ({ waiting: true, title: "⏳ Waiting for you", text });
+
+export const startedNotice = (text: string): ParkedNotice => ({ waiting: false, title: "▶️ Started", text });
+export const interruptedNotice = (text: string): ParkedNotice => ({ waiting: false, title: "⏭️ Interrupted", text });
+export const goneNotice = (text: string): ParkedNotice => ({ waiting: false, title: "No longer waiting", text });
+export const cancelledNotice = (text: string): ParkedNotice => ({ waiting: false, title: "🚫 Cancelled", text });
+
+/** For a platform with no panels. An ended card's text already says its state. */
+export const plainNotice = (notice: ParkedNotice): string =>
+  notice.waiting ? [notice.title, notice.text].filter(Boolean).join("\n") : notice.text;

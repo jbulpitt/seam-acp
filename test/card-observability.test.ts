@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
+import { startedNotice, type ParkedNotice } from "../packages/core/src/core/parked-prompts/notice.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import {
   DISCORD_EMBED_LIMITS,
@@ -635,14 +636,13 @@ describe("queued-prompt card (#154)", () => {
       prompt: "rerun the ledger audit once the bridge is back",
       authorId: "1",
       authorName: "Alex",
-      kind: "user_queue",
-      busy: true,
+      kind: "bridge_offline",
     });
 
     expect(rows).toHaveLength(1);
     const panel = calls.sendPanel[0]!.panel;
-    expect(panel.title).toBe("📥 Queued");
-    expect(panel.description).toContain("Queued");
+    expect(panel.title).toMatch(/^⏳ Waiting for [^*]+ to reconnect$/);
+    expect(panel.description).toBeUndefined();
     expect(field(panel, "Prompt")?.value).toBe(
       "rerun the ledger audit once the bridge is back"
     );
@@ -652,7 +652,7 @@ describe("queued-prompt card (#154)", () => {
     const { adapter, calls } = spyAdapter();
     const orch = makeOrch({ dataDir, adapter });
     await (orch as never as {
-      editParkedNotice(p: Record<string, unknown>, text: string): Promise<void>;
+      editParkedNotice(p: Record<string, unknown>, notice: ParkedNotice): Promise<void>;
     }).editParkedNotice(
       {
         id: "p1",
@@ -662,7 +662,7 @@ describe("queued-prompt card (#154)", () => {
         noticeMessageId: "m1",
         prompt: "rerun the ledger audit once the bridge is back",
       },
-      "▶️ Your waiting messages have started."
+      startedNotice("▶️ Your waiting messages have started.")
     );
     const panel = calls.editPanel[0]!.panel;
     expect(panel.title).toBe("▶️ Started");

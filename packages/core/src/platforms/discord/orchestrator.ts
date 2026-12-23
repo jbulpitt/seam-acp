@@ -126,6 +126,10 @@ import { QUEUED_BATCH_COMPONENT, queuedBatchActions, parseQueuedBatchAction } fr
 import type { ParkedKind, ParkedPart, ParkedPrompt } from "../../core/parked-prompts/types.js";
 import { splitAtCommand } from "../../core/parked-prompts/split.js";
 import {
+  cancelledNotice, goneNotice, interruptedNotice, plainNotice, startedNotice, STARTING_NEXT, WAITING_FOR_REPLY,
+  waitingForHost, waitingForYou, type ParkedNotice,
+} from "../../core/parked-prompts/notice.js";
+import {
   PARKED_ATTACH_MAX_BYTES,
   saveParkedAttachment,
   deleteParkedAttachmentDir,
@@ -986,7 +990,7 @@ export class Orchestrator {
   private readonly cardVisualsReady: Promise<void>;
   private readonly scheduleUi: ReturnType<typeof installScheduleUi>;
   private readonly sessionBrowserReady: Promise<void>;
-  /** Status-card poke after park/cancel so `📥 N waiting` updates immediately. */
+  /** Status-card poke after park/cancel so `⏳ N waiting` updates immediately. */
   private onParkedChange?: () => void;
   /**
    * Wall-clock of the last real (msg.raw) user message per thread. A parked
@@ -2764,10 +2768,10 @@ export class Orchestrator {
       admissionId = msg.messageId;
       if (accepted.parked) {
         // The Interrupt button runs the waiting messages; /interrupt replaces them.
-        if (batch?.rest) await this.editParkedNotice(batch.rest, this.queuedNoticeText(msg.channel, this.parkedHost(batch.rest)));
+        if (batch?.rest) await this.editParkedNotice(batch.rest, this.queuedNotice(msg.channel, this.parkedHost(batch.rest)));
         else await this.editParkedNotice(accepted.parked, batch
-          ? "⏭️ Interrupted — your waiting messages were moved to the front."
-          : "🚫 Cancelled — an Interrupt message replaced what was waiting, so it will not run.");
+          ? interruptedNotice("⏭️ Interrupted — your waiting messages were moved to the front.")
+          : cancelledNotice("🚫 Cancelled — an Interrupt message replaced what was waiting, so it will not run."));
         await this.cleanupParkedAttachments(accepted.parked).catch((err) =>
           this.logger.warn({ err, batch: accepted.parked!.id }, "interrupted batch file cleanup failed"));
       }
@@ -8213,35 +8217,9 @@ export class Orchestrator {
     return hostShortName(host, location);
   }
 
-  private parkedNoticeBody(opts: {
-    kind: ParkedKind;
-    location: string;
-    busy: boolean;
-    skipped: string[];
-  }): string {
-    const host = this.parkedHostLabel(opts.location);
-    const ready = !!this.bridgeHub?.isBridgeReady(opts.location);
-    let body: string;
-    if (opts.kind === "user_queue") {
-      const when: string[] = [];
-      if (opts.busy) when.push("the current turn ends");
-      if (!ready) when.push(`**${host}** reconnects`);
-      const clause =
-        when.length === 0
-          ? `when **${host}** reconnects`
-          : when.length === 1
-            ? `when ${when[0]}`
-            : `when ${when[0]}, or when ${when[1]}`;
-      body =
-        `📥 Queued — will run ${clause}. ` +
-        `Send a normal message to run now (cancels this queue).`;
-    } else {
-      body = `📥 Queued — will run when **${host}** reconnects.`;
-    }
-    if (opts.skipped.length > 0) {
-      body += `\nSkipped oversized attachment(s): ${opts.skipped.join(", ")}.`;
-    }
-    return body;
+  private offlineNotice(location: string, skipped: string[]): ParkedNotice {
+    return waitingForHost(this.parkedHostLabel(location),
+      skipped.length > 0 ? `Skipped oversized attachment(s): ${skipped.join(", ")}.` : undefined);
   }
 
   private async parkUserPrompt(
@@ -8259,7 +8237,6 @@ export class Orchestrator {
       kind: "bridge_offline",
       attachments: msg.attachments,
       deliveryChannel: msg.deliveryChannel,
-      busy: this.channelQueues.has(this.queueChannelRef(msg.channel.id, msg.channel.platform)),
       ...(inboundAdmissionId ? { inboundAdmissionId } : {}),
     });
   }
@@ -8294,10 +8271,10 @@ export class Orchestrator {
         return;
       }
       const parked = result.parked!;
-      const body = this.queuedNoticeText(msg.channel, location);
-      if (parked.noticeMessageId) await this.editParkedNotice(parked, body);
+      const notice = this.queuedNotice(msg.channel, location);
+      if (parked.noticeMessageId) await this.editParkedNotice(parked, notice);
       else {
-        const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, body, parked.prompt, parked);
+        const ref = await this.postParkedNotice(parked.deliveryChannel ?? msg.channel, notice, parked.prompt, parked);
         if (ref) {
           await this.recordParkedNotice(parked, ref);
         }
@@ -8306,7 +8283,7 @@ export class Orchestrator {
       // The batch answers in one place. Say so to someone who wrote somewhere else.
       const here = msg.deliveryChannel ?? msg.channel;
       const elsewhere = here.id !== (parked.deliveryChannel ?? msg.channel).id;
-      for (const text of [note, elsewhere ? "_📥 Added to the messages already waiting. The answer will appear " +
+      for (const text of [note, elsewhere ? "_⏳ Added to the messages already waiting. The answer will appear " +
         "where the first of them was sent, not here._" : ""].filter(Boolean)) {
         await this.adapter.sendMessage(here, text).catch(err =>
           this.logger.warn({ err, id: parked.id }, "queued-message notice failed to post"));
@@ -8336,25 +8313,22 @@ export class Orchestrator {
         a.id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS));
   }
 
-  private queuedNoticeText(channel: ChannelRef, host: string): string {
+  private queuedNotice(channel: ChannelRef, host: string): ParkedNotice {
     // Busy first: nothing edits the card if the host returns while a reply is still running.
-    const wait = this.isChannelBusy(channel) ? "waiting for the current reply to finish"
-      : !this.bridgeHub?.isBridgeReady(host) ? `waiting for **${this.parkedHostLabel(host)}** to reconnect` : "runs next";
-    // Outside Queue mode an ordinary message does not join.
-    const join = this.messagesWhileBusy(channel) === "queue" ? "send" : "queue";
-    return `📥 Queued — ${wait}. Anything else you ${join} joins it.`;
+    return this.isChannelBusy(channel) ? WAITING_FOR_REPLY
+      : !this.bridgeHub?.isBridgeReady(host) ? waitingForHost(this.parkedHostLabel(host)) : STARTING_NEXT;
   }
 
   private async recordParkedNotice(batch: ParkedPrompt, ref: MessageRef): Promise<void> {
     this.store.setParkedNotice(batch.id, ref.id);
     if (!this.store.getParked(batch.id)) await this.editParkedNotice({ ...batch, noticeMessageId: ref.id },
-      "ℹ️ These messages are no longer waiting.");
+      goneNotice("ℹ️ These messages are no longer waiting."));
   }
 
   private async finishBatchCancellation(row: InboundAdmission): Promise<void> {
     const batch = row.commandResult?.batchCancellation;
     if (!batch) return;
-    await this.editParkedNotice(batch, "🚫 Cancelled — these waiting messages will not run.");
+    await this.editParkedNotice(batch, cancelledNotice("🚫 Cancelled — these waiting messages will not run."));
     await this.cleanupParkedAttachments(batch);
     this.store.finishBatchCancellation(row.messageId);
   }
@@ -8484,24 +8458,18 @@ export class Orchestrator {
     authors?: TurnAuthor[];
     kind: ParkedKind;
     attachments?: ReadonlyArray<MessageAttachment>;
-    busy?: boolean;
     inboundAdmissionId?: string;
   }): Promise<ParkedPrompt> {
     const previous = this.store.getParkedByChannel(args.channel.platform, args.channel.id);
     if (previous) {
-      await this.editParkedNotice(previous, `🚫 Cancelled — replaced by a newer parked prompt.`);
+      await this.editParkedNotice(previous, cancelledNotice("🚫 Cancelled — replaced by a newer parked prompt."));
       this.store.deleteParked(previous.id);
       await this.cleanupParkedAttachments(previous).catch(() => {});
     }
 
     const id = randomUUID();
     const { kept, skipped } = await this.stageParkedAttachments(id, args.attachments, args.authorName);
-    const body = this.parkedNoticeBody({
-      kind: args.kind,
-      location: args.location,
-      busy: args.busy === true,
-      skipped: skipped.map(r => `${r.filename} (${r.reason})`),
-    });
+    const notice = this.offlineNotice(args.location, skipped.map(r => `${r.filename} (${r.reason})`));
 
     const row: ParkedPrompt = {
       id,
@@ -8520,7 +8488,7 @@ export class Orchestrator {
       createdUtc: new Date().toISOString(),
     };
     this.store.upsertParked(row, args.inboundAdmissionId);
-    const noticeRef = await this.postParkedNotice(args.deliveryChannel ?? args.channel, body, args.prompt, row);
+    const noticeRef = await this.postParkedNotice(args.deliveryChannel ?? args.channel, notice, args.prompt, row);
     if (noticeRef) { row.noticeMessageId = noticeRef.id; await this.recordParkedNotice(row, noticeRef); }
 
     this.logger.info(
@@ -8586,7 +8554,7 @@ export class Orchestrator {
    *  identifiable from the card alone rather than only from its timing. */
   private async postParkedNotice(
     channel: ChannelRef,
-    description: string,
+    notice: ParkedNotice,
     prompt: string,
     parked?: ParkedPrompt,
   ): Promise<MessageRef | undefined> {
@@ -8594,8 +8562,8 @@ export class Orchestrator {
       const fields = this.promptField(prompt);
       const p: StructuredPanel = {
         color: PARKED_COLOR,
-        title: "📥 Queued",
-        description,
+        title: notice.title,
+        ...(notice.text ? { description: notice.text } : {}),
         fields,
         ...(parked ? { actions: queuedBatchActions(parked) } : {}),
       };
@@ -8603,7 +8571,7 @@ export class Orchestrator {
       const excerpt = fields[0]?.value;
       return await this.adapter.sendMessage(
         channel,
-        excerpt ? `${description}\n> ${excerpt}` : description
+        excerpt ? `${plainNotice(notice)}\n> ${excerpt}` : plainNotice(notice)
       );
     } catch (err) {
       this.logger.warn({ err, channel: channel.id }, "parked notice send failed");
@@ -8613,7 +8581,7 @@ export class Orchestrator {
 
   /** Lifecycle edits keep the prompt visible (#154) — a card that becomes
    *  "▶️ Started" or "🚫 Cancelled" should still say WHICH prompt it was. */
-  private async editParkedNotice(parked: ParkedPrompt, text: string): Promise<void> {
+  private async editParkedNotice(parked: ParkedPrompt, notice: ParkedNotice): Promise<void> {
     if (!parked.noticeMessageId) return;
     const ref: MessageRef = {
       channel: parked.deliveryChannel ?? {
@@ -8627,14 +8595,13 @@ export class Orchestrator {
       const fields = this.promptField(parked.prompt);
       const p: StructuredPanel = {
         color: PARKED_COLOR,
-        title: text.startsWith("▶️") ? "▶️ Started" : text.startsWith("📥") ? "📥 Queued"
-          : text.startsWith("⏭️") ? "⏭️ Interrupted" : text.startsWith("ℹ️") ? "No longer waiting" : "🚫 Cancelled",
-        description: text,
+        title: notice.title,
+        ...(notice.text ? { description: notice.text } : {}),
         fields,
-        actions: text.startsWith("📥") ? queuedBatchActions(parked) : [],
+        actions: notice.waiting ? queuedBatchActions(parked) : [],
       };
       if (this.adapter.editPanel) await this.adapter.editPanel(ref, p);
-      else await this.adapter.editMessage(ref, text);
+      else await this.adapter.editMessage(ref, plainNotice(notice));
     } catch (err) {
       this.logger.warn({ err, id: parked.id }, "parked notice edit failed");
     }
@@ -8752,7 +8719,7 @@ export class Orchestrator {
       : `Your waiting message has started on **${hostLabel}**.`;
     // With messages left over, the card stays theirs.
     if (parked.noticeMessageId) {
-      if (!rest) await this.editParkedNotice(parked, `▶️ ${startedText}`);
+      if (!rest) await this.editParkedNotice(parked, startedNotice(`▶️ ${startedText}`));
     } else {
       try {
         await this.sendResultCard(target, "▶️ Started", startedText, PARKED_COLOR);
@@ -8779,14 +8746,14 @@ export class Orchestrator {
         "parked: thread became busy before enqueue; not firing"
       );
       // Re-read: an append since would leave this card's buttons out of date.
-      await this.editParkedNotice(this.store.getParked(parked.id) ?? parked, "📥 Queued — waiting for the current reply to finish.");
+      await this.editParkedNotice(this.store.getParked(parked.id) ?? parked, WAITING_FOR_REPLY);
       return;
     }
 
     // A move rolled back while this ran leaves the row waiting for its own host.
     const admitHost = this.parkedHost(parked);
     if (!this.bridgeHub?.isBridgeReady(admitHost)) {
-      await this.editParkedNotice(parked, `📥 Queued — waiting for **${this.parkedHostLabel(admitHost)}** to reconnect.`);
+      await this.editParkedNotice(parked, waitingForHost(this.parkedHostLabel(admitHost)));
       return;
     }
 
@@ -8818,7 +8785,7 @@ export class Orchestrator {
     try { await enqueueDispatchSpec(this.config.DATA_DIR, admitted); }
     catch (err) { this.logger.warn({ err, id: spec.id }, "trigger dispatch admitted; ingress publication failed"); }
     await this.cleanupParkedAttachments(parked).catch(() => {});
-    if (rest) await this.editParkedNotice(rest, this.queuedNoticeText(target, host));
+    if (rest) await this.editParkedNotice(rest, this.queuedNotice(target, host));
     this.logger.info(
       { id: parked.id, dispatch: spec.id, channel: parked.channelRef, location: host },
       "parked: fired (dispatch enqueued)"
@@ -8892,8 +8859,8 @@ export class Orchestrator {
       if (waiting?.kind === "user_queue" && !this.intakeStopped && !this.hasWorkInProgress({ platform, id: channelRef })) {
         // In the other modes a new message discards this batch.
         const queues = this.messagesWhileBusy({ platform, id: channelRef }) === "queue";
-        await this.editParkedNotice(waiting, "📥 Queued — the turn ahead needs you. Use its card"
-          + (queues ? ", or send another message to run this now." : " to continue or cancel it."));
+        await this.editParkedNotice(waiting, waitingForYou("The reply ahead needs you. Use its card"
+          + (queues ? ", or send another message to run this now." : " to continue or cancel it.")));
       }
       return;
     }
@@ -8917,7 +8884,7 @@ export class Orchestrator {
     }
     if (!this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) {
       if (parked.kind === "user_queue") {
-        await this.editParkedNotice(parked, this.queuedNoticeText({ platform, id: channelRef }, this.parkedHost(parked)));
+        await this.editParkedNotice(parked, this.queuedNotice({ platform, id: channelRef }, this.parkedHost(parked)));
       }
       return;
     }
@@ -8955,7 +8922,7 @@ export class Orchestrator {
   ): Promise<ParkedPrompt | null> {
     const parked = this.store.deleteParkedByChannel(platform, channelRef);
     if (!parked) return null;
-    await this.editParkedNotice(parked, notice);
+    await this.editParkedNotice(parked, cancelledNotice(notice));
     await this.cleanupParkedAttachments(parked).catch(() => {});
     this.onParkedChange?.();
     return parked;
@@ -8964,7 +8931,7 @@ export class Orchestrator {
   private async clearAllParked(): Promise<ParkedPrompt[]> {
     const rows = this.store.deleteAllParked();
     for (const parked of rows) {
-      await this.editParkedNotice(parked, "🚫 Cancelled — what was waiting will not run.");
+      await this.editParkedNotice(parked, cancelledNotice("🚫 Cancelled — what was waiting will not run."));
       await this.cleanupParkedAttachments(parked).catch(() => {});
     }
     if (rows.length > 0) this.onParkedChange?.();
@@ -9764,7 +9731,7 @@ export class Orchestrator {
       channel: { platform: record.platform, id: record.channelRef, ...(record.parentRef ? { parentId: record.parentRef } : {}) },
       authorId: i.user.id, authorName: i.user.globalName || i.user.username, authorIsBot: false,
       text: prompt, userMessageAction: action });
-    await replyToInteraction(i, action === "queue" ? "📥 Queued. The waiting card shows what it's waiting for."
+    await replyToInteraction(i, action === "queue" ? "⏳ Queued. The waiting card shows what it's waiting for."
       : "Interrupt accepted — your message replaces any current reply. Messages that were waiting will not run.");
   }
 

@@ -184,7 +184,7 @@ describe("Discord restart replay through real admission", () => {
     release.resolve(); await live; await Promise.all(h.runs);
     const batch = h.store.getParkedByChannel("discord", h.channel.id)!;
     expect(batch.prompt).toBe("ONE_CONTRIBUTION"); expect(batch.attachments).toHaveLength(1);
-    expect(h.posted.filter(p => p.panel?.title === "📥 Queued")).toHaveLength(1);
+    expect(h.posted.filter(p => p.panel?.title?.startsWith("⏳"))).toHaveLength(1);
     expect(download).toHaveBeenCalledOnce();
   });
 

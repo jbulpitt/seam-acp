@@ -187,7 +187,7 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     await h.began.promise;
     await h.message("next", "NEXT");
     await wait(() => expect(pending(h)?.prompt).toBe("NEXT"));
-    expect(h.batchCard().panel.description).not.toContain("needs you");
+    expect(h.batchCard().panel.title).toBe("⏳ Waiting for the last reply to finish");
     h.active.resolve();
     await wait(() => expect(h.batchCard().panel.description).toContain("send another message to run this now"));
     await h.message("third", "THIRD");
@@ -202,7 +202,8 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     await earlierTurn(h);
     h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
     await queueBehind(h, "WAITS");
-    await wait(() => expect(h.batchCard().panel.description).toContain("the turn ahead needs you"));
+    await wait(() => expect(h.batchCard().panel.description).toContain("The reply ahead needs you"));
+    expect(h.batchCard().panel.title).toBe("⏳ Waiting for you");
     expect(h.batchCard().panel.description).not.toContain("send another message");
   });
 

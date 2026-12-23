@@ -141,7 +141,14 @@ describe("park while remote bridge offline (#88)", () => {
     const row = store.getParkedByChannel("discord", "thread-1");
     expect(row?.prompt).toBe("please keep going when you're back");
     expect(row?.location).toBe("mac");
-    expect(sent.join(" ")).toMatch(/will run when \*\*mac\*\* reconnects/);
+    expect(sent.join(" ")).toContain("⏳ Waiting for mac to reconnect");
+  });
+
+  it("sends the title as the message where there are no panels", async () => {
+    const { orch, sent } = makeOrch({ ready: false });
+    delete (orch as any).adapter.sendPanel;
+    await (orch as any).handleIncomingMessage(userMsg());
+    expect(sent).toContain("⏳ Waiting for mac to reconnect\n> please keep going when you're back");
   });
 
   it("skips oversized attachments and still parks the prompt", async () => {
@@ -447,7 +454,7 @@ describe("park while remote bridge offline (#88)", () => {
     await orch.fireParked(store.getParked("park-back")!);
     expect(store.getParked("park-back")).not.toBeNull();
     expect(store.turnAttempts.list("pending")).toEqual([]);
-    expect(edited.join(" ")).toContain("waiting for **office** to reconnect");
+    expect(edited.join(" ")).toContain("⏳ Waiting for office to reconnect");
   });
 
   it("manager + ready event fires the parked row", async () => {
@@ -702,10 +709,9 @@ describe("/seam queue (#89)", () => {
     const row = store.getParkedByChannel("discord", "thread-1");
     expect(row?.prompt).toBe("do this next");
     expect(row?.kind).toBe("user_queue");
-    expect(sent.join(" ")).toMatch(/Queued/);
-    expect(sent.join(" ")).toMatch(/waiting for the current reply to finish/);
-    expect(sent.join(" ")).toMatch(/Anything else you queue joins it/);
-    expect(q.reply).toBe("📥 Queued. The waiting card shows what it's waiting for.");
+    // The title says why, and nothing else.
+    expect(sent).toContain("⏳ Waiting for the last reply to finish");
+    expect(q.reply).toBe("⏳ Queued. The waiting card shows what it's waiting for.");
   });
 
   it("second /seam queue appends to the same batch and updates its notice", async () => {
@@ -718,7 +724,7 @@ describe("/seam queue (#89)", () => {
     expect(second.prompt).toBe("first\n\n---\n\nsecond");
     expect(second.id).toBe(firstId);
     expect(store.listParked()).toHaveLength(1);
-    expect(edited.join(" ")).toMatch(/Queued/);
+    expect(edited).toContain("⏳ Waiting for the last reply to finish");
   });
 
   it("idle + host ready claims a sitting batch with the new contribution exactly once", async () => {
@@ -735,7 +741,7 @@ describe("/seam queue (#89)", () => {
     await (orch as any).cmdQueue(q.ix);
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
     expect(q.reply).toMatch(/Queued/);
-    expect(edited.join(" ")).toMatch(/Queued/);
+    expect(edited).toContain("⏳ Starting next");
     await vi.waitFor(async () => expect(await readdir(dispatchDirs(dir).pending)).toHaveLength(1));
     const pending = await readdir(dispatchDirs(dir).pending);
     expect(pending).toHaveLength(1);

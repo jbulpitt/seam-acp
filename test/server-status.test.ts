@@ -134,7 +134,7 @@ describe("renderServerStatusPanel", () => {
     expect(ok.fields.some((f) => f.name === "Bridges")).toBe(false);
   });
 
-  it("appends 📥 N waiting when a host has parked threads (#88 D7)", () => {
+  it("appends ⏳ N waiting when a host has parked threads (#88 D7)", () => {
     const panel = renderServerStatusPanel(
       snap({
         bridges: [
@@ -152,7 +152,7 @@ describe("renderServerStatusPanel", () => {
       })
     );
     const field = panel.fields.find((f) => f.name.includes("mac"));
-    expect(field?.value).toContain("📥 2 waiting");
+    expect(field?.value).toContain("⏳ 2 waiting");
     const none = renderServerStatusPanel(
       snap({
         bridges: [

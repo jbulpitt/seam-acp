@@ -15,8 +15,8 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     await h.command("mode", "queue-mode", "on");
     await h.message("active", "ACTIVE"); await h.began.promise;
     await h.message("next", "NEXT");
-    await wait(() => expect(h.batchCard().panel.description).toBe(
-      "📥 Queued — waiting for the current reply to finish. Anything else you send joins it."));
+    await wait(() => expect(h.batchCard().panel.title).toBe("⏳ Waiting for the last reply to finish"));
+    expect(h.batchCard().panel.description).toBeUndefined();
     const card = h.batchCard();
     const replies = await h.click(card, "Interrupt");
     expect(replies.join(" ")).toContain("your waiting messages go next");
@@ -37,7 +37,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
   it("names an away host, then says the waiting messages started", async () => {
     const h = await fixture(platform); h.setReady(false);
     await h.command("q", "queue", "LATER"); const card = h.batchCard();
-    expect(card.panel.description).toContain("to reconnect. Anything else you queue joins it.");
+    expect(card.panel.title).toMatch(/^⏳ Waiting for .+ to reconnect$/);
     await h.command("q2", "queue", "MORE");
     expect(h.output.editPanel.mock.calls.filter(([ref]: any[]) => ref.id === card.messageId)).toHaveLength(1);
     h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
@@ -69,10 +69,10 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     await h.message("active", "ACTIVE"); await h.began.promise;
     h.setReady(false);
     await h.command("q", "queue", "LATER"); const card = h.batchCard();
-    expect(card.panel.description).toBe("📥 Queued — waiting for the current reply to finish. Anything else you queue joins it.");
+    expect(card.panel.title).toBe("⏳ Waiting for the last reply to finish");
     // Still away when the reply ends: now the card names the host.
     h.active.resolve();
-    await wait(() => expect(h.panels.get(card.messageId)?.panel.description).toContain("to reconnect"));
+    await wait(() => expect(h.panels.get(card.messageId)?.panel.title).toContain("to reconnect"));
   });
 
   it("shows Interrupt and Cancel, and cancels only the shown waiting batch while active work continues", async () => {
@@ -179,7 +179,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     h.setReady(false); h.manager.start();
     const send = h.output.sendPanel.getMockImplementation()!;
     h.output.sendPanel.mockImplementation(async (target: any, panel: any) => {
-      if (panel.title === "📥 Queued") { posting.resolve(); await release.promise; }
+      if (panel.title?.startsWith("⏳")) { posting.resolve(); await release.promise; }
       return send(target, panel);
     });
     const queued = h.command("q", "queue", "CLAIM_BEFORE_POST");

@@ -150,7 +150,7 @@ describe("a queued slash command (#1389)", () => {
     await vi.waitFor(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
     const running = h.watcher.tick();
     await held.promise;
-    await vi.waitFor(() => expect(card(h)).toBe("📥 Queued"));
+    await vi.waitFor(() => expect(card(h)).toMatch(/^⏳ /));
     expect(h.batchCard().batch.prompt).toBe("/review");
     await h.click(h.batchCard(), "Cancel");
     hold.resolve();

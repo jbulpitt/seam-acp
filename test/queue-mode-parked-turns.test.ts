@@ -3,6 +3,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { writeLiveMarker } from "../packages/core/src/core/dispatch/turn-resume.js";
+import * as owners from "../packages/core/src/core/dispatch/process-owner.js";
 import { acceptReauthWait, ReauthParked, reauthStalledReason } from "../packages/core/src/core/reauth-negotiation.js";
 import { userQueueFixture } from "./helpers/user-message-queue.js";
 
@@ -21,12 +22,20 @@ async function fixture(platform: string, config: Record<string, unknown> = {}) {
   return h;
 }
 
+/** The earlier boot registered its process, which has since exited. */
+function exitedBoot(h: Harness) {
+  const current = owners.processOwner()!;
+  const spy = vi.spyOn(owners, "processOwner").mockReturnValue({ ...current, start: "0" });
+  h.store.turnAttempts.registerOwner("previous-boot");
+  spy.mockRestore();
+}
 /** An admitted message whose turn sent its prompt in an earlier boot, as the store holds it. */
 async function earlierTurn(h: Harness) {
   const now = new Date().toISOString();
   h.store.admitInbound({ messageId: "earlier", platform: h.channel.platform, channelRef: h.channel.id,
     sessionRecordId: h.record.id, authorId: "42", text: "PARKED", createdUtc: now });
   h.store.claimInbound("earlier", 0, now);
+  exitedBoot(h);
   const attempt = h.store.turnAttempts.claim({ id: "inbound-earlier", target: h.channel.id, prompt: "PARKED",
     session: "live", kind: "parked", createdUtc: now }, "fixture", "previous-boot", "inbound");
   h.store.turnAttempts.bind(attempt, "same-acp");
@@ -37,6 +46,7 @@ async function earlierTurn(h: Harness) {
 }
 /** A fired batch whose turn sent its prompt in an earlier boot. It has no inbound row of its own. */
 function earlierBatchTurn(h: Harness) {
+  exitedBoot(h);
   const attempt = h.store.turnAttempts.claim({ id: "parked-earlier", target: h.channel.id, targetPlatform: h.channel.platform,
     prompt: "BATCH", session: "live", kind: "parked", createdUtc: new Date().toISOString() }, "fixture", "previous-boot");
   h.store.turnAttempts.bind(attempt, "same-acp");
@@ -133,7 +143,7 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
     expect(acceptReauthWait(h.store.turnAttempts, "inbound-earlier")).not.toBeNull();
     // The thread moved to another conversation before the click, so the resume is refused.
-    h.store.upsert({ ...h.store.get(h.record.id)!, acpSessionId: "other-acp" });
+    h.store.upsert({ ...h.store.get(h.record.id)!, acpSessionId: "other-acp" }, { source: "test", cause: "moved" });
     await (h.host as any).continueSuspendedTurn("inbound-earlier", false);
     await wait(() => expect(h.store.turnAttempts.get("inbound-earlier")!.stalledReason).toContain("different ACP session"));
     expect(h.prompts).toHaveLength(0);
@@ -232,8 +242,9 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     const h = await fixture(platform);
     vi.spyOn(h.host as any, "bindThreadRecord").mockRejectedValueOnce(new Error("setup failed"));
     await h.message("broken", "FAILS");
-    await wait(() => expect(h.store.listInboundNonterminal(h.channel.id).map(row => row.state)).toEqual(["pending"]));
-    expect(h.host.isChannelBusy(h.channel)).toBe(false);
+    // The row is pending before the claim too, so wait for the thread to read as free.
+    await wait(() => expect(h.host.isChannelBusy(h.channel)).toBe(false));
+    expect(h.store.listInboundNonterminal(h.channel.id).map(row => row.state)).toEqual(["pending"]);
     await h.message("next", "NEXT");
     await wait(() => expect(h.prompts).toHaveLength(1));
     expect(h.prompts[0]).toContain("NEXT");

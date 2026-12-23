@@ -44,12 +44,12 @@ describe.each(["discord", "google-chat"])("%s user-message queue and explicit in
 
   it("closes the running turn's question when a typed answer is queued, but not for /queue", async () => {
     const h = await fixture(platform, false, { config: { SEAM_MIDTURN_REPLY_MODE: "queue" } });
+    await h.message("a", "ACTIVE"); await h.began.promise;
+    // Spy once the turn runs: the first message closes older questions on its way in.
     const cancel = vi.spyOn((h.host as any).elicitations, "cancelForSession").mockImplementation(async () => {
       expect(pending(h)?.prompt).toContain("MY_ANSWER");
       return 1;
     });
-    await h.message("a", "ACTIVE"); await h.began.promise;
-    cancel.mockClear();
     await h.command("q", "queue", "LATER");
     expect(cancel).not.toHaveBeenCalled();
     await h.message("b", "MY_ANSWER");

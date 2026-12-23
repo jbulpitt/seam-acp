@@ -38,16 +38,17 @@ type Turn = Awaited<ReturnType<typeof duringTypedTurn>>;
 
 const browser = (t: Turn) => (t.orch as any).makeSessionActions(t.record(), t.router.getProfile("codex", "fixture"),
   {}, { agentId: "codex", location: "fixture" }, t.h.root);
+const importSession = (t: Turn) => {
+  const actions = browser(t);
+  actions.summarize = async (_id: string, _kind: string, _cwd: string, complete: (summary: string) => Promise<void>) =>
+    complete("SUMMARY");
+  return actions.import(t.record().acpSessionId, t.h.root, "default", async () => {});
+};
 const routes: Array<[string, (t: Turn) => Promise<unknown>]> = [
   ["the compact tool", t => t.orch.compactThread(t.record())],
   ["Compact from Thread", t => browser(t).compactFromThread(t.channel)],
   ["the session browser's Compact", t => browser(t).compact(t.record().acpSessionId, t.record().acpSessionId)],
-  ["the session browser's Import", t => {
-    const actions = browser(t);
-    actions.summarize = async (_id: string, _kind: string, _cwd: string, complete: (summary: string) => Promise<void>) =>
-      complete("SUMMARY");
-    return actions.import(t.record().acpSessionId, t.h.root, "default", async () => {});
-  }],
+  ["the session browser's Import", importSession],
 ];
 
 /** Starts the compaction and lets it run as far as it can while the turn is still going. */
@@ -91,17 +92,19 @@ describe("a compaction that finishes during a message's turn (#1398)", () => {
     } finally { await t.h.close(); }
   }, 40_000);
 
-  it("leaves the turn to the next controller when Seam restarts during the wait", async () => {
+  it.each([
+    ["a button", (t: Turn) => t.orch.compactThread(t.record()), "Run `/seam info sessions` to attach it."],
+    ["Import", importSession, "Run Import again after the restart."],
+  ])("leaves the turn to the next controller when Seam restarts during %s's wait", async (_who, run, next) => {
     const t = await duringTypedTurn();
     try {
       const saved = t.record().acpSessionId;
-      const compaction = await startCompaction(t, () => t.orch.compactThread(t.record()));
+      const compaction = await startCompaction(t, () => run(t));
 
       (t.orch as any).restartCutoff = true;
       await t.h.releasePrompt();
 
-      await expect(compaction.done).rejects.toThrow(
-        "Seam restarted before `compacted` was attached. Run `/seam info sessions` to attach it.");
+      await expect(compaction.done).rejects.toThrow(`Seam restarted before \`compacted\` was attached. ${next}`);
       expect(t.record().acpSessionId).toBe(saved);
     } finally { await t.h.close(); }
   }, 40_000);

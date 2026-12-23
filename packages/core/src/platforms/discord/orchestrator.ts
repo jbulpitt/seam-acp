@@ -19199,7 +19199,8 @@ export class Orchestrator {
         rebuild: args => this.queueRebuild(args.channel, (record, beforeAttach) =>
           this.reconstructSessionFromDiscord({ ...args, record, beforeAttach })),
         compactFromThread: (channel, record) => this.compactSessionFromThread(channel, record),
-        afterTurns: (record, newSessionId, attach) => this.afterThreadTurns(record, newSessionId, attach),
+        afterTurns: (record, newSessionId, attach, ifRestarted) =>
+          this.afterThreadTurns(record, newSessionId, attach, ifRestarted),
         premium: (record, opts) => this.compactThread(record, opts),
         adoptMigration: (record, selection, actor) => this.getRuntimeTransition().adoptMigratedSession(record, selection, actor),
       },

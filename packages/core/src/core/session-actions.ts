@@ -67,7 +67,7 @@ interface SessionActionServices {
   }>;
   adoptMigration: RuntimeTransition["adoptMigratedSession"];
   /** Runs `attach` once no turn is left on the thread. */
-  afterTurns<T>(record: SessionRecord, newSessionId: string, attach: () => Promise<T>): Promise<T>;
+  afterTurns<T>(record: SessionRecord, newSessionId: string, attach: () => Promise<T>, ifRestarted?: string): Promise<T>;
 }
 
 export interface SessionBrowserCapabilities {
@@ -293,7 +293,8 @@ export class SessionActions {
           ...current, repoPath: targetCwd, acpSessionId: newSessionId,
           configJson: store.writeConfig(importedCfg), updatedUtc: new Date().toISOString(),
         }, { source: "SessionActions.import", cause: "attach imported provider session" });
-      });
+      // The session is in the import's folder, which the thread's session list may not show.
+      }, "Run Import again after the restart.");
       await complete(newSessionId);
     }, failed, compactionModel);
   }

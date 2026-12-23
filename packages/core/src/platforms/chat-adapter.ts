@@ -167,7 +167,8 @@ export interface ChatAdapter {
   createThread?(parent: ChannelRef, name: string): Promise<ChannelRef>;
 
   /** Optional: rename a thread (no-op on platforms that don't support it). */
-  renameThread?(channel: ChannelRef, name: string): Promise<void>;
+  /** Resolves false when the title did not change. */
+  renameThread?(channel: ChannelRef, name: string): Promise<boolean | void>;
 
   /**
    * Optional: add a user to a thread so it appears in their channel list.

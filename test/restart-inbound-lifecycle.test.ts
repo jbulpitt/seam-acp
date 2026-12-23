@@ -387,7 +387,8 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       spawnFn: () => { throw new Error("native spawn is outside this fixture"); } });
     const load = vi.fn().mockRejectedValue(raw);
     const failedPrompt = vi.fn();
-    Object.assign(failedRuntime, { connection: { loadSession: load, prompt: failedPrompt },
+    Object.assign(failedRuntime, { connection: { loadSession: load, prompt: failedPrompt,
+      request: vi.fn().mockRejectedValue(new RequestError(-32002, "Resource not found", { sessionId: lostId })) },
       stderrRing: ["synthetic unavailable-session diagnostics"] });
     const order: string[] = [];
     const freshAcquisitions: Array<{ acpSessionId: string | null; configJson: string }> = [];
@@ -409,7 +410,7 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
         getProviderIdentity: () => undefined };
     });
     h.adapter.sendMessage.mockImplementation(async (channel, text) => {
-      if (text.includes("saved session")) order.push("notice");
+      if (text.includes("saved conversation")) order.push("notice");
       return { channel, id: "message" };
     });
     h.runtime.prompt.mockImplementationOnce(async () => {
@@ -429,10 +430,9 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(h.router.getOrStartRuntime).toHaveBeenCalledTimes(2);
     expect(h.runtime.prompt).toHaveBeenCalledOnce();
     expect(h.runtime.prompt.mock.calls[0][0].match(/ORIGINAL DISPOSABLE WORK/g)).toHaveLength(1);
-    const notice = h.adapter.sendMessage.mock.calls.find(([, text]) => text.includes("saved session"))?.[1];
-    expect(notice).toContain(`saved session \`${lostId}\``);
-    expect(notice).toContain("without the earlier context");
-    expect(notice).toContain(raw.message);
+    // A confirmed missing Claude conversation gets one plain line (#1308).
+    const notice = h.adapter.sendMessage.mock.calls.find(([, text]) => text.includes("saved conversation"))?.[1];
+    expect(notice).toBe("The saved conversation was missing, so a fresh conversation is starting without the earlier context.");
     expect(h.store.get(h.record.id)).toMatchObject({ agentId: "claude", acpSessionId: replacementId,
       repoPath: "/synthetic", configJson: originalConfig });
     expect(h.store.get("discord:unrelated")).toEqual(unrelated);

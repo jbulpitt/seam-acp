@@ -1018,6 +1018,17 @@ export class SessionRouter {
     }
   }
 
+  /** Take before a change that may be rolled back; the result puts the queued change back as it was. */
+  holdRuntimeTransition(sessionId: string): () => void {
+    const held = this.pendingRuntimeTransitions.get(sessionId);
+    const copy = held && { ...held };
+    delete copy?.applying;
+    return () => {
+      if (copy) this.pendingRuntimeTransitions.set(sessionId, copy);
+      else this.pendingRuntimeTransitions.delete(sessionId);
+    };
+  }
+
   /** Apply committed settings after the target's FIFO becomes idle, before reuse or rebuild. */
   async applyPendingRuntimeTransition(sessionId: string): Promise<void> {
     const pending = this.pendingRuntimeTransitions.get(sessionId);
@@ -1474,8 +1485,8 @@ export class SessionRouter {
   private startedIdentity(record: SessionRecord, location: string, slot: number | undefined,
     acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): ExecutionIdentity | null {
     if (slot === undefined || !submissionId) return null;
-    const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot, submissionId);
-    if (!attempt || attempt.acpSessionId !== acpSessionId || attempt.spec.target !== record.channelRef) return null;
+    const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot, acpSessionId, submissionId);
+    if (!attempt || attempt.spec.target !== record.channelRef) return null;
     const identity = parseExecutionIdentity(attempt.identity);
     if (identity?.location !== location) return null;
     // The attempt is recorded before its process starts, and migrate_self switches after that.
@@ -1494,7 +1505,7 @@ export class SessionRouter {
   retainedSlotSession(location: string, slot: BridgeSlotHealth): SessionRecord | null | undefined {
     let identity = slot.session;
     if (!identity && isRemoteRecoverySnapshot(slot.recovery)) {
-      const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot.slot);
+      const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot.slot, slot.recovery.acpSessionId);
       const execution = attempt && parseExecutionIdentity(attempt.identity);
       if (attempt?.spec.session === "live" && execution && execution.location === location
         && attempt.remoteRecovery?.acpSessionId === slot.recovery.acpSessionId) {
@@ -1545,13 +1556,21 @@ export class SessionRouter {
       Date.parse(record.updatedUtc), retained,
       capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined);
     const current = this.describeConfig(record);
-    if (started && (started.agent !== current.agent.value || started.location !== current.location.value
-      || started.model !== current.model.value || started.effort !== (current.effort.value ?? ""))) {
+    // A changed default is nobody's choice, so only a set model, effort or folder is compared.
+    const differs = (field: "model" | "effort" | "cwd", was: string) =>
+      current[field].source !== "default" && was !== (current[field].value ?? "");
+    const startedCwd = started?.cwd || current.cwd.value;
+    const cwdChanged = differs("cwd", startedCwd);
+    const modelChanged = !!started && differs("model", started.model);
+    const effortChanged = !!started && differs("effort", started.effort);
+    if (started && (cwdChanged || modelChanged || effortChanged
+      || started.agent !== current.agent.value || started.location !== current.location.value)) {
       const before = { ...current,
+        cwd: cwdChanged ? { ...current.cwd, value: startedCwd } : current.cwd,
         agent: { ...current.agent, value: started.agent },
         location: { ...current.location, value: started.location },
-        model: { ...current.model, value: started.model },
-        effort: { ...current.effort, value: started.effort || null },
+        model: modelChanged ? { ...current.model, value: started.model } : current.model,
+        effort: effortChanged ? { ...current.effort, value: started.effort || null } : current.effort,
       };
       this.queueRuntimeTransition(record.id, async keepSessionOnCwdChange => {
         const saved = this.store.get(record.id) ?? record;
@@ -1559,7 +1578,8 @@ export class SessionRouter {
         if (saved.acpSessionId && saved.acpSessionId !== acpSessionId) {
           await this.invalidate(record.id, { clearAcpSession: false });
         } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange);
-      });
+      // The attempt does not say whether a folder save kept the conversation, so keep it.
+      }, { cwdChanged, keepSessionOnCwdChange: true });
     }
     if (capabilities?.sessionId !== acpSessionId) {
       this.logger.warn({ sessionId: record.id, acpSessionId },

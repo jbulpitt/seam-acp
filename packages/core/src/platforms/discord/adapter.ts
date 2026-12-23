@@ -1673,13 +1673,15 @@ export class DiscordAdapter implements ChatAdapter {
     };
   }
 
-  async renameThread(channel: ChannelRef, name: string): Promise<void> {
+  async renameThread(channel: ChannelRef, name: string): Promise<boolean> {
     try {
       const ch = await this.client.channels.fetch(channel.id);
-      if (!ch?.isThread()) return;
+      if (!ch?.isThread()) return false;
       await (ch as ThreadChannel).edit({ name: name.slice(0, 100) });
+      return true;
     } catch (err) {
       this.logger.warn({ err, channelId: channel.id }, "renameThread failed");
+      return false;
     }
   }
 
@@ -1985,7 +1987,7 @@ export class DiscordAdapter implements ChatAdapter {
     panel: StructuredPanel
   ): Promise<void> {
     const sequence = panel.status ? ++this.statusEditSequence : undefined;
-    const terminal = panel.status?.state === "Done" || panel.status?.state === "Failed"
+    const terminal = panel.status?.state === "Done" || panel.status?.state === "Failed" || panel.status?.state === "Interrupted"
       ? { sequence, channelId: message.channel.id, messageId: message.id, targetState: panel.status.state }
       : undefined;
     if (terminal) this.logger.info(terminal, "status card terminal PATCH intent");

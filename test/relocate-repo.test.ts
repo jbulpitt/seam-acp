@@ -196,8 +196,22 @@ describe("collect + apply against sqlite, presets, dispatch, fs", () => {
 });
 
 describe("vendor encodings", () => {
-  it("slug Claude the same way the adapter does (slash → dash)", () => {
+  it("slug Claude the same way the adapter does", () => {
     expect(claudeProjectSlug("/home/operator/Projects/foo")).toBe("-home-operator-Projects-foo");
+  });
+
+  it("resolves a symlinked parent of a folder that doesn't exist yet", () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "seam-slug-")));
+    try {
+      fs.mkdirSync(path.join(root, "real"));
+      fs.symlinkSync(path.join(root, "real"), path.join(root, "link"));
+      for (const rest of [["moved"], ["new", "moved"]]) {
+        expect(claudeProjectSlug(path.join(root, "link", ...rest)))
+          .toBe(claudeProjectSlug(path.join(root, "real", ...rest)));
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("encodes Grok session dirs the same way the adapter does", () => {

@@ -25,7 +25,7 @@ async function fixture(enabled = false) {
   const synthesize = vi.fn(async () => ({ ok: true as const, ogg: new Uint8Array([1, 2]), filename: "reply.ogg", mimeType: "audio/ogg", voiceMessage: { durationSeconds: 1, waveform: "AA==" } }));
   const speech = new ExplicitReplyAudio(store, synthesize);
   const host = Object.create(Orchestrator.prototype) as any;
-  Object.assign(host, { store: { turnAttempts: store }, replyAudio: speech, config, activeLiveDispatch: new Map([["thread", spec.id]]) });
+  Object.assign(host, { store: { turnAttempts: store, getByChannel: () => record }, replyAudio: speech, config, activeLiveDispatch: new Map([["thread", spec.id]]) });
   const plugins = new PluginHost(logger); cleanups.push(() => plugins.dispose());
   await plugins.loadBuiltins([{ id: "tts-attach", load: async () => createTtsAttachPlugin((caller, input) => host.prepareReplyAudio(caller, input)) }]);
   const record = { id: "discord:thread", platform: "discord", channelRef: "thread", parentRef: "parent", agentId: "codex", acpSessionId: "acp" } as SessionRecord;

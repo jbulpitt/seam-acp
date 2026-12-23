@@ -83,7 +83,7 @@ async function fixture(options: { fallback?: boolean; fastMode?: boolean; echo?:
   const adapter = { configParentChannels: async () => [{ id: "200", guildId: "300" }],
     configurationThread: async () => ({ name: "Fixture", parentId: "200", guildId: "300" }),
     getThreadLiveState: async () => ({ archived: false, locked: false }) };
-  const service = new ThreadReconfiguration({ store, router, config, adapter: adapter as never,
+  const service = new ThreadReconfiguration({ store, router, config, logger, adapter: adapter as never,
     runtime: () => facades.runtime, plan: () => facades.plan, allowed: () => true, busy: () => false });
   const request = { scope: "all" as const, targetModel: "new" };
   const plan: BulkPlan = { id: "fixture-plan", actor, origin: "origin", request, ...await service.preview(actor, request) };

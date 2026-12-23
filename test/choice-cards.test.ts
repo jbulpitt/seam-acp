@@ -1007,7 +1007,7 @@ describe("a person's click and the clicker's limits", () => {
   it("restricts a card an agent selects from a restricted turn", async () => {
     Object.assign((orch as any).config, { channelPresets: new Map(),
       threadPresets: new Map([["thread-1", { choiceSelectionChannels: ["chan-1"] }]]) });
-    (orch as any).setTurnAuthors("thread-1", "turn", [{ id: "1", name: null }]);
+    (orch as any).setTurnAuthors("thread-1", [{ id: "1", name: null }]);
     const picked = await orch.selectChoice(record(), { choiceId: "cid1", optionIndex: 0 });
     if (!picked.ok) throw new Error(picked.error);
     const file = path.join(dir, "dispatch", "pending", `${picked.dispatchId}.json`);

@@ -597,21 +597,26 @@ export class DispatchWatcher {
     }
   }
 
-  /** Promote pending next-turn work inside the caller's already-owned live queue position. */
-  async runNextPending(target: string, execute: DispatchWatcherOpts["onDispatch"]): Promise<void> {
+  /** Promote pending next-turn work inside the caller's already-owned live queue position.
+   * `assertOpen` throws once a restart has cut the caller off. */
+  async runNextPending(target: string, execute: DispatchWatcherOpts["onDispatch"],
+    assertOpen: () => void): Promise<void> {
     for (;;) {
       const attempt = this.attempts.list("pending")
         .filter(attempt => attempt.source === "dispatch" && this.targetKey(attempt.spec) === target && attempt.spec.interrupt)
         .sort((a, b) => a.spec.createdUtc.localeCompare(b.spec.createdUtc) || a.id.localeCompare(b.id))[0];
-      if (!attempt) return;
-      const claimed = this.inFlight.has(attempt.id) ? null
+      const claimed = !attempt || this.inFlight.has(attempt.id) ? null
         : await this.claimSpec(attempt.id, Symbol(attempt.id), this.fenceSequence, this.globalEpoch);
-      const owner = claimed?.owner ?? this.inFlight.get(attempt.id);
-      if (!owner || !this.owns(owner)) return;
       try {
+        // Every way out passes here. Past the cutoff a refused row stays pending for the next
+        // controller, so picking again would loop and returning would let the caller claim.
+        assertOpen();
+        if (!attempt) return;
+        const owner = claimed?.owner ?? this.inFlight.get(attempt.id);
+        if (!owner || !this.owns(owner)) return;
         await this.runSpec(attempt.id, owner.spec, owner, execute);
       } finally {
-        if (claimed && this.inFlight.get(attempt.id) === owner) this.inFlight.delete(attempt.id);
+        if (claimed && this.inFlight.get(claimed.spec.id) === claimed.owner) this.inFlight.delete(claimed.spec.id);
       }
     }
   }

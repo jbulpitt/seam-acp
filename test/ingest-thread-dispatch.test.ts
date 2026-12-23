@@ -729,7 +729,7 @@ describe("#224 isolated ingest routing", () => {
       mcpServersForBridgeSpawn: () => undefined } as any);
     let seen: string | undefined = "not run";
     (orch as any).injectTurn = async () => {
-      (orch as any).setTurnAuthors(THREAD, "turn", [{ id: "43", name: null }]);
+      (orch as any).setTurnAuthors(THREAD, [{ id: "43", name: null }]);
       seen = orch.authorFor(orch.resolveIngestJob(`dispatch:${spec.id}`)!);
       return { text: "done", stopReason: "end_turn" };
     };
@@ -1595,8 +1595,8 @@ describe("dispatched work keeps the limits of the turn that started it", () => {
       return response.result.content.map((c: { text?: string }) => c.text ?? "").join("\n");
     };
     const turn = (channel: string, id?: string) => id
-      ? o.setTurnAuthors(channel, `turn-${id}`, [{ id, name: null }])
-      : o.clearTurnAuthors(channel);
+      ? o.setTurnAuthors(channel, [{ id, name: null }])
+      : o.resetTurnAuthors(channel);
     const ingest = (token: string) => tool(token, "create_ingest", { wrapper: "score {{payload}}" });
     /** Run a live dispatch and probe from inside its turn. */
     const during = async <T>(spec: DispatchSpec, probe: () => Promise<T>): Promise<T> => {

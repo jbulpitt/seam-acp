@@ -15,6 +15,7 @@ export function googleChatStatusPanel(state: StatusPanel): StructuredPanel {
   if (state.fastMode) segments.push(`⚡ fast ${state.fastMode}`);
   // Recovery/terminal reasons arrive in Action; keep them visible without a field.
   const reason = state.state === "Waiting" || state.state === "Failed" || state.state === "Timed out"
+    || state.state === "Interrupted"
     ? state.action : undefined;
   return { ...panel,
     fields: panel.fields.filter(field => field.name !== "Action"),

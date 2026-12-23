@@ -197,6 +197,7 @@ import { CATALOG_MAX_CONTEXT_TOKENS } from "../catalog-evidence.js";
 import {
   discoverAgyLs,
   subscribeToAgyStream,
+  type AgyStep,
   AgyStreamUnavailableError,
   SEAM_AGY_STDOUT_FALLBACK_META,
   waitForAgyConversationId,
@@ -1515,7 +1516,10 @@ class AgyAgent implements Agent {
     }
     if (persisted.cwd && persisted.cwd !== params.cwd) {
       const detail = `AGY session ${params.sessionId} belongs to cwd ${persisted.cwd}`;
-      throw RequestError.invalidParams(this.errorData("invalid_request", { details: detail }), detail);
+      // Nothing was sent. The controller starts fresh on session_cwd (#1302);
+      // an older one reports the invalid_request as before.
+      throw RequestError.invalidParams(this.errorData("invalid_request",
+        { details: detail, sourceKind: "session_cwd" }), detail);
     }
     const mcpServers = params.mcpServers?.length ? params.mcpServers : this.defaultMcpServers;
     const mcpHome = await prepareAgyMcpHome(params.sessionId, mcpServers, this.context.realGemini, this.context.mcpHomeRoot);
@@ -1874,6 +1878,7 @@ class AgyAgent implements Agent {
       detached: true,
       stdio: [useStdin ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    const turnStartedMs = Date.now();
     const proc = prepared.spawn();
     runRef.attach(proc, !!jsonSchema, useStdin, [
       sess.cwd,
@@ -1892,6 +1897,8 @@ class AgyAgent implements Agent {
     // exit, timeout and external cancellation abort all turn-owned IO.
     const cancelAbort = runRef.abort;
     let translator: AgyNativeTranslator | undefined;
+    const replies = new Map<number, string>();
+    const subagentImages = new Set<string>();
 
     try {
       const ls = await discoverAgyLs({
@@ -2025,6 +2032,9 @@ class AgyAgent implements Agent {
                 // replay consumers, but this live ACP path must never make an
                 // old trajectory step look like a response to the new prompt.
                 if (translated.delivery === "historical") continue;
+                const reply = (step.plannerResponse?.modifiedResponse ?? "").trim();
+                if (reply) replies.set(idx, reply);
+                for (const name of subagentImageNames(step, cid)) subagentImages.add(name);
                 for (const event of translated.events) {
                   await this.emitTranslatedEvent(event, heldText, heldThinking, sess.cwd);
                 }
@@ -2139,6 +2149,16 @@ class AgyAgent implements Agent {
       // Flush any text held back as a potentially-partial pattern.
       await this.flushHeld(params.sessionId, heldText, "agent_message_chunk", sess.cwd);
       await this.flushHeld(params.sessionId, heldThinking, "agent_thought_chunk", sess.cwd);
+      // A reply that attaches or links a picture has already chosen what to post.
+      if (!postsAnImage([...replies.values()].join("\n"))) {
+        const brain = path.join(this.context.agyHome, "brain", cid);
+        for (const name of subagentImages) {
+          const file = path.join(brain, name);
+          // Only a plain file written during this turn: not a link out, not an older picture.
+          const stat = await fs.lstat(file).catch(() => undefined);
+          if (stat?.isFile() && stat.mtimeMs >= turnStartedMs) await this.emitImageFile(params.sessionId, file);
+        }
+      }
       // Persist the new high-water mark so the next turn (or a restart) can
       // skip everything we've already emitted.
       if (sess.cascadeId && sess.maxStepIndex > skipUpTo) {
@@ -2304,6 +2324,11 @@ class AgyAgent implements Agent {
       }
       return;
     }
+    await this.emitImageFile(sessionId, imagePath);
+  }
+
+  private async emitImageFile(sessionId: string, imagePath: string): Promise<void> {
+    if (!this.conn) return;
     let data: string;
     try {
       const buf = await fs.readFile(imagePath);
@@ -2460,6 +2485,22 @@ interface InlineImageMatch {
   path: string;
   data: string;
   mimeType: string;
+}
+
+/** Images in this conversation's own folder that a subagent's message names. */
+function subagentImageNames(step: AgyStep, cascadeId: string): string[] {
+  if (step.type !== "CORTEX_STEP_TYPE_SYSTEM_MESSAGE") return [];
+  const content = (step.systemMessage as { agentMessage?: { content?: unknown } } | undefined)
+    ?.agentMessage?.content;
+  if (typeof content !== "string") return [];
+  const re = new RegExp(`/brain/${cascadeId}/([^/\\s"'\`()<>\\]]+\\.(?:png|jpe?g|gif|webp|svg))`, "gi");
+  return [...content.matchAll(re)].map((match) => match[1]!);
+}
+
+/** True when the reply itself posts an image. An embed posts only from an absolute path. */
+function postsAnImage(reply: string): boolean {
+  return /```seam-attach[^\n]*\n\s*[^\n]*\.(?:png|jpe?g|gif|webp|svg)[ \t]*(?:\n|$)/i.test(reply)
+    || /!\[[^\]]*\]\((?:file:\/\/)?\/[^)]*\.(?:png|jpe?g|gif|webp|svg)\)/i.test(reply);
 }
 
 /** Scan an agent message for `![label](path)` markdown image references.

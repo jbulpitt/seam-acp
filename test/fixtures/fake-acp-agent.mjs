@@ -70,11 +70,29 @@ process.stdin.on("data", (chunk) => {
         }
         fs.writeFileSync(process.env.FAKE_AGENT_WRITER_LOCK, JSON.stringify({ pid: process.pid, session: message.params.sessionId }));
       }
+      // claude-agent-acp's "not found", sent for a missing conversation and for an early Claude exit;
+      // or codex-acp 2.17.0's for a missing conversation.
+      if (process.env.FAKE_AGENT_NOT_FOUND === message.params.sessionId) {
+        const id = message.params.sessionId;
+        send({ id: message.id, error: process.env.FAKE_AGENT_NOT_FOUND_CODEX
+          ? { code: -32002, message: `Session not found: ${id}`, data: { sessionId: id } }
+          : process.env.FAKE_AGENT_NOT_FOUND_OLD
+          ? { code: -32002, message: `Resource not found: ${id}`, data: { uri: id } }
+          : { code: -32002, message: "Resource not found", data: { sessionId: id } } });
+        continue;
+      }
       if (process.env.FAKE_AGENT_MISSING_SESSION === message.params.sessionId) {
         const details = `no rollout found for session ${message.params.sessionId}`;
         process.stderr.write(`${details}\n`);
         setTimeout(() => send({ id: message.id,
           error: { code: -32603, message: "Internal error", data: { details } } }), 20);
+        continue;
+      }
+      if (process.env.FAKE_AGENT_SESSION_CWD && message.params.cwd !== process.env.FAKE_AGENT_SESSION_CWD) {
+        // AGY's refusal of a conversation from another folder, as its adapter shapes it.
+        const details = `AGY session ${message.params.sessionId} belongs to cwd ${process.env.FAKE_AGENT_SESSION_CWD}`;
+        send({ id: message.id, error: { code: -32602, message: "Invalid params",
+          data: { errorKind: "invalid_request", agentId: "codex", sourceKind: "session_cwd", details } } });
         continue;
       }
       if (process.env.FAKE_AGENT_LOAD_FAILURE && fs.existsSync(process.env.FAKE_AGENT_LOAD_FAILURE)) {
@@ -91,6 +109,12 @@ process.stdin.on("data", (chunk) => {
           if (fs.existsSync(process.env.FAKE_AGENT_LOAD_GATE)) { clearInterval(timer); reply(); }
         }, 20);
       } else reply();
+    } else if (message.method === "session/status") {
+      send(process.env.FAKE_AGENT_STATUS === "saved" ? { id: message.id, result: { status: "saved" } }
+        : process.env.FAKE_AGENT_STATUS === "unsupported" ? { id: message.id,
+          error: { code: -32601, message: '"Method not found": session/status', data: { method: "session/status" } } }
+        : { id: message.id, error: { code: -32002, message: "Resource not found",
+          data: { sessionId: message.params.sessionId } } });
     } else if (message.method === "session/set_mode") {
       currentModeId = message.params.modeId;
       send({ id: message.id, result: {} });

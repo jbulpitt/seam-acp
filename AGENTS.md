@@ -105,7 +105,9 @@ hand-editing runtime state.
   `sessions.repo_path` or `channel-presets.json` cwd. Leftover `--symlink` is
   optional; the repo picker skips symlink dirs. Successful `--apply` writes a
   restart sentinel; the controller restarts promptly and running turns reattach.
-  `npm run redeploy` applies ordinary code changes.
+  `npm run redeploy` applies ordinary code changes. AGY conversations follow a
+  move only with `--vendor`, on the machine it runs on; AGY threads on other
+  hosts start fresh.
 - **Is the upstream down, or is it us?** MCP `service_status` — cached, instant,
   no network. Check it *before* debugging Seam when agent calls start failing.
   Read the two axes separately: `reportedStatus` is what the provider said,

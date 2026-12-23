@@ -35,7 +35,13 @@ export class BootAcquisitionExhaustedError extends Error {
   readonly acquisitionRecoveryExhausted = true;
 
   constructor(readonly attempts: number, cause: unknown) {
-    super(`boot recovery exhausted ${attempts} pre-prompt acquisition attempts: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    const kept = bootErrorClassification(cause)?.sourceKind === "session_kept";
+    const message = cause instanceof Error ? cause.message : String(cause);
+    // The thread shows a kept session's message, so the agent's stderr stays in `cause` and the log.
+    const spent = `boot recovery exhausted ${attempts} pre-prompt acquisition attempts: ${kept ? message.split("\n", 1)[0] : message}`;
+    super(kept
+      ? `Claude couldn't open this thread's saved conversation. Seam has kept it. Try again, or reset the thread to start fresh. (${spent})`
+      : spent, { cause });
     this.name = "BootAcquisitionExhaustedError";
   }
 }

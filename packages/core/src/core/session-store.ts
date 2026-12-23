@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { PresetRepository } from "../plugins/presets/repository.js";
 import { ContextBudgetStore } from "./context-budget-store.js";
 import { ActionCardStore } from "./action-cards/store.js";
-import { TurnAttemptStore, inboundAttemptId } from "./dispatch/attempt-store.js";
+import { TurnAttemptStore, inboundAttemptId, REPLACED_BY_NEWER_MESSAGE_REASON } from "./dispatch/attempt-store.js";
 import type { DispatchSpec } from "./dispatch/types.js";
 import { authorLabel, BATCH_SEPARATOR, mergeAuthors, parkedAuthors, quoteLabels, type TurnAuthor } from "./turn-authors.js";
 import { ScheduledOccurrenceStore } from "./scheduled-prompts/occurrence-store.js";
@@ -2675,7 +2675,7 @@ export class SessionStore {
         for (const old of this.db.prepare(`SELECT message_id FROM inbound_admissions
           WHERE platform=? AND channel_ref=? AND message_id<>? AND state IN ('pending','running') AND command_result_json IS NULL`)
           .all(input.platform, input.channelRef, input.messageId) as { message_id: string }[]) {
-          this.turnAttempts.cancel(inboundAttemptId(old.message_id));
+          this.turnAttempts.cancel(inboundAttemptId(old.message_id), REPLACED_BY_NEWER_MESSAGE_REASON);
         }
         this.db
           .prepare(
@@ -2692,20 +2692,20 @@ export class SessionStore {
 
   /** End one older message the way `admitInbound` does when a newer one replaces it. */
   supersedeInbound(messageId: string): void {
-    this.turnAttempts.cancel(inboundAttemptId(messageId));
+    this.turnAttempts.cancel(inboundAttemptId(messageId), REPLACED_BY_NEWER_MESSAGE_REASON);
     this.db.prepare(`UPDATE inbound_admissions SET state='completed', updated_utc=?
       WHERE message_id=? AND state IN ('pending','running') AND command_result_json IS NULL`)
       .run(new Date().toISOString(), messageId);
   }
 
-  cancelUnstartedUserBatches(platform: string, channelRef: string): number {
+  cancelUnstartedUserBatches(platform: string, channelRef: string, reason?: string): number {
     const ids = this.db.prepare(`SELECT id FROM turn_attempts
       WHERE state IN ('pending','active') AND prompt_started=0
         AND json_extract(spec_json,'$.kind')='parked'
         AND json_extract(spec_json,'$.target')=?
         AND COALESCE(json_extract(spec_json,'$.targetPlatform'),'discord')=?`)
       .all(channelRef, platform) as Array<{ id: string }>;
-    return ids.reduce((count, { id }) => count + Number(this.turnAttempts.cancel(id)), 0);
+    return ids.reduce((count, { id }) => count + Number(this.turnAttempts.cancel(id, reason)), 0);
   }
 
   hasUnstartedUserBatch(platform: string, channelRef: string): boolean {
@@ -2724,7 +2724,7 @@ export class SessionStore {
       }
       if (!this.admitInbound({ ...input, preemptive: true, userMessageAction: "interrupt" })) return null;
       const parked = this.deleteParkedByChannel(input.platform, input.channelRef);
-      this.cancelUnstartedUserBatches(input.platform, input.channelRef);
+      this.cancelUnstartedUserBatches(input.platform, input.channelRef, REPLACED_BY_NEWER_MESSAGE_REASON);
       return { parked };
     })();
   }

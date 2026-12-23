@@ -15,7 +15,7 @@ root. Automatic launches use that message as the first prompt and title.
 
 Every native thread inside that Space shares the same session. By default a new
 message waits for the running turn, as in Discord. In Interrupt mode, described
-below, it replaces that turn, whose card settles as cancelled. A top-level prompt gets top-level output; a native-thread prompt gets its status,
+below, it replaces that turn, whose card settles as Interrupted. A top-level prompt gets top-level output; a native-thread prompt gets its status,
 text and files in that thread. Each admitted prompt retains its own target
 through queuing, controller restart and bridge reattachment. Previously admitted
 work that has not been superseded recovers in admission order. Native-thread

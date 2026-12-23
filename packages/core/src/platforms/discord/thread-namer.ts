@@ -343,10 +343,16 @@ export interface ThreadNamerDeps {
   getThreadLiveState: (
     threadId: string
   ) => Promise<{ locked: boolean; archived: boolean } | undefined>;
-  renameThread: (threadId: string, name: string) => Promise<void>;
+  /** "recorded": `stored` is kept with this name and saved once it lands. "refused": no rename happened. */
+  renameThread: (threadId: string, name: string, stored?: NamePrefix) => Promise<void | "recorded" | "refused">;
+  /** This thread's rename has not landed yet. */
+  titlePending?: (threadId: string) => boolean;
   setNamePrefix: (sessionId: string, prefix: string | null) => void;
   logger: { warn(obj: unknown, msg?: string): void };
 }
+
+/** The prefix a session's thread name carries. */
+export type NamePrefix = { id: string; prefix: string | null };
 
 export interface ApplyThreadNameOptions {
   /** Newly-created thread whose current title is known to be an unprefixed base. */
@@ -364,6 +370,8 @@ export interface ApplyThreadNameResult {
     | "renamed"
     | "rebuilt"
     | "unchanged"
+    | "pending"
+    | "failed"
     | "unmanaged"
     | "roleless"
     | "opted_out"
@@ -430,11 +438,9 @@ export class ThreadNamer {
       config,
     });
     const nextName = joinThreadName(computed.prefix, base);
-    if (nextName !== current) await this.deps.renameThread(record.channelRef, nextName);
-    this.deps.setNamePrefix(record.id, computed.prefix);
-    record.namePrefix = computed.prefix;
+    if (!await this.retitle(record, current, nextName, computed.prefix)) return { status: "failed", name: nextName };
     return {
-      status: nextName === current ? "unchanged" : options.roleName ? "rebuilt" : "renamed",
+      status: this.orPending(record, nextName === current ? "unchanged" : options.roleName ? "rebuilt" : "renamed"),
       name: nextName,
       prefix: computed.prefix,
     };
@@ -450,8 +456,10 @@ export class ThreadNamer {
     const description = this.deps.describeConfig(record);
     const current = await this.deps.getThreadName(record.channelRef);
     if (description.disableThreadPrefix.value) {
-      if (current !== requested) await this.deps.renameThread(record.channelRef, requested);
-      return { status: current === requested ? "unchanged" : "renamed", name: requested };
+      if (current !== requested && await this.deps.renameThread(record.channelRef, requested) === "refused") {
+        return { status: "failed", name: requested };
+      }
+      return { status: this.orPending(record, current === requested ? "unchanged" : "renamed"), name: requested };
     }
     if (
       record.namePrefix === null ||
@@ -459,10 +467,8 @@ export class ThreadNamer {
       current === null ||
       stripStoredThreadPrefix(current, record.namePrefix) === null
     ) {
-      if (current !== requested) await this.deps.renameThread(record.channelRef, requested);
-      this.deps.setNamePrefix(record.id, null);
-      record.namePrefix = null;
-      return { status: current === requested ? "unchanged" : "renamed", name: requested };
+      if (!await this.retitle(record, current, requested, null)) return { status: "failed", name: requested };
+      return { status: this.orPending(record, current === requested ? "unchanged" : "renamed"), name: requested };
     }
 
     const config = this.deps.getConfig();
@@ -475,14 +481,26 @@ export class ThreadNamer {
       config,
     });
     const nextName = joinThreadName(computed.prefix, requested);
-    if (current !== nextName) await this.deps.renameThread(record.channelRef, nextName);
-    this.deps.setNamePrefix(record.id, computed.prefix);
-    record.namePrefix = computed.prefix;
+    if (!await this.retitle(record, current, nextName, computed.prefix)) return { status: "failed", name: nextName };
     return {
-      status: current === nextName ? "unchanged" : "renamed",
+      status: this.orPending(record, current === nextName ? "unchanged" : "renamed"),
       name: nextName,
       prefix: computed.prefix,
     };
+  }
+
+  /** Rename if needed and record the prefix that goes with the name. False: refused, nothing recorded. */
+  private async retitle(record: ThreadNamerRecord, current: string | null, name: string, prefix: string | null): Promise<boolean> {
+    const outcome = name === current ? undefined
+      : await this.deps.renameThread(record.channelRef, name, { id: record.id, prefix });
+    if (outcome === "refused") return false;
+    if (outcome !== "recorded") this.deps.setNamePrefix(record.id, prefix);
+    record.namePrefix = prefix;
+    return true;
+  }
+
+  private orPending(record: ThreadNamerRecord, status: ApplyThreadNameResult["status"]): ApplyThreadNameResult["status"] {
+    return this.deps.titlePending?.(record.channelRef) ? "pending" : status;
   }
 
   /** Recompute a whole channel and compact each role group by creation order. */

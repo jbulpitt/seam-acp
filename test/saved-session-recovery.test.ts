@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { handoverProof, loadOutageProof, savedSessionHost, sessionGoneProof, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
+import { handoverProof, loadOutageProof, savedSessionHost, sessionGoneProof,
+  NOT_FOUND_SESSION, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 
 const executables = await prepareSessionExecutables();
@@ -28,6 +29,53 @@ describe("saved conversations survive load failures and settlement", () => {
     expect(result.afterPid).toBe(result.beforePid);
     expect(result.newSlot).toBe(result.slot);
   }, 20_000);
+
+  describe("Claude's \"Resource not found\" (#1308)", () => {
+    const acquire = (h: Awaited<ReturnType<typeof savedSessionHost>>) =>
+      (h.makeOrchestrator(h.makeRouter()) as any).acquireRecordedRuntime(h.record, "fixture-turn");
+
+    it.each([false, true])("starts fresh when session/status also says missing; oldWording=%s", async oldWording => {
+      const h = await savedSessionHost({ ...executables, notFound: { status: "missing", oldWording } });
+      try {
+        await acquire(h);
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe("replacement-conversation");
+        expect(h.notices.map(notice => notice.text)).toEqual([
+          "The saved conversation was missing, so a fresh conversation is starting without the earlier context."]);
+        expect((await h.requests()).filter(r => r.method === "session/status").map(r => r.params.sessionId))
+          .toEqual([NOT_FOUND_SESSION]);
+      } finally { await h.close(); }
+    }, 20_000);
+
+    // Claude exiting while it starts looks the same to the caller.
+    it.each([false, true])("keeps a stored conversation and retries the load; oldWording=%s", async oldWording => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const sleep = vi.fn(async (ms: number) => { vi.setSystemTime(Date.now() + ms); });
+      const h = await savedSessionHost({ ...executables, notFound: { status: "saved", oldWording }, recoverySleep: sleep });
+      try {
+        await expect(acquire(h)).rejects.toThrow(
+          /^Claude couldn't open this thread's saved conversation\..*Resource not found/s);
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe(NOT_FOUND_SESSION);
+        const requests = await h.requests();
+        expect(requests.filter(r => r.method === "session/status").length).toBeGreaterThan(1);
+        expect(requests.filter(r => r.method === "session/load").length).toBeGreaterThan(1);
+        expect(requests.filter(r => r.method === "session/new")).toEqual([]);
+        expect(h.notices.filter(notice => notice.text.includes("fresh conversation"))).toEqual([]);
+      } finally { await h.close(); }
+    }, 30_000);
+
+    it.each([
+      ["codex-acp 2.17.0", { codex: true }, "Session not found"],
+      ["a Claude wrapper from before session/status", { oldWording: true }, "Resource not found"],
+    ])("lets the agent's classifier start fresh on %s", async (_name, wording, cause) => {
+      const h = await savedSessionHost({ ...executables, notFound: { status: "unsupported", ...wording } });
+      try {
+        await acquire(h);
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe("replacement-conversation");
+        expect(h.notices.map(notice => notice.text)).toEqual([expect.stringContaining(cause)]);
+        expect((await h.requests()).filter(r => r.method === "session/status")).toHaveLength(1);
+      } finally { await h.close(); }
+    }, 20_000);
+  });
 
   describe("missing sessions", () => {
     let host: Awaited<ReturnType<typeof savedSessionHost>>;

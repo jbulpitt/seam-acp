@@ -77,3 +77,52 @@ describe.each(["Discord", "MCP"] as const)("%s bulk preview/result wording", tra
     expect(text).toContain("reset unconfirmed"); expect(text).toContain("saved true; runtime unverified");
   });
 });
+
+describe("bulk apply that outlasts the caller", () => {
+  async function started() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-bulk-results-")); dirs.push(dir);
+    const file = path.join(dir, "previews.json");
+    fs.writeFileSync(file, JSON.stringify([{ id: "preview", actor, origin: "origin",
+      request: { scope: "all", targetModel: "new" }, rows: [planned], notes: [] }]));
+    let finish!: (rows: BulkRow[]) => void; let fail!: (error: Error) => void;
+    const ports = { preview: vi.fn(), apply: vi.fn(() => new Promise<BulkRow[]>((done, refuse) => { finish = done; fail = refuse; })) };
+    const plugin = createThreadReconfigurePlugin(ports);
+    const warn = vi.fn();
+    await plugin.activate!({ storage: { path: () => file }, logger: { warn } } as never);
+    const call = async (name: string) => (await plugin.contributions.mcp!.find(c => c.descriptor.name === name)!.handle({
+      actor, threadId: "origin", args: { id: "preview" },
+    }, {} as never)).content.map(c => c.text).join("\n");
+    vi.useFakeTimers();
+    try {
+      const answer = call("apply_thread_reconfiguration");
+      await vi.advanceTimersByTimeAsync(10_000);
+      const early = await answer;
+      expect(early).toContain("Preview ID preview"); expect(early).toContain("Still applying");
+    } finally { vi.useRealTimers(); }
+    return { dir, warn, call, finish, fail, ports, saved: () => JSON.parse(fs.readFileSync(file, "utf8"))[0] };
+  }
+
+  it("answers with the id, then shows the results on the page", async () => {
+    const h = await started();
+    await expect(h.call("apply_thread_reconfiguration")).rejects.toThrow("has started");
+    h.finish([{ ...planned, status: "changed", saved: true, runtime: "next-acquisition" }]);
+    await vi.waitFor(() => expect(h.saved().result).toHaveLength(1));
+    const page = await h.call("thread_reconfiguration_page");
+    expect(page).toContain("Result preview"); expect(page).not.toContain("Still applying");
+    expect(h.ports.apply).toHaveBeenCalledTimes(1);
+  });
+  it("keeps the real cause when the background apply stops", async () => {
+    const h = await started();
+    const error = new Error("database is closed");
+    h.fail(error);
+    await vi.waitFor(async () => expect(await h.call("thread_reconfiguration_page")).toContain("Apply stopped: database is closed"));
+    expect(h.warn).toHaveBeenCalledWith({ err: error, preview: "preview" }, "bulk apply stopped");
+  });
+  it("logs results it could not save", async () => {
+    const h = await started();
+    fs.rmSync(h.dir, { recursive: true });
+    h.finish([{ ...planned, status: "changed", saved: true, runtime: "next-acquisition" }]);
+    await vi.waitFor(() => expect(h.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ preview: "preview" }), "bulk apply results not saved"));
+  });
+});

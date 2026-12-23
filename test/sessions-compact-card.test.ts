@@ -1111,6 +1111,7 @@ describe("#179 sessions:migrate exits", () => {
     await h.settle();
 
     expect(text(h.last())).toContain("Migrated Successfully");
+    expect(text(h.last())).not.toContain("timed out");
     // A migration rebinds the thread — there is nothing left to go Back to.
     expect(hasEnabledComponents(h.last().components)).toBe(false);
     expect(h.collector.stopped).not.toBeNull();
@@ -1127,6 +1128,7 @@ describe("#179 sessions:migrate exits", () => {
     await h.settle();
 
     expect(text(h.last())).toContain("Migrated Successfully");
+    expect(h.last().content).toContain("run `/seam info sessions` again");
     expect(hasEnabledComponents(h.last().components)).toBe(false);
   });
 

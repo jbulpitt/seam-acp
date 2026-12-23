@@ -97,6 +97,8 @@ export interface ConfigureThreadSuccess {
   confirmationPosted?: boolean;
   /** Filled by the platform presentation hook when an agent icon/name update was attempted. */
   threadIdentityUpdated?: boolean;
+  /** Discord is holding the rename; the title follows. */
+  threadTitlePending?: boolean;
   warnings: string[];
 }
 
@@ -170,7 +172,8 @@ export interface ThreadSessionControlDeps {
     compareAndSwapAcpSession: SessionStore["compareAndSwapAcpSession"];
   };
   router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
-    "applySavedRuntimeSelection" | "hasPendingRuntimeTransition" | "planRuntimeSpawn" | "bindRecordLocation"> & {
+    "applySavedRuntimeSelection" | "hasPendingRuntimeTransition" | "holdRuntimeTransition" | "planRuntimeSpawn" |
+    "bindRecordLocation"> & {
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
@@ -461,7 +464,17 @@ export class RuntimeTransition {
     }
 
     const snapshot: SessionRecord = { ...current };
-    const overlayBefore = this.deps.mutation.readThreadPresetEntry(threadPresetKey(current.platform, current.channelRef));
+    const overlayKey = threadPresetKey(current.platform, current.channelRef);
+    const overlayBefore = this.deps.mutation.readThreadPresetEntry(overlayKey);
+    const requeue = this.deps.router.holdRuntimeTransition(current.id);
+    // The restore's reload queues a switch back from a target the thread never ran on.
+    // Drop it, and compare against the original settings so a change made meanwhile applies.
+    const restoreOverlay = () => {
+      const restored = this.deps.mutation.restoreThreadPresetEntry(overlayKey, overlayBefore);
+      requeue();
+      this.queueSavedSelection(snapshot, before);
+      return restored;
+    };
     const desiredEffort = prepared.effort;
     const binding = { agentId: prepared.agent, location: before.location.value };
     const warnings: string[] = assessModelSelection(this.deps.modelCatalog, binding, prepared.model).verification === "unverified"
@@ -494,7 +507,9 @@ export class RuntimeTransition {
       if (!info?.sessionId) throw new Error("Fresh runtime did not report a session id.");
       const fresh = this.deps.store.get(current.id);
       if (!fresh) throw new Error("Calling session disappeared after migration.");
-      await this.deps.identityCommitted?.(fresh.id);
+      // Discord can hold a rename for minutes, so the manifest does not wait for the name.
+      void this.deps.identityCommitted?.(fresh.id).catch(err =>
+        journal.warn({ err, sessionId: fresh.id }, "thread name publication after self migration failed"));
       return {
         ok: true,
         record: fresh,
@@ -503,17 +518,18 @@ export class RuntimeTransition {
         effort: desiredEffort ?? "auto",
         newSessionId: info.sessionId,
         warnings,
-        restoreOverlay: () => this.deps.mutation.restoreThreadPresetEntry(
-          threadPresetKey(current.platform, current.channelRef), overlayBefore),
+        restoreOverlay,
       };
     } catch (err) {
       // A candidate runtime may already exist. Retire it before restoring the
       // old durable session so no process can keep writing stale target state.
       await this.retire(current.id, { clearStartFailure: true }).catch(() => {});
-      const restored = this.deps.mutation.restoreThreadPresetEntry(threadPresetKey(current.platform, current.channelRef), overlayBefore);
+      const restored = restoreOverlay();
       this.deps.store.upsert(snapshot, {
         source: "RuntimeTransition.commitSelfMigration", cause: `migration rollback: ${err instanceof Error ? err.message : String(err)}`,
       });
+      void this.deps.identityCommitted?.(current.id).catch(noticeErr =>
+        journal.warn({ err: noticeErr, sessionId: current.id }, "thread name publication after migration rollback failed"));
       return {
         ok: false,
         error: `${err instanceof Error ? err.message : String(err)}${restored.ok ? "" : ` Overlay rollback failed: ${restored.error}`}`,
@@ -984,12 +1000,15 @@ export class RuntimeTransition {
       model: describedBefore.model.value,
       location: describedBefore.location.value,
     };
+    const requeue = this.router.holdRuntimeTransition(record.id);
 
     const rollback = (cause: string): { acpRestored: boolean } => {
       const overlayRestored = this.configMutation.restoreThreadPresetEntry(
         threadPresetKey(channel.platform, channel.id),
         overlayBefore
       );
+      requeue();
+      this.queueSavedSelection(sessionBefore, describedBefore);
       this.store.upsert({ ...sessionBefore, updatedUtc: new Date().toISOString() });
       const now = this.store.get(sessionBefore.id) ?? sessionBefore;
       const described = this.router.describeConfig(now);

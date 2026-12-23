@@ -24,6 +24,7 @@ export * from "./model-fallback.js";
 export * from "./probe-process.js";
 export * from "./process-group.js";
 export * from "./fast-mode.js";
+export * from "./claude-project-slug.js";
 export * from "./session-manager.js";
 export * from "./attachment-staging.js";
 export * from "./agy-stream.js";

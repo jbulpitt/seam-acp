@@ -648,7 +648,7 @@ describe("queued-prompt card (#154)", () => {
     );
   });
 
-  it("keeps the prompt visible when the card is edited to Running / Cancelled", async () => {
+  it("keeps the prompt visible when the card is edited to Started / Cancelled", async () => {
     const { adapter, calls } = spyAdapter();
     const orch = makeOrch({ dataDir, adapter });
     await (orch as never as {
@@ -662,10 +662,10 @@ describe("queued-prompt card (#154)", () => {
         noticeMessageId: "m1",
         prompt: "rerun the ledger audit once the bridge is back",
       },
-      "▶️ Running now."
+      "▶️ Your waiting messages have started."
     );
     const panel = calls.editPanel[0]!.panel;
-    expect(panel.title).toBe("▶️ Running");
+    expect(panel.title).toBe("▶️ Started");
     expect(field(panel, "Prompt")?.value).toBe(
       "rerun the ledger audit once the bridge is back"
     );

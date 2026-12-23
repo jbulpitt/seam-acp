@@ -219,6 +219,7 @@ function harness(opts: {
     queueRuntimeTransition: resolution.queueRuntimeTransition.bind(resolution),
     applySavedRuntimeSelection: resolution.applySavedRuntimeSelection.bind(resolution),
     hasPendingRuntimeTransition: resolution.hasPendingRuntimeTransition.bind(resolution),
+    holdRuntimeTransition: resolution.holdRuntimeTransition.bind(resolution),
     planRuntimeSpawn: resolution.planRuntimeSpawn.bind(resolution),
     bindRecordLocation: resolution.bindRecordLocation.bind(resolution),
   });
@@ -587,7 +588,8 @@ describe("ThreadSessionControlService", () => {
     const result = await h.service.executeSelfMigration(h.target, prepared.migration);
 
     expect(result).toEqual({ ok: false, error: "replacement unavailable", cause: expect.any(Error) });
-    expect(h.records.get(h.target.id)).toEqual(h.target);
+    // Publishing the restored identity saves its thread prefix again.
+    expect(h.records.get(h.target.id)).toEqual({ ...h.target, namePrefix: "managed " });
     expect(h.threadPresets.has(h.target.channelRef)).toBe(false);
     expect(h.invalidated).toEqual([h.target.id, h.target.id]);
     expect(h.invalidationOptions[1]).toEqual({ clearStartFailure: true });

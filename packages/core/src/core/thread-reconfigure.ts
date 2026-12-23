@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
+import type { Logger } from "../lib/logger.js";
+import { mapLimit } from "./compaction/pipeline.js";
 import type { Config } from "../config.js";
 import type { ChatAdapter } from "../platforms/chat-adapter.js";
 import type { SessionStore } from "./session-store.js";
@@ -10,11 +12,12 @@ import type { SessionRecord } from "./types.js";
 
 const cause = (error: unknown) => error instanceof Error ? error.message : String(error);
 const same = isDeepStrictEqual;
+const PREVIEW_LOOKUPS = 5;
 
 /** Trusted controller facade. Plugins see projections and operations, never runtime owners. */
 export class ThreadReconfiguration implements BulkPorts {
   constructor(private readonly deps: {
-    config: Config; store: SessionStore; router: SessionRouter; adapter: ChatAdapter;
+    config: Config; store: SessionStore; router: SessionRouter; adapter: ChatAdapter; logger: Pick<Logger, "warn">;
     plan(): ConfigApplyPlan; runtime(): RuntimeTransition;
     allowed(actor: Actor, parent: string): boolean;
     busy(ref: string): boolean;
@@ -46,15 +49,19 @@ export class ThreadReconfiguration implements BulkPorts {
       disableThreadPrefix: described.disableThreadPrefix.value, fastMode: described.fastMode.value };
   }
 
+  /** The selectors Seam can answer without asking Discord. */
+  private matchesStored({ identity, preset }: Pick<BulkSnapshot, "identity" | "preset">, request: BulkRequest) {
+    return (request.agent === undefined || identity.agent === request.agent)
+      && (request.model === undefined || identity.model === request.model)
+      && (request.role === undefined || identity.role === request.role)
+      && (request.preset === undefined || (preset?.id === request.preset
+        && preset.projectRef === (request.presetScope ?? null)));
+  }
   private matches(snapshot: BulkSnapshot, request: BulkRequest) {
     return (request.scope !== "guild" || snapshot.guildId === request.scopeId)
       && (request.scope !== "channel" || snapshot.parentId === request.scopeId)
-      && (request.agent === undefined || snapshot.identity.agent === request.agent)
-      && (request.model === undefined || snapshot.identity.model === request.model)
-      && (request.role === undefined || snapshot.identity.role === request.role)
-      && (request.name === undefined || snapshot.name.toLowerCase().includes(request.name.toLowerCase()))
-      && (request.preset === undefined || (snapshot.preset?.id === request.preset
-        && snapshot.preset.projectRef === (request.presetScope ?? null)));
+      && this.matchesStored(snapshot, request)
+      && (request.name === undefined || snapshot.name.toLowerCase().includes(request.name.toLowerCase()));
   }
   private async prepare(record: SessionRecord, before: BulkSnapshot, request: BulkRequest): Promise<BulkRow> {
     const input = { model: request.targetModel, effort: request.targetEffort,
@@ -91,21 +98,24 @@ export class ThreadReconfiguration implements BulkPorts {
     const parents = (await this.deps.adapter.configParentChannels()).filter(p => this.permitted(actor, p.id)
       && (request.scope !== "guild" || p.guildId === request.scopeId) && (request.scope !== "channel" || p.id === request.scopeId));
     const allowed = new Set(parents.map(p => p.id));
-    const rows: BulkRow[] = []; const notes: string[] = [];
-    for (const record of this.deps.store.listSessionsUncapped()) {
-      if (record.platform !== "discord" || !record.parentRef || !allowed.has(record.parentRef)) continue;
+    const records = this.deps.store.listSessionsUncapped().filter(record =>
+      record.platform === "discord" && !!record.parentRef && allowed.has(record.parentRef));
+    const found = await mapLimit(records, PREVIEW_LOOKUPS, async (record): Promise<{ row?: BulkRow; note?: string }> => {
       try {
+        if (!this.matchesStored({ identity: this.identity(record), preset: this.deps.store.presets.getApplication(record.id) }, request)) return {};
         const before = await this.snapshot(record);
-        if (!before) { notes.push(`${record.channelRef}: gone or not a thread`); continue; }
+        if (!before) return { note: `${record.channelRef}: gone or not a thread` };
         // A moved thread must not disclose its new metadata outside the selected authority.
-        if (!allowed.has(before.parentId)) { notes.push(`${record.channelRef}: parent changed`); continue; }
-        if (!this.matches(before, request)) continue;
+        if (!allowed.has(before.parentId)) return { note: `${record.channelRef}: parent changed` };
+        if (!this.matches(before, request)) return {};
         const live = await this.deps.adapter.getThreadLiveState?.({ platform: "discord", id: before.id });
         const skip = !live ? "liveness unknown" : live.archived ? "archived" 
           : this.deps.router.describeConfig(record).detached.value ? "detached" : this.busy(record) ? "busy/admitted/recovering work" : undefined;
-        rows.push(skip ? { before, status: "skipped", reason: skip } : await this.prepare(record, before, request));
-      } catch (error) { notes.push(`${record.channelRef}: discovery incomplete: ${cause(error)}`); }
-    }
+        return { row: skip ? { before, status: "skipped", reason: skip } : await this.prepare(record, before, request) };
+      } catch (error) { return { note: `${record.channelRef}: discovery incomplete: ${cause(error)}` }; }
+    });
+    const rows = found.flatMap(f => f.row ? [f.row] : []);
+    const notes = found.flatMap(f => f.note ? [f.note] : []);
     notes.push("Bound managed Discord threads only; archived/detached excluded; quiet active threads included. Defaults and named presets are not changed. Preset means last explicit application; older provenance is UNKNOWN.");
     return { rows, notes };
   }
@@ -122,7 +132,9 @@ export class ThreadReconfiguration implements BulkPorts {
         }
         const current = await this.snapshot(record);
         const live = await this.deps.adapter.getThreadLiveState?.({ platform: "discord", id: before.id });
-        if (!current || !same(current, before) || !this.matches(current, plan.request)) {
+        // Seam's own late renames change names, so a name only counts when the request filters on it.
+        if (!current || !same(plan.request.name === undefined ? { ...current, name: before.name } : current, before)
+          || !this.matches(current, plan.request)) {
           results.push({ ...row, status: "skipped", saved: false, reason: "preview changed; preview again" }); continue;
         }
         if (!live || live.archived || this.deps.router.describeConfig(record).detached.value) {
@@ -157,7 +169,9 @@ export class ThreadReconfiguration implements BulkPorts {
         saved = true;
         const committed = this.deps.store.get(fresh.id)!;
         await this.deps.runtime().applySavedSelection(committed, described);
-        await this.deps.runtime().publishIdentity(committed);
+        // Discord can hold a rename for minutes, so the name follows on its own.
+        void this.deps.runtime().publishIdentity(committed).catch(err =>
+          this.deps.logger.warn({ err, session: committed.id }, "bulk thread name publication failed"));
         const pending = this.deps.router.hasPendingRuntimeTransition(committed.id);
         const runtime = pending ? undefined : this.deps.router.getRuntime(committed.id);
         const fallback = runtime?.getLastModelFallbackNotice();

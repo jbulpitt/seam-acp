@@ -106,7 +106,7 @@ describe.each(["discord", "google-chat"])("%s user-message queue and explicit in
   it("appends to an idle batch while its claim is waiting, then admits it only once", async () => {
     const h = await fixture(platform), preparing = deferred(), release = deferred();
     h.output.editPanel.mockImplementation(async (_ref: unknown, panel: any) => {
-      if (panel.title === "▶️ Running") { preparing.resolve(); await release.promise; }
+      if (panel.title === "▶️ Started") { preparing.resolve(); await release.promise; }
     });
     try {
       await h.command("q1", "queue", "first"); await preparing.promise;
@@ -137,7 +137,7 @@ describe.each(["discord", "google-chat"])("%s user-message queue and explicit in
   it("interrupt wins against an idle batch preparing to drain", async () => {
     const h = await fixture(platform), preparing = deferred(), release = deferred();
     h.output.editPanel.mockImplementation(async (_ref: unknown, panel: any) => {
-      if (panel.title === "▶️ Running") { preparing.resolve(); await release.promise; }
+      if (panel.title === "▶️ Started") { preparing.resolve(); await release.promise; }
     });
     try {
       await h.command("q", "queue", "DO_NOT_RUN"); await preparing.promise;

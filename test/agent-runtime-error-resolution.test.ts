@@ -5,7 +5,7 @@ import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { ReauthParked } from "../packages/core/src/core/reauth-negotiation.js";
 import type { ClaudeCredentialFacts } from "../packages/core/src/core/claude-oauth-contention.js";
 import { DEFAULT_ERROR_RULES } from "../packages/core/src/core/error-resolution-rules.js";
-import { isRetryableBootAcquisitionError } from "../packages/core/src/core/dispatch/acquisition-phase.js";
+import { BootAcquisitionExhaustedError, isRetryableBootAcquisitionError } from "../packages/core/src/core/dispatch/acquisition-phase.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
 import { fastProviderRetryClock } from "./helpers/provider-retry-clock.js";
 
@@ -186,10 +186,12 @@ describe("#441 real runtime boundary to pure resolver (no providers)", () => {
     const agentId = "claude-office";
     const { runtime, logger, prompt } = fixture(original, error => classifyClaudeError(error, agentId), agentId);
     const load = vi.fn().mockRejectedValue(original);
-    Object.assign(runtime, { connection: { loadSession: load, prompt },
+    const request = vi.fn().mockRejectedValue(new RequestError(-32002, "Resource not found", { sessionId }));
+    Object.assign(runtime, { connection: { loadSession: load, prompt, request },
       stderrRing: ["synthetic resume diagnostics"] });
     const thrown = await runtime.loadSession({ sessionId, cwd: "/fixture" }).catch(error => error);
     expect(load).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId, cwd: "/fixture" }));
+    expect(request).toHaveBeenCalledExactlyOnceWith("session/status", { sessionId });
     expect(prompt).not.toHaveBeenCalled();
     expect(thrown).toMatchObject({ code: -32002, cause: original,
       data: { uri: sessionId, errorKind: "session_gone", agentId } });
@@ -203,8 +205,53 @@ describe("#441 real runtime boundary to pure resolver (no providers)", () => {
     });
     expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({
       agentId, operation: "session/load", errorKind: "session_gone", errorCode: -32002,
-      errorMessage: original.message, errorData: { uri: sessionId },
+      errorMessage: original.message, errorData: expect.objectContaining({ uri: sessionId }),
     }), "adapter error classified");
+  });
+
+  it("keeps the conversation when session/status fails", async () => {
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    const original = RequestError.resourceNotFound(sessionId);
+    const { runtime } = fixture(original, classifyClaudeError);
+    const request = vi.fn().mockRejectedValue(new RequestError(-32603, "Internal error", { details: "EACCES" }));
+    Object.assign(runtime, { connection: { loadSession: vi.fn().mockRejectedValue(original), request } });
+    const thrown = await runtime.loadSession({ sessionId, cwd: "/fixture" }).catch(error => error);
+    expect(request).toHaveBeenCalledExactlyOnceWith("session/status", { sessionId });
+    expect(readErrorClassification(thrown)).toMatchObject({ errorKind: "unclassified", sourceKind: "session_kept" });
+    expect(isRetryableBootAcquisitionError(thrown)).toBe(true);
+  });
+
+  it("leaves the agent's stderr out of the message for a kept conversation", async () => {
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    const original = RequestError.resourceNotFound(sessionId);
+    const { runtime } = fixture(original, classifyClaudeError);
+    Object.assign(runtime, { stderrRing: Array.from({ length: 40 }, (_, i) => `stderr line ${i} ${"x".repeat(200)}`),
+      connection: { loadSession: vi.fn().mockRejectedValue(original),
+        request: vi.fn().mockResolvedValue({ status: "saved" }) } });
+    const thrown = await runtime.loadSession({ sessionId, cwd: "/fixture" }).catch(error => error);
+    expect(thrown.message.length).toBeGreaterThan(3000);
+    const exhausted = new BootAcquisitionExhaustedError(6, thrown);
+    expect(exhausted.message).toContain(original.message);
+    expect(exhausted.message).not.toContain("agent stderr");
+    expect(exhausted.message.length).toBeLessThan(400);
+    expect(exhausted.cause).toBe(thrown);
+  });
+
+  const missingId = "11111111-2222-4333-8444-555555555555";
+  it.each([
+    ["Claude's old wording", "claude", classifyClaudeError, RequestError.resourceNotFound(missingId), "session_gone"],
+    ["Claude's new wording", "claude", classifyClaudeError,
+      new RequestError(-32002, "Resource not found", { sessionId: missingId }), "unclassified"],
+    ["Codex's wording", "codex", classifyCodexError,
+      new RequestError(-32002, `Session not found: ${missingId}`, { sessionId: missingId }), "session_gone"],
+  ])("leaves %s to the agent's classifier without session/status", async (_name, agentId, classify, original, errorKind) => {
+    const { runtime } = fixture(original, classify, agentId);
+    const request = vi.fn().mockRejectedValue(RequestError.methodNotFound("session/status"));
+    Object.assign(runtime, { connection: { loadSession: vi.fn().mockRejectedValue(original), request } });
+    const thrown = await runtime.loadSession({ sessionId: missingId, cwd: "/fixture" }).catch(error => error);
+    expect(request).toHaveBeenCalledExactlyOnceWith("session/status", { sessionId: missingId });
+    expect(readErrorClassification(thrown)).toMatchObject({ errorKind, agentId });
+    expect(readErrorClassification(thrown)!.sourceKind).not.toBe("session_kept");
   });
 
   it("leaves a successful prompt unchanged and emits no failure metric", async () => {

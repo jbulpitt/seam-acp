@@ -1,4 +1,4 @@
-import type { TurnAttempt } from "./dispatch/attempt-store.js";
+import { REPLACED_BY_NEWER_MESSAGE_REASON, type TurnAttempt } from "./dispatch/attempt-store.js";
 import type { TurnState } from "./types.js";
 import { isStatelessHandoffWorker } from "./dispatch/types.js";
 
@@ -34,6 +34,9 @@ export function projectAttemptCard(
 
   if (latest.state === "cancelled") {
     const reason = latest.outcome?.error;
+    if (reason === REPLACED_BY_NEWER_MESSAGE_REASON) {
+      return { state: "Interrupted", action: "Stopped for a newer message" };
+    }
     return {
       state: "Failed",
       action: reason && reason !== "cancelled by operator"

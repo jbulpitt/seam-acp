@@ -4307,8 +4307,8 @@ export class Orchestrator {
     // elicitation during agent setup can still be safely attributed. The
     // existing finally below clears it even if runtime startup fails.
     this.turnAnswerers.delete(record.channelRef);
-    if (msg.authors) this.setTurnAuthors(record.channelRef, msg.messageId ?? "", msg.authors);
-    else if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
+    const turnAuthors = msg.authors ?? (msg.authorId ? [{ id: msg.authorId, name: msg.authorName ?? null }] : undefined);
+    if (turnAuthors) this.setTurnAuthors(record.channelRef, msg.messageId ?? "", turnAuthors);
     const waitForHost = async (): Promise<void> => {
       const action = status.action;
       await this.waitForTurnHost(liveMarkerId, described.location.value, undefined, async () => {
@@ -4680,11 +4680,6 @@ export class Orchestrator {
         this.config.SPEAKER_IDENTITY_ENABLED && authorId && authorId !== UNKNOWN_AUTHOR_ID && !shared
           ? { id: authorId, name: msg.authorName ?? "" }
           : undefined;
-      // The config gate uses this optional speaker ID, not author attribution.
-      if (!msg.authors) {
-        if (speaker) this.currentSpeakerIds.set(record.channelRef, speaker.id);
-        if (msg.authorId) this.currentAuthorIds.set(record.channelRef, msg.authorId);
-      }
       const secretFiles = await listThreadSecrets(this.config.DATA_DIR, channel.id).catch(() => []);
       const extraRules = [...riders, ...secretHarnessRules(secretFiles), ...(shared ? [sharedTurnRule(msg.authors!)] : [])];
       // Give the preamble current identity instead of stale conversation history.
@@ -20262,7 +20257,7 @@ export class Orchestrator {
     if (record.id.startsWith("dispatch:")) {
       return this.store.turnAttempts.get(record.id.slice("dispatch:".length))?.spec;
     }
-    const active = this.activeLiveDispatch.get(record.channelRef);
+    const active = this.activeLiveDispatch.get(this.queueChannelRef(record.channelRef, record.platform));
     if (active) return this.store.turnAttempts.get(active)?.spec;
     // Adopted bridge turns keep their origin in the frozen attempt.
     return this.reattachedTurn(record.channelRef)?.spec;
@@ -20273,7 +20268,7 @@ export class Orchestrator {
       throw new Error("tts_attach requires a turn with a bound ACP session.");
     }
     const explicit = caller.sessionId.startsWith("dispatch:") ? caller.sessionId.slice("dispatch:".length)
-      : this.activeLiveDispatch.get(caller.threadId);
+      : this.activeLiveDispatch.get(this.queueChannelRef(caller.threadId, caller.platform));
     const matches = explicit ? [this.store.turnAttempts.get(explicit)].filter((a): a is TurnAttempt => Boolean(a))
       : [...this.store.turnAttempts.list("active"), ...this.store.turnAttempts.list("suspended")].filter(a =>
         a.spec.target === caller.threadId && a.acpSessionId === caller.acpSessionId && a.promptStarted);
@@ -20293,7 +20288,7 @@ export class Orchestrator {
     const current = this.store.get(caller.id);
     // Refuse responder inheritance from a replaced session; dispatch still works.
     if (!current || current.acpSessionId !== caller.acpSessionId) return undefined;
-    const active = this.activeLiveDispatch.get(caller.channelRef);
+    const active = this.activeLiveDispatch.get(this.queueChannelRef(caller.channelRef, caller.platform));
     if (active) {
       const attempt = this.store.turnAttempts.get(active);
       return attempt?.state === "active" && attempt.acpSessionId === caller.acpSessionId

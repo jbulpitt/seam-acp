@@ -248,6 +248,38 @@ describe("Google Chat stateful Space dispatch", () => {
         && request.data.thread?.name === "spaces/AAQ_LEGACY/threads/topic")).toBe(true);
     });
 
+  const running = async (spec: Partial<DispatchSpec>) => {
+    const h = await fixture(), gate = hold(); h.gates.set("RUNNING_TASK", gate);
+    await enqueueDispatchSpec(h.dir, { id: "running", target: h.b.channelRef, targetPlatform: "google-chat", prompt: "RUNNING_TASK",
+      session: "live", kind: "handoff", createdUtc: new Date().toISOString(), ...spec }, h.store.turnAttempts);
+    const watcher = await h.watcher();
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
+    return { h, record: h.store.get(h.b.id)!, finish: async () => { gate.resolve(); await watcher.drain(); } };
+  };
+
+  it("keeps the responder of a running Chat dispatch", async () => {
+    const { h, record, finish } = await running({ responderUserId: "42" });
+    expect(h.host.dispatchResponderUserId(record)).toBe("42");
+    await finish();
+  });
+
+  it("refuses a choice card to a running Chat handoff", async () => {
+    const { h, record, finish } = await running({ originThreadRef: "AAQ_A", originPlatform: "google-chat" });
+    expect(await h.host.createChoice(record, { title: "Next", options: [{ label: "Continue", kind: "prompt", payload: "continue" }] }))
+      .toEqual({ ok: false, error: expect.stringContaining("Choice cards are unavailable") });
+    await finish();
+  });
+
+  it("limits a participant's own running turn with speaker identity off", async () => {
+    const h = await fixture(), gate = hold(); h.gates.set("PARTICIPANT_TASK", gate);
+    (h.host as any).config.SEAM_PARTICIPANT_USER_IDS = new Set(["42"]);
+    const run = h.inbound("PARTICIPANT_TASK");
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
+    expect(h.host.currentSpeaker(h.b.channelRef)).toBe("42");
+    gate.resolve(); await run;
+    expect(h.host.currentSpeaker(h.b.channelRef)).toBeUndefined();
+  });
+
   it("keeps a Chat collision's FIFO and product Cancel separate from Discord", async () => {
     const h = await fixture(), id = "123456789012345678";
     const discord = h.session(id, "discord"), chat = h.session(id);

@@ -252,8 +252,32 @@ async function adoptedCard() {
     text: cancelled ? "" : "recovered answer", stopReason: cancelled ? "cancelled" : "end_turn",
     finishedUtc: new Date().toISOString() });
   const panels = () => h.adapter.editPanel.mock.calls.map(call => (call as any[])[1]);
-  return { ...h, restarted, attempt, adoption, finish, panels };
+  return { ...h, restarted, attempt, adoption, finish, panels, child };
 }
+
+describe("#1363 prepared speech on a re-attached reply with no prose", () => {
+  it("posts the audio once, after the code block", async () => {
+    const h = await adoptedCard();
+    const posted: string[] = [];
+    h.adapter.sendMessage.mockImplementation(async (channel: any, text?: string) => {
+      posted.push(text!); return { channel, id: "code" };
+    });
+    Object.assign(h.adapter, { appendFile: vi.fn(async () => {}),
+      sendFile: vi.fn(async (channel: any, file: { filename: string }) => {
+        posted.push(file.filename); return { channel, id: "audio" };
+      }) });
+    h.store.turnAttempts.recordReplyAudio(h.store.turnAttempts.get(h.attempt.id)!, { requestKey: "clip",
+      acpSessionId: "recorded-acp", state: "prepared",
+      file: { filename: "speech.ogg", mimeType: "audio/ogg", dataBase64: "T2dnUw==" } });
+    h.child.emit("remoteRecoveryResult", { version: 1, submissionId: "adopted-submission",
+      acpSessionId: "recorded-acp", status: "completed", text: "```\ncode only\n```", stopReason: "end_turn",
+      finishedUtc: new Date().toISOString() });
+    await h.adoption;
+    await vi.waitFor(() => expect(h.store.turnAttempts.get(h.attempt.id)?.deliveryDone).toBe(true));
+    expect(posted).toEqual(["```\ncode only\n```", "speech.ogg"]);
+    expect(h.store.turnAttempts.get(h.attempt.id)?.replyAudio).toMatchObject({ state: "delivered", messageId: "audio" });
+  });
+});
 
 describe("#576 adopted status-card diagnosis", () => {
   it("finalizes the original card when an adopted turn is cancelled before its next heartbeat", async () => {

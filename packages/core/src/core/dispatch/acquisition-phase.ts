@@ -35,7 +35,10 @@ export class BootAcquisitionExhaustedError extends Error {
   readonly acquisitionRecoveryExhausted = true;
 
   constructor(readonly attempts: number, cause: unknown) {
-    super(`boot recovery exhausted ${attempts} pre-prompt acquisition attempts: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    const spent = `boot recovery exhausted ${attempts} pre-prompt acquisition attempts: ${cause instanceof Error ? cause.message : String(cause)}`;
+    super(bootErrorClassification(cause)?.sourceKind === "session_kept"
+      ? `Claude couldn't open this thread's saved conversation. Seam has kept it. Try again, or reset the thread to start fresh. (${spent})`
+      : spent, { cause });
     this.name = "BootAcquisitionExhaustedError";
   }
 }

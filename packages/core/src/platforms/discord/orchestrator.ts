@@ -5061,7 +5061,8 @@ export class Orchestrator {
       if (humanAttempt && humanOutcomeOwned && !humanDelivered) {
         await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
           ? GROK_DISABLED_MESSAGE : `The turn failed before its response was delivered.${
-          readErrorClassification(err)?.errorKind === "output_overflow" ? ` ${errMsg}` : ""
+          readErrorClassification(err)?.errorKind === "output_overflow"
+            || bootErrorClassification(err)?.sourceKind === "session_kept" ? ` ${errMsg}` : ""
         }`);
         // A captured successful output must remain deliverable even if a
         // later Discord/status operation failed.

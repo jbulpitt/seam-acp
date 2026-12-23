@@ -1054,12 +1054,16 @@ export class AgentRuntime {
         withTimeout(15_000, "session/status timed out"),
       ]);
     } catch (statusError) {
-      missing = (statusError as { code?: unknown }).code === -32002;
+      const status = (statusError as { code?: unknown }).code;
+      // No such method: this agent can't confirm, so its own classifier decides.
+      if (status === -32601) return;
+      missing = status === -32002;
       if (!missing) this.logger.warn({ err: statusError, sessionId }, "session/status failed; keeping the saved session");
     }
     attachErrorClassification(error as object, missing
       ? classified(this.profile.id, "session_gone", { details: message, sourceKind: "session_status" })
-      : unclassified(this.profile.id, "session/status did not report the saved session missing"));
+      : classified(this.profile.id, "unclassified",
+        { details: "session/status did not report the saved session missing", sourceKind: "session_kept" }));
   }
 
   private async loadSessionUnclassified(opts: Parameters<AgentRuntime["loadSession"]>[0]): Promise<SessionInfo> {

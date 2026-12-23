@@ -531,6 +531,9 @@ describe("#1365 text either side of a tool call", () => {
   const copilotSubagentTool = update({ sessionUpdate: "tool_call", toolCallId: "child", title: "run",
     kind: "execute", status: "pending", rawInput: { command: "run" },
     _meta: { "github.com/copilot": { agentId: "agent-id" } } });
+  const copilotSubagentSay = update({ sessionUpdate: "agent_message_chunk", messageId: "child-message",
+    content: { type: "text", text: "from the subagent" },
+    _meta: { "github.com/copilot": { agentId: "agent-id" } } });
 
   it.each([
     ["has none", [say("Calling it."), tool, say("Done.")], "Calling it.\n\nDone."],
@@ -539,6 +542,8 @@ describe("#1365 text either side of a tool call", () => {
     ["split by the provider", [say("Half a sen"), say("tence.")], "Half a sentence."],
     ["is being written while a Claude subagent runs a tool", [say("Half a sen"), subagentTool, say("tence.")], "Half a sentence."],
     ["is being written while a Copilot subagent runs a tool", [say("Half a sen"), copilotSubagentTool, say("tence.")], "Half a sentence."],
+    ["has a Copilot subagent's text arriving inside it", [say("Half a sen"), copilotSubagentSay, say("tence.")], "Half a sentence."],
+    ["follows a tool call and a Copilot subagent's text", [say("Calling it."), tool, copilotSubagentSay, say("Done.")], "Calling it.\n\nDone."],
     ["starts with the tool", [tool, say("Done.")], "Done."],
   ])("when the text %s", (_name, frames, reply) => {
     const h = harness();
@@ -550,5 +555,11 @@ describe("#1365 text either side of a tool call", () => {
       .filter(row => row.sessionUpdate === "agent_message_chunk").map(row => row.content.text).join("");
     expect(heard).toBe(reply);
     expect(h.results[0]!.text).toBe(reply);
+  });
+
+  it("drops a Copilot subagent's text outside an armed turn too", () => {
+    const h = harness();
+    expect(h.recovery.observeOutput(4, copilotSubagentSay).forward).toBeNull();
+    expect(h.recovery.observeOutput(4, say("Mine.")).forward).toBe(say("Mine."));
   });
 });

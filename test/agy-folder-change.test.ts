@@ -45,6 +45,8 @@ async function fixture(agent: string) {
   const makeRouter = () => {
     const router = new SessionRouter({ store, logger, profiles: [profile], modelCatalog: fixtureModelCatalog([profile]),
       defaultAgentId: agent, defaultModel: MODEL, defaultCwd: root,
+      // As the bridge reports it: the harness is what keeps a renamed agent's id through a save.
+      profileMetadata: () => ({ displayName: agent, defaultModel: MODEL, sessionManagement: null, harness: "agy" }),
       seamMcp: localBridgeWiring(profile, workspace) });
     routers.push(router);
     return router;

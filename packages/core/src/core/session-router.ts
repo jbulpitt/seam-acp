@@ -1018,6 +1018,17 @@ export class SessionRouter {
     }
   }
 
+  /** Take before a change that may be rolled back; the result puts the queued change back as it was. */
+  holdRuntimeTransition(sessionId: string): () => void {
+    const held = this.pendingRuntimeTransitions.get(sessionId);
+    const copy = held && { ...held };
+    delete copy?.applying;
+    return () => {
+      if (copy) this.pendingRuntimeTransitions.set(sessionId, copy);
+      else this.pendingRuntimeTransitions.delete(sessionId);
+    };
+  }
+
   /** Apply committed settings after the target's FIFO becomes idle, before reuse or rebuild. */
   async applyPendingRuntimeTransition(sessionId: string): Promise<void> {
     const pending = this.pendingRuntimeTransitions.get(sessionId);

@@ -88,6 +88,13 @@ process.stdin.on("data", (chunk) => {
           error: { code: -32603, message: "Internal error", data: { details } } }), 20);
         continue;
       }
+      if (process.env.FAKE_AGENT_SESSION_CWD && message.params.cwd !== process.env.FAKE_AGENT_SESSION_CWD) {
+        // AGY's refusal of a conversation from another folder, as its adapter shapes it.
+        const details = `AGY session ${message.params.sessionId} belongs to cwd ${process.env.FAKE_AGENT_SESSION_CWD}`;
+        send({ id: message.id, error: { code: -32602, message: "Invalid params",
+          data: { errorKind: "invalid_request", agentId: "codex", sourceKind: "session_cwd", details } } });
+        continue;
+      }
       if (process.env.FAKE_AGENT_LOAD_FAILURE && fs.existsSync(process.env.FAKE_AGENT_LOAD_FAILURE)) {
         process.stderr.write("native thread/resume failed: fixture load outage\n");
         setTimeout(() => send({ id: message.id,

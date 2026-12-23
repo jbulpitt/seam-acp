@@ -1545,9 +1545,12 @@ export class SessionRouter {
       Date.parse(record.updatedUtc), retained,
       capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined);
     const current = this.describeConfig(record);
-    if (started && (started.agent !== current.agent.value || started.location !== current.location.value
+    const startedCwd = started?.cwd || current.cwd.value;
+    const cwdChanged = startedCwd !== current.cwd.value;
+    if (started && (cwdChanged || started.agent !== current.agent.value || started.location !== current.location.value
       || started.model !== current.model.value || started.effort !== (current.effort.value ?? ""))) {
       const before = { ...current,
+        cwd: { ...current.cwd, value: startedCwd },
         agent: { ...current.agent, value: started.agent },
         location: { ...current.location, value: started.location },
         model: { ...current.model, value: started.model },
@@ -1559,7 +1562,8 @@ export class SessionRouter {
         if (saved.acpSessionId && saved.acpSessionId !== acpSessionId) {
           await this.invalidate(record.id, { clearAcpSession: false });
         } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange);
-      });
+      // The attempt does not say whether a folder save kept the conversation, so keep it.
+      }, { cwdChanged, keepSessionOnCwdChange: true });
     }
     if (capabilities?.sessionId !== acpSessionId) {
       this.logger.warn({ sessionId: record.id, acpSessionId },

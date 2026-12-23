@@ -36,6 +36,8 @@ export async function savedSessionHost(options: {
   /** What a gated prompt says once released. */
   finalText?: string;
   sessionGone?: boolean;
+  /** Refuse a load from any folder but the first one, as AGY does. */
+  folderBound?: boolean;
   /** A "not found" load answer, with what `session/status` then says. Claude's
    * wording and classifier unless `codex`. */
   notFound?: { status: "saved" | "missing" | "unsupported"; oldWording?: boolean; codex?: boolean };
@@ -142,6 +144,7 @@ export async function savedSessionHost(options: {
       ...(options.authToolFirst ? { FAKE_AGENT_AUTH_TOOL_FIRST: "1" } : {}),
       ...(options.connectionFailure ? { FAKE_AGENT_CONNECTION_FAILURE: connectionFailure } : {}),
       ...(options.writerLock ? { FAKE_AGENT_WRITER_LOCK: path.join(root, "session.writer") } : {}),
+      ...(options.folderBound ? { FAKE_AGENT_SESSION_CWD: root } : {}),
       ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}),
       ...(options.notFound ? { FAKE_AGENT_NOT_FOUND: NOT_FOUND_SESSION, FAKE_AGENT_STATUS: options.notFound.status,
         ...(options.notFound.oldWording ? { FAKE_AGENT_NOT_FOUND_OLD: "1" } : {}),

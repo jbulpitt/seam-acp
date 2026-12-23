@@ -7355,12 +7355,14 @@ export class Orchestrator {
       } catch (err) {
         assertCurrent();
         const classification = readErrorClassification(err);
-        if (classification?.errorKind === "session_gone") {
+        // The agent keeps this conversation in its old folder; it is not missing.
+        const otherFolder = classification?.sourceKind === "session_cwd";
+        if (classification && (classification.errorKind === "session_gone" || otherFolder)) {
           const lostSessionId = resumeSessionId ?? record.acpSessionId;
           const held = this.store.turnAttempts.get(attemptId);
           // A rebuild's history lives in that session; the parked notice carries this to the thread.
           if (held?.spec.kind === "migrate_self" && held.spec.rebuild && !held.promptStarted) {
-            throw new Error(`The rebuilt session \`${lostSessionId}\` no longer exists, so the manifest was not run ` +
+            throw new Error(`The rebuilt session \`${lostSessionId}\` ${otherFolder ? "belongs to another folder" : "no longer exists"}, so the manifest was not run ` +
               "without its history. Cancel this turn and send migrate_self with rebuild again", { cause: err });
           }
           const resolution = resolveError({ ...classification,
@@ -7369,11 +7371,13 @@ export class Orchestrator {
             "saved session is gone; recovering with fresh context");
           await this.adapter.sendMessage({ platform: record.platform, id: record.channelRef,
             ...(record.parentRef ? { parentId: record.parentRef } : {}) },
-          classification.sourceKind === "session_status"
+          otherFolder
+            ? `The saved conversation belongs to the old folder, so a fresh conversation is starting in the new folder without the earlier context.\nCause: ${classification.details}`
+            : classification.sourceKind === "session_status"
             ? "The saved conversation was missing, so a fresh conversation is starting without the earlier context."
             : `The agent reports that saved session \`${lostSessionId}\` no longer exists. Starting a fresh conversation without the earlier context.\nCause: ${classification.details ?? (err instanceof Error ? err.message : String(err))}`);
           // No prompt was submitted. Retire the failed acquisition and clear
-          // only the conversation the adapter definitively reported missing.
+          // only the conversation the adapter definitively cannot load here.
           await this.router.invalidate(record.id, { clearStartFailure: true });
           Object.assign(record, this.store.get(record.id), {
             acpSessionId: "", updatedUtc: new Date().toISOString(),

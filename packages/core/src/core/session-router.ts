@@ -46,7 +46,8 @@ import { planModelFallbacks, type ModelFallbackPlan } from "./model-fallback.js"
 import type { ModelMetadataStore } from "./model-metadata/store.js";
 import { matchesContextBudget, validContextUsage } from "./context-budget.js";
 import { acquireWithModelFallback, matchingModelAcquisition } from "./model-acquisition.js";
-import { executionIdentity, parseExecutionIdentity, type ExecutionIdentity } from "./dispatch/execution-identity.js";
+import { executionIdentity, parseExecutionIdentity } from "./dispatch/execution-identity.js";
+import type { ProcessStart } from "./process-start-store.js";
 
 export class DefaultAgentUnavailableError extends Error {
   constructor(message: string) {
@@ -1009,6 +1010,27 @@ export class SessionRouter {
       if (opts?.reload) pending.reload = true;
       if (opts?.cwdChanged) pending.keepSessionOnCwdChange = pending.keepSessionOnCwdChange !== false && opts.keepSessionOnCwdChange === true;
     }
+    if (opts?.cwdChanged) {
+      // A restart drops the queue; the process row keeps what this folder save chose.
+      const process = this.runningProcess(sessionId);
+      if (process) this.store.processStarts?.setFolderChoice(process.location, process.slot,
+        this.pendingRuntimeTransitions.get(sessionId)!.keepSessionOnCwdChange!);
+    }
+  }
+
+  private runningProcess(sessionId: string): { location: string; slot: number } | undefined {
+    const runtime = this.runtimes.get(sessionId);
+    const slot = runtime?.getSlot?.();
+    const location = runtime && this.runtimeLocations.get(runtime);
+    return slot !== undefined && location ? { location, slot } : undefined;
+  }
+
+  /** The running process now has the saved model and effort. */
+  noteLiveSelection(record: SessionRecord): void {
+    const process = this.runningProcess(record.id);
+    if (!process) return;
+    const now = this.describeConfig(record);
+    this.store.processStarts?.setSelection(process.location, process.slot, now.model.value, now.effort.value ?? "");
   }
 
   /** Apply committed settings after the target's FIFO becomes idle, before reuse or rebuild. */
@@ -1099,6 +1121,7 @@ export class SessionRouter {
       if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
         await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
       }
+      if (modelChanged || effortChanged) this.noteLiveSelection(record);
     }
   }
 
@@ -1461,10 +1484,14 @@ export class SessionRouter {
     return runtime;
   }
 
-  /** What a retained slot's turn was started with; saved settings may be newer. */
+  /** What a retained process was started with; saved settings may be newer. */
   private startedIdentity(record: SessionRecord, location: string, slot: number | undefined,
-    acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): ExecutionIdentity | null {
-    if (slot === undefined || !submissionId) return null;
+    acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): ProcessStart | null {
+    if (slot === undefined) return null;
+    const recorded = this.store.processStarts?.get(location, slot, acpSessionId);
+    if (recorded) return recorded;
+    // A process started before the record existed: only its turn's attempt knows.
+    if (!submissionId) return null;
     const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot, submissionId);
     if (!attempt || attempt.acpSessionId !== acpSessionId || attempt.spec.target !== record.channelRef) return null;
     const identity = parseExecutionIdentity(attempt.identity);
@@ -1553,8 +1580,8 @@ export class SessionRouter {
         if (saved.acpSessionId && saved.acpSessionId !== acpSessionId) {
           await this.invalidate(record.id, { clearAcpSession: false });
         } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange);
-      // The attempt does not say whether a folder save kept the conversation, so keep it.
-      }, { cwdChanged, keepSessionOnCwdChange: true });
+      // With no record of what the folder save chose, keep the conversation.
+      }, { cwdChanged, keepSessionOnCwdChange: started.keepSessionOnCwdChange ?? true });
     }
     if (capabilities?.sessionId !== acpSessionId) {
       this.logger.warn({ sessionId: record.id, acpSessionId },
@@ -1581,7 +1608,7 @@ export class SessionRouter {
    * are courtesy refusals, not sufficient alone. Throwaway runtimes must call
    * assertAgentAllowedForChannel directly when they cannot use this plan.
    */
-  planRuntimeSpawn(record: SessionRecord, retained = false, started?: ExecutionIdentity): RuntimeSpawnPlan {
+  planRuntimeSpawn(record: SessionRecord, retained = false, started?: ProcessStart): RuntimeSpawnPlan {
     if (this.store.needsAgyIdentityRebuild(record.id)) {
       throw new Error("Native restoration requires Discord reconstruction before this session can run");
     }
@@ -1811,6 +1838,7 @@ export class SessionRouter {
         catch (error) { child.detach(); throw error; }
       }
     }
+    const requested = this.describeConfig(record);
     const identity = { agentId: plan.agentId, location: plan.location, requestedModel: plan.model,
       effort: plan.effort, cwd: plan.cwd, acpSessionId: recovery?.resumeSessionId ?? record.acpSessionId };
     const matched = matchingModelAcquisition(this.store.readConfig(record).modelAcquisition, identity);
@@ -1874,6 +1902,10 @@ export class SessionRouter {
         this.store.upsert(updated, { source: "SessionRouter.startRuntime", cause: "acquired provider session" });
         Object.assign(record, updated);
       }
+      const slot = runtime.getSlot?.();
+      if (slot !== undefined) this.store.processStarts?.record(slot, sessionId, {
+        agent: plan.agentId, location: plan.location, model: requested.model.value,
+        effort: requested.effort.value ?? "", cwd: requested.cwd.value });
     } catch (error) {
       await runtime.dispose();
       throw error;

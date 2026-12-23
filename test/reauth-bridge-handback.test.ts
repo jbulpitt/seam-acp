@@ -163,4 +163,37 @@ describe("terminal auth recovery handback", () => {
       expect((await h.client.listSlots()).health.find(row => row.slot === slot)).toMatchObject({ alive: true, pid });
     } finally { await h.close(); }
   }, 20_000);
+
+  // The parked turn's slot link is gone; the process's own start record answers.
+  it("applies a folder saved before a sign-in park after a restart (#1302 case 2)", async () => {
+    const h = await savedSessionHost({ authFailure: true });
+    const previous = h.makeRouter();
+    const orch = h.makeOrchestrator(previous);
+    Object.assign((orch as any).adapter, {
+      sendChoiceCard: async (channel: unknown) => ({ channel, id: "auth-card" }), editChoiceCard: async () => {},
+    });
+    const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+      dataDir: h.root, logger: pino({ level: "silent" }), pollMs: 1_000_000 });
+    orch.setDispatchWatcher(watcher);
+    const id = "33333333-3333-4333-8333-333333333333";
+    const moved = path.join(h.root, "moved");
+    try {
+      await fs.mkdir(moved);
+      await watcher.start();
+      await enqueueDispatchSpec(h.root, { id, target: h.record.channelRef, session: "live", location: "fixture",
+        prompt: "ORIGINAL-1302", createdUtc: new Date().toISOString(), kind: "wake", reportBack: false }, h.store.turnAttempts);
+      await watcher.tick();
+      expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", acpSessionId: SAVED_SESSION });
+      expect(h.store.turnAttempts.get(id)?.remoteRecovery).toBeUndefined();
+      watcher.stop();
+      await previous.disposeAll();
+      h.reconnectController(true);
+
+      // Saved while the turn ran; the restart dropped its queue entry.
+      h.store.upsert({ ...h.store.get(h.record.id)!, repoPath: moved });
+      await h.makeRouter().getOrStartRuntime(h.store.get(h.record.id)!);
+      const loads = (await h.requests()).filter(row => row.method === "session/load");
+      expect(loads.at(-1)!.params).toMatchObject({ sessionId: SAVED_SESSION, cwd: moved });
+    } finally { watcher.stop(); await h.close(); }
+  }, 30_000);
 });

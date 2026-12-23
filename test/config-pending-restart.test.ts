@@ -651,3 +651,111 @@ it("starts a fresh conversation in a folder saved mid-reply when AGY refuses the
     expect(h.notices.map(row => row.text)).toContainEqual(expect.stringContaining("belongs to the old folder"));
   } finally { await f.close(); }
 }, 35_000);
+
+/** One turn that ends normally. `delegated` links its slot to an attempt, as a chat turn's is. */
+async function finishedTurn(delegated: boolean) {
+  const f = await restartFixture();
+  const { h } = f;
+  f.save("codex", "old", SAVED_SESSION);
+  const previous = f.makeRouter();
+  const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
+  const slot = runtime.getSlot()!;
+  let options: Parameters<typeof runtime.prompt>[2];
+  if (delegated) {
+    h.store.turnAttempts.registerOwner("original-controller");
+    const attempt = h.store.turnAttempts.claim({ id: "finished-original", target: h.record.channelRef,
+      targetPlatform: "discord", prompt: "held synthetic reply", session: "live", kind: "parked" },
+    executionIdentity({ agent: "codex", location: "fixture", model: "old", effort: "low", cwd: h.root,
+      config: h.store.get(h.record.id)!.configJson }), "original-controller");
+    h.store.turnAttempts.bind(attempt, SAVED_SESSION);
+    h.store.turnAttempts.startPrompt(attempt);
+    options = { onRemoteRecovery: binding => {
+      h.store.turnAttempts.recordRemoteRecovery(attempt, { ...binding, location: "fixture" });
+    }, onRemoteRecoveryReleased: binding => {
+      h.store.turnAttempts.releaseRemoteRecovery(attempt, { ...binding, location: "fixture" });
+    } };
+  }
+  const reply = runtime.prompt("held synthetic reply", [], options);
+  await vi.waitFor(async () => expect((await h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(1));
+  const finish = async () => {
+    await h.releasePrompt();
+    await reply;
+    await vi.waitFor(async () => expect((await h.slots.listSlots()).health
+      .find(row => row.slot === slot)?.outputAckedThrough ?? 0).toBeGreaterThan(0), { timeout: 5_000 });
+  };
+  const restart = async () => {
+    await previous.disposeAll();
+    h.reconnectController(true);
+    return f.makeRouter();
+  };
+  return { ...f, previous, slot, finish, restart };
+}
+
+// Settles whether a turn that ends normally loses the save too: its attempt keeps the slot link.
+it.each([true, false])(
+  "a model saved mid-reply applies after a normal finish and a restart (delegated: %s) (#1302)", async delegated => {
+    const f = await finishedTurn(delegated);
+    const { h } = f;
+    try {
+      f.save("codex", "new", SAVED_SESSION);
+      await f.finish();
+      const cold = await f.restart();
+      await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+      const spawn = h.commands.filter(row => row.type === "rpc" && row.method === "spawn").at(-1)!.params;
+      expect(spawn.model).toBe("new");
+      expect(h.store.get(h.record.id)?.acpSessionId).toBe("replacement-conversation");
+    } finally { await f.close(); }
+  }, 35_000);
+
+
+it("keeps a process with no start record and no attempt, as before the record existed", async () => {
+  const f = await finishedTurn(false);
+  const { h } = f;
+  try {
+    f.save("codex", "new", SAVED_SESSION);
+    await f.finish();
+    // What a process started by an older build looks like.
+    (h.store as any).db.prepare("DELETE FROM agent_process_starts").run();
+    const cold = await f.restart();
+    expect((await cold.getOrStartRuntime(h.store.get(h.record.id)!)).getSlot()).toBe(f.slot);
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
+  } finally { await f.close(); }
+}, 35_000);
+
+
+it("remembers across a restart that a folder save asked for a new conversation", async () => {
+  const f = await finishedTurn(false);
+  const { h } = f;
+  const moved = path.join(h.root, "moved");
+  try {
+    await fs.mkdir(moved);
+    f.threadPresets.set(h.record.channelRef, { location: "fixture", cwd: { value: moved } });
+    // The repo picker's save, made while the reply runs.
+    f.previous.queueRuntimeTransition(h.record.id, async () => {}, { cwdChanged: true, keepSessionOnCwdChange: false });
+    await f.finish();
+    const cold = await f.restart();
+    await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+    const opened = (await h.requests()).filter(row => row.method === "session/new");
+    expect(opened.at(-1)!.params).toMatchObject({ cwd: moved });
+  } finally { await f.close(); }
+}, 35_000);
+
+
+it("records a model applied to the running process", async () => {
+  const f = await finishedTurn(false);
+  const { h } = f;
+  try {
+    await f.finish();
+    const spy = vi.mocked(f.catalog.model);
+    const fixtureModel = spy.getMockImplementation()!;
+    spy.mockImplementation((binding, id) => {
+      const row = fixtureModel(binding, id);
+      return row ? { ...row, applicationMode: "live" } : null;
+    });
+    const before = f.previous.describeConfig(h.store.get(h.record.id)!);
+    f.save("codex", "new", SAVED_SESSION);
+    await f.previous.applySavedRuntimeSelection(h.store.get(h.record.id)!, before);
+    expect(h.store.processStarts.get("fixture", f.slot, SAVED_SESSION)).toMatchObject({ model: "new" });
+  } finally { await f.close(); }
+}, 35_000);
+

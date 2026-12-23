@@ -176,6 +176,7 @@ export interface ThreadSessionControlDeps {
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
     unregisteredAgentMessage?(agentId: string, fallback: string): string;
     getOrStartRuntime(record: SessionRecord): Promise<SessionControlRuntime>;
+    noteLiveSelection?(record: SessionRecord): void;
     invalidate(
       sessionId: string,
       opts?: SessionInvalidationOptions
@@ -899,6 +900,8 @@ export class RuntimeTransition {
         };
       }
     }
+
+    this.deps.router.noteLiveSelection?.(this.deps.store.get(target.id) ?? target);
 
     // Verify Fast on every fresh session; support can change with the model.
     if (reset.sessionReset && nextFastMode) {

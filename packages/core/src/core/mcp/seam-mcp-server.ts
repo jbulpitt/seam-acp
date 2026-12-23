@@ -771,7 +771,7 @@ const TOOLS = [
       properties: {
         thread: { type: "string", description: "Target thread id from threads()." },
         agent: { type: "string", description: "Optional registered agent id, or agent@host. A bare id keeps the current host." },
-        cwd: { type: "string", description: "Optional repo name relative to the bound host's workspace root, or absolute cwd. Uses the shared repo picker validation and thread overlay; explicit session cwd pins still win." },
+        cwd: { type: "string", description: "Optional repo name relative to the bound host's workspace root, or absolute cwd. Uses the shared repo picker validation and thread overlay, and replaces any session cwd pin." },
         model: { type: "string", description: "Optional model id. Unlisted ids pass unchanged for the provider to validate." },
         effort: {
           type: "string",

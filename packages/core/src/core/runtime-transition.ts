@@ -97,6 +97,8 @@ export interface ConfigureThreadSuccess {
   confirmationPosted?: boolean;
   /** Filled by the platform presentation hook when an agent icon/name update was attempted. */
   threadIdentityUpdated?: boolean;
+  /** Discord is holding the rename; the title follows. */
+  threadTitlePending?: boolean;
   warnings: string[];
 }
 
@@ -526,6 +528,8 @@ export class RuntimeTransition {
       this.deps.store.upsert(snapshot, {
         source: "RuntimeTransition.commitSelfMigration", cause: `migration rollback: ${err instanceof Error ? err.message : String(err)}`,
       });
+      void this.deps.identityCommitted?.(current.id).catch(noticeErr =>
+        journal.warn({ err: noticeErr, sessionId: current.id }, "thread name publication after migration rollback failed"));
       return {
         ok: false,
         error: `${err instanceof Error ? err.message : String(err)}${restored.ok ? "" : ` Overlay rollback failed: ${restored.error}`}`,

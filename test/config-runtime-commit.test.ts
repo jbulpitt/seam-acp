@@ -305,12 +305,16 @@ describe("a rolled-back switch keeps the thread's conversation", () => {
   it("still follows a channel change made while a rebuild was failing", async () => {
     const h = await fixture();
     const { run } = await stageMigration(h);
+    let published!: ReturnType<typeof vi.spyOn>;
     Object.assign(h.orchestrator, { reconstructSessionFromDiscord: async () => {
       expect(h.mutation.applyChannelOverlay({ channelId: channel.parentId, changes: { agent: "codex" }, actor }).ok).toBe(true);
+      // Watched from here, so only the rollback's publication counts.
+      published = vi.spyOn((h.orchestrator as any).identityEffects, "flush");
       throw new Error("rebuild failed");
     } });
 
     await expect(run(true)).rejects.toThrow(/rebuild failed/);
+    expect(published).toHaveBeenCalledWith(h.record().id);
     expect(await served(h)).toEqual(["codex", "fresh-codex", "fresh-codex"]);
   });
 

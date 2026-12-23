@@ -2517,7 +2517,8 @@ export class SeamMcpServer {
         : "runtime kept";
     const presentation = [
       outcome.confirmationPosted === false ? "confirmation card could not be posted" : null,
-      outcome.threadIdentityUpdated === false && (
+      outcome.threadTitlePending ? "thread title will follow when Discord allows it" : null,
+      !outcome.threadTitlePending && outcome.threadIdentityUpdated === false && (
         outcome.changes.agent.changed ||
         outcome.changes.model.changed ||
         outcome.changes.role.changed ||

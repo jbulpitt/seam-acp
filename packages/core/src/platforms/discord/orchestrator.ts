@@ -1273,7 +1273,7 @@ export class Orchestrator {
       if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
         this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
           `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
-          "Send the request again if you still want it.").catch(err =>
+          "Send the request again if you still want it.").then(() => undefined, err =>
           this.logger.warn({ err, attemptId: id }, "replaced parked-turn notice failed")));
       }
       // Prompted turns finalize after output; early settlements have no live finalizer.
@@ -2109,13 +2109,14 @@ export class Orchestrator {
   }
 
   private attemptFinishesUnaided(attempt: TurnAttempt): boolean {
+    const reason: string | null = attempt.stalledReason;
     if (attempt.state !== "suspended") return attempt.state !== "cancelled" && attempt.state !== "completed";
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The bridge still holds it, even while disconnected or silent.
     if (attempt.remoteRecovery) return true;
     const lookup = attempt.resumeLookupFailure;
     if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < 15 * 60_000;
-    return !attempt.stalledReason || attempt.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX);
+    return !reason || reason.startsWith(REAUTH_COMPLETED_PREFIX);
   }
 
   /** A cancelled turn frees its thread: close its admission and start what was waiting. */
@@ -16707,13 +16708,14 @@ export class Orchestrator {
           await this.adoptRemoteRecovery(a);
           continue;
         }
+        const reason: string | null = a.stalledReason;
         if (isAwaitingReauth(a.stalledReason)) continue;
         if (a.state !== "suspended") continue;
         const blocked = a.promptStarted && !enabled ? "automatic resume is off"
           : await this.checkAutomaticResumePreconditions(a, this.inboundMessage(row).channel);
         if (blocked !== "ok") {
           // An unreachable thread is retried by the lookup timer; the rest need a person.
-          if (blocked !== "unreachable" && (!a.stalledReason || a.stalledReason.startsWith(REAUTH_COMPLETED_PREFIX))) {
+          if (blocked !== "unreachable" && (!reason || reason.startsWith(REAUTH_COMPLETED_PREFIX))) {
             this.store.turnAttempts.markStalled(a.id, `not resumed after a restart (${blocked})`);
           }
           continue;

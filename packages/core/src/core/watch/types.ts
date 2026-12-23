@@ -74,6 +74,8 @@ export interface WatchEvent {
   /** Ledger correlation; null when unset. */
   correlationId: string | null;
   createdUtc: string;
+  /** Created by a restricted turn, so each firing runs as one. */
+  restricted?: boolean;
 }
 
 /** Caller-supplied shape for registering a watch. The store/orchestrator stamp

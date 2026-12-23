@@ -451,6 +451,8 @@ describe('dispatchInjectTurn: start indicator + live streaming ("card" style)', 
     const orch = makeOrch({ dataDir, rt, adapter });
     (orch as any).store.getByChannel = () => record();
     (orch as any).effectiveCwd = () => "/repo";
+    // A live schedule runs as its creator, read from the stored occurrence.
+    if (kind === "scheduled") (orch as any).store.scheduledOccurrences.get = () => ({ row: { createdBy: "owner" } });
     const publish = vi.spyOn(orch, "createChoice").mockResolvedValue({ ok: true, choiceId: "choice", messageId: "card" });
     const prompt = vi.spyOn(rt, "prompt");
     const result = await orch.dispatchInjectTurn(baseSpec({ kind, originThreadRef: "caller" }));

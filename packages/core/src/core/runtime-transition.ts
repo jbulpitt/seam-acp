@@ -505,7 +505,9 @@ export class RuntimeTransition {
       if (!info?.sessionId) throw new Error("Fresh runtime did not report a session id.");
       const fresh = this.deps.store.get(current.id);
       if (!fresh) throw new Error("Calling session disappeared after migration.");
-      await this.deps.identityCommitted?.(fresh.id);
+      // Discord can hold a rename for minutes, so the manifest does not wait for the name.
+      void this.deps.identityCommitted?.(fresh.id).catch(err =>
+        journal.warn({ err, sessionId: fresh.id }, "thread name publication after self migration failed"));
       return {
         ok: true,
         record: fresh,

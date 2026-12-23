@@ -141,6 +141,17 @@ describe("seeded migration transition", () => {
     expect(h.store.listConfigMutations()).toHaveLength(2);
   });
 
+  it("finishes a self migration while Discord still holds the thread rename", async () => {
+    const h = await fixture();
+    h.identityCommitted.mockImplementation(() => new Promise<void>(() => {}));
+    const record = h.store.get(h.record.id)!;
+    const staged = await h.runtime.prepareSelfMigration(record, { agent: "copilot", manifest: "continue" });
+    if (!staged.ok) throw new Error(staged.error);
+    expect(await h.runtime.executeSelfMigration(record, staged.migration))
+      .toMatchObject({ ok: true, agent: "copilot", newSessionId: "fresh-copilot" });
+    expect(h.identityCommitted).toHaveBeenCalledWith(h.record.id);
+  }, 2_000);
+
   it("honors a later saved agent change after the migrated selection", async () => {
     const h = await fixture();
     const running = h.warm.prompt("source turn");

@@ -34,7 +34,7 @@ const drain = async () => {
 async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", style: "full" | "simple" = "full",
   options: { armed?: boolean; queue?: boolean; disconnected?: boolean; adoptionUnavailable?: boolean;
     attached?: boolean; terminalResult?: "completed" | "failed"; activityAgeMs?: number;
-    watchdogSeconds?: number; hangProbe?: () => unknown; kind?: "handoff"; restricted?: boolean;
+    watchdogSeconds?: number; hangProbe?: () => unknown; kind?: "handoff"; restricted?: boolean; responderUserId?: string;
     /** Update types the previous controller had already read. */
     observed?: string[];
     stream?: { texts: string[]; delivered: number; visible?: number } } = {}) {
@@ -60,7 +60,8 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   store.turnAttempts.registerOwner("old-controller");
   const attempt = store.turnAttempts.claim({ id: "inbound-1", target: "thread",
     prompt: "work", session: "live", kind: source === "schedule" ? "scheduled" : options.kind ?? "parked", createdUtc: now,
-    ...(options.restricted ? { restricted: true } : {}) },
+    ...(options.restricted ? { restricted: true } : {}),
+    ...(options.responderUserId ? { responderUserId: options.responderUserId } : {}) },
   "identity", "old-controller", source);
   store.turnAttempts.bind(attempt, "acp");
   store.turnAttempts.bindStatusCard(attempt, { channelId: "thread", messageId: "card" });
@@ -1124,6 +1125,25 @@ describe("adopted turns across a bridge reconnect", () => {
     await finish(h);
   });
 
+  it("a re-attached batch lets each of its people answer the question", async () => {
+    const { h, record } = await people("inbound", null);
+    h.store.admitInbound({ messageId: "1", platform: "discord", channelRef: "thread", sessionRecordId: "discord:thread",
+      authorId: "42", authors: [{ id: "42", name: null }, { id: "44", name: null }], text: "work",
+      createdUtc: new Date().toISOString() });
+    Object.assign(h.adapter, {
+      sendElicitationCard: async (channel: unknown) => ({ channel, id: "question" }),
+      editElicitationCard: async () => {},
+    });
+    const elicitations = (h.orch as any).elicitations;
+    void elicitations.create(record, { mode: "form", sessionId: "acp", message: "Which one?",
+      requestedSchema: { type: "object", properties: { answer: { type: "string" } } } },
+    { requestId: 1, signal: new AbortController().signal });
+    await vi.waitFor(() => expect(h.store.listOpenElicitations()).toHaveLength(1));
+    expect(JSON.parse(h.store.listOpenElicitations()[0]!.requestCorrelation!).answerers).toEqual(["42", "44"]);
+    elicitations.detach();
+    await finish(h);
+  });
+
   it("a re-attached restricted dispatch stays restricted, and so does a wake it arms", async () => {
     const h = await setup("dispatch", "full", { kind: "handoff", restricted: true });
     await drain();
@@ -1142,6 +1162,13 @@ describe("adopted turns across a bridge reconnect", () => {
     const { h } = await people("dispatch", null, "handoff");
     expect(h.orch.currentAuthorId("thread")).toBeUndefined();
     expect(h.orch.currentSpeaker("thread")).toBeUndefined();
+    await finish(h);
+  });
+
+  it("a re-attached dispatch still names its caller's person for questions", async () => {
+    const h = await setup("dispatch", "full", { kind: "handoff", responderUserId: "42" });
+    await drain();
+    expect(h.orch.dispatchResponderUserId(h.store.get("discord:thread")!)).toBe("42");
     await finish(h);
   });
 

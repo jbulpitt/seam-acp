@@ -63,6 +63,28 @@ describe("evaluateWatch — file source (#60)", () => {
     expect(r.eventText).toContain("changed");
   });
 
+  it("fires on the first check for a file made after the watch (#1373)", async () => {
+    const p = path.join(dir, "build.done");
+    const w = makeWatch({ kind: "file", spec: p, createdUtc: new Date(Date.now() - 60_000).toISOString() });
+    fs.writeFileSync(p, "ok");
+    const r = await evaluateWatch(w, OFF);
+    expect(r.fired).toBe(true);
+    expect(r.eventText).toContain("was created or changed after this watch was made");
+  });
+
+  it("only takes a baseline for a file that predates the watch", async () => {
+    const p = path.join(dir, "old.txt");
+    fs.writeFileSync(p, "ok");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 60_000);
+      const r = await evaluateWatch(makeWatch({ kind: "file", spec: p }), OFF);
+      expect(r).toMatchObject({ fired: false, observed: expect.stringMatching(/^exists:/) });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not fire when the signature is unchanged", async () => {
     const p = path.join(dir, "steady.txt");
     fs.writeFileSync(p, "hello");

@@ -50,9 +50,19 @@ export function isCommandAllowed(spec: string, policy: WatchCommandPolicy): bool
   return policy.allowlist.some((c) => c.trim() === wanted);
 }
 
-/** Look at a path on another host: null when nothing is there, throws when the host could not look. */
-export type StatOnHost = (host: string, path: string) =>
-  Promise<{ size: number; mtimeMs: number; ageMs: number } | null>;
+/** A path's size, mtime and age; null when nothing is there. */
+type FileStat = { size: number; mtimeMs: number; ageMs: number } | null;
+
+/** Look at a path on another host. Throws when the host could not look. */
+export type StatOnHost = (host: string, path: string) => Promise<FileStat>;
+
+async function statHere(file: string): Promise<FileStat> {
+  const st = await stat(file).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
+    throw err;
+  });
+  return st && { size: st.size, mtimeMs: st.mtimeMs, ageMs: Date.now() - Math.max(st.mtimeMs, st.ctimeMs) };
+}
 
 const fileSignature = (st: { size: number; mtimeMs: number }): string =>
   `exists:${st.size}:${Math.floor(st.mtimeMs)}`;
@@ -60,8 +70,8 @@ const fileSignature = (st: { size: number; mtimeMs: number }): string =>
 /** `file` — existence / size / mtime change against the last observation. The
  *  first check establishes a baseline (records the signature, does not fire), so
  *  "wait for this file to appear/change" fires on the *next* differing check.
- *  On another host, a file newer than the watch fires on that first check: the
- *  host may have been unable to look when the watch was made. */
+ *  A file newer than the watch fires on that first check too: it arrived before
+ *  anything looked. */
 async function evalFile(watch: WatchEvent, statOnHost?: StatOnHost): Promise<WatchEvalResult> {
   const remote = !isLocalLocation(watch.host);
   const on = remote ? ` on ${watch.host}` : "";
@@ -70,18 +80,10 @@ async function evalFile(watch: WatchEvent, statOnHost?: StatOnHost): Promise<Wat
   let signature: string;
   let newerThanWatch = false;
   try {
-    if (remote) {
-      if (!statOnHost) throw new Error("no bridge hub");
-      const st = await statOnHost(watch.host!, watch.spec);
-      signature = st ? fileSignature(st) : "absent";
-      newerThanWatch = st !== null && st.ageMs < watchAgeMs;
-    } else {
-      const st = await stat(watch.spec).catch((err: NodeJS.ErrnoException) => {
-        if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
-        throw err;
-      });
-      signature = st ? fileSignature(st) : "absent";
-    }
+    if (remote && !statOnHost) throw new Error("no bridge hub");
+    const st = remote ? await statOnHost!(watch.host!, watch.spec) : await statHere(watch.spec);
+    signature = st ? fileSignature(st) : "absent";
+    newerThanWatch = st !== null && st.ageMs < watchAgeMs;
   } catch (err) {
     // Not "absent": nothing was seen, so the baseline stands.
     return {

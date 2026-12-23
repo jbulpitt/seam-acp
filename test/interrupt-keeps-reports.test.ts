@@ -296,6 +296,32 @@ describe.each(["discord", "google-chat"])("%s interrupt leaves waiting reports i
       .toEqual(REPORTS));
   });
 
+  it("and parks the message when the bridge drops during the abort", async () => {
+    const h = await fixture(platform);
+    h.manager.start();
+    await typedTurnWithReports(h);
+    const abort = h.router.abortTurn.getMockImplementation()!;
+    h.router.abortTurn.mockImplementationOnce(async (...args: Parameters<typeof abort>) => {
+      h.setReady(false);
+      const result = await abort(...args);
+      // The interrupted turn has ended, so the next report holds the thread while this abort returns.
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return result;
+    });
+    await h.message("next", "REPLACEMENT");
+    await wait(() => expect(h.store.getParkedByChannel(h.channel.platform, h.channel.id)?.prompt).toBe("REPLACEMENT"));
+    await wait(() => expect(JSON.stringify(h.posted)).toContain("Queued — will run when"));
+    // Nothing runs while the bridge is down, and the message is not left claimed by a report.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(ran(h)).toEqual(["ACTIVE"]);
+    h.setReady(true);
+    // This fixture's watcher does not poll, so tick it for the message the returning host enqueues.
+    await wait(() => { void h.watcher.tick(); expect([...ran(h)].sort()).toEqual(["ACTIVE", "REPLACEMENT", ...REPORTS].sort()); });
+    await wait(() => expect(state(h)).toEqual(["completed", "completed", "completed"]));
+    expect(ran(h)).toEqual(["ACTIVE", "REPLACEMENT", ...REPORTS]);
+    expect(h.logs.filter(line => line.level >= 50)).toEqual([]);
+  });
+
   it("but /seam cancel still cancels them", async () => {
     const h = await fixture(platform);
     await typedTurnWithReports(h);

@@ -2878,6 +2878,7 @@ export class Orchestrator {
     const queueRef = this.queueChannelRef(channelId, msg.channel.platform);
     if (preemptive) this.channelGenerations.set(queueRef, (this.channelGenerations.get(queueRef) ?? 0) + 1);
 
+    let aborting: Promise<void> | undefined;
     if (preemptive && this.channelQueues.has(this.queueChannelRef(channelId, msg.channel.platform))) {
       const channel = msg.channel;
       record ??= this.router.ensureSessionRecord({
@@ -2897,7 +2898,7 @@ export class Orchestrator {
       } else {
         this.logger.info({ channelId, sessionId: record.id }, "new message arrived while turn active; aborting running turn");
         const sessionId = record.id;
-        const aborting = (async () => {
+        aborting = (async () => {
           // Clear the superseded turn's marker before abort so a crash cannot replay it.
           await this.clearTurnMarkersForChannel(channelId, "cancelled", {
             cancelLiveOnly: true, platform: msg.channel.platform,
@@ -2906,16 +2907,20 @@ export class Orchestrator {
           // a hung turn can't block the new message behind it forever.
           await this.router.abortTurn(sessionId, { force: true });
         })();
-        // A dispatch that reaches the queue first runs this message before itself.
-        if (admissionId) this.interruptingMessages.set(admissionId, aborting.catch(() => {}));
-        await aborting;
       }
     }
 
-    if (msg.userMessageAction === "interrupt" && admissionId) this.store.markInboundInterruptApplied(admissionId);
-
-    // Park offline bridges after interruption, before runtime acquisition.
-    if (await this.tryParkForOfflineBridge(msg, admissionId)) {
+    const parking = (async () => {
+      if (aborting) await aborting;
+      if (msg.userMessageAction === "interrupt" && admissionId) this.store.markInboundInterruptApplied(admissionId);
+      // Park offline bridges after interruption, before runtime acquisition.
+      return this.tryParkForOfflineBridge(msg, admissionId);
+    })();
+    // A dispatch that reaches the queue first runs this message before itself. It waits for the
+    // abort and the park check, however they end: a parked message is no longer there to claim.
+    if (aborting && admissionId) this.interruptingMessages.set(admissionId, parking.then(() => {}, () => {}));
+    if (await parking) {
+      if (admissionId) this.interruptingMessages.delete(admissionId);
       releaseInterruptAdmission?.();
       return;
     }
@@ -10345,7 +10350,8 @@ export class Orchestrator {
           const next = () => this.store.listInboundNonterminal(spec.target)
             .find(r => r.state === "pending" && this.interruptingMessages.has(r.messageId));
           for (let row = next(); row; row = next()) {
-            // Until the abort returns, it would take a new turn for the old one and kill it.
+            // Until the abort returns, it would take a new turn for the old one and kill it,
+            // and until the park check, it could take a message that belongs to an offline host.
             await this.interruptingMessages.get(row.messageId);
             this.interruptingMessages.delete(row.messageId);
             await this.startRecoveredInbound(row, false, borrowed);
@@ -10358,6 +10364,10 @@ export class Orchestrator {
           (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff, {
             refill: async () => {
               await runInterrupting();
+              // With the host away, wait before looking, so a message parked for it still goes first.
+              if (this.bridgeHub && !this.bridgeHub.isBridgeReady(workerLocation)) {
+                await this.waitForTurnHost(spec.id, workerLocation, phase);
+              }
               await this.admitWaitingMessage(bindingTarget);
             },
             personOnly: Boolean(spec.interrupt),

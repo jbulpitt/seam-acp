@@ -278,6 +278,68 @@ describe("adoption preserves recorded stream delivery", () => {
     ]);
   });
 
+  describe("with attachments", () => {
+    const attach = (file: string) => `\n\n\`\`\`seam-attach\n${file}\n\`\`\`\n\n`;
+    /** What Codex sends for each image it looks at. */
+    const viewImage = (uri: string) => ({ sessionUpdate: "tool_call", toolCallId: uri, title: "View image", kind: "read",
+      content: [{ type: "content", content: { type: "resource_link", name: uri, uri } }] });
+    const adopted = async () => {
+      const h = await setup("dispatch", "full", { stream: { texts: ["before restart"], delivered: 1 } });
+      const files: string[] = [];
+      vi.spyOn(h.orch as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+        files.push(fence.content.trim());
+      });
+      await drain();
+      return { ...h, files };
+    };
+
+    it("posts the reply and its file once after the agent viewed an image (#1313)", async () => {
+      const h = await adopted();
+      h.text("first finding\n\n");
+      h.update(viewImage("/synthetic/shot.png"));
+      const final = `final answer${attach("report.pdf")}`;
+      h.text(final);
+      await drain();
+      h.complete(`before restart\n\nfirst finding\n\n${final}`);
+      await h.run;
+      expect(h.visible.map(text => text.trim())).toEqual(["before restart", "first finding", "final answer"]);
+      expect(h.files).toEqual(["/synthetic/shot.png", "report.pdf"]);
+      expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+    });
+
+    it("still posts text and a file that never streamed after an image was viewed", async () => {
+      const h = await adopted();
+      h.text("seen after restart\n\n");
+      h.update(viewImage("/synthetic/shot.png"));
+      await drain();
+      h.complete(`before restart\n\nseen after restart\n\nnever streamed${attach("unsent.pdf")}`);
+      await h.run;
+      expect(h.visible.map(text => text.trim())).toEqual(["before restart", "seen after restart", "never streamed"]);
+      expect(h.files).toEqual(["/synthetic/shot.png", "unsent.pdf"]);
+    });
+
+    it("sends a file again when the unseen part of the reply attaches it on purpose", async () => {
+      const h = await adopted();
+      h.text(`first version${attach("report.pdf")}`);
+      await drain();
+      h.complete(`before restart\n\nfirst version${attach("report.pdf")}corrected version${attach("report.pdf")}`);
+      await h.run;
+      expect(h.visible.map(text => text.trim())).toEqual(["before restart", "first version", "corrected version"]);
+      expect(h.files).toEqual(["report.pdf", "report.pdf"]);
+    });
+
+    it("repeats text but not a sent file when the streamed text cannot be placed in the result", async () => {
+      const h = await adopted();
+      h.text(`found it${attach("report.pdf")}`);
+      h.text("done");
+      await drain();
+      h.complete(`before restart\n\nfound it${attach("report.pdf")}missed middle\n\ndone`);
+      await h.run;
+      expect(h.visible.join("\n")).toContain("missed middle");
+      expect(h.files).toEqual(["report.pdf"]);
+    });
+  });
+
   it("does not mistake an acknowledged stdout cursor for Discord delivery", async () => {
     const h = await setup("schedule", "full", { stream: { texts: ["unsent prefix"], delivered: 0 } });
     await drain();

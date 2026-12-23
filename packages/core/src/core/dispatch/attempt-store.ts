@@ -1458,6 +1458,15 @@ export class TurnAttemptStore {
       ORDER BY a.id`).all(state) as { id: string }[]);
   }
 
+  /** Finished dispatches whose card never had a final edit acknowledged. */
+  listUnpaintedCards(): TurnAttempt[] {
+    return this.readSelected(this.db.prepare(`SELECT id FROM turn_attempts
+      WHERE source='dispatch' AND state IN ('completed','cancelled') AND status_card_message IS NOT NULL
+        AND CASE WHEN json_valid(status_card_state_json)
+          THEN json_extract(status_card_state_json,'$.status.input.state') END IN ('Working','Waiting')
+      ORDER BY id`).all() as { id: string }[]);
+  }
+
   listInboundOutputCandidates(state: "cancelled" | "completed", unfinished: readonly string[] = []): TurnAttempt[] {
     return this.readSelected(this.db.prepare(`SELECT a.id FROM turn_attempts a
       JOIN inbound_admissions i ON i.message_id=substr(a.id,9)

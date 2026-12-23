@@ -138,7 +138,8 @@ an oversized unprotected message can be omitted.
 → `/seamadmin …`, and `/seam config rename|namer` → `/seamadmin naming …`.
 
 **Queue:** `/seam queue prompt:…` appends to one durable user-message batch,
-without interrupting active work. Contributions keep arrival order, separated
+without interrupting active work. A waiting message is the thread's next turn,
+ahead of waiting dispatches. Contributions keep arrival order, separated
 by a blank line, `---`, and a blank line. An idle, ready session runs it once;
 new contributions after its claim form the next batch. Attachments are retained,
 including distinct files sharing a filename.

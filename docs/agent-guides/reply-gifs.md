@@ -18,7 +18,9 @@ with status-card GIFs off.
 - `gif_pick({id: "1002723424595766"})` reuses a selection. Keep IDs as strings.
   To avoid repeats, supply `excludeIds` with previous IDs on a new search or pick.
 
-Copy the returned `reply` block into the response where the GIF belongs.
+Put the returned `reply` block at the very end of the response, after all the
+text. The GIF posts where the block is, in Discord and Google Chat, so a block
+near the top splits the message.
 You can also use an ID directly from search.
 
 ````markdown

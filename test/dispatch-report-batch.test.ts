@@ -24,7 +24,7 @@ const report = (n: number, over: Partial<DispatchSpec> = {}): DispatchSpec => ({
   createdUtc: new Date(n * 1000).toISOString(), ...over,
 });
 
-function setup() {
+function setup({ cards = false } = {}) {
   const dataDir = mkdtempSync(path.join(tmpdir(), "seam-1383-"));
   cleanups.push(() => rmSync(dataDir, { force: true, recursive: true }));
   const store = new SessionStore(path.join(dataDir, "test.db"));
@@ -57,12 +57,25 @@ function setup() {
     ensureSessionRecord: () => record, getProfile: () => undefined, isBusy: () => false,
     getOrStartRuntime: vi.fn(async () => runtime),
   });
-  const adapter = { sendPanel: async (channel: unknown) => ({ channel, id: "panel" }),
+  /** What each status card last showed. `down` rejects edits, as a stopping controller loses them. */
+  const discord = { down: false, shown: new Map<string, string>(), edits: 0 };
+  const adapter = {
+    sendPanel: async (channel: unknown, panel: { title?: string }) => {
+      const id = `panel-${discord.shown.size + 1}`;
+      discord.shown.set(id, panel.title ?? "");
+      return { channel, id };
+    },
     sendMessage: async (channel: unknown) => ({ channel, id: "message" }),
     findMessageByNonce: async () => ({ status: "absent" as const }),
-    editMessage: async () => {}, editPanel: async () => {} };
+    editMessage: async () => {},
+    editPanel: async (ref: { id: string }, panel: { title?: string }) => {
+      if (discord.down) throw new Error("edit lost");
+      discord.edits++;
+      discord.shown.set(ref.id, panel.title ?? "");
+    },
+  };
   const config = { DATA_DIR: dataDir, REPOS_ROOT: "/synthetic", TURN_TIMEOUT_SECONDS: 60,
-    SEAM_TURN_RESUME_ENABLED: true, DEFAULT_MODEL: "default", SEAM_DISPATCH_STATUS_PANEL: false,
+    SEAM_TURN_RESUME_ENABLED: true, DEFAULT_MODEL: "default", SEAM_DISPATCH_STATUS_PANEL: cards,
     SEAM_DISPATCH_OUTPUT_STYLE: "messages", REPO_EMOJIS: new Map(), bridgePresets: new Map(),
     channelPresets: new Map(), threadPresets: new Map() };
   const logger = pino({ level: "silent" }) as any;
@@ -101,7 +114,8 @@ function setup() {
     ledger: store.getDelegation(`rb-${n}`)?.status, done: done(n).status, correlation: done(n).correlationId });
   const ok = (n: number) => ({ attempt: "completed", ledger: "completed", done: "completed", correlation: `c${n}` });
   const reportsIn = (prompt: string) => [...prompt.matchAll(/correlation="(c\d+)"/g)].map(m => m[1]);
-  return { store, runtime, router, prompts, hold, boot, makeOrch, queue, drain, done, settled, ok, reportsIn };
+  return { store, runtime, router, prompts, hold, boot, makeOrch, queue, drain, done, settled, ok, reportsIn,
+    discord };
 }
 
 describe("waiting report-backs share a turn (#1383)", () => {
@@ -271,6 +285,36 @@ describe("waiting report-backs share a turn (#1383)", () => {
     expect(h.prompts).toHaveLength(2);
     expect(h.prompts[1]).not.toContain("result 2");
     for (const n of [1, 2, 3]) expect(h.settled(n)).toEqual(h.ok(n));
+  });
+
+  it("boot repaints the cards whose last edit was lost, once", async () => {
+    const h = setup({ cards: true });
+    const before = await h.boot();
+    h.queue(report(1), report(2), report(3));
+    for (const n of [1, 2, 3]) await before.orch.observeQueuedDispatch(report(n));
+    const release = h.hold();
+    const running = h.drain(before.watcher);
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1));
+    // Edits are lost from here: the controller is stopping as the turn ends.
+    h.discord.down = true;
+    release();
+    await running;
+    before.watcher.stop();
+    await (before.orch as any).settleTrackedContinuations();
+    for (const n of [1, 2, 3]) expect(h.settled(n)).toEqual(h.ok(n));
+    expect([...h.discord.shown.values()].filter(title => title.includes("Done"))).toEqual([]);
+
+    h.discord.down = false;
+    const after = await h.boot();
+    await (after.orch as any).settleTrackedContinuations();
+    expect([...h.discord.shown.values()]).toEqual(Array(3).fill(expect.stringContaining("Done")));
+    expect(h.prompts).toHaveLength(1);
+
+    after.watcher.stop();
+    h.discord.edits = 0;
+    const again = await h.boot();
+    await (again.orch as any).settleTrackedContinuations();
+    expect(h.discord.edits).toBe(0);
   });
 
   it("restart after the group turn but before the others settle: nothing is sent again", async () => {

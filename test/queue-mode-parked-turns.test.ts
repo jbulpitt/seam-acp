@@ -3,7 +3,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { writeLiveMarker } from "../packages/core/src/core/dispatch/turn-resume.js";
-import { reauthStalledReason } from "../packages/core/src/core/reauth-negotiation.js";
+import { acceptReauthWait, reauthStalledReason } from "../packages/core/src/core/reauth-negotiation.js";
 import { userQueueFixture } from "./helpers/user-message-queue.js";
 
 type Harness = Awaited<ReturnType<typeof userQueueFixture>>;
@@ -90,6 +90,51 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     expect(h.store.turnAttempts.get("inbound-earlier")!.stalledReason).toContain("not resumed after a restart");
     h.output.getThreadLiveState.mockResolvedValue({ locked: false, archived: false });
     await expectTakeover(h);
+  });
+
+  it("replaces a signed-in turn that could not be resumed", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
+    expect(acceptReauthWait(h.store.turnAttempts, "inbound-earlier")).not.toBeNull();
+    // The thread moved to another conversation before the click, so the resume is refused.
+    h.store.upsert({ ...h.store.get(h.record.id)!, acpSessionId: "other-acp" });
+    await (h.host as any).continueSuspendedTurn("inbound-earlier", false);
+    await wait(() => expect(h.store.turnAttempts.get("inbound-earlier")!.stalledReason).toContain("different ACP session"));
+    expect(h.prompts).toHaveLength(0);
+    await expectTakeover(h);
+  });
+
+  it("replaces a signed-in turn that a restart did not resume", async () => {
+    const h = await fixture(platform, { SEAM_TURN_RESUME_ENABLED: false });
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
+    expect(acceptReauthWait(h.store.turnAttempts, "inbound-earlier")).not.toBeNull();
+    await h.host.recoverInterruptedTurns();
+    expect(h.store.turnAttempts.get("inbound-earlier")!.stalledReason).toContain("not resumed after a restart");
+    await expectTakeover(h);
+  });
+
+  it("starts the waiting batch when the turn completes, before its row is settled", async () => {
+    const h = await fixture(platform);
+    const attempt = await earlierTurn(h);
+    await h.message("next", "NEXT");
+    await wait(() => expect(pending(h)?.prompt).toBe("NEXT"));
+    expect(h.store.turnAttempts.complete(attempt, { id: attempt.id, target: h.channel.id, status: "completed",
+      output: "done", finishedUtc: new Date().toISOString() })).toBe(true);
+    expect(state(h)).toEqual({ attempt: "completed", row: "running" });
+    expect(h.host.isChannelBusy(h.channel)).toBe(false);
+    await runFiredBatch(h);
+    expect(h.prompts[0]).toContain("NEXT");
+  });
+
+  it("says the turn ahead needs a person when a batch waits behind it", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", reauthStalledReason({ errorKind: "auth_required" }));
+    await queueBehind(h, "WAITS");
+    await wait(() => expect(h.batchCard().panel.description).toContain("the turn ahead needs you"));
+    expect(h.batchCard().panel.actions).toBeDefined();
   });
 
   it("does not wait behind a message that failed during setup", async () => {

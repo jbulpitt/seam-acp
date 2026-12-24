@@ -1217,8 +1217,20 @@ export class TurnAttemptStore {
   }
 
   /** Synchronous cutoff, before any transport/runtime teardown can reject. */
+  /** A prompt whose recorded sends are all `not_sent` never arrived, so it is
+   * unstarted and the next boot sends it whole. Sign-in parking's rule: a later
+   * generation also needs an earlier one on record. */
   suspendBoot(ownerBoot: string): number {
-    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?
+    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?,
+      prompt_started=CASE
+        WHEN json_array_length(runtime_json, '$.submissions') > 0
+          AND json_extract(runtime_json, '$.remoteRecovery') IS NULL
+          AND json_extract(runtime_json, '$.stdoutFallback') IS NULL
+          AND (generation <= 1 OR EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
+            WHERE json_extract(value, '$.generation') < turn_attempts.generation))
+          AND NOT EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
+            WHERE json_extract(value, '$.outcome') IS NOT 'not_sent' OR json_extract(value, '$.outputGap'))
+        THEN 0 ELSE prompt_started END
       WHERE owner_boot=? AND state='active'`).run(new Date().toISOString(), ownerBoot).changes;
   }
 
@@ -1381,15 +1393,17 @@ export class TurnAttemptStore {
     return row ? this.get(row.id) : null;
   }
 
-  /** Only a terminal receipt proves a different turn will never send this prompt. */
+  /** An unsent arm is abandoned once its turn finished or a later generation took over. */
   hasAbandonedRecoveryArm(target: string, acpSessionId: string, submissionId: string): boolean {
     return this.db.prepare(`SELECT 1 FROM turn_attempts AS attempt
       JOIN json_each(attempt.runtime_json, '$.submissions') AS submission
-      WHERE attempt.acp_session_id=? AND attempt.state IN ('completed','cancelled')
+      WHERE attempt.acp_session_id=?
         AND json_extract(attempt.spec_json, '$.target')=?
         AND json_extract(submission.value, '$.id')=?
         AND json_extract(submission.value, '$.acpSessionId')=attempt.acp_session_id
-        AND json_extract(submission.value, '$.generation')=attempt.generation
+        AND (json_extract(submission.value, '$.generation')<attempt.generation
+          OR (json_extract(submission.value, '$.generation')=attempt.generation
+            AND attempt.state IN ('completed','cancelled')))
         AND json_extract(submission.value, '$.phase')='intent'
         AND json_extract(submission.value, '$.outcome')='not_sent'
         AND json_extract(submission.value, '$.acceptance.reason')='rpc_never_invoked'

@@ -163,4 +163,68 @@ describe("terminal auth recovery handback", () => {
       expect((await h.client.listSlots()).health.find(row => row.slot === slot)).toMatchObject({ alive: true, pid });
     } finally { await h.close(); }
   }, 20_000);
+
+  // The park releases the slot link, and the restart drops the queued change.
+  it.each(["folder", "model", "effort", "agent"].flatMap(saved => [false, true].map(click => ({ saved, click }))))(
+    "runs the next message with the $saved saved before a sign-in park and a restart, click=$click", async ({ saved, click }) => {
+      const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true,
+        models: ["newer"] });
+      const card = { sendChoiceCard: async (channel: unknown) => ({ channel, id: "auth-card" }), editChoiceCard: async () => {} };
+      const watch = (orch: ReturnType<typeof h.makeOrchestrator>) => createRuntimeDispatchWatcher({ runtime: orch,
+        attempts: h.store.turnAttempts, dataDir: h.root, logger: pino({ level: "silent" }), pollMs: 1_000_000 });
+      const previous = h.makeRouter();
+      const first = h.makeOrchestrator(previous, card);
+      const before = watch(first);
+      first.setDispatchWatcher(before);
+      let after: ReturnType<typeof watch> | undefined;
+      const id = "33333333-3333-4333-8333-333333333333";
+      const moved = path.join(h.root, "moved");
+      try {
+        await fs.mkdir(moved);
+        await before.start();
+        await enqueueDispatchSpec(h.root, { id, target: h.record.channelRef, session: "live", location: "fixture",
+          prompt: "ORIGINAL-1302", createdUtc: new Date().toISOString(), kind: "wake", reportBack: false }, h.store.turnAttempts);
+        await before.tick();
+        expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", acpSessionId: SAVED_SESSION });
+        expect(h.store.turnAttempts.get(id)?.remoteRecovery).toBeUndefined();
+        const record = h.store.get(h.record.id)!;
+        if (saved === "folder") h.store.upsert({ ...record, repoPath: moved });
+        else if (saved === "agent") h.store.upsert({ ...record, agentId: "claude" });
+        else h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record),
+          ...(saved === "model" ? { model: "newer" } : { reasoningEffort: "high" }) }) });
+        before.stop();
+        await previous.disposeAll();
+        h.reconnectController(true);
+        await fs.rm(path.join(h.root, "auth.failure"), { force: true });
+        const sent = (await h.requests()).length;
+
+        const orch = h.makeOrchestrator(h.makeRouter(), card);
+        after = watch(orch);
+        orch.setDispatchWatcher(after);
+        await after.start();
+        if (click) {
+          await orch.reconcileRemoteRecoveries();
+          const open = h.store.listOpenChoiceCards("discord", h.record.channelRef)[0]!;
+          await (orch as any).handleChoiceCardInteraction({ kind: "button",
+            channel: { platform: "discord", id: h.record.channelRef }, customId: makeChoiceCustomId(open.id, 0),
+            messageId: "auth-card", userId: "fixture-user", userName: "Fixture", deferUpdate: async () => {},
+            replyEphemeral: async () => {}, followUpEphemeral: async () => {}, showModal: async () => {} });
+        }
+        const result = await orch.injectTurn(h.store.get(h.record.id)!, "continue NEXT-1302", { session: "live" });
+        expect(result.error).toBeUndefined();
+        const rows = (await h.requests()).slice(sent);
+        const prompt = rows.find(row => row.method === "session/prompt" && JSON.stringify(row).includes("NEXT-1302"))!;
+        // The process that answered was started for this message, with what is saved.
+        const started = rows.find(row => row.pid === prompt.pid && /^session\/(new|load)$/.test(row.method))!;
+        if (saved === "folder") expect(started.params).toMatchObject({ sessionId: SAVED_SESSION, cwd: moved });
+        else if (saved === "effort") expect(started.params).toMatchObject({ sessionId: SAVED_SESSION,
+          _meta: { claudeCode: { options: { effort: "high" } } } });
+        // A newly saved agent or codex model is not handed the old conversation.
+        else {
+          if (saved === "model") expect(rows.filter(row => row.pid === prompt.pid).map(row => row.params?.value)).toContain("newer");
+          expect(started.method).toBe("session/new");
+          expect(prompt.params.sessionId).not.toBe(SAVED_SESSION);
+        }
+      } finally { before.stop(); after?.stop(); await h.close(); }
+    }, 30_000);
 });

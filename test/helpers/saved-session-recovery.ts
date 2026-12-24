@@ -55,6 +55,10 @@ export async function savedSessionHost(options: {
   runtimeIdleTtlMs?: number;
   /** Claude-style effort: sent with the session, so changing it reloads. */
   metaEffort?: boolean;
+  /** A second agent, `claude`, on the same fixture. */
+  otherAgent?: boolean;
+  /** Models the agent offers besides `default`. */
+  models?: string[];
 } & Partial<SessionExecutables> = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-797-"));
   const failure = path.join(root, "load.failure");
@@ -66,6 +70,7 @@ export async function savedSessionHost(options: {
   const bin = path.join(root, "bin");
   await fs.mkdir(bin);
   await fs.symlink(options.agentFixture ?? fakeAgent, path.join(bin, "codex-acp"));
+  if (options.otherAgent) await fs.symlink(fakeAgent, path.join(bin, "claude-agent-acp"));
   const server = new SessiondServer({ socketPath: path.join(root, "control.sock"),
     statePath: path.join(root, "slots.json"), resumeDir: path.join(root, "resume"),
     holderPath: options.holderPath ?? process.env.SEAM_SLOT_HOLDER_PATH ?? path.join(here, "slot-holder-source.mjs") });
@@ -174,14 +179,16 @@ export async function savedSessionHost(options: {
   const classifyError = options.notFound && !options.notFound.codex
     ? (error: unknown) => classifyClaudeError(error, "codex") : classifyCodexError;
   const profile = { id: "codex", defaultModel: "default", classifyError,
+    ...(options.models ? { staticModels: ["default", ...options.models].map(id => ({ modelId: id, name: id })) } : {}),
     ...(options.metaEffort ? { effort: { mechanism: "meta", levels: ["low", "high"] },
       newSessionMeta: (_model?: string, effort?: string) => ({ claudeCode: { options: { effort } } }) } : {}),
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
-  const catalog = fixtureModelCatalog([profile]);
+  const profiles = options.otherAgent ? [profile, { ...profile, id: "claude" } as AgentAdapter] : [profile];
+  const catalog = fixtureModelCatalog(profiles);
   const routers: SessionRouter[] = [];
   const notices: Array<{ channel: unknown; text: string }> = [];
   function makeRouter(additionalThreads: readonly string[] = []) {
-    const router = new SessionRouter({ logger, store, profiles: [profile], modelCatalog: catalog,
+    const router = new SessionRouter({ logger, store, profiles, modelCatalog: catalog,
       runtimeIdleTtlMs: options.runtimeIdleTtlMs,
       defaultAgentId: "codex", defaultModel: "default",
       threadPresets: new Map([record.channelRef, ...additionalThreads].map(thread => [thread, { location: "fixture" }])),

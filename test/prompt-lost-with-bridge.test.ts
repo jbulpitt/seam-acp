@@ -106,6 +106,32 @@ describe.each(["typed", "dispatch"] as const)("a %s prompt on a socket that dies
     await run;
   }, 40_000);
 
+  it("is sent once when the resend is lost too", async () => {
+    const t = await host();
+    const controller = await t.boot();
+    t.h.dropAtNextPrompt("lost");
+    const { id, run } = await t[kind](controller);
+    await t.dropped();
+    t.h.dropAtNextPrompt("lost");
+    await t.h.restartBridge();
+    await t.dropped();
+    await t.h.restartBridge();
+    await t.sentOnce(id);
+    await run;
+  }, 40_000);
+
+  it("is not sent after a Cancel during the wait", async () => {
+    const t = await host();
+    const controller = await t.boot();
+    t.h.dropAtNextPrompt("lost");
+    await t[kind](controller);
+    await t.dropped();
+    await controller.router.getRuntime(t.h.record.id)!.cancel();
+    await t.h.restartBridge();
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    expect(await t.prompts()).toEqual([]);
+  }, 40_000);
+
   it("is not sent again when the agent got it", async () => {
     const t = await host();
     const controller = await t.boot();
@@ -130,6 +156,9 @@ describe.each(["typed", "dispatch"] as const)("a %s prompt on a socket that dies
     expect(await t.prompts()).toEqual([]);
     await t.redeploy(first, run, kind);
     await t.sentOnce(id);
+    // The child that never got it is healthy: it takes the message, and nothing is killed or spawned.
+    expect(t.h.commands.filter(frame => frame.type === "kill" || frame.method === "spawn")
+      .map(frame => frame.type === "kill" ? "kill" : "spawn")).toEqual(["spawn"]);
   }, 40_000);
 
   it("is not sent again when the controller restarts and the agent got it", async () => {

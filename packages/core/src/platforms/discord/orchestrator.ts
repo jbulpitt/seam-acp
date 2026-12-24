@@ -5433,7 +5433,8 @@ export class Orchestrator {
 
   /** What an agent does after a turn keeps that turn's limits, never its permissions. */
   private restrictedAuthorLeftBehind(record: SessionRecord): string | undefined {
-    const origin = this.store.turnOrigin(record.acpSessionId);
+    // A replaced session has no turn yet, and the old one's agent may still be running.
+    const origin = this.store.turnOrigin(record.acpSessionId) ?? this.store.lastTurnOrigin(record.channelRef);
     const authors = origin && this.dispatchAuthors(origin);
     const id = authors && this.limitingAuthor(authors);
     return id && isRestrictedParticipant(

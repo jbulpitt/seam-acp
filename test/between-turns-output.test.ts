@@ -616,3 +616,60 @@ describe("the other tools that ask who the turn was for", () => {
     }
   }, 30_000);
 });
+
+describe("a running turn whose thread has moved on to another session (#1338)", () => {
+  const turnFor = (h: ReturnType<typeof thread>, restricted: boolean) => ({ id: "handoff-9", target: "thread",
+    prompt: "work", session: "live" as const, kind: "handoff" as const, createdUtc: h.now,
+    ...(restricted ? { restricted: true } : {}) });
+  /** A turn the last controller left running, adopted by this one. */
+  const adopted = async (restricted: boolean, beforeAdoption?: (h: ReturnType<typeof thread>) => void) => {
+    const h = thread({ acpSessionId: "acp" });
+    const spec = turnFor(h, restricted);
+    h.store.turnAttempts.registerOwner("old-controller");
+    const attempt = h.store.turnAttempts.claim(spec, "identity", "old-controller", "dispatch");
+    h.store.turnAttempts.bind(attempt, "acp");
+    h.store.turnAttempts.startPrompt(attempt);
+    h.store.turnAttempts.recordRemoteRecovery(attempt, { version: 1, location: "local", slot: 6,
+      submissionId: "submission", acpSessionId: "acp", delegatedUtc: h.now });
+    h.store.turnAttempts.suspendBoot("old-controller");
+    // What the last controller recorded when it sent the prompt.
+    h.store.saveTurnOrigin("acp", spec);
+    beforeAdoption?.(h);
+    h.bridge.rows = [{ slot: 6, alive: true, attached: true, outputAckedThrough: 10, recovery: {
+      version: 1, owner: "bridge", submissionId: "submission", acpSessionId: "acp", rung: 1, phase: "executing",
+      retry: 0, budget: 3, remaining: 3, disposition: "none", updatedUtc: h.now } }];
+    const watcher = createRuntimeDispatchWatcher({ runtime: h.orch, attempts: h.store.turnAttempts,
+      dataDir: h.dir, logger: (h.orch as any).logger, pollMs: 1_000_000 });
+    h.orch.setBridgeHub({ muxFor: () => h.mux, onBridgeReady: () => () => {}, isBridgeReady: () => true,
+      sessionBridgeId: () => undefined } as any);
+    h.orch.setDispatchWatcher(watcher);
+    await watcher.start();
+    cleanups.push(() => watcher.stop());
+    void h.orch.reconcileRemoteRecoveries();
+    await later(() => expect(h.router.getRuntime(h.record.id)).toBeDefined());
+    await settle();
+    return h;
+  };
+  const attach = (h: ReturnType<typeof thread>) => h.store.upsert(
+    { ...h.store.get(h.record.id)!, acpSessionId: "chosen" }, { source: "test", cause: "attached another session" });
+
+  it("keeps its limits when another session was attached before it was adopted", async () => {
+    const h = await adopted(true, attach);
+    expect(await toolsAllow(h)).toEqual(limitedTools);
+  }, 15_000);
+
+  it("keeps its limits after the thread is reset", async () => {
+    const h = await adopted(true);
+    await h.orch.resetChannel({ platform: "discord", id: "thread" });
+    expect(await toolsAllow(h)).toEqual(limitedTools);
+  }, 15_000);
+
+  it("adds none when the thread's latest turn had none", async () => {
+    const h = await adopted(false, h => {
+      h.store.saveTurnOrigin("earlier", turnFor(h, true));
+      h.store.saveTurnOrigin("acp", turnFor(h, false));
+      attach(h);
+    });
+    expect(await toolsAllow(h)).toEqual(freeTools);
+  }, 15_000);
+});

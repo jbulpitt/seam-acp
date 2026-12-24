@@ -3,16 +3,18 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { pino } from "pino";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
 const WAKE_ID = "44444444-4444-4444-8444-444444444444";
+// A click right after a restart, and one after the boot sweep has reattached the kept process.
+const RESTARTS = ["restarted", "swept"] as const;
 
 async function parkThenSave(source: "message" | "wake" | "schedule", saved: "folder" | "model" | "effort" | "agent" | "newSessionModel",
-  apply = saved !== "agent", restart = false) {
+  apply = saved !== "agent", restart?: typeof RESTARTS[number], breakLoad = false) {
   const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"],
     promptGate: true });
   // Released up front: the fixture answers any prompt it is sent after sign-in.
@@ -84,8 +86,17 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
     ({ router, orch, watcher } = boot());
     await watcher.start();
     await orch.reconcileRemoteRecoveries();
+    // 90s after the bridge is ready.
+    if (restart === "swept") {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      orch.sweepUnownedSlots("fixture");
+      await vi.advanceTimersByTimeAsync(90_000);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(router.hasRuntime(h.record.id)).toBe(true), { timeout: 10_000 });
+    }
   }
   await fs.rm(path.join(h.root, "auth.failure"), { force: true });
+  if (breakLoad) await fs.writeFile(path.join(h.root, "load.failure"), "fixture outage");
   const sent = (await h.requests()).length;
   const parkedCards = cards.length;
 
@@ -103,7 +114,7 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
 
   const rows = (await h.requests()).slice(sent);
   const prompts = rows.filter(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"));
-  return { h, watcher, id, moved, rows, prompts, replies, newCards: cards.slice(parkedCards),
+  return { h, orch, sent, watcher, id, moved, rows, prompts, replies, newCards: cards.slice(parkedCards),
     attempt: h.store.turnAttempts.get(id)!,
     async close() { watcher.stop(); await h.close(); } };
 }
@@ -128,10 +139,10 @@ describe("a setting saved while a turn waits for sign-in", () => {
       } finally { await t.close(); }
     }, 30_000);
 
-  it.each((["message", "wake", "schedule"] as const).flatMap(source =>
-    (["folder", "effort", "model"] as const).map(saved => ({ source, saved }))))(
-    "runs the parked $source once with the $saved saved before a restart", async ({ source, saved }) => {
-      const t = await parkThenSave(source, saved, false, true);
+  it.each(RESTARTS.flatMap(restart => (["message", "wake", "schedule"] as const).flatMap(source =>
+    (["folder", "effort", "model"] as const).map(saved => ({ source, saved, restart })))))(
+    "runs the parked $source once with the $saved saved before a restart ($restart)", async ({ source, saved, restart }) => {
+      const t = await parkThenSave(source, saved, false, restart);
       try {
         expect(t.replies).toEqual([expect.stringMatching(/^Continuing the parked turn\./)]);
         expect(t.attempt).toMatchObject({ state: "completed", acpSessionId: SAVED_SESSION,
@@ -148,16 +159,44 @@ describe("a setting saved while a turn waits for sign-in", () => {
       } finally { await t.close(); }
     }, 30_000);
 
-  it.each(["message", "wake", "schedule"] as const)(
-    "cancels the parked %s for a saved model that needs a new conversation, after a restart", async source => {
-      const t = await parkThenSave(source, "newSessionModel", false, true);
+  it.each(RESTARTS.flatMap(restart => (["message", "wake", "schedule"] as const).map(source => ({ source, restart }))))(
+    "cancels the parked $source for a saved model that needs a new conversation ($restart)", async ({ source, restart }) => {
+      const t = await parkThenSave(source, "newSessionModel", false, restart);
       try {
+        expect(t.replies).toEqual(["Authentication was recorded. The parked turn did not continue: " +
+          "the saved settings start a new conversation, so it was cancelled. Send the request again."]);
         expect(t.attempt.state).toBe("cancelled");
         expect(t.prompts).toEqual([]);
         // Both boots listen on this store, so the notice can appear once for each.
         expect(t.h.notices.some(n => n.text.includes("Cancelled the parked turn"))).toBe(true);
       } finally { await t.close(); }
     }, 30_000);
+
+  it.each(RESTARTS.flatMap(restart => (["message", "wake", "schedule"] as const).map(source => ({ source, restart }))))(
+    "says how to run the parked $source when the replacement process can't load ($restart)", async ({ source, restart }) => {
+      const t = await parkThenSave(source, "folder", false, restart, true);
+      try {
+        expect(t.replies).toEqual([expect.stringMatching(
+          /^Authentication was recorded\. The parked turn did not continue: .+\. It is still parked; run it with `\/seam workflows resume:/s)]);
+        expect(t.replies[0]).toContain(`/seam workflows resume:${t.id}`);
+        expect(t.attempt.state).toBe("suspended");
+        expect(t.prompts).toEqual([]);
+
+        await fs.rm(path.join(t.h.root, "load.failure"));
+        // Skip the router's 30s pause after a failed start.
+        (t.orch as any).router.lastStartFailure.clear();
+        // What the command and the card's Resume button run.
+        const resumed = await (t.orch as any).performWorkflowAction("resume", t.id, t.h.record.channelRef);
+        expect(resumed).toContain("Continuation requested");
+        await t.watcher.tick();
+        await t.watcher.drain();
+        await (t.orch as any).settleTrackedContinuations();
+        expect(t.h.store.turnAttempts.get(t.id)).toMatchObject({ state: "completed" });
+        const rows = (await t.h.requests()).slice(t.sent);
+        const prompt = rows.find(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"))!;
+        expect(rows.find(row => row.pid === prompt.pid && row.method === "session/load")!.params.cwd).toBe(t.moved);
+      } finally { await t.close(); }
+    }, 60_000);
 
   it.each(["message", "wake"] as const)(
     "has already said so when the saved change cancelled the parked %s", async source => {

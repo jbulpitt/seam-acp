@@ -21966,11 +21966,12 @@ export class Orchestrator {
   }
 
   /** After a restart the kept process may still have the old folder, model or effort, and a
-   * resumed turn keeps what its process has. An ordinary reattach replaces it first. */
+   * resumed turn keeps what its process has. An ordinary acquisition applies the change that
+   * the reattach, here or in the boot sweep, queues. */
   private async replaceProcessWithOldSettings(attempt: TurnAttempt): Promise<string | null> {
     const record = attempt.acpSessionId ? this.store.findByAcpSessionId(attempt.acpSessionId)
       .find(candidate => candidate.channelRef === attempt.spec.target) : undefined;
-    if (!record || this.router.hasRuntime(record.id)) return null;
+    if (!record) return null;
     const parked = parseExecutionIdentity(attempt.identity);
     const saved = this.router.describeConfig(record);
     // A change of agent or host is refused at the claim; don't start it here.
@@ -21983,8 +21984,9 @@ export class Orchestrator {
     } catch (err) {
       this.logger.warn({ err, attemptId: attempt.id }, "saved settings could not be loaded after sign-in");
       const reason = err instanceof Error ? err.message : String(err);
-      this.store.turnAttempts.markStalled(attempt.id, reason);
-      return reason;
+      // Not parked any more: the change cancelled it before the new process failed.
+      if (!this.store.turnAttempts.markStalled(attempt.id, reason)) return null;
+      return `${reason.replace(/\.$/, "")}. It is still parked; run it with \`/seam workflows resume:${attempt.id}\``;
     }
   }
 
@@ -22004,7 +22006,11 @@ export class Orchestrator {
       const refused = await this.replaceProcessWithOldSettings(attempt);
       if (refused) return refused;
       attempt = this.store.turnAttempts.get(attemptId);
-      if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
+      if (!attempt || attempt.state !== "suspended") {
+        return attempt?.outcome?.error === OPERATOR_SESSION_REPLACED_REASON
+          ? "the saved settings start a new conversation, so it was cancelled. Send the request again."
+          : "the attempt is not suspended";
+      }
     }
     if (attempt.source === "schedule") {
       const occurrence = this.store.scheduledOccurrences.get(attemptId);

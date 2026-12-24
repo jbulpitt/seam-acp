@@ -114,12 +114,39 @@ it("gives the new card current buttons when a message from another topic arrives
   expect(row(h)).toBeNull();
 });
 
-it("keeps the moved card on messages left behind by a command when the batch starts mid-move", async () => {
+/** A thread whose session advertised `/review`, so it takes its own turn. */
+async function waitingBehindReplyWithCommand() {
   const { h, first } = await waitingBehindReply("discord");
   const record = h.store.get(h.record.id)!;
   h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record),
     advertisedCommands: { sessionId: "same-acp", names: ["review"] } }) });
   Object.assign(h.runtime, { advertisesCommand: (text: string) => text === "/review" });
+  return { h, first };
+}
+
+it("keeps the moved card on what an Interrupt leaves behind when it is pressed mid-move", async () => {
+  const { h, first } = await waitingBehindReplyWithCommand();
+  const { posting, release } = holdNextCard(h);
+  await h.message("second", "/review"); await posting;
+  // Hold the press after it has read the row, so the move records its card in between.
+  const reading = deferred(), proceed = deferred();
+  const submit = h.host.submitUserMessage.bind(h.host);
+  vi.spyOn(h.host, "submitUserMessage").mockImplementationOnce(async (...args) => {
+    reading.resolve(); await proceed.promise; return submit(...args);
+  });
+  held.push(proceed.resolve);
+  const pressed = h.click(h.batchCard(), "Interrupt");
+  await reading.promise;
+  release(); await h.moved();
+  const moved = row(h)!.noticeMessageId;
+  expect(moved).not.toBe(first.messageId);
+  proceed.resolve(); await pressed;
+
+  expect(row(h)).toMatchObject({ prompt: "/review", noticeMessageId: moved });
+});
+
+it("keeps the moved card on messages left behind by a command when the batch starts mid-move", async () => {
+  const { h, first } = await waitingBehindReplyWithCommand();
   const { posting, release } = holdNextCard(h);
   await h.message("second", "/review"); await posting;
   // Hold the start after it has read the row, so the move records its card in between.

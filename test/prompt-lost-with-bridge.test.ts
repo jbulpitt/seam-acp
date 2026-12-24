@@ -7,6 +7,7 @@ import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
+import { SupervisedSlots } from "../packages/bridge/src/supervised-slots.js";
 
 let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
 beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
@@ -171,6 +172,41 @@ describe.each(["typed", "dispatch"] as const)("a %s prompt on a socket that dies
     await t.redeploy(first, run, kind);
     await t.sentOnce(id);
   }, 40_000);
+});
+
+describe("a check that gets no answer", () => {
+  /** A lost prompt, with the bridge back and its `reconcile` replaced by `check`. */
+  async function lost(check: ReturnType<typeof vi.spyOn>) {
+    const t = await host();
+    const controller = await t.boot();
+    t.h.dropAtNextPrompt("lost");
+    const { id, run } = t.typed(controller);
+    await t.dropped();
+    await t.h.restartBridge();
+    const asked = (times: number) => vi.waitFor(() => expect(check.mock.calls.length).toBeGreaterThanOrEqual(times),
+      { timeout: 25_000 });
+    return { t, id, run, asked };
+  }
+
+  it("sends nothing on error replies, then sends once when the answer comes", async () => {
+    const check = vi.spyOn(SupervisedSlots.prototype, "reconcileRecovery")
+      .mockRejectedValue(new Error("fixture: sessiond refused the write"));
+    const { t, id, run, asked } = await lost(check);
+    await asked(3);
+    expect(await t.prompts()).toEqual([]);
+    check.mockRestore();
+    await t.sentOnce(id);
+    await run;
+  }, 45_000);
+
+  it("asks again after the command times out", async () => {
+    const check = vi.spyOn(SupervisedSlots.prototype, "reconcileRecovery")
+      .mockImplementationOnce(() => new Promise<never>(() => {}));
+    const { t, id, run, asked } = await lost(check);
+    await asked(2);
+    await t.sentOnce(id);
+    await run;
+  }, 45_000);
 });
 
 describe("an owner that never received a delegated prompt", () => {

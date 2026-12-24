@@ -379,14 +379,15 @@ export class GoogleChatAdapter implements ChatAdapter {
           if (result && result.command === "cancel") {
             const { outcome } = result;
             let text: string;
+            const waiting = outcome.parked ? ` Also cancelled ${theWaiting(outcome.parked)}.` : "";
             if ("error" in outcome) text = `Cancel requested, but not confirmed: ${
               outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}. Work may still be running.`;
-            else if (outcome.outcome === "idle") text = outcome.cancelled.cancelled ? "Turn cancelled."
+            else if (outcome.outcome === "idle") text = outcome.cancelled.cancelled ? `Turn cancelled.${waiting}`
               : outcome.parked ? `Cancelled ${theWaiting(outcome.parked)}.`
               : outcome.queue.queued ? `No active turn; ${outcome.queue.queued} durable items remain queued. Nothing was discarded.`
               : "No active turn.";
-            else text = outcome.outcome === "unacknowledged"
-              ? "Cancel requested, but not confirmed. Work may still be running." : "Cancel sent to the active turn.";
+            else text = (outcome.outcome === "unacknowledged"
+              ? "Cancel requested, but not confirmed. Work may still be running." : "Cancel sent to the active turn.") + waiting;
             await respond(result.channel, text);
           }
         }

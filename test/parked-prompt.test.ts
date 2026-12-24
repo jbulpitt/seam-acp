@@ -12,6 +12,7 @@ import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { ParkedPromptManager } from "../packages/core/src/core/parked-prompts/manager.js";
+import { queuedBatchActions } from "../packages/core/src/core/parked-prompts/controls.js";
 import { dispatchDirs } from "../packages/core/src/core/dispatch/types.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
 import type { SessionRecord } from "../packages/core/src/core/types.js";
@@ -356,6 +357,22 @@ describe("park while remote bridge offline (#88)", () => {
     }, acknowledged => (orch as any)[command](acknowledged));
     expect(reply).toMatch(/Cancelled the waiting messages\./);
     expect(reply).not.toMatch(/\d waiting/);
+  });
+
+  it.each([
+    [1, "Cancelled the waiting message. Nothing else was changed."],
+    [2, "Cancelled the waiting messages. Nothing else was changed."],
+  ])("the waiting card's Cancel button names what it cancelled (%i)", async (count, text) => {
+    const { orch } = makeOrch({ ready: false });
+    if (count === 1) await (orch as any).handleIncomingMessage(userMsg());
+    else await twoForAnAwayHost(orch);
+    const batch = store.getParkedByChannel("discord", "thread-1")!;
+    const cancel = queuedBatchActions(batch)[0]!.find(button => button.label === "Cancel")!;
+    const replyEphemeral = vi.fn(async (_text: string) => {});
+    await (orch as any).handleQueuedBatchComponent({ channel: userMsg().channel, interactionId: "press",
+      messageId: batch.noticeMessageId, customId: cancel.customId, userId: "user-1", replyEphemeral });
+    expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
+    expect(replyEphemeral.mock.calls.map(call => call[0])).toEqual([text]);
   });
 
   it("fire drops a Discord-locked thread and does not enqueue a dispatch", async () => {

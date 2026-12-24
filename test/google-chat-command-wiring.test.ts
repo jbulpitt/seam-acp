@@ -202,6 +202,18 @@ describe("merged Google Chat commands wired before ordinary turn admission", () 
     expect(h.request.mock.calls[0]![1].data.text).toBe(text);
   });
 
+  it.each([
+    ["idle", "Turn cancelled. Also cancelled the waiting message."],
+    ["cancelled", "Cancel sent to the active turn. Also cancelled the waiting message."],
+    ["unacknowledged", "Cancel requested, but not confirmed. Work may still be running. Also cancelled the waiting message."],
+  ])("/cancel on a running reply (%s) also says the waiting message was cancelled", async (outcome, text) => {
+    const h = setup();
+    h.cancelChannel.mockResolvedValueOnce({ outcome, cancelled: { cancelled: true, starting: false },
+      parked: { parts: [{}], revision: 1 }, queue: { state: "idle", queued: 0 } } as any);
+    await h.deliver(event(2, "/cancel"));
+    expect(h.request.mock.calls[0]![1].data.text).toBe(text);
+  });
+
   it("cancels the calling thread directly, without turning /cancel into a newer prompt", async () => {
     const h = setup();
     await h.deliver(event(2, "/cancel"));

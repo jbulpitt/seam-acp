@@ -8406,11 +8406,11 @@ export class Orchestrator {
       try { await this.finishBatchCancellation(this.store.getInbound(messageId)!); }
       catch (err) {
         this.logger.error({ err, batch: batch.id }, "cancelled batch attachment cleanup failed");
-        await evt.replyEphemeral(`The waiting messages were cancelled; the current reply was not touched. File cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+        await evt.replyEphemeral(`Cancelled ${theWaiting(batch)}; the current reply was not touched. File cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
         return;
       }
       this.onParkedChange?.();
-      await evt.replyEphemeral("Cancelled the waiting messages. Nothing else was changed.");
+      await evt.replyEphemeral(`Cancelled ${theWaiting(batch)}. Nothing else was changed.`);
       return;
     }
     // A command takes its own turn, so only up to the first one moves to the front.

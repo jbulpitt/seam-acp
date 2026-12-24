@@ -21,12 +21,12 @@ afterEach(async () => {
 const CAUSE = "the agent process exited (SIGKILL) before the turn finished";
 
 /** `stepMs` is how long each second of a delay takes; `"held"` holds every delay until `release()`. */
-async function host(stepMs: number | "held" = 0) {
+async function host(stepMs: number | "held" = 0, options: { finalText?: string } = {}) {
   let slept = 0;
   let released = false;
   const held: Array<() => void> = [];
   const agentFixture = fileURLToPath(new URL("./fixtures/die-every-prompt-agent.mjs", import.meta.url));
-  const h = await savedSessionHost({ ...executables, agentFixture, recoverySleep: ms => {
+  const h = await savedSessionHost({ ...executables, ...options, agentFixture, recoverySleep: ms => {
     slept += ms;
     if (stepMs === "held" && !released) return new Promise<void>(resolve => held.push(resolve));
     return new Promise(resolve => setTimeout(resolve, stepMs === "held" ? 0 : stepMs));
@@ -110,6 +110,9 @@ describe("an agent that dies on every prompt", () => {
   }
 
   const settled = () => new Promise(resolve => setTimeout(resolve, 2_000));
+  /** Edits of the restart notice made since the turn was first held. */
+  const later = (t: Awaited<ReturnType<typeof host>>) => t.edits.filter(text => text.startsWith("⚠️")).slice(1);
+  const stopped = (why: string) => `⚠️ ${CAUSE}\n${why}`;
 
   it("is not restarted after a Cancel", async () => {
     const t = await host("held");
@@ -119,6 +122,9 @@ describe("an agent that dies on every prompt", () => {
     await settled();
     expect(await t.prompts()).toHaveLength(2);
     expect(t.h.store.turnAttempts.get(id)?.state).toBe("cancelled");
+    // One edit of the same notice says so, and no new message.
+    expect(later(t)).toEqual([stopped("Stopped, because it was cancelled.")]);
+    expect(t.notices()).toHaveLength(1);
   }, 60_000);
 
   it.each(["queue", "interrupt"] as const)("does not hold a new message back (%s mode)", async mode => {
@@ -141,6 +147,9 @@ describe("an agent that dies on every prompt", () => {
       authorName: "Fixture", authorIsBot: false, text: "NEXT-WORK" } as any).catch(() => {});
     await vi.waitFor(async () => expect((await t.prompts()).at(-1)).toContain("NEXT-WORK"), { timeout: 30_000 });
     expect(t.h.store.turnAttempts.get(id)?.state).toBe(mode === "queue" ? "completed" : "cancelled");
+    await settled();
+    expect(t.edits.filter(text => text.includes("Stopped")))
+      .toEqual(mode === "queue" ? [] : [stopped("Stopped for a newer message.")]);
   }, 60_000);
 
   it("is brought forward only once by messages that keep arriving in queue mode", async () => {
@@ -170,6 +179,39 @@ describe("an agent that dies on every prompt", () => {
     await settled();
     expect(await t.prompts()).toHaveLength(2);
     expect(t.h.store.turnAttempts.get(id)?.state).toBe("cancelled");
+    expect(later(t)).toEqual([stopped("Stopped, because this thread's session was replaced.")]);
+  }, 60_000);
+
+  it("marks a notice that was still being sent when the turn was cancelled", async () => {
+    const t = await host("held");
+    const controller = await t.boot();
+    const adapter = (controller.orch as any).adapter;
+    const send = adapter.sendMessage.bind(adapter);
+    let cancelled = false;
+    vi.spyOn(adapter, "sendMessage").mockImplementation(async (...args: unknown[]) => {
+      if (!cancelled && String(args[1]).startsWith("⚠️")) {
+        cancelled = true;
+        await controller.orch.cancelChannel({ platform: "discord", id: t.h.record.channelRef });
+      }
+      return send(...args);
+    });
+    t.typed(controller);
+    await vi.waitFor(() => expect(t.edits.at(-1)).toBe(stopped("Stopped, because it was cancelled.")),
+      { timeout: 30_000 });
+    expect(t.notices()).toHaveLength(1);
+  }, 60_000);
+
+  it("keeps its wording when a restarted turn is cancelled", async () => {
+    // With a final text set, the fake agent does not finish a resumed prompt.
+    const t = await host("held", { finalText: "unused" });
+    const { controller, id } = await delayed(t);
+    await t.flag("live");
+    t.release();
+    await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(3), { timeout: 30_000 });
+    await controller.orch.cancelChannel({ platform: "discord", id: t.h.record.channelRef });
+    await settled();
+    expect(t.h.store.turnAttempts.get(id)?.state).toBe("cancelled");
+    expect(later(t)).toEqual([]);
   }, 60_000);
 
   it("keeps its count across a controller restart, with one loop", async () => {
@@ -186,5 +228,10 @@ describe("an agent that dies on every prompt", () => {
     await settled();
     expect(await t.prompts()).toHaveLength(3);
     expect(t.h.store.turnAttempts.get(id)?.state).toBe("suspended");
+    // The notice posted before the restart is the one the new controller marks.
+    await next.orch.cancelChannel({ platform: "discord", id: t.h.record.channelRef });
+    await vi.waitFor(() => expect(t.edits.at(-1)).toBe(stopped("Stopped, because it was cancelled.")),
+      { timeout: 30_000 });
+    expect(t.notices()).toHaveLength(1);
   }, 60_000);
 });

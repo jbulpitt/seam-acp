@@ -2549,7 +2549,10 @@ export class AgentRuntime {
       const late = this.lateTurn !== undefined;
       if (event.kind === "agent-text" || event.kind === "agent-file") {
         if (this.betweenTurns.feed(event, late)) {
-          void this.cancel().catch(err => this.logger.warn({ err }, "cancel after loop failed"));
+          // Only the agent: cancel() would also abort a turn that is starting. Sent in the same tick
+          // as the `!this.turn` check, so it is on the wire before that turn's prompt.
+          void this.connection?.cancel({ sessionId: this.sessionId! })
+            .catch(err => this.logger.warn({ err }, "cancel after loop failed"));
         }
         this.onResumedOutput?.();
         return;

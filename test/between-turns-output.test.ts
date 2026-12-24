@@ -292,6 +292,7 @@ const WAKE = '```seam-wake\n{"delaySeconds":600,"reason":"later","prompt":"carry
 const WATCH = '```seam-watch\n{"kind":"file","spec":"/tmp/flag","intervalSeconds":60,"prompt":"ready","expiresInSeconds":3600}\n```\n';
 const CHOICE = '```seam-choice\n{"title":"Which one?","options":[{"label":"This","kind":"prompt","payload":"this"},{"label":"That","kind":"prompt","payload":"that"}]}\n```\n';
 const refused = "Restricted participants cannot publish choice cards.";
+const untraced = "This thread needs a new message before it can publish a choice card.";
 
 /** The agent writes all three blocks on its own; what each was allowed to do. */
 async function leftBehind(h: ReturnType<typeof thread>) {
@@ -299,7 +300,8 @@ async function leftBehind(h: ReturnType<typeof thread>) {
   await later(() => {
     expect(h.store.listWakesByChannel("discord", "thread")).toHaveLength(1);
     expect(h.store.listWatchesByChannel("discord", "thread")).toHaveLength(1);
-    expect(h.store.listOpenChoiceCards("discord", "thread").length + Number(h.posted.join().includes(refused))).toBe(1);
+    const said = [refused, untraced].filter(text => h.posted.join().includes(text));
+    expect(h.store.listOpenChoiceCards("discord", "thread").length + said.length).toBe(1);
   });
   return { wake: h.store.listWakesByChannel("discord", "thread")[0]!.restricted === true,
     watch: h.store.listWatchesByChannel("discord", "thread")[0]!.restricted === true,
@@ -373,6 +375,7 @@ describe("what text written between turns may do (#1422)", () => {
     h.rebind();
     await settle();
     expect(await leftBehind(h)).toEqual(limited);
+    expect(h.posted.join()).toContain(untraced);
   }, 15_000);
 });
 
@@ -400,6 +403,37 @@ describe("an agent stuck repeating itself (#1422)", () => {
     // What it wrote before the guard tripped, then the notice, and nothing after.
     expect(h.messages().slice(before)).toEqual([piece.repeat(11).trim(), notices(h)[0]!.trim()]);
   }, 15_000);
+
+  it.each(["typed message", "handoff"])("cancels only the loop when it trips as a %s is starting", async next => {
+    const h = thread();
+    await h.handoff();
+    await settle();
+    // Long enough that the fourth copy trips the guard.
+    const long = "Still waiting for the background job to finish, checking once more. ";
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    let sending = false;
+    const send = h.adapter.sendMessage.getMockImplementation()!;
+    h.adapter.sendMessage.mockImplementation(async (channel, text) => {
+      if (text.includes("Still waiting")) { sending = true; await slow; }
+      return send(channel, text);
+    });
+    for (let count = 0; count < 3; count += 1) h.bridge.write(long);
+    await settle();
+    const before = h.bridge.prompts;
+    const turn = next === "handoff" ? h.handoff({ id: "handoff-2" }) : h.typed();
+    await later(() => expect(sending).toBe(true));
+    h.bridge.write(long);
+    await later(() => expect(h.bridge.cancels).toBe(1));
+    release();
+    await turn;
+    expect(h.bridge.prompts).toBe(before + 1);
+    expect(h.messages()).toContain("The reply.");
+    const attempt = h.store.turnAttempts.get(next === "handoff" ? "handoff-2" : "inbound-1");
+    expect(attempt?.outcome?.status).toBe("completed");
+    if (next !== "handoff") expect(JSON.stringify(h.adapter.editPanel.mock.calls.at(-1))).toContain("Done");
+    expect(notices(h)).toHaveLength(1);
+  }, 20_000);
 });
 
 describe("acknowledging between-turns output at shutdown (#1422)", () => {

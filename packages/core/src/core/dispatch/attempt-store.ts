@@ -3,10 +3,10 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import { reportBatchPrompt, type DispatchResult, type DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "./execution-identity.js";
+import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity, type IdentityComparison } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
-import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
+import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_COMPLETED_TEXT, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
 
 export interface ReplyAudio {
   requestKey: string;
@@ -75,6 +75,13 @@ export function runningIdentity(a: TurnAttempt, effort?: string): string {
   if (!moved || !claimed) return a.identity;
   return executionIdentity({ ...claimed, agent: moved.agent, model: moved.model,
     effort: (!moved.inheritSelection && moved.effort) || effort });
+}
+
+/** A sign-in click asks for this turn now, so it runs with the folder, model and
+ * effort saved since. Its conversation can't follow to another agent or host. */
+export function signInClickAccepts(a: Pick<TurnAttempt, "stalledReason">, drift: IdentityComparison): boolean {
+  return a.stalledReason === REAUTH_COMPLETED_TEXT
+    && (drift.match || ["cwd", "model", "effort"].includes(drift.field));
 }
 
 export interface SettledUnstartedAttempt {
@@ -290,9 +297,10 @@ export class TurnAttemptStore {
     -- a table scan.
     CREATE INDEX IF NOT EXISTS idx_turn_attempt_acp_session ON turn_attempts(acp_session_id);
     CREATE TABLE IF NOT EXISTS turn_attempt_owners (id TEXT PRIMARY KEY, process_json TEXT NOT NULL);
-    -- Which turn a process last served, once its link was released (#1302).
+    -- Which turn a process last served and what it was started with, once its link was released (#1302).
     CREATE TABLE IF NOT EXISTS released_slots (location TEXT NOT NULL, slot INTEGER NOT NULL,
-      acp_session_id TEXT NOT NULL, attempt_id TEXT NOT NULL, PRIMARY KEY (location, slot, acp_session_id));`);
+      acp_session_id TEXT NOT NULL, attempt_id TEXT NOT NULL, identity TEXT,
+      PRIMARY KEY (location, slot, acp_session_id));`);
     for (const ddl of [
       "ALTER TABLE turn_attempts ADD COLUMN source TEXT NOT NULL DEFAULT 'dispatch'",
       "ALTER TABLE turn_attempts ADD COLUMN delivery_done INTEGER NOT NULL DEFAULT 0",
@@ -314,6 +322,7 @@ export class TurnAttemptStore {
       "ALTER TABLE turn_attempts ADD COLUMN automatic_reauth_proof TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN resume_lookup_json TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN stream_handoff_json TEXT",
+      "ALTER TABLE released_slots ADD COLUMN identity TEXT",
     ]) {
       try { db.exec(ddl); } catch (err) {
         if (!(err instanceof Error) || !err.message.includes("duplicate column name")) throw err;
@@ -493,7 +502,9 @@ export class TurnAttemptStore {
           promptStarted: old.promptStarted,
           acpSessionId: old.acpSessionId,
         });
-        if (!operatorResume && !drift.match) throw DispatchSuspendedError.defect(spec.id, drift.reason);
+        if (!operatorResume && !drift.match && !signInClickAccepts(old, drift)) {
+          throw DispatchSuspendedError.defect(spec.id, drift.reason);
+        }
         // `startPrompt` only sets prompt_started when a session id is already
         // recorded, so this pairing cannot occur. If it ever does we recorded
         // that we prompted without recording where the work went, and replaying
@@ -527,7 +538,7 @@ export class TurnAttemptStore {
           stall_notice_reason=CASE WHEN stall_notice_utc IS NOT NULL
             THEN COALESCE(stall_notice_reason, stalled_reason) ELSE stall_notice_reason END,
           updated_utc=? WHERE id=? AND state='suspended'`)
-          .run(ownerBoot, operatorResume ? identity : old.identity,
+          .run(ownerBoot, operatorResume || !drift.match ? identity : old.identity,
             JSON.stringify(operatorResume ? spec : old.spec),
             source === "schedule" && !operatorResume && old.resumeLookupFailure?.waiting
               ? JSON.stringify(old.resumeLookupFailure) : null, new Date().toISOString(), spec.id);
@@ -717,16 +728,23 @@ export class TurnAttemptStore {
       .run(a.id, a.generation, a.ownerBoot, binding.submissionId,
         binding.acpSessionId, binding.location, binding.slot, binding.delegatedUtc).changes === 1;
     if (released) {
-      this.db.prepare("INSERT OR REPLACE INTO released_slots (location, slot, acp_session_id, attempt_id) VALUES (?, ?, ?, ?)")
+      // Copied now: a later claim writes the settings the turn continues with.
+      this.db.prepare(`INSERT OR REPLACE INTO released_slots (location, slot, acp_session_id, attempt_id, identity)
+        SELECT ?, ?, ?, id, identity FROM turn_attempts WHERE id=?`)
         .run(binding.location, binding.slot, binding.acpSessionId, a.id);
     }
     return released;
   }
 
+  keptItsProcess(attemptId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM released_slots WHERE attempt_id=?").get(attemptId);
+  }
+
   findReleasedSlot(location: string, slot: number, acpSessionId: string): TurnAttempt | null {
-    const row = this.db.prepare("SELECT attempt_id FROM released_slots WHERE location=? AND slot=? AND acp_session_id=?")
-      .get(location, slot, acpSessionId) as { attempt_id: string } | undefined;
-    return row ? this.get(row.attempt_id) : null;
+    const row = this.db.prepare("SELECT attempt_id, identity FROM released_slots WHERE location=? AND slot=? AND acp_session_id=?")
+      .get(location, slot, acpSessionId) as { attempt_id: string; identity: string | null } | undefined;
+    const attempt = row ? this.get(row.attempt_id) : null;
+    return attempt && { ...attempt, identity: row!.identity ?? attempt.identity };
   }
 
   /** Release a suspended owner after disarm or loss, preserving continuation facts.

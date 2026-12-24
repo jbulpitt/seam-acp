@@ -25,6 +25,7 @@ import {
   OPERATOR_SESSION_REPLACED_REASON,
   REPLACED_BY_NEWER_MESSAGE_REASON,
   runningIdentity,
+  signInClickAccepts,
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
@@ -211,6 +212,7 @@ import {
 } from "../../core/dispatch/turn-resume.js";
 import {
   REAUTH_COMPLETED_PREFIX,
+  REAUTH_COMPLETED_TEXT,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -13581,7 +13583,7 @@ export class Orchestrator {
       promptStarted: prior.promptStarted,
       acpSessionId: prior.acpSessionId,
     } : undefined);
-    if (!manualResume && !drift.match) {
+    if (!manualResume && !drift.match && !(prior && signInClickAccepts(prior, drift))) {
       if (prior) this.store.turnAttempts.markStalled(prior.id, drift.reason);
       this.patchScheduledStatus(row.id, `retained: ${drift.reason}`);
       const parked = prior ? this.store.turnAttempts.get(prior.id) : null;
@@ -18188,8 +18190,19 @@ export class Orchestrator {
     const row = await this.interruptedRow(id, channelRef, action);
     if (!row) return `No parked turn \`${id}\` in this scope; it may already have finished.`;
     if (action === "resume" && row.resumeRefusal) return `Cannot resume \`${id}\` — ${row.resumeRefusal}.`;
-    return interruptedRowActions(row).includes(action) ? null
-      : `Cannot ${action} \`${id}\` — ${(action === "resume" ? row.resumeRefusal : null) ?? row.reason ?? "no action is currently available"}.`;
+    if (!interruptedRowActions(row).includes(action)) {
+      return `Cannot ${action} \`${id}\` — ${(action === "resume" ? row.resumeRefusal : null) ?? row.reason ?? "no action is currently available"}.`;
+    }
+    const parked = action === "resume" ? this.store.turnAttempts.get(id) : null;
+    // A replacement that failed after sign-in leaves the old process for Resume to reattach.
+    // Done here, before a parked card is claimed, so its button survives a failure.
+    if (parked?.state === "suspended" && !parked.remoteRecovery && !isAwaitingReauth(parked.stalledReason)
+      && this.store.turnAttempts.keptItsProcess(id)) {
+      const refused = await this.replaceProcessWithOldSettings(parked);
+      // The reason may already end in a full stop or a command.
+      if (refused) return `Cannot resume \`${id}\` — ${refused.replace(/\.$/, "")}.`;
+    }
+    return null;
   }
 
   private async performWorkflowAction(action: ParkedTurnAction, id: string, channelRef?: string, assertCurrent?: () => void): Promise<string> {
@@ -22104,6 +22117,38 @@ export class Orchestrator {
     await this.refreshChoiceCard(fresh());
   }
 
+  /** After a restart the kept process may still have the old folder, model or effort, and a
+   * resumed turn keeps what its process has. An ordinary acquisition applies the change that
+   * the reattach, here or in the boot sweep, queues. Returns why the turn can't go on. */
+  private async replaceProcessWithOldSettings(attempt: TurnAttempt): Promise<string | null> {
+    const record = attempt.acpSessionId ? this.store.findByAcpSessionId(attempt.acpSessionId)
+      .find(candidate => candidate.channelRef === attempt.spec.target) : undefined;
+    if (!record) return null;
+    const parked = parseExecutionIdentity(attempt.identity);
+    const saved = this.router.describeConfig(record);
+    // A change of agent or host is refused at the claim; don't start it here.
+    if (parked?.agent !== saved.agent.value || parked.location !== saved.location.value) return null;
+    if (parked.cwd === (saved.cwd.value ?? "") && parked.model === saved.model.value
+      && parked.effort === (saved.effort.value ?? "")) return null;
+    try {
+      await this.router.getOrStartRuntime(record);
+    } catch (err) {
+      this.logger.warn({ err, attemptId: attempt.id }, "saved settings could not be loaded for a parked turn");
+      const reason = err instanceof Error ? err.message : String(err);
+      this.store.turnAttempts.markStalled(attempt.id, reason);
+      // Not parked when the change cancelled it before the new process failed.
+      if (this.store.turnAttempts.get(attempt.id)?.state === "suspended") {
+        return `${reason.replace(/\.$/, "")}. It is still parked; someone who can change this thread's settings ` +
+          `can run it with \`/seam workflows resume:${attempt.id}\``;
+      }
+    }
+    const now = this.store.turnAttempts.get(attempt.id);
+    if (now?.state === "suspended") return null;
+    return now?.outcome?.error === OPERATOR_SESSION_REPLACED_REASON
+      ? "the saved settings start a new conversation, so it was cancelled. Send the request again."
+      : "the attempt is not suspended";
+  }
+
   /** Shared executors retain session, identity and submission checks. */
   private async continueSuspendedTurn(attemptId: string, manualResume: boolean, waitForSchedule = true): Promise<string | null> {
     let attempt = this.store.turnAttempts.get(attemptId);
@@ -22115,6 +22160,10 @@ export class Orchestrator {
       attempt = this.store.turnAttempts.get(attemptId);
       if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
       if (attempt.remoteRecovery) return null;
+    }
+    if (attempt.stalledReason === REAUTH_COMPLETED_TEXT) {
+      const refused = await this.replaceProcessWithOldSettings(attempt);
+      if (refused) return refused;
     }
     if (attempt.source === "schedule") {
       const occurrence = this.store.scheduledOccurrences.get(attemptId);
@@ -22133,7 +22182,10 @@ export class Orchestrator {
       const pending = this.store.recoverInboundChannel(row.channelRef, new Date().toISOString(), row.messageId);
       if (!pending) return "admission is terminal";
       await this.startRecoveredInbound(pending);
-      return null;
+      // The turn was awaited: a refusal has replaced the accepted sign-in by now.
+      const after = this.store.turnAttempts.get(attemptId);
+      return after?.state === "suspended" && after.generation === attempt.generation
+        && !after.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) ? after.stalledReason : null;
     }
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
     const spec = stale.find((item) => item.id === attemptId);

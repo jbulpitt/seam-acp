@@ -1306,6 +1306,7 @@ export class AgentRuntime {
     try {
       // Only a lost socket puts the write in doubt. After it, commands arrive behind anything that did.
       await once(child, "bridgeLost", { signal });
+      let reported: string | undefined;
       for (;;) {
         await delay(1_000, undefined, { signal });
         try {
@@ -1319,7 +1320,8 @@ export class AgentRuntime {
           if (reply.state === "missing" || (recovery && recovery.submissionId !== submissionId)) break;
         } catch (error) {
           // A timeout or an error reply is no answer, so ask again. A slot that is gone ends the turn itself.
-          if (!(error instanceof BridgeUnreachableError)) {
+          if (!(error instanceof BridgeUnreachableError) && errorMessage(error) !== reported) {
+            reported = errorMessage(error);
             this.logger.warn({ err: error, slot }, "could not check whether the agent got this prompt; asking again");
           }
         }

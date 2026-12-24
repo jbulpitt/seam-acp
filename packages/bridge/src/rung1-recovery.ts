@@ -45,6 +45,8 @@ interface ArmedRecovery {
   terminal: boolean;
   resultLimitExceeded: boolean;
   inputObserved: boolean;
+  /** A prompt may have gone to the agent. */
+  promptMayBeWritten: boolean;
   replyGate?: CodexReplyGate;
   failureStartedMs?: number;
   snapshot: RemoteRecoverySnapshot;
@@ -194,7 +196,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
     state: ArmedRecovery,
     status: RemoteRecoveryResult["status"],
     patch: Pick<RemoteRecoverySnapshot, "phase" | "terminalReason"> &
-      Partial<Pick<RemoteRecoverySnapshot, "errorKind">>,
+      Partial<Pick<RemoteRecoverySnapshot, "errorKind" | "promptNotReceived">>,
     reason?: string,
     error?: string,
   ): void => {
@@ -287,11 +289,12 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
   };
 
   return {
+    /** `resumed`: an earlier child already had this submission's prompt. */
     arm(slot: number, input: {
       submissionId: unknown;
       acpSessionId: unknown;
       continuation: unknown;
-    }): RemoteRecoverySnapshot {
+    }, resumed = false): RemoteRecoverySnapshot {
       const policy = hooks.policyFor(slot);
       if (!policy) throw new Error("rung-1 recovery is not configured for this slot");
       if (!validOpaqueId(input.submissionId)) throw new Error("rung-1 recovery requires an opaque submission id");
@@ -330,6 +333,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         terminal: false,
         resultLimitExceeded: false,
         inputObserved: false,
+        promptMayBeWritten: resumed,
         ...(hooks.agentId === "codex" && !typedFailures.has(slot) ? { replyGate: new CodexReplyGate() } : {}),
         snapshot,
       };
@@ -348,6 +352,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       if (!state || state.terminal) return;
       state.inputObserved = true;
       const message = parseLine(line);
+      // Noted before the write. A line that cannot be read may be part of the prompt.
+      if (!message || message.method === "session/prompt") state.promptMayBeWritten = true;
       const params = message && record(message.params);
       if (message?.method === "session/cancel" && params?.sessionId === state.acpSessionId) {
         finish(slot, state, "failed", {
@@ -516,14 +522,19 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       }));
     },
 
-    childExited(slot: number): void {
+    childExited(slot: number, how: string): void {
       const state = armed.get(slot);
       if (!state || state.terminal) return;
+      const unsent = !state.promptMayBeWritten;
+      // The snapshot's reason stays `child_exited`: a controller watching a live
+      // child would take `prompt_not_received` to mean it can send to it again.
       finish(slot, state, "failed", {
         phase: "exhausted",
         terminalReason: "child_exited",
         errorKind: "connection_closed",
-      });
+        ...(unsent ? { promptNotReceived: true } : {}),
+      }, unsent ? "prompt_not_received" : undefined,
+      unsent ? `the agent process exited (${how}) before it was sent this prompt` : undefined);
     },
 
     disarm(slot: number, submissionId: unknown): boolean {

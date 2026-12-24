@@ -16487,20 +16487,24 @@ export class Orchestrator {
       if (!current || current.state !== "suspended"
         || current.generation !== attempt.generation
         || current.remoteRecovery?.submissionId !== binding.submissionId) return;
-      if (result.stopReason === "prompt_not_received"
-        && current.submissions?.some(send => send.id === result.submissionId)) {
+      const unsent = result.stopReason === "prompt_not_received"
+        && !!current.submissions?.some(send => send.id === result.submissionId);
+      const died = result.status === "failed" && result.errorKind === "connection_closed";
+      if (unsent && !died) {
         // The agent's process never got this recorded send, so there is no result to report.
         this.continueLostRemoteTurn(current, result.error ?? "the agent never received the prompt", true);
         return;
       }
-      if (result.status === "failed" && result.errorKind === "connection_closed") {
-        // The agent process died mid-turn. Its session is intact on disk.
+      if (died) {
+        // The agent process died. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
         if (adoptedRenderer && openingHeld) heldText = withHeldText(result.text);
         const cause = result.error || "the agent process exited before the turn finished";
-        if (this.continueLostRemoteTurn(current, cause)) {
+        if (this.continueLostRemoteTurn(current, cause, unsent, false)) {
+          // With an earlier send that arrived, the turn stays started and "continue" is what goes out.
+          const resending = unsent && !this.store.turnAttempts.get(current.id)?.promptStarted;
           void this.postResumeNotice(current.spec.target,
-            `⚠️ ${cause}\nContinuing the interrupted turn in its recorded session.`, target);
+            `⚠️ ${cause}\n${resending ? "Sending the message again" : "Continuing the interrupted turn"} in its recorded session.`, target);
         }
         return;
       }
@@ -16899,13 +16903,14 @@ export class Orchestrator {
   }
 
   /** Continue the recorded ACP session when its bridge owner cannot return a result. */
-  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string, neverReceived = false): boolean {
+  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string, neverReceived = false,
+    keepChild = neverReceived): boolean {
     const binding = attempt.remoteRecovery;
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The SQL release is the single gate: exactly one caller gets past it.
     if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding, neverReceived)) return false;
-    if (neverReceived) this.unreceivedPrompts.add(attempt.id);
-    this.remoteAdoptionFinishers.get(attempt.id)?.(neverReceived);
+    if (keepChild) this.unreceivedPrompts.add(attempt.id);
+    this.remoteAdoptionFinishers.get(attempt.id)?.(keepChild);
     this.remoteAdoptionWaiters.get(attempt.id)?.();
     this.logger.warn({ attempt: attempt.id, location: binding.location, slot: binding.slot, cause },
       "delegated turn lost its bridge owner; continuing it in its recorded session");

@@ -769,7 +769,8 @@ export function makeMux(opts: {
             }
             for (const [slot, entry] of reconciliation) {
               if (slots.get(slot) === entry && !entry.killed && !entry.holdStdin && !liveOnBridge.has(slot)) {
-                send({ slot, type: "kill" });
+                // Recovery still has to read that this child never got its prompt, so keep the slot.
+                if (!health.some(row => row.slot === slot && row.recovery?.promptNotReceived)) send({ slot, type: "kill" });
                 entry.killed = true;
                 entry.stdout.push(null);
                 entry.fake.emit("exit", 1, null);

@@ -1,6 +1,6 @@
 import { replyToInteraction, acknowledgeComponentInteraction, awaitAcknowledgedInteraction, ignoreCollectorTimeout } from "./interaction-response.js";
 import { runAcknowledged } from "../interaction-response.js";
-import { discordMessageLink } from "./message-link.js";
+import { discordMessageAgeMs, discordMessageLink } from "./message-link.js";
 import type { ComponentAcknowledgement } from "../interaction-response.js";
 import {
   Client,
@@ -421,6 +421,9 @@ export function classifyDiscordInteraction(interaction: {
   if (cid.startsWith("seam-elicit:")) return "elicitation";
   return "none";
 }
+
+/** An edit slower than this is logged with its message's age. */
+const SLOW_EDIT_MS = 5_000;
 
 /**
  * discord.js v14 chat adapter.
@@ -1170,11 +1173,14 @@ export class DiscordAdapter implements ChatAdapter {
     // cold, and fetching first is a second round trip on every card (#445).
     // A missing message still fails the edit; the turn that owns the card
     // keeps running because callers treat a status edit as best-effort.
-    await ch.messages.edit(message.id, {
-      content: text,
-      flags: MessageFlags.SuppressEmbeds,
-      allowedMentions: { parse: [] },
-    });
+    const startedAt = Date.now();
+    try {
+      await ch.messages.edit(message.id, {
+        content: text,
+        flags: MessageFlags.SuppressEmbeds,
+        allowedMentions: { parse: [] },
+      });
+    } finally { this.logSlowEdit(message, startedAt); }
   }
 
   async sendFile(
@@ -1938,6 +1944,7 @@ export class DiscordAdapter implements ChatAdapter {
       ...(components.length > 0 ? { components } : {}),
       ...(files.length > 0 ? { files } : {}),
       ...(delivery ?? {}),
+      ...(delivery?.silent ? { flags: MessageFlags.SuppressNotifications, allowedMentions: { parse: [] } } : {}),
     });
     return { channel, id: sent.id, ...discordMessageLink(ch.guildId, channel.id, sent.id) };
   }
@@ -1982,6 +1989,15 @@ export class DiscordAdapter implements ChatAdapter {
     }
   }
 
+  /** Discord holds some edits for a long time; the message's age says whether that is why. */
+  private logSlowEdit(message: MessageRef, startedAt: number): void {
+    const durationMs = Date.now() - startedAt;
+    if (durationMs <= SLOW_EDIT_MS) return;
+    const ageMs = discordMessageAgeMs(message.id, startedAt);
+    this.logger.info({ channelId: message.channel.id, messageId: message.id, durationMs,
+      ...(ageMs === undefined ? {} : { ageSeconds: Math.round(ageMs / 1000) }) }, "slow message edit");
+  }
+
   async editPanel(
     message: MessageRef,
     panel: StructuredPanel
@@ -2011,7 +2027,9 @@ export class DiscordAdapter implements ChatAdapter {
         payload.files = panel.files.map((f) => new AttachmentBuilder(f.data, { name: f.filename }));
         payload.attachments = [];
       }
-      const ack = await ch.messages.edit(message.id, payload);
+      const startedAt = Date.now();
+      const ack = await ch.messages.edit(message.id, payload)
+        .finally(() => this.logSlowEdit(message, startedAt));
       if (terminal) {
         this.logger.info({ ...terminal, ack: {
           messageId: ack.id, channelId: ack.channelId, editedTimestamp: ack.editedTimestamp,

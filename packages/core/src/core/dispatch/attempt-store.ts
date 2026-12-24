@@ -586,6 +586,12 @@ export class TurnAttemptStore {
     a.statusCard = { ...ref };
   }
 
+  /** The card was deleted: nothing is left to repaint. */
+  forgetStatusCard(id: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET status_card_channel=NULL, status_card_message=NULL
+      WHERE id=? AND state='completed'`).run(id);
+  }
+
   saveStatusCardState(a: TurnAttempt, status: TurnStatusSnapshot, gifMessageId?: string): void {
     const gifId = gifMessageId ?? this.get(a.id)?.statusCardState?.gifMessageId;
     const state = { status, ...(gifId ? { gifMessageId: gifId } : {}) };

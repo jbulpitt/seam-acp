@@ -1,4 +1,10 @@
+import { SnowflakeUtil } from "discord.js";
 import type { MessageLink } from "../chat-adapter.js";
+
+/** How old a Discord message is, read from its id. */
+export function discordMessageAgeMs(messageId: string, now = Date.now()): number | undefined {
+  return /^\d{17,20}$/.test(messageId) ? now - SnowflakeUtil.timestampFrom(messageId) : undefined;
+}
 
 /** A guild message link uses the containing channel, including a thread's own id. */
 export function discordMessageLink(

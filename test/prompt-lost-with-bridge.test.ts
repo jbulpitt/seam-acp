@@ -69,6 +69,7 @@ async function host() {
   async function sentOnce(id: string) {
     await h.releasePrompt();
     await vi.waitFor(() => expect(h.store.turnAttempts.get(id)?.state).toBe("completed"), { timeout: 15_000 });
+    expect(h.store.turnAttempts.get(id)?.outcome).toMatchObject({ status: "completed" });
     const sent = await prompts();
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain("ORIGINAL-WORK");

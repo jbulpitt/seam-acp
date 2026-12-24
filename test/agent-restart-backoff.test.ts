@@ -20,13 +20,16 @@ afterEach(async () => {
 
 const CAUSE = "the agent process exited (SIGKILL) before the turn finished";
 
-/** `stepMs` is how long each second of a delay takes; `"held"` holds every delay until it is ended. */
+/** `stepMs` is how long each second of a delay takes; `"held"` holds every delay until `release()`. */
 async function host(stepMs: number | "held" = 0) {
   let slept = 0;
+  let released = false;
+  const held: Array<() => void> = [];
   const agentFixture = fileURLToPath(new URL("./fixtures/die-every-prompt-agent.mjs", import.meta.url));
   const h = await savedSessionHost({ ...executables, agentFixture, recoverySleep: ms => {
     slept += ms;
-    return stepMs === "held" ? new Promise<void>(() => {}) : new Promise(resolve => setTimeout(resolve, stepMs));
+    if (stepMs === "held" && !released) return new Promise<void>(resolve => held.push(resolve));
+    return new Promise(resolve => setTimeout(resolve, stepMs === "held" ? 0 : stepMs));
   } });
   cleanups.push(() => h.close());
   simulateRetiredOwnerProcess();
@@ -63,7 +66,8 @@ async function host(stepMs: number | "held" = 0) {
   const sentNotice = (part: string) => vi.waitFor(
     () => expect([...notices(), ...edits].some(text => text.includes(part))).toBe(true), { timeout: 30_000 });
   const flag = (name: string) => fs.writeFile(`${h.root}/agent.pids.${name}`, "");
-  return { h, boot, typed, prompts, notices, edits, sentNotice, flag, slept: () => slept };
+  const release = () => { released = true; for (const resume of held.splice(0)) resume(); };
+  return { h, boot, typed, prompts, notices, edits, sentNotice, flag, release, slept: () => slept };
 }
 
 describe("an agent that dies on every prompt", () => {
@@ -127,6 +131,25 @@ describe("an agent that dies on every prompt", () => {
       authorName: "Fixture", authorIsBot: false, text: "NEXT-WORK" } as any).catch(() => {});
     await vi.waitFor(async () => expect((await t.prompts()).at(-1)).toContain("NEXT-WORK"), { timeout: 30_000 });
     expect(t.h.store.turnAttempts.get(id)?.state).toBe(mode === "queue" ? "completed" : "cancelled");
+  }, 60_000);
+
+  it("is brought forward only once by messages that keep arriving in queue mode", async () => {
+    const t = await host("held");
+    const { controller } = await delayed(t);
+    vi.spyOn(controller.orch as any, "messagesWhileBusy").mockReturnValue("queue");
+    const send = (messageId: string) => controller.orch.handleIncomingMessage({ messageId,
+      channel: { platform: "discord", id: t.h.record.channelRef }, authorId: "fixture-user",
+      authorName: "Fixture", authorIsBot: false, text: messageId } as any);
+    await send("1429-second");
+    // The early try dies too, and what was left of the delay starts again.
+    await vi.waitFor(() => expect(t.slept()).toBe(2_000), { timeout: 30_000 });
+    for (const messageId of ["1429-third", "1429-fourth", "1429-fifth"]) await send(messageId);
+    await settled();
+    expect(await t.prompts()).toHaveLength(3);
+    expect(t.edits).toEqual([]);
+    // The early try used no step: after the rest of the delay comes the next one.
+    t.release();
+    await t.sentNotice("in 30 seconds");
   }, 60_000);
 
   it("is not restarted into the new session after a reset", async () => {

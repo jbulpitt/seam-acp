@@ -1026,7 +1026,9 @@ export class Orchestrator {
   /** Attempts whose child never got the prompt: it is healthy, so it stays. */
   private readonly unreceivedPrompts = new Set<string>();
   /** The delay owed before the next restart of a turn whose agent just died. */
-  private readonly restartDelays = new Map<string, number>();
+  private readonly restartDelays = new Map<string, { ms: number; early: boolean }>();
+  /** What is left of a wait a queued message cut short. */
+  private readonly restartOwed = new Map<string, number>();
   /** Ends a restart delay early, by queue channel. */
   private readonly restartWaits = new Map<string, () => void>();
   private remoteRecoveryReconciliation?: Promise<void>;
@@ -16545,15 +16547,21 @@ export class Orchestrator {
         try { child.kill(); } catch { /* already gone */ }
         if (adoptedRenderer && openingHeld) heldText = withHeldText(result.text);
         const cause = result.error || "the agent process exited before the turn finished";
-        const exit = this.countAgentExit(current, result);
-        const delayMs = AGENT_RESTART_DELAYS_MS[exit.count - 1];
+        const owed = this.restartOwed.get(current.id);
+        this.restartOwed.delete(current.id);
+        const exit = this.countAgentExit(current, result, owed !== undefined);
+        // After a try that a queued message brought forward, the rest of that wait still has to pass.
+        const early = owed !== undefined && exit.count > 1;
+        const delayMs = early ? owed : AGENT_RESTART_DELAYS_MS[exit.count - 1];
         if (delayMs !== undefined) {
-          this.restartDelays.set(current.id, delayMs);
+          this.restartDelays.set(current.id, { ms: delayMs, early });
           if (this.continueLostRemoteTurn(current, cause, unsent, false)) {
             // With an earlier send that arrived, the turn stays started and "continue" is what goes out.
             const resending = unsent && !this.store.turnAttempts.get(current.id)?.promptStarted;
             const next = resending ? "Sending the message again" : "Continuing the interrupted turn";
-            void this.postExitNotice(current, result.submissionId, exit, delayMs
+            // The notice already gives the time of the next try.
+            if (early) this.store.turnAttempts.recordAgentExit(current.id, result.submissionId, exit);
+            else void this.postExitNotice(current, result.submissionId, exit, delayMs
               ? `⚠️ ${cause}\nThe agent stopped ${exit.count} times in a row without doing any work. ${next} in ${
                 delayMs < 60_000 ? `${delayMs / 1_000} seconds` : `${delayMs / 60_000} minutes`}.`
               : `⚠️ ${cause}\n${next} in its recorded session.`, target);
@@ -16979,11 +16987,11 @@ export class Orchestrator {
     const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
     const warm = this.unreceivedPrompts.delete(attempt.id) && !!record
       && this.router.getRuntime(record.id)?.getSlot() === binding.slot;
-    const delayMs = this.restartDelays.get(attempt.id);
+    const delay = this.restartDelays.get(attempt.id);
     this.restartDelays.delete(attempt.id);
     // Never run two processes on one session: the old slot goes first, unless it is the session's warm child.
     if (!warm) await this.stopLingeringSlot(binding.location, binding.slot);
-    if (delayMs && !await this.waitToRestartAgent(attempt, delayMs)) return;
+    if (delay?.ms && !await this.waitToRestartAgent(attempt, delay.ms, delay.early)) return;
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
     const message = await this.resumeTurnManually(attempt.id, queueFence);
@@ -16995,7 +17003,8 @@ export class Orchestrator {
   }
 
   /** How many sends in a row, ending with this one, lost their agent without doing any work. */
-  private countAgentExit(attempt: TurnAttempt, result: RemoteRecoveryResult): { count: number; notice?: MessageRef } {
+  private countAgentExit(attempt: TurnAttempt, result: RemoteRecoveryResult,
+    early: boolean): { count: number; notice?: MessageRef } {
     const sends = attempt.submissions ?? [];
     const dead = sends.findIndex(send => send.id === result.submissionId);
     let last = dead - 1;
@@ -17003,7 +17012,9 @@ export class Orchestrator {
     const prior = sends[last]?.agentExit;
     const worked = !!result.text || sends.slice(last + 1, dead + 1)
       .some(send => send.observedUpdateTypes?.some(type => AGENT_WORK_UPDATES.has(type)));
-    return worked || !prior ? { count: 1 } : { count: prior.count + 1, ...(prior.notice ? { notice: prior.notice } : {}) };
+    if (worked || !prior) return { count: 1 };
+    // An early try does not use up a step.
+    return { count: prior.count + (early ? 0 : 1), ...(prior.notice ? { notice: prior.notice } : {}) };
   }
 
   /** One notice for a run of exits, edited as it goes on. The count is saved before anything can fail. */
@@ -17026,7 +17037,7 @@ export class Orchestrator {
   }
 
   /** Holds a restart back. False when the turn no longer wants one. */
-  private async waitToRestartAgent(attempt: TurnAttempt, delayMs: number): Promise<boolean> {
+  private async waitToRestartAgent(attempt: TurnAttempt, delayMs: number, early: boolean): Promise<boolean> {
     const live = attempt.spec.session === "live";
     const platform = this.platformForAttempt(attempt);
     const queueRef = this.queueChannelRef(attempt.spec.target, platform);
@@ -17039,19 +17050,27 @@ export class Orchestrator {
     let wake = () => {};
     const end = () => { ended = true; wake(); };
     const unsubscribe = this.store.turnAttempts.onSettled(id => { if (id === attempt.id) end(); });
-    if (live) this.restartWaits.set(queueRef, end);
+    // A queued message may bring a try forward, but not the one that follows such a try.
+    let cut = false;
+    const retryNow = () => { if (!early) { cut = true; end(); } };
+    if (live) this.restartWaits.set(queueRef, retryNow);
+    let left = delayMs;
     try {
       // In steps, so a reset, an agent switch or a shutdown ends the wait too.
-      for (let left = delayMs; left > 0 && !ended && !this.restartCutoff && conversation() === before; left -= 1_000) {
+      while (left > 0 && !ended && !this.restartCutoff && conversation() === before) {
         await Promise.race([this.recoverySleep(Math.min(left, 1_000)), new Promise<void>(resolve => { wake = resolve; })]);
+        if (!ended) left -= 1_000;
       }
     } finally {
       unsubscribe();
-      if (this.restartWaits.get(queueRef) === end) this.restartWaits.delete(queueRef);
+      if (this.restartWaits.get(queueRef) === retryNow) this.restartWaits.delete(queueRef);
     }
     const current = this.store.turnAttempts.get(attempt.id);
     if (this.restartCutoff || current?.state !== "suspended" || current.generation !== attempt.generation) return false;
-    if (conversation() === before) return true;
+    if (conversation() === before) {
+      if (cut) this.restartOwed.set(attempt.id, left);
+      return true;
+    }
     // "continue" would land in a conversation that never had this turn.
     const outcome = await this.cancelTurnManually(attempt.id);
     this.logger.info({ attempt: attempt.id, outcome }, "session changed while waiting to restart the agent");

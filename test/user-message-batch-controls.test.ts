@@ -214,7 +214,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     let h = await fixture(platform); h.setReady(false);
     await h.command("mode", "queue-mode", "on");
     await h.command("seed", "queue", "SEED");
-    await h.message("file", "FILE", "topic-a", [{ filename: "test.txt", contentType: "text/plain", size: 4, url: "data:text/plain;base64,ZmlsZQ==" }]);
+    await h.message("file", "FILE", "topic-a", [{ filename: "test.txt", contentType: "text/plain", size: 4, url: "data:text/plain;base64,ZmlsZQ==" }]); await h.moved();
     const card = h.batchCard(), manifest = card.batch.attachments[0]!;
     const file = path.join(h.dir, "parked-attachments", manifest.storageId ?? card.batch.id, manifest.storageName ?? manifest.filename);
     expect(existsSync(file)).toBe(true);

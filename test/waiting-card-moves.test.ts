@@ -136,7 +136,8 @@ it("keeps the moved card on messages left behind by a command when the batch sta
 
   await vi.waitFor(() => expect(row(h)?.prompt).toBe("/review"));
   expect(row(h)!.noticeMessageId).toBe(moved);
-  await vi.waitFor(() => expect(h.batchCard().panel.title).toMatch(/^⏳ /));
+  // The leftover messages are a new batch; wait for the card to carry its buttons.
+  await vi.waitFor(() => expect(JSON.stringify(h.batchCard().panel.actions)).toContain(row(h)!.id));
   await h.click(h.batchCard(), "Cancel");
   expect(row(h)).toBeNull();
 });

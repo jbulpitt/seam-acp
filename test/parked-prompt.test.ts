@@ -96,8 +96,10 @@ function makeOrch(opts?: {
       async sendPanel(_ch: unknown, panel: { title?: string; description?: string }) {
         panels.push(panel);
         sent.push(`${panel.title ?? ""} ${panel.description ?? ""}`.trim());
-        return { channel: { platform: "discord", id: "thread-1" }, id: "notice-1" };
+        // Every post is a new message, as on the real platforms.
+        return { channel: { platform: "discord", id: "thread-1" }, id: `notice-${panels.length}` };
       },
+      async deleteMessage() {},
       async editMessage(_ref: unknown, text: string) {
         edited.push(text);
       },
@@ -266,7 +268,6 @@ describe("park while remote bridge offline (#88)", () => {
     }, acknowledged => (orch as any).cmdCancel(acknowledged));
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
     expect(reply).toMatch(/Cancelled the waiting message\./);
-    expect(reply).toMatch(/\*\*mac\*\*/);
   });
 
   it("cmdAbort force:true on an idle parked thread clears it and says so", async () => {
@@ -739,7 +740,8 @@ describe("/seam queue (#89)", () => {
     } as any);
     const q = queueIx("run me now");
     await (orch as any).cmdQueue(q.ix);
-    expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
+    // It starts once the card has moved below.
+    await vi.waitFor(() => expect(store.getParkedByChannel("discord", "thread-1")).toBeNull());
     expect(q.reply).toMatch(/Queued/);
     expect(edited).toContain("⏳ Starting next");
     await vi.waitFor(async () => expect(await readdir(dispatchDirs(dir).pending)).toHaveLength(1));

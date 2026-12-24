@@ -22,8 +22,8 @@ import {
   streamingMessageChunks,
 } from "../packages/core/src/core/streaming-message-renderer.js";
 
-const cleanups: (() => void)[] = [];
-afterEach(() => { for (const f of cleanups.splice(0).reverse()) f(); vi.restoreAllMocks(); });
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => { for (const f of cleanups.splice(0).reverse()) await f(); vi.restoreAllMocks(); });
 function setup(logger = pino({ level: "silent" }), recoverySleep?: (ms: number) => Promise<void>, claimInbound = true) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-250-inbound-"));
   cleanups.push(() => rmSync(dir, { force: true, recursive: true }));
@@ -74,6 +74,7 @@ function setup(logger = pino({ level: "silent" }), recoverySleep?: (ms: number) 
   const config = { DATA_DIR: dir, REPOS_ROOT: "/synthetic", TURN_TIMEOUT_SECONDS: 60,
     DEFAULT_MODEL: "test", REPO_EMOJIS: new Map(), SEAM_TURN_RESUME_ENABLED: true,
     channelPresets: new Map(), threadPresets: new Map() };
+  const hosts: Orchestrator[] = [];
   const make = (bridgeHub?: unknown) => {
     const orch = new Orchestrator({ logger: logger as any,
       modelCatalog: fixtureModelCatalog([]), store, router: router as any,
@@ -81,14 +82,24 @@ function setup(logger = pino({ level: "silent" }), recoverySleep?: (ms: number) 
       ...(recoverySleep ? { recoverySleep } : {}) });
     if (bridgeHub) orch.setBridgeHub(bridgeHub as any);
     vi.spyOn(orch as any, "checkResumePreconditions").mockResolvedValue("ok");
+    hosts.push(orch);
     return orch;
   };
   const orch = make();
+  // Every controller stops and drains, as in production, before its database closes.
+  cleanups.push(async () => {
+    for (const host of hosts) host.suspendForRestart();
+    release();
+    for (const host of hosts) expect((await host.drainAfterDispose({ timeoutMs: 2000 })).drained).toBe(true);
+  });
   const message = { messageId: "1", channel: { platform: "discord", id: "worker" },
     authorId: "user", authorIsBot: false, text: "ORIGINAL DISPOSABLE WORK" };
   const run = (host = orch) => (host as any).handleIncomingMessageInner(message) as Promise<void>;
   return { dir, get store() { return store; }, record, started, release, runtime, router, adapter, orch, make, run,
-    reopen: () => { store.close(); store = new SessionStore(path.join(dir, "test.db")); return make(); },
+    reopen: () => {
+      for (const host of hosts.splice(0)) host.suspendForRestart();
+      store.close(); store = new SessionStore(path.join(dir, "test.db")); return make();
+    },
     evidence: (evidence: unknown) => onEvent({ kind: "submission-evidence", evidence }),
     fallback: (code: string) => onEvent({ kind: "agy-stdout-fallback", code }),
     emit: (text: string) => onEvent({ kind: "agent-text", text }),
@@ -340,6 +351,81 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(mux.adopt).toHaveBeenCalledWith(6, { allowAppTraffic: true, afterSeq: 41 });
     expect(h.store.turnAttempts.get(attempt.id)).toMatchObject({ state: "completed", generation: 1,
       deliveryDone: true, outcome: { output: final + "\n\n" } });
+  });
+
+  /** A turn the last controller left on a live bridge slot, and a mux that serves it. */
+  async function delegated() {
+    const h = setup();
+    simulateRetiredOwnerProcess();
+    const first = h.run();
+    await h.started;
+    const attempt = h.store.turnAttempts.get("inbound-1")!;
+    h.store.turnAttempts.recordRemoteRecovery(attempt, { version: 1, location: "local", slot: 6,
+      submissionId: "submission-6", acpSessionId: "recorded-acp", delegatedUtc: attempt.createdUtc });
+    h.orch.suspendForRestart();
+    h.release();
+    await expect(first).rejects.toMatchObject({ suspension: "shutdown" });
+    const adopted = Object.assign(new EventEmitter(), { kill: vi.fn(), detach: vi.fn() });
+    const inventory = { health: [{ slot: 6, alive: true, attached: true,
+      recovery: { version: 1, owner: "bridge", submissionId: "submission-6", acpSessionId: "recorded-acp",
+        rung: 1, phase: "executing", retry: 0, budget: 3, remaining: 3, disposition: "none",
+        updatedUtc: new Date().toISOString() } }] };
+    const mux = { sendCmd: vi.fn(async (_cmd: string) => inventory), adopt: vi.fn(() => adopted) };
+    const restarted = h.make({ muxFor: () => mux, slotHealthFor: () => [] });
+    return { h, restarted, mux, adopted, inventory };
+  }
+
+  it("does not attach a slot when shutdown began while the adoption was being set up", async () => {
+    const { restarted, mux, inventory } = await delegated();
+    let answer!: () => void;
+    const held = new Promise<void>(resolve => { answer = resolve; });
+    mux.sendCmd.mockImplementation(async () => { await held; return inventory; });
+    await restarted.recoverInterruptedTurns();
+    await vi.waitFor(() => expect(mux.sendCmd).toHaveBeenCalled());
+
+    restarted.suspendForRestart();
+    answer();
+
+    expect((await restarted.drainAfterDispose({ timeoutMs: 1000 })).drained).toBe(true);
+    expect(mux.adopt).not.toHaveBeenCalled();
+  });
+
+  it("waits at shutdown for a bridge result that is still being delivered", async () => {
+    const { h, restarted, mux, adopted } = await delegated();
+    let deliver!: () => void;
+    const held = new Promise<void>(resolve => { deliver = resolve; });
+    h.adapter.sendMessage.mockClear();
+    h.adapter.sendMessage.mockImplementation(async channel => { await held; return { channel, id: "late" }; });
+    await restarted.recoverInterruptedTurns();
+    await vi.waitFor(() => expect(mux.adopt).toHaveBeenCalledOnce());
+    adopted.emit("remoteRecoveryResult", { version: 1, submissionId: "submission-6", acpSessionId: "recorded-acp",
+      status: "completed", text: "LATE_REPLY", stopReason: "end_turn", finishedUtc: new Date().toISOString() });
+    await vi.waitFor(() => expect(h.adapter.sendMessage).toHaveBeenCalled());
+
+    restarted.suspendForRestart();
+    let drained = false;
+    const drain = restarted.drainAfterDispose({ timeoutMs: 1000 }).then(outcome => { drained = true; return outcome; });
+    for (let i = 0; i < 20; i++) await new Promise<void>(resolve => setImmediate(resolve));
+    expect(drained).toBe(false);
+    deliver();
+
+    expect((await drain).drained).toBe(true);
+    expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ state: "completed", deliveryDone: true });
+  });
+
+  it("ends a delayed agent restart at shutdown without reading the database", async () => {
+    const h = setup();
+    const attempt = h.store.turnAttempts.claim({ id: "inbound-1", target: "worker", prompt: "work",
+      session: "isolated", kind: "parked", createdUtc: new Date().toISOString() },
+    "synthetic-identity", "owner", "inbound");
+    const waiting = (h.orch as any).waitToRestartAgent(attempt, 30_000, false) as Promise<boolean>;
+    h.orch.suspendForRestart();
+    const read = vi.spyOn(h.store.turnAttempts, "get");
+
+    await expect(waiting).resolves.toBe(false);
+
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
   });
 
   it("a saved session reported missing recovers the ordinary human turn with a named notice", async () => {

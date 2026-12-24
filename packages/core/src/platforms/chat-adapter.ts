@@ -33,6 +33,8 @@ export interface DeliveryNonceOptions {
   inboundMessageId?: string;
   /** Independent output can keep its explicit channel instead of the active inbound reply target. */
   followBinding?: boolean;
+  /** Post without notifying anyone. */
+  silent?: boolean;
 }
 
 export interface DeliveryChannelContext {

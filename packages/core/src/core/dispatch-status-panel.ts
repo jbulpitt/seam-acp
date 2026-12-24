@@ -33,7 +33,7 @@
 import type { AgentEvent } from "../agents/agent-runtime.js";
 import type { Renderer } from "../platforms/renderer.js";
 import { SerialQueue } from "./serial-queue.js";
-import { TurnStatus, renderStatusPanel, formatContextUsage, formatAgentNotice, type TurnStatusSnapshot } from "./status-panel.js";
+import { TurnStatus, renderStatusPanel, formatContextUsage, formatAgentNotice, terminalCardState, type TurnStatusSnapshot } from "./status-panel.js";
 import { StatusSnapshotCard, observationFromTurn } from "./status-snapshot.js";
 import type { StructuredPanel, TurnState } from "./types.js";
 
@@ -285,6 +285,8 @@ export class DispatchStatusPanel<TRef = unknown> {
     return this.queue.run(async () => {
       // Read the latest state when the write runs, including terminal state.
       this.opts.observe?.(this.status);
+      // A finished card's clock stops, so a render with nothing new edits nothing.
+      if (terminalCardState(this.status.state)) this.finishedAt ??= Date.now();
       const viewed = observationFromTurn(this.status);
       this.card.publish(viewed.observation, viewed.contextWindow, this.finishedAt ?? Date.now());
       if (!this.lastRendered) this.card.bind();

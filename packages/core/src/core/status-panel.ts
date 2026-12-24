@@ -138,6 +138,10 @@ export function fmtTokens(n: number): string {
  * with a debounced editor so we never edit a message more often than once a
  * second (matching the C# bot's behavior).
  */
+export function terminalCardState(state: TurnState): boolean {
+  return state === "Done" || state === "Failed" || state === "Timed out" || state === "Interrupted";
+}
+
 export class TurnStatus {
   state: TurnState = "Working";
   action = "Starting…";

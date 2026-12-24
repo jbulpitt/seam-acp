@@ -27,7 +27,7 @@ import { formatGoogleChatText, GOOGLE_CHAT_TEXT_MARKUP_SYNTAX } from "./text-for
 import { splitGoogleChatText } from "./text-split.js";
 import { parseGoogleChatCardClick, type GoogleChatCardClickEvent } from "./card-click.js";
 import { renderGoogleChatPanel, renderGoogleChatLayout, renderGoogleChatChoiceCard,
-  renderGoogleChatElicitationCard, type GoogleChatCardsMessage } from "./card-renderer.js";
+  renderGoogleChatElicitationCard, renderGoogleChatPrivateForm, type GoogleChatCardsMessage } from "./card-renderer.js";
 import { parseGoogleChatCommand, parseGoogleChatNewArgs, type GoogleChatCommand, type GoogleChatCommandEvent } from "./commands.js";
 import { bindGoogleChatSession, executeGoogleChatCommand, type GoogleChatCommandDeps } from "./command-actions.js";
 import { GoogleChatSessionSpaces } from "./session-spaces.js";
@@ -685,6 +685,7 @@ export class GoogleChatAdapter implements ChatAdapter {
       if (!this.componentHandler) throw new Error("Google Chat component handler not installed");
       await this.componentHandler({ ...data, interactionId, replyEphemeral, followUpEphemeral: replyEphemeral,
         editReplyEphemeral: async text => { if (reply) await this.editMessage(reply, text); else await replyEphemeral(text); },
+        replyPrivateForm: form => this.sendPrivateCards(replyChannel, renderGoogleChatPrivateForm(form, randomUUID()), privateUser),
         replyEphemeralView: async () => { throw new Error("Google Chat cannot render a Discord ephemeral view"); },
         updateEphemeralView: async () => { throw new Error("Google Chat cannot render a Discord ephemeral view"); },
         followUpEphemeralFile: async file => { await replyEphemeral(`${file.filename}\n\n${file.data.toString("utf8")}`); },

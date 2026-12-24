@@ -67,7 +67,7 @@ function text(value: unknown, max: number): string | null {
     : null;
 }
 
-function metadataLooksSensitive(key: string, schema: ElicitationPropertySchema): boolean {
+export function metadataLooksSensitive(key: string, schema: ElicitationPropertySchema): boolean {
   if (SENSITIVE.test(key)) return true;
   const candidate = schema as Record<string, unknown>;
   if (SENSITIVE.test(String(candidate.title ?? "")) || SENSITIVE.test(String(candidate.description ?? ""))) {

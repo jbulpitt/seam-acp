@@ -59,6 +59,13 @@ survives a controller restart. ACP permission requests and config proposals use
 persistent component routes backed by durable action-card records (#775); the
 registry routes clicks, and the records own storage and expiry.
 
+## Native private forms
+
+Set `SEAM_NATIVE_ELICITATION_ENABLED=true` to load the standalone
+`native-elicitation` plugin. It contributes the request and cancellation tools,
+persistent form actions, and expiry processing. It uses Discord modals and
+private Google Chat cards. See [Native private forms](native-elicitation.md).
+
 ## Spoken reply attachments
 
 The built-in `tts-attach` plugin exposes `tts_attach({text})` or

@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { PresetRepository } from "../plugins/presets/repository.js";
 import { ContextBudgetStore } from "./context-budget-store.js";
 import { ActionCardStore } from "./action-cards/store.js";
+import { NativeElicitationRequests } from "../plugins/native-elicitation/requests.js";
 import { TurnAttemptStore, inboundAttemptId, REPLACED_BY_NEWER_MESSAGE_REASON } from "./dispatch/attempt-store.js";
 import type { DispatchSpec } from "./dispatch/types.js";
 import { authorLabel, BATCH_SEPARATOR, mergeAuthors, parkedAuthors, quoteLabels, type TurnAuthor } from "./turn-authors.js";
@@ -2491,6 +2492,10 @@ export class SessionStore {
 
   deleteWake(id: string): void {
     this.db.prepare("DELETE FROM wake_events WHERE id = ?").run(id);
+  }
+
+  openNativeElicitationRequests(): NativeElicitationRequests {
+    return new NativeElicitationRequests(this.db);
   }
 
   /** Transfer a trigger to SQL dispatch ownership in one commit. */

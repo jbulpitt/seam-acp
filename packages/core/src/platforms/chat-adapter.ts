@@ -408,6 +408,22 @@ export interface ChoiceInteraction {
   }) => Promise<void>;
 }
 
+export interface ComponentForm {
+  customId: string;
+  title: string;
+  /** Shown above inline inputs; dialogs ignore it. */
+  note?: string;
+  inputs: Array<{
+    id: string;
+    label: string;
+    style?: "short" | "paragraph";
+    value?: string;
+    placeholder?: string;
+    maxLength?: number;
+    required?: boolean;
+  }>;
+}
+
 /** Persistent button / modal interaction (#90). */
 export interface ComponentEvent {
   /** Stable Discord interaction id used for durable idempotency. */
@@ -439,19 +455,9 @@ export interface ComponentEvent {
     filename: string;
     mimeType: string;
   }) => Promise<void>;
-  showModal: (opts: {
-    customId: string;
-    title: string;
-    inputs: Array<{
-      id: string;
-      label: string;
-      style?: "short" | "paragraph";
-      value?: string;
-      placeholder?: string;
-      maxLength?: number;
-      required?: boolean;
-    }>;
-  }) => Promise<void>;
+  showModal: (opts: ComponentForm) => Promise<void>;
+  /** Private inline form on platforms with asynchronous interaction delivery. */
+  replyPrivateForm?: (form: ComponentForm) => Promise<MessageRef>;
 }
 
 /**

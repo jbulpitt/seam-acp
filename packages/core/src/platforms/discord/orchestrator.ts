@@ -491,6 +491,8 @@ import { ATTACH_FENCE_LANG, WAKE_FENCE_LANG, WATCH_FENCE_LANG, CHOICE_FENCE_LANG
 
 import { PluginHost } from "../../plugins/host.js";
 import type { McpInvocation } from "../../plugins/mcp-registry.js";
+import { NATIVE_ELICITATION_PREFIX, type RequestOwner } from "../../plugins/native-elicitation/requests.js";
+import type { NativeElicitation } from "../../plugins/native-elicitation/service.js";
 import { ExplicitReplyAudio } from "../../core/audio/explicit-reply-audio.js";
 import type { SpeechInput } from "../../core/audio/speech-input.js";
 import { replyTtsSettings } from "../../core/audio/reply-tts-settings.js";
@@ -924,6 +926,7 @@ export class Orchestrator {
   /** #179: private hand-off for results whose card died before showing them. */
   private readonly cardResults: CardResultVault;
   private readonly elicitations: ElicitationManager;
+  private nativeElicitation?: NativeElicitation;
   private readonly actionCards: ActionCardManager;
 
   /**
@@ -1962,27 +1965,36 @@ export class Orchestrator {
       )
     );
     this.adapter.onComponent?.((evt) => {
+      const run = async () => {
+        await this.loadPlugins();
+        const contribution = this.plugins.components.get(evt.customId, evt.kind);
+        if (contribution) {
+          const queueControl = contribution.namespace === QUEUED_BATCH_COMPONENT;
+          const access = queueControl ? Orchestrator.slashAccess("queue")
+            : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
+          const scope = evt.channel.parentId ?? evt.channel.id;
+          const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
+          const platformUsers = queueControl || contribution.platformUsers === true;
+          const refusal = !(platformUsers ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
+            : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
+            : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
+            : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
+          if (refusal) { await evt.replyEphemeral(refusal); return; }
+          await this.plugins.components.dispatch(evt);
+          return;
+        }
+      };
+      // A submitted form is saved before the process exits.
+      if (this.admissionClosed && evt.kind === "modal" &&
+          this.plugins.components.get(evt.customId, evt.kind)?.submitsWhileRestarting) {
+        const saving = run();
+        this.trackContinuation(saving);
+        return saving;
+      }
       // Admission and shutdown tracking cover every persistent contribution.
       return this.runInbound(
         "component",
-        async () => {
-          await this.loadPlugins();
-          const contribution = this.plugins.components.get(evt.customId, evt.kind);
-          if (contribution) {
-            const queueControl = contribution.namespace === QUEUED_BATCH_COMPONENT;
-            const access = queueControl ? Orchestrator.slashAccess("queue")
-              : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
-            const scope = evt.channel.parentId ?? evt.channel.id;
-            const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
-            const refusal = !(queueControl ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
-              : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
-              : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
-              : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
-            if (refusal) { await evt.replyEphemeral(refusal); return; }
-            await this.plugins.components.dispatch(evt);
-            return;
-          }
-        },
+        run,
         async () => {
           await evt
             .replyEphemeral("♻️ Restarting — that action was not taken. Try again in a moment.")
@@ -10604,6 +10616,10 @@ export class Orchestrator {
     // that path refuses.
     const framed = (body: string) => withHarnessPreamble(body, [
           ...resolveChannelPreset(this.config, record.parentRef ?? record.channelRef, record.channelRef).riders,
+          ...(this.nativeElicitation?.instructions(spec, {
+            channel: { platform: record.platform, id: record.channelRef },
+            sessionId: record.id, acpSessionId: record.acpSessionId ?? "", location: workerLocation,
+          }) ?? []),
           ...(authors && authors.length > 1 ? [sharedTurnRule(authors)] : []),
           ...(choiceRefusal ? [choiceRefusal] : choiceAuthoringRules({ fence: !restricted, mcp: seamMcp && !restricted })),
         ], speaker, {
@@ -20861,6 +20877,59 @@ export class Orchestrator {
     const cause = threadTtsDisabledReason(this.config, presetKey);
     if (cause) throw new Error(cause);
     return this.replyAudio.prepare(matches[0]!, input, presetKey);
+  }
+
+  async installNativeElicitation(): Promise<void> {
+    const { createNativeElicitationPlugin } = await import("../../plugins/native-elicitation/index.js");
+    const { NativeElicitation } = await import("../../plugins/native-elicitation/service.js");
+    const service = new NativeElicitation({
+      requests: this.store.openNativeElicitationRequests(),
+      cards: this.adapter,
+      loginPlatforms: this.config.SEAM_NATIVE_ELICITATION_LOGIN_PLATFORMS,
+      isCurrent: owner => {
+        const record = this.store.get(owner.sessionId);
+        return !!record && record.acpSessionId === owner.acpSessionId &&
+          record.platform === owner.channel.platform && record.channelRef === owner.channel.id &&
+          this.nativeElicitationLocation(record) === owner.location;
+      },
+      writeAnswer: async (location, directory, bytes, expiresAt) => {
+        const hub = this.bridgeHub;
+        if (!hub) throw new Error("Bridge is unavailable.");
+        // Just after a restart the host may not have reconnected yet.
+        if (!hub.isBridgeReady(location)) {
+          await waitUntilBridgeReady(hub, location, { deadlineMs: 60_000, signal: this.restartAbort?.signal });
+        }
+        return hub.writeSecret(location, directory, "answers.json", bytes, expiresAt);
+      },
+      admit: (spec, consume) => this.admitTriggeredDispatch(spec, consume),
+      warn: (message, cause) => this.logger.warn({ ...(cause ? { cause } : {}) }, message),
+    });
+    await this.plugins.loadBuiltins([{ id: "native-elicitation", load: async () =>
+      createNativeElicitationPlugin(service, call => this.nativeElicitationOwner(call)) }]);
+    this.nativeElicitation = service;
+  }
+
+  private nativeElicitationLocation(record: SessionRecord): string {
+    return this.bridgeHub?.sessionBridgeId(record.id) ?? this.router.describeConfig(record).location.value ??
+      resolveThreadLocation(this.config, record.channelRef);
+  }
+
+  private nativeElicitationOwner(call: McpInvocation): RequestOwner {
+    const record = call.sessionId && this.store.get(call.sessionId);
+    if (!record || record.channelRef !== call.threadId || record.platform !== call.platform ||
+        !call.acpSessionId || record.acpSessionId !== call.acpSessionId) {
+      throw new Error("Native elicitation needs the requesting chat session.");
+    }
+    const userId = this.dispatchResponderUserId(record);
+    if (!userId || !this.userAllowed(record.platform, userId)) {
+      throw new Error("Native elicitation needs a current human requester.");
+    }
+    return {
+      channel: { platform: record.platform, id: record.channelRef, parentId: record.parentRef ?? undefined },
+      sessionId: record.id, acpSessionId: record.acpSessionId, location: this.nativeElicitationLocation(record), userId,
+      restricted: this.restrictsWork(record, this.choiceTurnOrigin(record)) || isRestrictedParticipant(
+        userId, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS),
+    };
   }
 
   /** Snapshot only the requesting conversation's trusted human. No inference

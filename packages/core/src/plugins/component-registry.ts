@@ -9,6 +9,10 @@ export interface ComponentContribution {
   lifetime: "persistent" | "collector";
   access: "read-only" | "mutating" | ((customId: string) => "read-only" | "mutating");
   authorization: "user" | "config-admin";
+  /** Any user allowed on the event's platform may click, not only DISCORD_ALLOWED_USER_IDS. */
+  platformUsers?: true;
+  /** A submitted form is still taken while restarting: refusing it would lose what was typed. */
+  submitsWhileRestarting?: true;
   acknowledgement: ComponentAcknowledgement;
   handle(invocation: ComponentEvent, context: PluginContext): Promise<void>;
 }

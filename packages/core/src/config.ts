@@ -114,6 +114,10 @@ const Schema = z.object({
     .enum(["true", "false"])
     .default("true")
     .transform((v) => v === "true"),
+  SEAM_NATIVE_ELICITATION_ENABLED: z.enum(["true", "false"]).default("false").transform(v => v === "true"),
+  /** Platforms whose private forms may ask for logins. Discord's policy bars apps from asking for them. */
+  SEAM_NATIVE_ELICITATION_LOGIN_PLATFORMS: z.string().default("google-chat")
+    .transform(v => new Set(v.split(",").map(s => s.trim()).filter(Boolean))),
   SEAM_NTFY_TOPIC_PREFIX: z.string().max(54).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
   /**
    * Tier-C conversational mutation (#58 P3): allow the seam-MCP `config_propose`

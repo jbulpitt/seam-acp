@@ -681,6 +681,14 @@ export class TurnAttemptStore {
     })();
   }
 
+  recordAgentExit(id: string, submissionId: string, exit: NonNullable<SubmissionEvidence["agentExit"]>): void {
+    this.db.prepare(`UPDATE turn_attempts SET runtime_json=json_set(runtime_json,
+        (SELECT '$.submissions[' || key || '].agentExit' FROM json_each(runtime_json, '$.submissions')
+          WHERE json_extract(value, '$.id')=?), json(?))
+      WHERE id=? AND EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
+        WHERE json_extract(value, '$.id')=?)`).run(submissionId, JSON.stringify(exit), id, submissionId);
+  }
+
   /** Mark the latest send as missing output. */
   markOutputGap(id: string): void {
     this.db.prepare(`UPDATE turn_attempts SET runtime_json=json_set(runtime_json, '$.submissions[#-1].outputGap', json('true'))

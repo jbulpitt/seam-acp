@@ -65,6 +65,8 @@ export interface RemoteRecoverySnapshot {
     | "result_limit_exceeded"
     | "cancelled"
     | "prompt_not_received";
+  /** The agent process exited without ever being sent this submission's prompt. */
+  promptNotReceived?: true;
   updatedUtc: string;
 }
 

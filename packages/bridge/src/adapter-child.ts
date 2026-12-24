@@ -233,7 +233,7 @@ function start(config: AdapterChildBootstrap): void {
     exitWithRefusal(`agent stdin failed (${error.code ?? "write error"})`);
   });
   child.on("error", (error) => {
-    recovery.childExited(config.slot);
+    recovery.childExited(config.slot, error.message);
     exitWithRefusal(spawnRefusalFrame(error).spawnError);
   });
   child.on("exit", (code, signal) => {
@@ -246,7 +246,7 @@ function start(config: AdapterChildBootstrap): void {
         data: decision.forward,
       });
     }
-    recovery.childExited(config.slot);
+    recovery.childExited(config.slot, signal ?? `code ${code}`);
     // Ending on its own (not by a signal, as at shutdown) leaves nothing to resume.
     if (!signal) resumeRecord.clear();
     if (stopping) process.exit(0);
@@ -337,7 +337,7 @@ function start(config: AdapterChildBootstrap): void {
       submissionId: config.resume.recovery.submissionId,
       acpSessionId: config.resume.recovery.acpSessionId,
       continuation: config.resume.recovery.continuation,
-    });
+    }, true);
     resuming = { resume: config.resume, phase: "initialize" };
     writeAgent(`${JSON.stringify({ jsonrpc: "2.0", id: RESUME_INITIALIZE, method: "initialize", params: config.resume.initialize })}\n`);
   }

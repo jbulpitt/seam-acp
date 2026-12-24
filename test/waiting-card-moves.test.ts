@@ -150,12 +150,12 @@ it("keeps the moved card on messages left behind by a command when the batch sta
   const { posting, release } = holdNextCard(h);
   await h.message("second", "/review"); await posting;
   // Hold the start after it has read the row, so the move records its card in between.
-  const reading = deferred(), proceed = deferred();
-  h.output.getThreadLiveState.mockImplementationOnce(async () => {
-    reading.resolve(); await proceed.promise; return { locked: false, archived: false };
-  });
+  // The turn's end tries twice: once at once, and once in the thread's queue, which is the one that starts it.
+  const proceed = deferred();
+  h.output.getThreadLiveState.mockImplementation(async () => { await proceed.promise; return { locked: false, archived: false }; });
   held.push(proceed.resolve);
-  h.active.resolve(); await reading.promise;
+  h.active.resolve();
+  await vi.waitFor(() => expect(h.output.getThreadLiveState).toHaveBeenCalledTimes(2));
   release(); await h.moved();
   const moved = row(h)!.noticeMessageId;
   expect(moved).not.toBe(first.messageId);

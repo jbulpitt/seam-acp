@@ -5405,12 +5405,22 @@ export class Orchestrator {
 
   /** Whose limits a tool call runs under. A headless worker answers from its own dispatch, never from the thread. */
   authorFor(record: SessionRecord): string | undefined {
-    if (!record.actingDispatchId) return this.currentAuthorId(record.channelRef);
+    if (!record.actingDispatchId) return this.currentAuthorId(record.channelRef) ?? this.restrictedAuthorLeftBehind(record);
     return this.store.turnAttempts.get(record.actingDispatchId)?.spec.restricted ? UNKNOWN_AUTHOR_ID : undefined;
   }
 
   speakerFor(record: SessionRecord): string | undefined {
-    return record.actingDispatchId ? this.authorFor(record) : this.currentSpeaker(record.channelRef);
+    return record.actingDispatchId ? this.authorFor(record)
+      : this.currentSpeaker(record.channelRef) ?? this.restrictedAuthorLeftBehind(record);
+  }
+
+  /** What an agent does after a turn keeps that turn's limits, never its permissions. */
+  private restrictedAuthorLeftBehind(record: SessionRecord): string | undefined {
+    const origin = this.store.turnOrigin(record.acpSessionId);
+    const authors = origin && this.dispatchAuthors(origin);
+    const id = authors && this.limitingAuthor(authors);
+    return id && isRestrictedParticipant(
+      id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS) ? id : undefined;
   }
 
   /** Whether work started here stays restricted. `origin` is the dispatch whose output asked for it. */
@@ -20868,8 +20878,8 @@ export class Orchestrator {
     }
     const active = this.activeLiveDispatch.get(this.queueChannelRef(record.channelRef, record.platform));
     if (active) return this.store.turnAttempts.get(active)?.spec;
-    // Adopted bridge turns keep their origin in the frozen attempt.
-    return this.reattachedTurn(record.channelRef)?.spec;
+    // Adopted bridge turns keep their origin in the frozen attempt; with no turn, the last one's stands.
+    return this.reattachedTurn(record.channelRef)?.spec ?? this.store.turnOrigin(record.acpSessionId);
   }
 
   async prepareReplyAudio(caller: McpInvocation, input: SpeechInput) {

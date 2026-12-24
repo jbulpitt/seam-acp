@@ -771,7 +771,7 @@ describe("/seam queue (#89)", () => {
     expect(second.prompt).toBe("first\n\n---\n\nsecond");
     expect(second.id).toBe(firstId);
     expect(store.listParked()).toHaveLength(1);
-    expect(edited).toContain("⏳ Waiting for the last reply to finish first --- second");
+    expect(edited).toContain("⏳ Waiting for the last reply to finish first\n\nsecond");
   });
 
   it("idle + host ready claims a sitting batch with the new contribution exactly once", async () => {
@@ -789,7 +789,7 @@ describe("/seam queue (#89)", () => {
     // It starts once the card has moved below.
     await vi.waitFor(() => expect(store.getParkedByChannel("discord", "thread-1")).toBeNull());
     expect(q.reply).toMatch(/Queued/);
-    expect(edited).toContain("⏳ Starting next old parked --- run me now");
+    expect(edited).toContain("⏳ Starting next old parked\n\nrun me now");
     await vi.waitFor(async () => expect(await readdir(dispatchDirs(dir).pending)).toHaveLength(1));
     const pending = await readdir(dispatchDirs(dir).pending);
     expect(pending).toHaveLength(1);

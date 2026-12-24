@@ -1,7 +1,7 @@
 import path from "node:path";
 import { detectSessionReset } from "./config-mutation.js";
 import { fastModeNeedsFreshSession } from "./fast-mode.js";
-import { AgentRuntime, type BridgeHealthSource } from "../agents/agent-runtime.js";
+import { AgentRuntime, type BetweenTurnsOutput, type BridgeHealthSource } from "../agents/agent-runtime.js";
 import {
   UNKNOWN_AGENT_IDENTITY,
   asRemoteCatalogAdapter,
@@ -491,6 +491,13 @@ export class SessionRouter {
    */
   setAskUser(fn: AskUserFn): void {
     this.askUser = fn;
+  }
+
+  private betweenTurnsOutput?: (record: SessionRecord) => BetweenTurnsOutput;
+
+  /** Where each thread's runtime sends what its agent writes between turns. */
+  setBetweenTurnsOutput(create: (record: SessionRecord) => BetweenTurnsOutput): void {
+    this.betweenTurnsOutput = create;
   }
 
   private sessionReplaced?: (channel: { platform: string; id: string }) => void;
@@ -1560,11 +1567,15 @@ export class SessionRouter {
       submissionId, slotAgentId);
     const plan = this.planRuntimeSpawn(record, true, started ?? undefined);
     const runtime = this.makeRuntime(record, plan, plan.model, plan.effort, location);
+    // Its turn may have timed out and finished while no controller was attached.
+    const ended = retained && submissionId ? this.store.turnAttempts.findByRemoteSlot(
+      location, (child as { slot?: number }).slot!, acpSessionId, submissionId)?.outcome?.error : undefined;
     const cfg = this.store.readConfig(this.store.get(record.id) ?? record);
     const modes = cfg.codexModes;
     const capabilities = cfg.acpPromptCapabilities;
     runtime.attachRecovery(child, acpSessionId, modes?.sessionId === acpSessionId ? modes : undefined,
-      Date.parse(record.updatedUtc), retained,
+      Date.parse(record.updatedUtc),
+      retained && { ...retained, timedOut: /^(turn )?timed out/.test(ended ?? "") },
       capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined,
       cfg.advertisedCommands?.sessionId === acpSessionId ? cfg.advertisedCommands.names : undefined);
     const current = this.describeConfig(record);
@@ -1934,8 +1945,10 @@ export class SessionRouter {
     executionLocation = plan.location,
   ): AgentRuntime {
     const { agentId, location, profile, effortDescriptor, mcpServers } = plan;
+    const betweenTurns = this.betweenTurnsOutput?.(record);
     const runtime = new AgentRuntime({
       profile,
+      ...(betweenTurns ? { betweenTurns } : {}),
       logger: this.logger.child({ session: record.id }),
       mcpServers,
       spawnFn: plan.spawnChild,

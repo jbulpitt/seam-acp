@@ -105,6 +105,81 @@ describe.each(["discord", "google-chat"])("%s queue mode and turns waiting for a
     await wait(() => expect(h.store.listOpenChoiceCards(platform, h.channel.id)).toHaveLength(0));
   });
 
+  /** A batch turn hits sign-in while a second batch waits behind it. */
+  async function parkedWithBatchBehind() {
+    const h = await fixture(platform);
+    (h.output as any).sendChoiceCard = vi.fn(async (channel: unknown) => ({ channel, id: "signin-card" }));
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    await h.command("q", "queue", "FIRST");
+    let fail!: (error: Error) => void, reached!: () => void;
+    const held = new Promise<void>(resolve => { reached = resolve; });
+    h.runtime.prompt.mockImplementationOnce(async (text: string) => {
+      h.prompts.push(text); reached();
+      return new Promise<never>((_, reject) => { fail = reject; });
+    });
+    h.active.resolve();
+    await wait(() => expect(h.store.turnAttempts.list("pending")).toHaveLength(1));
+    const running = h.watcher.tick();
+    await held;
+    await h.command("q2", "queue", "SECOND");
+    const first = h.store.turnAttempts.list("active")[0]!.id;
+    fail(new ReauthParked({ action: "park", reason: "Authentication required",
+      park: { errorKind: "auth_required" } }, new Error("Authentication required")));
+    await running;
+    await wait(() => expect(h.batchCard().panel.description).toContain("send another message to run this now"));
+    expect(h.store.turnAttempts.list("pending")).toEqual([]);
+    return { h, first };
+  }
+  /** Runs what was admitted until `count` prompts have been sent. */
+  async function runUntil(h: Harness, count: number) {
+    await vi.waitFor(async () => { await h.watcher.tick(); expect(h.prompts).toHaveLength(count); },
+      { timeout: 4000, interval: 20 });
+  }
+
+  it("holds the next batch behind a batch turn waiting for sign-in, until a new message replaces it (#1327)", async () => {
+    const { h, first } = await parkedWithBatchBehind();
+    expect(pending(h)?.prompt).toBe("SECOND");
+    await h.message("third", "THIRD");
+    await runUntil(h, 3);
+    expect(h.prompts[2]).toContain("SECOND\n\n---\n\nTHIRD");
+    expect(h.store.turnAttempts.get(first)!.state).toBe("cancelled");
+    await wait(() => expect(h.store.listOpenChoiceCards(platform, h.channel.id)).toHaveLength(0));
+  });
+
+  it("runs the held batch when the batch turn waiting for sign-in is cancelled (#1327)", async () => {
+    const { h, first } = await parkedWithBatchBehind();
+    // Let the parked turn finish completely, so none of its own hooks can start the batch for us.
+    await wait(() => expect((h.host as any).channelQueueMeta.size).toBe(0));
+    await (h.host as any).settleTrackedContinuations();
+    await (h.host as any).performWorkflowAction("cancel", first, h.channel.id);
+    await runUntil(h, 3);
+    expect(h.prompts[2]).toContain("SECOND");
+  });
+
+  it("runs the held batch after the batch turn that signed in (#1327)", async () => {
+    const { h, first } = await parkedWithBatchBehind();
+    expect(acceptReauthWait(h.store.turnAttempts, first)).not.toBeNull();
+    expect(await (h.host as any).continueSuspendedTurn(first, false, false)).toBeNull();
+    await runUntil(h, 4);
+    expect(h.prompts[2]).not.toContain("SECOND");
+    expect(h.prompts[3]).toContain("SECOND");
+    expect(h.store.turnAttempts.get(first)!.state).toBe("completed");
+  });
+
+  // Passes without any fix: a failed stop is caught, so the replacement is still reported.
+  it("runs the waiting batch when the replaced agent fails to stop (#1327)", async () => {
+    const h = await fixture(platform);
+    await earlierTurn(h);
+    h.store.turnAttempts.markStalled("inbound-earlier", "owner registration is missing or unreadable");
+    await queueBehind(h, "WAITS");
+    const stop = vi.fn(async () => { throw new Error("stop failed"); });
+    (h.router as any).runtimes.set(h.record.id, { getSessionInfo: () => undefined, dispose: stop });
+    await replaceSession(h);
+    expect(stop).toHaveBeenCalled();
+    await runFiredBatch(h);
+    expect(h.prompts[0]).toContain("WAITS");
+  });
+
   // Passes without the fix too: only a batch turn that waits for a person may be replaced.
   it.each(["reconnecting", "held by its bridge"])("keeps a batch turn that is %s", async how => {
     const h = await fixture(platform);

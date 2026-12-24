@@ -16435,6 +16435,9 @@ export class Orchestrator {
           this.router.releaseRecoveryRuntime(recoveryRecord.id, cached);
         }
       }
+      // Shutdown can only end an adoption whose finisher it can see. Nothing awaits
+      // between here and registering it, so a later cutoff always finds it.
+      if (this.restartCutoff) return true;
       const acked = Number.isSafeInteger(snapshot.outputAckedThrough) ? snapshot.outputAckedThrough : undefined;
       // The last ack may not have arrived; never replay what is in the saved text.
       const read = handoff?.submissionId === binding.submissionId ? handoff.seq ?? 0 : 0;
@@ -16778,13 +16781,14 @@ export class Orchestrator {
       }
       await this.finishRemoteRecoveryCompletion(current, completed, delivery);
     };
-    let resultHandled: Promise<unknown> | undefined;
+    let resultHandled: Promise<void> | undefined;
     child.on("remoteRecoveryResult", (result: RemoteRecoveryResult) => {
       if (result.submissionId !== binding.submissionId
         || result.acpSessionId !== binding.acpSessionId) return;
-      resultHandled = finalize(result).catch((err) =>
-        this.logger.warn({ err, attempt: attempt.id }, "remote recovery result adoption failed"))
-        .finally(() => finishAdoption(true));
+      // Shutdown releases the adoption at once, so it waits for this separately.
+      resultHandled = finalize(result).finally(() => finishAdoption(true)).catch((err) =>
+        this.logger.warn({ err, attempt: attempt.id }, "remote recovery result adoption failed"));
+      this.trackContinuation(resultHandled);
     });
     child.on("error", (err) => {
       this.continueLostRemoteTurn(attempt, `replay from the bridge failed (${err instanceof Error ? err.message : String(err)})`);
@@ -17189,8 +17193,10 @@ export class Orchestrator {
       unsubscribe();
       if (this.restartWaits.get(queueRef) === retryNow) this.restartWaits.delete(queueRef);
     }
+    // Shutdown first: it does not wait for this, so the database may be closed.
+    if (this.restartCutoff) return false;
     const current = this.store.turnAttempts.get(attempt.id);
-    if (this.restartCutoff || current?.state !== "suspended" || current.generation !== attempt.generation) return false;
+    if (current?.state !== "suspended" || current.generation !== attempt.generation) return false;
     if (cut) this.restartOwed.set(attempt.id, left);
     return true;
   }

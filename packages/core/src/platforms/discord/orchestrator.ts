@@ -1017,6 +1017,8 @@ export class Orchestrator {
    * nonce-backed first send; every other completed attempt still recovers. */
   private readonly adoptingRemoteResults = new Set<string>();
   private readonly remoteAdoptionFinishers = new Map<string, (retainChild?: boolean) => void>();
+  /** Attempts whose child never got the prompt: it is healthy, so it stays. */
+  private readonly unreceivedPrompts = new Set<string>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
   private resumeLookupRetries?: Map<string, { generation: number; nextCheck: number; expiresAt: number; running?: boolean }>;
@@ -16512,6 +16514,12 @@ export class Orchestrator {
       if (!current || current.state !== "suspended"
         || current.generation !== attempt.generation
         || current.remoteRecovery?.submissionId !== binding.submissionId) return;
+      if (result.stopReason === "prompt_not_received"
+        && current.submissions?.some(send => send.id === result.submissionId)) {
+        // The agent's process never got this recorded send, so there is no result to report.
+        this.continueLostRemoteTurn(current, result.error ?? "the agent never received the prompt", true);
+        return;
+      }
       if (result.status === "failed" && result.errorKind === "connection_closed") {
         // The agent process died mid-turn. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
@@ -16916,12 +16924,13 @@ export class Orchestrator {
   }
 
   /** Continue the recorded ACP session when its bridge owner cannot return a result. */
-  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string): boolean {
+  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string, neverReceived = false): boolean {
     const binding = attempt.remoteRecovery;
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The SQL release is the single gate: exactly one caller gets past it.
-    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding)) return false;
-    this.remoteAdoptionFinishers.get(attempt.id)?.();
+    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding, neverReceived)) return false;
+    if (neverReceived) this.unreceivedPrompts.add(attempt.id);
+    this.remoteAdoptionFinishers.get(attempt.id)?.(neverReceived);
     this.remoteAdoptionWaiters.get(attempt.id)?.();
     this.logger.warn({ attempt: attempt.id, location: binding.location, slot: binding.slot, cause },
       "delegated turn lost its bridge owner; continuing it in its recorded session");
@@ -16933,8 +16942,11 @@ export class Orchestrator {
 
   private async requestLostRemoteContinuation(attempt: TurnAttempt,
     binding: NonNullable<TurnAttempt["remoteRecovery"]>, queueFence?: ChannelQueueFence): Promise<void> {
-    // Never run two processes on one session: the old slot is gone first.
-    await this.stopLingeringSlot(binding.location, binding.slot);
+    const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
+    const warm = this.unreceivedPrompts.delete(attempt.id) && !!record
+      && this.router.getRuntime(record.id)?.getSlot() === binding.slot;
+    // Never run two processes on one session: the old slot goes first, unless it is the session's warm child.
+    if (!warm) await this.stopLingeringSlot(binding.location, binding.slot);
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
     const message = await this.resumeTurnManually(attempt.id, queueFence);

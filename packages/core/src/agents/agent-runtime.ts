@@ -1,4 +1,6 @@
+import { once } from "node:events";
 import { Readable, Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { adoptedAcpStream } from "./adopted-acp-stream.js";
 import { buildRecoveryDirective, runBoundedRecovery } from "../core/recovery-directive.js";
 import { newSubmissionEvidence, observeClaudeSubmission, observePromptWrites, type SubmissionEvidence } from "./submission-evidence.js";
@@ -1258,6 +1260,37 @@ export class AgentRuntime {
     this.recoveryAbort?.abort(error);
   }
 
+  /** Resolves only if the slot's owner proves this prompt never reached it. */
+  private async promptNeverReceived(
+    send: BridgeHealthSource["sendCmd"], child: NonNullable<AgentRuntime["child"]>,
+    { slot, submissionId, acpSessionId }: RemoteRecoveryDelegation, signal: AbortSignal,
+  ): Promise<"never-received"> {
+    try {
+      // Only a lost socket puts the write in doubt. After it, commands arrive behind anything that did.
+      await once(child, "bridgeLost", { signal });
+      for (;;) {
+        await delay(1_000, undefined, { signal });
+        try {
+          const reply = await send("reconcileRung1Recovery", { slot, submissionId, acpSessionId }) as { state?: string };
+          const listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] };
+          const recovery = listed.health?.find(row => row.slot === slot)?.recovery;
+          if (recovery?.submissionId === submissionId && recovery.phase !== "armed") {
+            if (recovery.terminalReason === "prompt_not_received") return "never-received";
+            break;
+          }
+          if (reply.state === "missing" || (recovery && recovery.submissionId !== submissionId)) break;
+        } catch (error) {
+          if (!(error instanceof BridgeUnreachableError)) throw error;
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        this.logger.warn({ err: error, slot }, "could not confirm the agent got this prompt; waiting for its reply");
+      }
+    }
+    return new Promise<never>(() => {});
+  }
+
   private async armUnsentRecovery(
     send: BridgeHealthSource["sendCmd"], slot: number, sid: string,
     evidence: SubmissionEvidence, signal: AbortSignal,
@@ -1529,15 +1562,9 @@ export class AgentRuntime {
     let outcomeStopReason: string | undefined;
     let lastErrorKind: string | undefined;
     try {
-      if (
-        slot !== undefined
-        && (this.child as { remoteRung1Recovery?: unknown } | undefined)?.remoteRung1Recovery === true
-        && this.bridgeHealth?.sendCmd
-        && opts?.onRemoteRecovery
-        && opts.onRemoteRecoveryReleased
-      ) {
+      const delegate = async (send: BridgeHealthSource["sendCmd"], slot: number): Promise<void> => {
         try {
-          const snapshot = await this.armUnsentRecovery(this.bridgeHealth.sendCmd, slot, sid, receipt.submission, recoveryAbort.signal);
+          const snapshot = await this.armUnsentRecovery(send, slot, sid, receipt.submission, recoveryAbort.signal);
           if (!isRemoteRecoverySnapshot(snapshot)
             || snapshot.submissionId !== receipt.submission.id
             || snapshot.acpSessionId !== sid
@@ -1553,7 +1580,7 @@ export class AgentRuntime {
             delegatedUtc: snapshot.updatedUtc,
             ...(this.lastModelFallbackNotice ? { modelFallbackNotice: this.lastModelFallbackNotice } : {}),
           };
-          await opts.onRemoteRecovery(binding);
+          await opts!.onRemoteRecovery!(binding);
           remoteRecoveryDelegated = true;
           remoteRecoveryBinding = binding;
           this.delegatedTurn = true;
@@ -1561,15 +1588,24 @@ export class AgentRuntime {
         } catch (error) {
           if (this.detached) throw error;
           // No prompt RPC was invoked; the child decides whether this exact arm is still unsent.
-          const disarmed = await this.bridgeHealth.sendCmd("disarmRung1Recovery", {
+          const disarmed = await send("disarmRung1Recovery", {
             slot, submissionId: receipt.submission.id,
           }).catch(err => this.logger.warn({ err, slot }, "pre-submit recovery disarm could not be confirmed"));
           if (disarmed?.disarmed === true && remoteRecoveryBinding) {
-            try { await opts.onRemoteRecoveryReleased(remoteRecoveryBinding); }
+            try { await opts!.onRemoteRecoveryReleased!(remoteRecoveryBinding); }
             catch (err) { this.logger.warn({ err, slot }, "pre-submit recovery release could not be confirmed"); }
           }
           throw error;
         }
+      };
+      if (
+        slot !== undefined
+        && (this.child as { remoteRung1Recovery?: unknown } | undefined)?.remoteRung1Recovery === true
+        && this.bridgeHealth?.sendCmd
+        && opts?.onRemoteRecovery
+        && opts.onRemoteRecoveryReleased
+      ) {
+        await delegate(this.bridgeHealth.sendCmd, slot);
       }
 
       // Race the ACP prompt RPC against a death/dispose rejection. Storing the
@@ -1644,7 +1680,32 @@ export class AgentRuntime {
       let res: { stopReason: string };
       if (remoteRecoveryDelegated) {
         try {
-          res = await run();
+          for (;;) {
+            const send = this.bridgeHealth!.sendCmd!;
+            const settled = new AbortController();
+            const lost = this.promptNeverReceived(send, this.child!, remoteRecoveryBinding!,
+              AbortSignal.any([settled.signal, recoveryAbort.signal]));
+            const answer = await Promise.race([run(), lost]).finally(() => settled.abort());
+            if (answer !== "never-received") { res = answer; break; }
+            // The agent's process never got it: give up that arm and send the same input again.
+            const unsent = receipt.submission;
+            unsent.outcome = "not_sent";
+            unsent.acceptance = { state: "not_accepted", scope: "provider_submission", reason: "rpc_never_invoked" };
+            await this.publishSubmission(unsent);
+            await opts!.onRemoteRecoveryReleased!(remoteRecoveryBinding!);
+            remoteRecoveryBinding = undefined;
+            const sink = this.submissionSinks.get(unsent);
+            receipt.submission = newSubmissionEvidence(sid,
+              { number: 1, delayMs: 0, mode: "resend", previousSubmissionId: unsent.id });
+            receipt.submission.adapterId = this.profile.id;
+            if (sink) this.submissionSinks.set(receipt.submission, sink);
+            await this.publishSubmission(receipt.submission);
+            const message = "The bridge dropped before the agent got this message. Sending it again.";
+            this.logger.warn({ slot, sessionId: sid }, message);
+            this.touchActivity();
+            await this.emit({ kind: "recovery", message });
+            await delegate(send, slot!);
+          }
         } catch (error) {
           // Only a positive bridge disarm releases ownership before error handling.
           // Detached runtimes leave running work on the bridge.

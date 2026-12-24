@@ -703,7 +703,7 @@ export class TurnAttemptStore {
       .run(a.id, a.generation, a.ownerBoot, binding.submissionId,
         binding.acpSessionId, binding.location, binding.slot, binding.delegatedUtc).changes === 1;
     if (released) {
-      this.db.prepare("INSERT OR REPLACE INTO released_slots VALUES (?, ?, ?, ?)")
+      this.db.prepare("INSERT OR REPLACE INTO released_slots (location, slot, acp_session_id, attempt_id) VALUES (?, ?, ?, ?)")
         .run(binding.location, binding.slot, binding.acpSessionId, a.id);
     }
     return released;

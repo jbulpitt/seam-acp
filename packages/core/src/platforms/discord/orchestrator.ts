@@ -16536,8 +16536,10 @@ export class Orchestrator {
         if (adoptedRenderer && openingHeld) heldText = withHeldText(result.text);
         const cause = result.error || "the agent process exited before the turn finished";
         if (this.continueLostRemoteTurn(current, cause, unsent, false)) {
+          // With an earlier send that arrived, the turn stays started and "continue" is what goes out.
+          const resending = unsent && !this.store.turnAttempts.get(current.id)?.promptStarted;
           void this.postResumeNotice(current.spec.target,
-            `⚠️ ${cause}\n${unsent ? "Sending the message again" : "Continuing the interrupted turn"} in its recorded session.`, target);
+            `⚠️ ${cause}\n${resending ? "Sending the message again" : "Continuing the interrupted turn"} in its recorded session.`, target);
         }
         return;
       }

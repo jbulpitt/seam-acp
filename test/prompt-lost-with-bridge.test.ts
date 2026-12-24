@@ -348,6 +348,23 @@ describe.each(["typed", "dispatch"] as const)("a %s prompt when the bridge drops
       expect(rest).toEqual([expect.stringMatching(/^continue\b/)]);
     }, 45_000);
 
+  it("says it is continuing when the lost send was the \"continue\"", async () => {
+    const { t, id, run } = await dropThenDie("delivered");
+    // The recovery's own "continue" is lost the same way.
+    t.h.dropAtNextPrompt("lost");
+    await t.h.restartBridge();
+    await t.dropped();
+    process.kill((await agents(t)).at(-1)!, "SIGKILL");
+    await vi.waitFor(async () => expect((await t.h.client.listSlots()).health.every(row => !row.alive)).toBe(true),
+      { timeout: 10_000 });
+    await t.h.restartBridge();
+    await t.h.releasePrompt();
+    await vi.waitFor(() => expect(t.h.store.turnAttempts.get(id)?.state).toBe("completed"), { timeout: 20_000 });
+    await run;
+    const notices = t.h.notices.map(notice => notice.text).filter(text => text.includes("before it was sent this prompt"));
+    expect(notices).toEqual([expect.stringContaining("\nContinuing the interrupted turn in its recorded session.")]);
+  }, 45_000);
+
   it("sends nothing after a Cancel before the bridge returns", async () => {
     const { t, controller } = await dropThenDie("lost");
     await controller.orch.cancelChannel({ platform: "discord", id: t.h.record.channelRef });

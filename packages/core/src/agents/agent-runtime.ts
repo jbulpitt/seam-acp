@@ -1260,7 +1260,10 @@ export class AgentRuntime {
           }
           if (reply.state === "missing" || (recovery && recovery.submissionId !== submissionId)) break;
         } catch (error) {
-          if (!(error instanceof BridgeUnreachableError)) throw error;
+          // A timeout or an error reply is no answer, so ask again. A slot that is gone ends the turn itself.
+          if (!(error instanceof BridgeUnreachableError)) {
+            this.logger.warn({ err: error, slot }, "could not check whether the agent got this prompt; asking again");
+          }
         }
       }
     } catch (error) {

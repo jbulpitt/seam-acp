@@ -8595,8 +8595,13 @@ export class Orchestrator {
     return { kept, skipped };
   }
 
-  /** #154: the card carries the queued PROMPT, so a parked/queued item is
-   *  identifiable from the card alone rather than only from its timing. */
+  /** The waiting messages' card: any line the person needs, then the message text
+   *  itself, so it says which messages it is about. */
+  private parkedPanel(notice: ParkedNotice, prompt: string): StructuredPanel {
+    const description = [notice.text, promptExcerpt(prompt)].filter(Boolean).join("\n\n");
+    return { color: PARKED_COLOR, title: notice.title, ...(description ? { description } : {}), fields: [] };
+  }
+
   private async postParkedNotice(
     channel: ChannelRef,
     notice: ParkedNotice,
@@ -8604,16 +8609,12 @@ export class Orchestrator {
     parked?: ParkedPrompt,
   ): Promise<MessageRef | undefined> {
     try {
-      const fields = this.promptField(prompt);
       const p: StructuredPanel = {
-        color: PARKED_COLOR,
-        title: notice.title,
-        ...(notice.text ? { description: notice.text } : {}),
-        fields,
+        ...this.parkedPanel(notice, prompt),
         ...(parked ? { actions: queuedBatchActions(parked) } : {}),
       };
       if (this.adapter.sendPanel) return await this.adapter.sendPanel(channel, p);
-      const excerpt = fields[0]?.value;
+      const excerpt = promptExcerpt(prompt);
       return await this.adapter.sendMessage(
         channel,
         excerpt ? `${plainNotice(notice)}\n> ${excerpt}` : plainNotice(notice)
@@ -8624,7 +8625,7 @@ export class Orchestrator {
     }
   }
 
-  /** Lifecycle edits keep the prompt visible (#154) — a card that becomes
+  /** Lifecycle edits keep the message text visible (#154) — a card that becomes
    *  "▶️ Started" or "🚫 Cancelled" should still say WHICH prompt it was. */
   private async editParkedNotice(parked: ParkedPrompt, notice: ParkedNotice): Promise<void> {
     if (!parked.noticeMessageId) return;
@@ -8705,12 +8706,8 @@ export class Orchestrator {
   private async writeParkedNotice(parked: ParkedPrompt, id: string, notice: ParkedNotice): Promise<void> {
     const ref = this.parkedNoticeRef(parked, id);
     try {
-      const fields = this.promptField(parked.prompt);
       const p: StructuredPanel = {
-        color: PARKED_COLOR,
-        title: notice.title,
-        ...(notice.text ? { description: notice.text } : {}),
-        fields,
+        ...this.parkedPanel(notice, parked.prompt),
         actions: notice.waiting ? queuedBatchActions(parked) : [],
       };
       if (this.adapter.editPanel) await this.adapter.editPanel(ref, p);
@@ -8822,20 +8819,16 @@ export class Orchestrator {
 
     if (this.store.getParkedByChannel(parked.platform, parked.channelRef)?.id !== parked.id) return;
 
-    const queued = parked.kind === "user_queue";
     const host = this.parkedHost(parked);
-    const hostLabel = this.parkedHostLabel(host);
-    const reconnected = host === parked.location;
     // Nothing updates this card when the reply ends, so it must stay true afterwards.
-    const startedText = queued ? "Your waiting messages have started."
-      : reconnected ? `**${hostLabel}** is back. Your waiting message has started.`
-      : `Your waiting message has started on **${hostLabel}**.`;
+    const started = startedNotice(host === parked.location ? undefined : this.parkedHostLabel(host));
     // With messages left over, the card stays theirs.
     if (parked.noticeMessageId) {
-      if (!rest) await this.editParkedNotice(parked, startedNotice(`▶️ ${startedText}`));
+      if (!rest) await this.editParkedNotice(parked, started);
     } else {
       try {
-        await this.sendResultCard(target, "▶️ Started", startedText, PARKED_COLOR);
+        const card = this.parkedPanel(started, head.prompt);
+        await this.sendResultCard(target, started.title, card.description ?? "", PARKED_COLOR);
       } catch (err) {
         this.logger.warn({ id: parked.id, err }, "parked: running-notice card failed");
       }
@@ -12650,15 +12643,14 @@ export class Orchestrator {
   }
 
   /**
-   * The one "what is this, exactly" field every non-status observability card
-   * carries — the queued-prompt card (#154) and the slash-steer card (#155).
+   * The "what is this, exactly" field on the slash-steer card (#155).
    * Uses the same excerpt convention as the dispatched-turn panel (#153) so a
    * prompt reads identically wherever you meet it. An empty prompt yields no
    * field rather than an empty one.
    */
   private promptField(
     prompt: string,
-    name = "Prompt"
+    name: string
   ): StructuredPanel["fields"] {
     const excerpt = promptExcerpt(prompt);
     return excerpt ? [{ name, value: excerpt, inline: false }] : [];

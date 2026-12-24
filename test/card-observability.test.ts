@@ -642,13 +642,11 @@ describe("queued-prompt card (#154)", () => {
     expect(rows).toHaveLength(1);
     const panel = calls.sendPanel[0]!.panel;
     expect(panel.title).toMatch(/^⏳ Waiting for [^*]+ to reconnect$/);
-    expect(panel.description).toBeUndefined();
-    expect(field(panel, "Prompt")?.value).toBe(
-      "rerun the ledger audit once the bridge is back"
-    );
+    expect(panel.description).toBe("rerun the ledger audit once the bridge is back");
+    expect(panel.fields).toEqual([]);
   });
 
-  it("keeps the prompt visible when the card is edited to Started / Cancelled", async () => {
+  it("keeps the message text when the card is edited to Started", async () => {
     const { adapter, calls } = spyAdapter();
     const orch = makeOrch({ dataDir, adapter });
     await (orch as never as {
@@ -662,13 +660,12 @@ describe("queued-prompt card (#154)", () => {
         noticeMessageId: "m1",
         prompt: "rerun the ledger audit once the bridge is back",
       },
-      startedNotice("▶️ Your waiting messages have started.")
+      startedNotice()
     );
     const panel = calls.editPanel[0]!.panel;
     expect(panel.title).toBe("▶️ Started");
-    expect(field(panel, "Prompt")?.value).toBe(
-      "rerun the ledger audit once the bridge is back"
-    );
+    expect(panel.description).toBe("rerun the ledger audit once the bridge is back");
+    expect(panel.fields).toEqual([]);
   });
 });
 

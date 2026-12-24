@@ -14,7 +14,9 @@ export const waitingForHost = (host: string, text?: string): ParkedNotice =>
   ({ waiting: true, title: `⏳ Waiting for ${host} to reconnect`, ...(text ? { text } : {}) });
 export const waitingForYou = (text: string): ParkedNotice => ({ waiting: true, title: "⏳ Waiting for you", text });
 
-export const startedNotice = (text: string): ParkedNotice => ({ waiting: false, title: "▶️ Started", text });
+/** `host` is named only when it is not the one the messages were waiting for. */
+export const startedNotice = (host?: string): ParkedNotice =>
+  ({ waiting: false, title: host ? `▶️ Started on ${host}` : "▶️ Started" });
 export const interruptedNotice = (text: string): ParkedNotice => ({ waiting: false, title: "⏭️ Interrupted", text });
 export const goneNotice = (text: string): ParkedNotice => ({ waiting: false, title: "No longer waiting", text });
 export const cancelledNotice = (text: string): ParkedNotice => ({ waiting: false, title: "🚫 Cancelled", text });

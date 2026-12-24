@@ -425,7 +425,6 @@ export function classifyDiscordInteraction(interaction: {
 
 /** An edit slower than this is logged with its message's age. */
 const SLOW_EDIT_MS = 5_000;
-const SLOW_EDIT_LOG_MS = 60_000;
 
 /** Discord allows few edits to messages over an hour old, and the channel's other edits wait behind a refused one. */
 const OLD_CARD_AGE_MS = 59 * 60_000;
@@ -450,8 +449,7 @@ export class DiscordAdapter implements ChatAdapter {
   private readonly client: Client;
   private readonly logger: Logger;
   private statusEditSequence = 0;
-  private readonly oldCardEdits = new Map<string, { sentAt: number; state: string; timer?: NodeJS.Timeout }>();
-  private readonly slowEdits = new Map<string, { loggedAt: number; count: number }>();
+  private readonly oldCardEdits = new Map<string, { sentAt: number; state?: string; timer?: NodeJS.Timeout }>();
   private readonly config: Config;
   private readonly slashHandler: SlashHandler;
   private readonly autocompleteHandler?: AutocompleteHandler;
@@ -2000,18 +1998,11 @@ export class DiscordAdapter implements ChatAdapter {
 
   /** Discord holds some edits for a long time; the message's age says whether that is why. */
   private logSlowEdit(message: MessageRef, startedAt: number): void {
-    const now = Date.now();
-    const durationMs = now - startedAt;
+    const durationMs = Date.now() - startedAt;
     if (durationMs <= SLOW_EDIT_MS) return;
-    const slow = this.slowEdits.get(message.id) ?? { loggedAt: 0, count: 0 };
-    this.slowEdits.set(message.id, slow);
-    slow.count += 1;
-    if (now - slow.loggedAt < SLOW_EDIT_LOG_MS) return;
     const ageMs = discordMessageAgeMs(message.id, startedAt);
-    this.logger.info({ channelId: message.channel.id, messageId: message.id, durationMs, count: slow.count,
+    this.logger.info({ channelId: message.channel.id, messageId: message.id, durationMs,
       ...(ageMs === undefined ? {} : { ageSeconds: Math.round(ageMs / 1000) }) }, "slow message edit");
-    slow.loggedAt = now;
-    slow.count = 0;
   }
 
   /**
@@ -2084,6 +2075,9 @@ export class DiscordAdapter implements ChatAdapter {
         } }, "status card terminal PATCH acknowledged");
       }
     } catch (err) {
+      // A state that never landed must not hold its retry.
+      const held = this.oldCardEdits.get(message.id);
+      if (held) held.state = undefined;
       if (terminal) this.logger.warn({ ...terminal, err }, "status card terminal PATCH failed");
       throw err;
     }

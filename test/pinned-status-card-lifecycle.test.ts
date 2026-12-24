@@ -63,7 +63,7 @@ function discordIO() {
     send: sends, messages: { fetch, fetchPins, edit } };
   const adapter = Object.create(DiscordAdapter.prototype) as DiscordAdapter;
   Object.assign(adapter, { client: { user: { id: BOT }, channels: { fetch: vi.fn(async () => channel) } }, logger,
-    statusEditSequence: 0, oldCardEdits: new Map(), slowEdits: new Map() });
+    statusEditSequence: 0, oldCardEdits: new Map() });
 
   function add(id: string, author = BOT, createdTimestamp = NOW, pinned = true) {
     const msg = {

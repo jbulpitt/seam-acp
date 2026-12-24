@@ -26,16 +26,14 @@ function setup() {
   logger.child.mockReturnValue(logger);
   const adapter = new DiscordAdapter({ config: {} as never, logger: logger as never, slashHandler: vi.fn() });
   const writes: string[] = [];
-  let slowMs = 0;
   const edit = vi.fn(async (messageId: string, payload: { embeds: Array<{ toJSON(): unknown }> }) => {
     writes.push(JSON.stringify(payload.embeds[0]!.toJSON()));
-    if (slowMs) await new Promise(resolve => setTimeout(resolve, slowMs));
     return { id: messageId, channelId: "thread", editedTimestamp: 1, embeds: [] };
   });
   Object.defineProperty(adapter, "fetchSendableChannel", { value: async () => ({ messages: { edit } }) });
   /** Which of these actions each write showed, in order. */
   const shown = (...actions: string[]) => writes.map(write => actions.find(action => write.includes(action)) ?? "?");
-  return { adapter, logger, edit, shown, slow: (ms: number) => { slowMs = ms; } };
+  return { adapter, edit, shown };
 }
 
 beforeEach(() => vi.useFakeTimers({ now: NOW }));
@@ -71,6 +69,25 @@ describe("editing a running card over an hour old", () => {
     await h.adapter.editPanel(ref, panel("end_turn", "Done"));
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
     expect(h.shown("read", "grep", "end_turn")).toEqual(["read", "end_turn"]);
+  });
+
+  it("rewrites a finished card at once", async () => {
+    const h = setup();
+    const ref = card(70);
+    await h.adapter.editPanel(ref, panel("end_turn", "Done"));
+    await h.adapter.editPanel(ref, panel("background reply", "Done"));
+    expect(h.shown("end_turn", "background reply")).toEqual(["end_turn", "background reply"]);
+  });
+
+  it("retries a state change that failed at once", async () => {
+    const h = setup();
+    const ref = card(70);
+    await h.adapter.editPanel(ref, panel("read"));
+    h.edit.mockRejectedValueOnce(new Error("socket reset"));
+    await expect(h.adapter.editPanel(ref, panel("reconnecting", "Waiting"))).rejects.toThrow("socket reset");
+    await h.adapter.editPanel(ref, panel("reconnecting", "Waiting"));
+    expect(h.edit).toHaveBeenCalledTimes(3);
+    expect(h.shown("read", "reconnecting")).toEqual(["read", "reconnecting"]);
   });
 
   it("writes a change of state at once", async () => {
@@ -114,25 +131,5 @@ describe("editing a running card over an hour old", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     dispatch.stop();
     expect(h.shown("long-build")).toEqual(["?", "long-build"]);
-  });
-});
-
-describe("the slow message edit log", () => {
-  it("writes one line a minute per message, counting the slow edits", async () => {
-    const h = setup();
-    h.slow(6_000);
-    const lines = () => h.logger.info.mock.calls.filter(call => call[1] === "slow message edit").map(call => call[0]);
-    const edit = async (ref: ReturnType<typeof card>) => {
-      const done = h.adapter.editPanel(ref, panel("read"));
-      await vi.advanceTimersByTimeAsync(6_000);
-      await done;
-    };
-    const ref = card(10, 1);
-    for (let i = 0; i < 10; i++) await edit(ref);
-    expect(lines()).toEqual([expect.objectContaining({ messageId: ref.id, count: 1 })]);
-    await edit(card(10, 2));
-    expect(lines()).toHaveLength(2);
-    await edit(ref);
-    expect(lines()[2]).toEqual(expect.objectContaining({ messageId: ref.id, count: 10 }));
   });
 });

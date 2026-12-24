@@ -360,7 +360,29 @@ describe("reauth resume status-card settlement", () => {
     expect(h.edits.filter(edit => edit.ref.id === old)).toEqual([]);
     expect([...h.cards.keys()]).toEqual([finished.statusCard!.messageId]);
     expect(h.cards.get(finished.statusCard!.messageId)?.title).toContain("Done");
-    expect(h.store.listRetiredCards()).toEqual([]);
+    h.store.close();
+  });
+
+  it("does not fail a resumed message cancelled while its new card posts (#1432)", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    const id = await parkMessage(h);
+    const posted = h.store.turnAttempts.get(id)!.statusCard!.messageId;
+    const old = SnowflakeUtil.generate({ timestamp: Date.now() - 2 * 3_600_000 }).toString();
+    (h.store as any).db.prepare("UPDATE turn_attempts SET status_card_message=? WHERE id=?").run(old, id);
+    h.cards.set(old, h.cards.get(posted)!);
+    h.cards.delete(posted);
+    const adapter = (h.orch as any).adapter;
+    const send = adapter.sendPanel;
+    vi.spyOn(adapter, "sendPanel").mockImplementationOnce(async (...args: unknown[]) => {
+      h.store.turnAttempts.cancel(id);
+      return send(...args);
+    });
+    const move = vi.spyOn(h.orch as any, "moveAttemptCard");
+    await clickReauth(h);
+    await settleContinuations(h);
+
+    await expect(move.mock.results[0]!.value).resolves.toMatchObject({ id: old });
+    expect([...h.cards.keys()]).toEqual([old]);
     h.store.close();
   });
 

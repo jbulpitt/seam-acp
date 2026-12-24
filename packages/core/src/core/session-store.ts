@@ -3,7 +3,7 @@ import { PresetRepository } from "../plugins/presets/repository.js";
 import { ContextBudgetStore } from "./context-budget-store.js";
 import { ActionCardStore } from "./action-cards/store.js";
 import { NativeElicitationRequests } from "../plugins/native-elicitation/requests.js";
-import { TurnAttemptStore, inboundAttemptId, REPLACED_BY_NEWER_MESSAGE_REASON, type TurnAttempt } from "./dispatch/attempt-store.js";
+import { TurnAttemptStore, inboundAttemptId, REPLACED_BY_NEWER_MESSAGE_REASON } from "./dispatch/attempt-store.js";
 import type { DispatchSpec } from "./dispatch/types.js";
 import { authorLabel, BATCH_SEPARATOR, mergeAuthors, parkedAuthors, quoteLabels, type TurnAuthor } from "./turn-authors.js";
 import { ScheduledOccurrenceStore } from "./scheduled-prompts/occurrence-store.js";
@@ -366,7 +366,6 @@ export class SessionStore {
     this.db.exec(WATCHES_SCHEMA);
     this.db.exec(INBOX_SCHEMA);
     this.db.exec(PARKED_PROMPTS_SCHEMA);
-    this.db.exec(RETIRED_CARDS_SCHEMA);
     this.db.exec(INBOUND_ADMISSIONS_SCHEMA);
     this.db.exec(ELICITATIONS_SCHEMA);
     this.migrateAsyncElicitationState();
@@ -2621,37 +2620,6 @@ export class SessionStore {
 
   setParkedNotice(id: string, messageId: string): void {
     this.db.prepare("UPDATE parked_prompts SET notice_message_id=? WHERE id=?").run(messageId, id);
-  }
-
-  /** Cards replaced by a new one and not yet removed. */
-  listRetiredCards(): RetiredCard[] {
-    return this.db.prepare<[], RetiredCard>(
-      "SELECT platform, channel_id AS channelId, message_id AS messageId FROM retired_cards").all();
-  }
-
-  forgetRetiredCard(messageId: string): void {
-    this.db.prepare("DELETE FROM retired_cards WHERE message_id=?").run(messageId);
-  }
-
-  private retireCard(card: RetiredCard): void {
-    this.db.prepare("INSERT OR IGNORE INTO retired_cards(platform, channel_id, message_id) VALUES (?,?,?)")
-      .run(card.platform, card.channelId, card.messageId);
-  }
-
-  /** Rebind an attempt's card and retire the old one in one write. */
-  moveStatusCard(attempt: TurnAttempt, ref: { channelId: string; messageId: string }, old: RetiredCard): void {
-    this.db.transaction(() => {
-      this.turnAttempts.bindStatusCard(attempt, ref, old);
-      this.retireCard(old);
-    })();
-  }
-
-  /** Record a waiting card's replacement and retire the old one in one write. */
-  moveParkedCard(id: string, messageId: string, old: RetiredCard): void {
-    this.db.transaction(() => {
-      this.setParkedNotice(id, messageId);
-      this.retireCard(old);
-    })();
   }
 
   getParked(id: string): ParkedPrompt | null {
@@ -7453,20 +7421,6 @@ const mapInbox = (r: InboxRow): InboxMessage => ({
 });
 
 // --- parked prompts schema + row mapping (#88) ------------------------------
-
-export interface RetiredCard {
-  platform: string;
-  channelId: string;
-  messageId: string;
-}
-
-const RETIRED_CARDS_SCHEMA = `
-CREATE TABLE IF NOT EXISTS retired_cards (
-  message_id TEXT PRIMARY KEY,
-  platform TEXT NOT NULL,
-  channel_id TEXT NOT NULL
-);
-`;
 
 const PARKED_PROMPTS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS parked_prompts (

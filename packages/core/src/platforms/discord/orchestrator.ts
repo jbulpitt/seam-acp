@@ -352,7 +352,7 @@ const VOICE_CONSOLE_DURABLE_ACTIONS: ReadonlySet<string> = new Set([
   "output-all-on", "output-all-off", "page-prev", "page-next",
   "fanout-keep", "edit-save", "duplicate-confirm", "end-preserve", "end-discard",
 ]);
-import type { RetiredCard, SessionStore } from "../../core/session-store.js";
+import type { SessionStore } from "../../core/session-store.js";
 import { makeSessionId } from "../../core/session-store.js";
 import {
   ElicitationManager,
@@ -8706,27 +8706,40 @@ export class Orchestrator {
     if (this.cardMoves.has(key) || held?.id !== parked.id || !old || !this.tooOldToEdit(parked.platform, old)) {
       return this.editParkedNotice(parked, notice);
     }
-    const { channel } = this.parkedNoticeRef(held, old);
-    let ref: MessageRef;
+    // Two starts can race; they share one move, since the nonce gives both the same new card.
+    let moving = this.startedMoves.get(old);
+    if (!moving) {
+      moving = this.moveStartedCard(held, old, notice).finally(() => this.startedMoves.delete(old));
+      this.startedMoves.set(old, moving);
+    }
+    return moving;
+  }
+
+  private readonly startedMoves = new Map<string, Promise<void>>();
+
+  private async moveStartedCard(held: ParkedPrompt, old: string, notice: ParkedNotice): Promise<void> {
+    const oldRef = this.parkedNoticeRef(held, old);
+    let ref: MessageRef | undefined;
     try {
-      ref = await this.sendMovedCard(channel, this.parkedPanel(notice, held), old);
+      ref = await this.sendMovedCard(oldRef.channel, this.parkedPanel(notice, held), old);
     } catch (err) {
-      this.logger.warn({ err, id: parked.id }, "old waiting card could not be moved");
-      this.trackContinuation(this.editParkedNotice(parked, notice));
-      return;
+      this.logger.warn({ err, id: held.id }, "old waiting card could not be moved");
     }
     // A newer message may have moved the card while this posted.
-    await this.cardMoves.get(key);
-    const latest = this.store.getParkedByChannel(parked.platform, parked.channelRef);
-    if (latest?.id !== parked.id || latest.noticeMessageId !== old) {
-      this.trackContinuation(this.removeRetiredCard(
-        { platform: parked.platform, channelId: ref.channel.id, messageId: ref.id }));
-      return this.editParkedNotice(parked, notice);
+    await this.cardMoves.get(this.queueChannelRef(held.channelRef, held.platform));
+    const latest = this.store.getParkedByChannel(held.platform, held.channelRef);
+    if (ref && latest?.id === held.id && latest.noticeMessageId === old) {
+      this.store.setParkedNotice(held.id, ref.id);
+      this.movedNotices.set(old, ref.id);
+      this.trackContinuation(this.removeReplacedCard(oldRef));
+      return;
     }
-    const card = { platform: parked.platform, channelId: channel.id, messageId: old };
-    this.store.moveParkedCard(parked.id, ref.id, card);
-    this.movedNotices.set(old, ref.id);
-    this.trackContinuation(this.removeRetiredCard(card));
+    if (ref && latest?.noticeMessageId !== ref.id) this.trackContinuation(this.removeReplacedCard(ref));
+    // Cancelled, interrupted or replaced while it posted: that already wrote the old card.
+    if (latest?.id !== held.id) return;
+    // Not awaited when the old card is still the only one: Discord holds that edit.
+    if (latest.noticeMessageId === old) this.trackContinuation(this.editParkedNotice(held, notice));
+    else await this.editParkedNotice(held, notice);
   }
 
   private tooOldToEdit(platform: string, messageId: string): boolean {
@@ -8740,51 +8753,43 @@ export class Orchestrator {
       { nonce: deliveryNonce(`moved-${oldId}`), enforceNonce: true, silent: true });
   }
 
-  /** Post, record, then remove the old card. If the post fails, the old one stays. */
+  /** Post, record, then remove the old card. A card problem never stops the run: the old one stays. */
   private async moveAttemptCard(attempt: TurnAttempt, old: MessageRef, panel: StructuredPanel): Promise<MessageRef> {
-    let ref: MessageRef;
+    let ref: MessageRef | undefined;
     try {
       ref = await this.sendMovedCard(old.channel, panel, old.id);
+      this.store.turnAttempts.bindStatusCard(attempt, { channelId: ref.channel.id, messageId: ref.id },
+        { channelId: old.channel.id, messageId: old.id });
     } catch (err) {
       this.logger.warn({ err, attempt: attempt.id }, "old status card could not be moved");
+      if (ref && this.store.turnAttempts.get(attempt.id)?.statusCard?.messageId !== ref.id) {
+        this.trackContinuation(this.removeReplacedCard(ref));
+      }
       return old;
-    }
-    const platform = old.channel.platform;
-    const card = { platform, channelId: old.channel.id, messageId: old.id };
-    try {
-      this.store.moveStatusCard(attempt, { channelId: ref.channel.id, messageId: ref.id }, card);
-    } catch (err) {
-      this.trackContinuation(this.removeRetiredCard({ platform, channelId: ref.channel.id, messageId: ref.id }));
-      throw err;
     }
     // A panel already adopted for this attempt still points at the old card.
     this.attemptStatusPanels.get(attempt.id)?.stop();
     this.attemptStatusPanels.delete(attempt.id);
-    this.trackContinuation(this.removeRetiredCard(card));
+    this.trackContinuation(this.removeReplacedCard(old));
     return ref;
   }
 
   /** Delete a replaced card, or mark it if Discord refuses, so only one card looks alive. */
-  private async removeRetiredCard(card: RetiredCard): Promise<void> {
-    if (await this.threadLiveState(card.channelId) === "archived") return;
-    const ref: MessageRef = { channel: { platform: card.platform, id: card.channelId }, id: card.messageId };
+  private async removeReplacedCard(ref: MessageRef): Promise<void> {
     try {
       await this.adapter.deleteMessage!(ref);
     } catch (err) {
-      if (!isMessageGone(err)) {
-        this.logger.warn({ err, channel: card.channelId }, "replaced card could not be deleted");
-        const moved: StructuredPanel = { color: PARKED_COLOR, title: MOVED_NOTICE.title, fields: [], actions: [] };
-        try {
-          if (this.adapter.editPanel) await this.adapter.editPanel(ref, moved);
-          else await this.adapter.editMessage(ref, plainNotice(MOVED_NOTICE));
-        } catch (editErr) {
-          // Kept on record; the next start tries again.
-          this.logger.warn({ err: editErr, channel: card.channelId }, "replaced card could not be marked");
-          return;
-        }
+      // Already gone.
+      if (isMessageGone(err)) return;
+      this.logger.warn({ err, channel: ref.channel.id }, "replaced card could not be deleted");
+      const moved: StructuredPanel = { color: PARKED_COLOR, title: MOVED_NOTICE.title, fields: [], actions: [] };
+      try {
+        if (this.adapter.editPanel) await this.adapter.editPanel(ref, moved);
+        else await this.adapter.editMessage(ref, plainNotice(MOVED_NOTICE));
+      } catch (editErr) {
+        this.logger.warn({ err: editErr, channel: ref.channel.id }, "replaced card could not be marked");
       }
     }
-    this.store.forgetRetiredCard(card.messageId);
   }
 
   private async writeParkedNotice(parked: ParkedPrompt, id: string, notice: ParkedNotice): Promise<void> {
@@ -17215,15 +17220,10 @@ export class Orchestrator {
     // A controller can stop between a job finishing and its card's last edit.
     // Not awaited: many edits are slow, and admission does not depend on them.
     const unpainted = this.store.turnAttempts.listUnpaintedCards();
-    const retired = this.store.listRetiredCards();
-    if (unpainted.length > 0 || retired.length > 0) {
+    if (unpainted.length > 0) {
       this.trackContinuation((async () => {
-        // A restart does not wait for the rest; the next boot finds them.
-        for (const card of retired) {
-          if (this.intakeStopped) return;
-          await this.removeRetiredCard(card);
-        }
         for (const attempt of unpainted) {
+          // A restart does not wait for the rest; the next boot finds them.
           if (this.intakeStopped) return;
           // Discord refuses edits in an archived thread; kept until a start finds it open.
           if (await this.threadLiveState(attempt.statusCard!.channelId) === "archived") continue;

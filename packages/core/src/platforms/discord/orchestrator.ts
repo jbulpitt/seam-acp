@@ -18190,21 +18190,24 @@ export class Orchestrator {
     const row = await this.interruptedRow(id, channelRef, action);
     if (!row) return `No parked turn \`${id}\` in this scope; it may already have finished.`;
     if (action === "resume" && row.resumeRefusal) return `Cannot resume \`${id}\` — ${row.resumeRefusal}.`;
-    return interruptedRowActions(row).includes(action) ? null
-      : `Cannot ${action} \`${id}\` — ${(action === "resume" ? row.resumeRefusal : null) ?? row.reason ?? "no action is currently available"}.`;
-  }
-
-  private async performWorkflowAction(action: ParkedTurnAction, id: string, channelRef?: string, assertCurrent?: () => void): Promise<string> {
-    const refusal = await this.workflowActionRefusal(action, id, channelRef);
-    if (refusal) return refusal;
+    if (!interruptedRowActions(row).includes(action)) {
+      return `Cannot ${action} \`${id}\` — ${(action === "resume" ? row.resumeRefusal : null) ?? row.reason ?? "no action is currently available"}.`;
+    }
     const parked = action === "resume" ? this.store.turnAttempts.get(id) : null;
     // A replacement that failed after sign-in leaves the old process for Resume to reattach.
+    // Done here, before a parked card is claimed, so its button survives a failure.
     if (parked?.state === "suspended" && !parked.remoteRecovery && !isAwaitingReauth(parked.stalledReason)
       && this.store.turnAttempts.keptItsProcess(id)) {
       const refused = await this.replaceProcessWithOldSettings(parked);
       // The reason may already end in a full stop or a command.
       if (refused) return `Cannot resume \`${id}\` — ${refused.replace(/\.$/, "")}.`;
     }
+    return null;
+  }
+
+  private async performWorkflowAction(action: ParkedTurnAction, id: string, channelRef?: string, assertCurrent?: () => void): Promise<string> {
+    const refusal = await this.workflowActionRefusal(action, id, channelRef);
+    if (refusal) return refusal;
     return action === "resume" ? this.resumeTurnManually(id)
       : assertCurrent ? this.cancelTurnManually(id, assertCurrent) : this.cancelTurnManually(id);
   }
@@ -22132,8 +22135,9 @@ export class Orchestrator {
     } catch (err) {
       this.logger.warn({ err, attemptId: attempt.id }, "saved settings could not be loaded for a parked turn");
       const reason = err instanceof Error ? err.message : String(err);
-      // False when the change cancelled it before the new process failed.
-      if (this.store.turnAttempts.markStalled(attempt.id, reason)) {
+      this.store.turnAttempts.markStalled(attempt.id, reason);
+      // Not parked when the change cancelled it before the new process failed.
+      if (this.store.turnAttempts.get(attempt.id)?.state === "suspended") {
         return `${reason.replace(/\.$/, "")}. It is still parked; someone who can change this thread's settings ` +
           `can run it with \`/seam workflows resume:${attempt.id}\``;
       }

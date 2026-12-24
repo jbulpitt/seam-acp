@@ -205,11 +205,34 @@ describe("a setting saved while a turn waits for sign-in", () => {
       const t = await parkThenSave(source, "folder", false, "restarted", "host");
       try {
         expect(t.attempt.state).toBe("suspended");
+        // Each Resume comes after the router's 30s pause, so the start fails for the same reason again.
+        const afterPause = () => (t.orch as any).router.lastStartFailure.clear();
+        afterPause();
+        const away = await (t.orch as any).performWorkflowAction("resume", t.id, t.h.record.channelRef);
+        expect(away).toMatch(/^Cannot resume /);
+        expect(t.h.store.turnAttempts.get(t.id)!.state).toBe("suspended");
+
+        // The parked card's Resume button stays usable after that answer.
+        await (t.orch as any).notifyParkedTurn(t.h.store.turnAttempts.get(t.id));
+        const card = () => t.h.store.listOpenChoiceCards("discord", t.h.record.channelRef)
+          .find(open => open.options.some(option => option.label.startsWith("Resume ")));
+        const replies: string[] = [];
+        const press = async (cardId: string) => {
+          afterPause();
+          await (t.orch as any).handleChoiceCardInteraction({ kind: "button",
+            channel: { platform: "discord", id: t.h.record.channelRef }, customId: makeChoiceCustomId(cardId, 0),
+            messageId: "parked-card", userId: "fixture-user", userName: "Fixture", deferUpdate: async () => {},
+            replyEphemeral: async () => {}, followUpEphemeral: async (text: string) => { replies.push(text); },
+            showModal: async () => {} });
+        };
+        const parkedCard = card()!.id;
+        await press(parkedCard);
+        expect(replies).toEqual([expect.stringMatching(/^Cannot resume /)]);
+        expect(card()?.id).toBe(parkedCard);
+
         t.h.reconnectController();
-        // Skip the router's 30s pause after a failed start.
-        (t.orch as any).router.lastStartFailure.clear();
-        const resumed = await (t.orch as any).performWorkflowAction("resume", t.id, t.h.record.channelRef);
-        expect(resumed).toContain("Continuation requested");
+        await press(parkedCard);
+        expect(replies[1]).toContain("Continuation requested");
         await t.watcher.tick();
         await t.watcher.drain();
         await (t.orch as any).settleTrackedContinuations();

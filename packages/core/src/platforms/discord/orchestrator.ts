@@ -20854,7 +20854,12 @@ export class Orchestrator {
         if (!hub) throw new Error("Bridge is unavailable.");
         // Just after a restart the host may not have reconnected yet.
         if (!hub.isBridgeReady(location)) {
-          await waitUntilBridgeReady(hub, location, { deadlineMs: 60_000, signal: this.restartAbort?.signal });
+          await waitUntilBridgeReady(hub, location, { deadlineMs: 60_000, signal: this.restartAbort.signal })
+            // The shared shutdown reason speaks of files.
+            .catch(error => {
+              throw this.restartAbort.signal.aborted
+                ? new Error("Seam restarted while waiting for the host to reconnect", { cause: error }) : error;
+            });
         }
         return hub.writeSecret(location, directory, "answers.json", bytes, expiresAt);
       },

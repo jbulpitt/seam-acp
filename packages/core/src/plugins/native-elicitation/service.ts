@@ -33,6 +33,8 @@ function refusal(form: { reason: string; fields: NativeRequest["fields"] }, logi
     : undefined;
 }
 
+const reason = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
 function sameOwner(left: RequestOwner, right: RequestOwner): boolean {
   return left.userId === right.userId && left.sessionId === right.sessionId &&
     left.acpSessionId === right.acpSessionId && left.location === right.location &&
@@ -92,9 +94,10 @@ export class NativeElicitation {
         await this.ports.cards.editElicitationCard?.(message, card({ ...request, status: "expired" }));
         throw new Error("The request closed before its card was posted.");
       }
-    } catch {
+    } catch (error) {
       this.ports.requests.removeUnposted(request.id);
-      throw new Error("Could not post the private form request.");
+      this.ports.warn("Could not post the private form request.", reason(error));
+      throw new Error(`Could not post the private form request: ${reason(error)}`, { cause: error });
     }
     return { requestId: request.id, status: request.status, expiresAt: new Date(request.expiresAt).toISOString() };
   }
@@ -104,7 +107,8 @@ export class NativeElicitation {
     if (!request || !sameOwner(request, owner)) throw new Error("Request unavailable.");
     if (request.status !== "open") return { requestId: id, status: request.status };
     const status = request.expiresAt <= this.now() ? "expired" : "cancelled";
-    await this.finish(request, status);
+    // The agent asked for this, so it gets no follow-up turn about it.
+    await this.finish(request, status, false);
     return { requestId: id, status };
   }
 
@@ -162,9 +166,9 @@ export class NativeElicitation {
       } else {
         await event.showModal(form);
       }
-    } catch {
-      this.ports.warn("Could not open native elicitation form.");
-      await event.replyEphemeral("Could not open the form. Try again from the request card.");
+    } catch (error) {
+      this.ports.warn("Could not open native elicitation form.", reason(error));
+      await event.replyEphemeral(`Could not open the form (${reason(error)}). Try again from the request card.`);
     } finally {
       this.working.delete(request.id);
     }
@@ -194,20 +198,21 @@ export class NativeElicitation {
       await this.finish({ ...current, answer: { path: result.path, expiresAt } }, "answered");
     } catch (error) {
       // The real cause, with anything that was typed taken out.
-      const cause = [...answers.values()].reduce((text, value) => text.split(value).join("[redacted]"),
-        error instanceof Error ? error.message : String(error));
+      const cause = [...answers.values()].reduce((text, value) => text.split(value).join("[redacted]"), reason(error));
       this.ports.warn("Native elicitation answer could not be delivered to its session.", cause);
-      return await event.replyEphemeral(`Could not deliver the response (${cause}). Open the request and try again.`);
+      // An inline private form keeps its fields and Submit button; a dialog has closed.
+      const retry = request.privateForm ? "Press Submit again." : "Open the request and try again.";
+      return await event.replyEphemeral(`Could not deliver the response (${cause}). ${retry}`);
     } finally {
       this.working.delete(request.id);
     }
     await event.replyEphemeral("Response submitted.");
   }
 
-  private async finish(request: NativeRequest, status: Exclude<RequestStatus, "open">): Promise<void> {
+  private async finish(request: NativeRequest, status: Exclude<RequestStatus, "open">, followUp = true): Promise<void> {
     const closed = { ...request, status };
     const consume = () => this.ports.requests.close(closed, this.now());
-    if (request.message && this.ports.isCurrent(request)) {
+    if (followUp && request.message && this.ports.isCurrent(request)) {
       await this.ports.admit({
         id: NATIVE_ELICITATION_DISPATCH_PREFIX + request.id, kind: "choice", session: "live",
         target: request.channel.id, targetPlatform: request.channel.platform,
@@ -230,8 +235,8 @@ export class NativeElicitation {
         if (message) await this.ports.cards.editElicitationCard?.(message, card(request));
       }
       this.ports.requests.refreshed(request.id);
-    } catch {
-      this.ports.warn("Native elicitation card update deferred.");
+    } catch (error) {
+      this.ports.warn("Native elicitation card update deferred.", reason(error));
     }
   }
 
@@ -239,8 +244,8 @@ export class NativeElicitation {
     let requests: NativeRequest[];
     try {
       requests = this.ports.requests.due(this.now());
-    } catch {
-      this.ports.warn("Native elicitation sweep could not read the request store.");
+    } catch (error) {
+      this.ports.warn("Native elicitation sweep could not read the request store.", reason(error));
       return;
     }
     for (const request of requests) {
@@ -248,8 +253,8 @@ export class NativeElicitation {
       try {
         if (request.status === "open") await this.finish(request, "expired");
         else await this.refresh(request);
-      } catch {
-        this.ports.warn("Native elicitation maintenance will retry.");
+      } catch (error) {
+        this.ports.warn("Native elicitation maintenance will retry.", reason(error));
       }
     }
   }

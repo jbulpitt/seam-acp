@@ -1433,7 +1433,10 @@ export class TurnAttemptStore {
       ORDER BY id`).all(acpSessionId, target) as { id: string }[];
     const settled: string[] = [];
     for (const { id } of rows) {
-      if (this.cancel(id, OPERATOR_SESSION_REPLACED_REASON)) settled.push(id);
+      // The reset ends the work, not a caller's wait for it: a requested report is still owed.
+      const spec = this.get(id)?.spec;
+      const owed = Boolean(spec && (spec.chainId || (spec.returnTo && spec.reportBack !== false)));
+      if (this.cancel(id, OPERATOR_SESSION_REPLACED_REASON, !owed)) settled.push(id);
     }
     return settled;
   }

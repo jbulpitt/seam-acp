@@ -127,7 +127,7 @@ import type { ParkedKind, ParkedPart, ParkedPrompt } from "../../core/parked-pro
 import { splitAtCommand } from "../../core/parked-prompts/split.js";
 import {
   cancelledNotice, goneNotice, interruptedNotice, MOVED_NOTICE, plainNotice, startedNotice, STARTING_NEXT,
-  theWaiting, waitingCount, WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
+  theWaiting, waitingCount, waitingExcerpt, WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
 } from "../../core/parked-prompts/notice.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
@@ -1326,6 +1326,13 @@ export class Orchestrator {
       // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
       const gone = this.store.turnAttempts.get(id);
       if (gone?.state === "cancelled" && gone.source === "inbound") this.finishCancelledInbound(gone);
+      // A parked batch turn holds no queue link, so cancelling it must start what waited behind it.
+      else if (gone?.state === "cancelled" && gone.spec.kind === "parked"
+        && gone.outcome?.error !== OPERATOR_SESSION_REPLACED_REASON) {
+        this.trackContinuation(new Promise<void>(resolve => setImmediate(resolve))
+          .then(() => this.tryFireParked(gone.spec.target, this.platformForAttempt(gone)))
+          .catch(err => this.logger.warn({ err, attemptId: id }, "waiting batch after a cancelled turn failed")));
+      }
       // Normally the queue link starts the next batch. After the watchdog dropped the link, only this does.
       if (gone?.state === "completed" && gone.source === "inbound") {
         this.trackContinuation(Promise.resolve()
@@ -2152,11 +2159,12 @@ export class Orchestrator {
     const id = typeof channel === "string" ? channel : channel.id;
     const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
     if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
-    return this.hasUnfinishedInbound(platform, id);
+    return this.hasUnfinishedTurn(platform, id);
   }
 
-  /** A message's turn that has not ended, including one waiting for a person. */
-  private hasUnfinishedInbound(platform: string, id: string): boolean {
+  /** A message's turn that has not ended, or any turn of a person's messages that waits for them. */
+  private hasUnfinishedTurn(platform: string, id: string): boolean {
+    if (this.batchTurnsWaitingForPerson(platform, id).length > 0) return true;
     return this.store.listInboundNonterminal(id).some(row => {
       if (row.platform !== platform || row.commandResult) return false;
       const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
@@ -2220,13 +2228,16 @@ export class Orchestrator {
     })().catch(err => this.logger.warn({ err, attemptId: attempt.id }, "cancelled turn follow-up failed")));
   }
 
-  /** A batch turn has no inbound row, so a newer message cancels it here, and only while it waits for a person. */
+  /** A batch turn has no inbound row, so it is found by its attempt. */
+  private batchTurnsWaitingForPerson(platform: string, id: string): TurnAttempt[] {
+    return this.store.turnAttempts.list("suspended").filter(attempt => attempt.source !== "inbound"
+      && attempt.spec.kind === "parked" && attempt.spec.target === id
+      && (attempt.spec.targetPlatform ?? PLATFORM) === platform && !this.attemptFinishesUnaided(attempt));
+  }
+
   private cancelWaitingBatchTurns(channel: ChannelRef): void {
-    for (const attempt of this.store.turnAttempts.list("suspended")) {
-      if (attempt.source !== "inbound" && attempt.spec.kind === "parked" && attempt.spec.target === channel.id
-        && (attempt.spec.targetPlatform ?? PLATFORM) === channel.platform && !this.attemptFinishesUnaided(attempt)) {
-        this.store.turnAttempts.cancel(attempt.id, REPLACED_BY_NEWER_MESSAGE_REASON);
-      }
+    for (const attempt of this.batchTurnsWaitingForPerson(channel.platform, channel.id)) {
+      this.store.turnAttempts.cancel(attempt.id, REPLACED_BY_NEWER_MESSAGE_REASON);
     }
   }
 
@@ -2800,7 +2811,8 @@ export class Orchestrator {
         // The Interrupt button runs the waiting messages; /interrupt replaces them.
         if (batch?.rest) await this.editParkedNotice(batch.rest, this.queuedNotice(msg.channel, this.parkedHost(batch.rest)));
         else await this.editParkedNotice(accepted.parked, batch
-          ? interruptedNotice("⏭️ Interrupted — your waiting messages were moved to the front.")
+          ? interruptedNotice(`⏭️ Interrupted — ${waitingCount(accepted.parked) === 1
+            ? "your waiting message was" : "your waiting messages were"} moved to the front.`)
           : cancelledNotice("🚫 Cancelled — an Interrupt message replaced what was waiting, so it will not run."));
         await this.cleanupParkedAttachments(accepted.parked).catch((err) =>
           this.logger.warn({ err, batch: accepted.parked!.id }, "interrupted batch file cleanup failed"));
@@ -8333,13 +8345,13 @@ export class Orchestrator {
   private async recordParkedNotice(batch: ParkedPrompt, ref: MessageRef): Promise<void> {
     this.store.setParkedNotice(batch.id, ref.id);
     if (!this.store.getParked(batch.id)) await this.editParkedNotice({ ...batch, noticeMessageId: ref.id },
-      goneNotice("ℹ️ These messages are no longer waiting."));
+      goneNotice(`ℹ️ ${waitingCount(batch) === 1 ? "This message is" : "These messages are"} no longer waiting.`));
   }
 
   private async finishBatchCancellation(row: InboundAdmission): Promise<void> {
     const batch = row.commandResult?.batchCancellation;
     if (!batch) return;
-    await this.editParkedNotice(batch, cancelledNotice("🚫 Cancelled — these waiting messages will not run."));
+    await this.editParkedNotice(batch, cancelledNotice(`🚫 Cancelled — ${theWaiting(batch)} will not run.`));
     await this.cleanupParkedAttachments(batch);
     this.store.finishBatchCancellation(row.messageId);
   }
@@ -8425,7 +8437,7 @@ export class Orchestrator {
       { id: batch.id, revision: batch.revision,
         // A new id: the old card's buttons and the released turn's job must not apply to it.
         ...(rest ? { rest: { ...rest, id: randomUUID(), revision: 1 } } : {}) });
-    await evt.replyEphemeral("Interrupt accepted — your waiting messages go next.");
+    await evt.replyEphemeral(`Interrupt accepted — your waiting ${waitingCount(head) === 1 ? "message goes" : "messages go"} next.`);
   }
 
   private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {
@@ -8568,8 +8580,8 @@ export class Orchestrator {
 
   /** The waiting messages' card: any line the person needs, then the message text
    *  itself, so it says which messages it is about. */
-  private parkedPanel(notice: ParkedNotice, prompt: string): StructuredPanel {
-    const description = [notice.text, promptExcerpt(prompt)].filter(Boolean).join("\n\n");
+  private parkedPanel(notice: ParkedNotice, batch: Pick<ParkedPrompt, "prompt" | "parts" | "revision">): StructuredPanel {
+    const description = [notice.text, waitingExcerpt(batch)].filter(Boolean).join("\n\n");
     return { color: PARKED_COLOR, title: notice.title, ...(description ? { description } : {}), fields: [] };
   }
 
@@ -8581,11 +8593,11 @@ export class Orchestrator {
   ): Promise<MessageRef | undefined> {
     try {
       const p: StructuredPanel = {
-        ...this.parkedPanel(notice, prompt),
+        ...this.parkedPanel(notice, parked ?? { prompt }),
         ...(parked ? { actions: queuedBatchActions(parked) } : {}),
       };
       if (this.adapter.sendPanel) return await this.adapter.sendPanel(channel, p);
-      const excerpt = promptExcerpt(prompt);
+      const excerpt = waitingExcerpt(parked ?? { prompt }).replaceAll("\n", "\n> ");
       return await this.adapter.sendMessage(
         channel,
         excerpt ? `${plainNotice(notice)}\n> ${excerpt}` : plainNotice(notice)
@@ -8678,7 +8690,7 @@ export class Orchestrator {
     const ref = this.parkedNoticeRef(parked, id);
     try {
       const p: StructuredPanel = {
-        ...this.parkedPanel(notice, parked.prompt),
+        ...this.parkedPanel(notice, parked),
         actions: notice.waiting ? queuedBatchActions(parked) : [],
       };
       if (this.adapter.editPanel) await this.adapter.editPanel(ref, p);
@@ -8798,7 +8810,7 @@ export class Orchestrator {
       if (!rest) await this.editParkedNotice(parked, started);
     } else {
       try {
-        const card = this.parkedPanel(started, head.prompt);
+        const card = this.parkedPanel(started, head);
         await this.sendResultCard(target, started.title, card.description ?? "", PARKED_COLOR);
       } catch (err) {
         this.logger.warn({ id: parked.id, err }, "parked: running-notice card failed");
@@ -8981,7 +8993,7 @@ export class Orchestrator {
   private async admitWaitingMessage(channel: ChannelRef): Promise<void> {
     const parked = this.store.getParkedByChannel(channel.platform, channel.id);
     // It stays held behind an unfinished turn, such as one waiting on a sign-in or Resume/Cancel.
-    if (!parked || this.intakeStopped || this.hasUnfinishedInbound(channel.platform, channel.id)
+    if (!parked || this.intakeStopped || this.hasUnfinishedTurn(channel.platform, channel.id)
       || !this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) return;
     try {
       await this.fireParked(parked, undefined, true);

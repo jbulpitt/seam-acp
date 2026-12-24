@@ -20,9 +20,9 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.batchCard().panel).toMatchObject({ description: "NEXT", fields: [] });
     const card = h.batchCard();
     const replies = await h.click(card, "Interrupt");
-    expect(replies.join(" ")).toContain("your waiting messages go next");
+    expect(replies.join(" ")).toContain("your waiting message goes next");
     expect(h.panels.get(card.messageId)?.panel).toMatchObject({ title: "⏭️ Interrupted",
-      description: "⏭️ Interrupted — your waiting messages were moved to the front.\n\nNEXT" });
+      description: "⏭️ Interrupted — your waiting message was moved to the front.\n\nNEXT" });
     await wait(() => expect([...h.panels.values()].some(({ panel }) =>
       panel.title === "Interrupted" || panel.author === "Interrupted")).toBe(true));
   });
@@ -45,7 +45,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.output.editPanel.mock.calls.filter(([ref]: any[]) => ref.id === card.messageId)).toHaveLength(1);
     h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
     await wait(() => expect(h.panels.get(current.messageId)?.panel).toMatchObject({ title: "▶️ Started",
-      description: "LATER --- MORE", fields: [] }));
+      description: "LATER\n\nMORE", fields: [] }));
   });
 
   it("names the host in the title when the messages start somewhere else", async () => {
@@ -55,6 +55,33 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
     await wait(() => expect(h.panels.get(card.messageId)?.panel).toMatchObject({
       title: "▶️ Started on office", description: "LATER" }));
+  });
+
+  it("shows each waiting message on its own, and sends the agent what it did before", async () => {
+    const h = await fixture(platform);
+    await h.command("mode", "queue-mode", "on");
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    await h.message("one", "ONE\n\n---\n\nSTILL ONE");
+    await h.message("two", "TWO"); await h.moved();
+    const card = h.batchCard();
+    expect(card.panel.description).toBe("ONE --- STILL ONE\n\nTWO");
+    h.active.resolve();
+    await wait(() => expect(h.panels.get(card.messageId)?.panel.title).toBe("▶️ Started"));
+    await h.watcher.tick();
+    await wait(() => expect(h.prompts).toHaveLength(2));
+    expect(h.prompts[1]).toContain("ONE\n\n---\n\nSTILL ONE\n\n---\n\nTWO");
+  });
+
+  it.each([["the waiting message", ["ONLY"]], ["the waiting messages", ["ONE", "TWO"]]])(
+    "says %s will not run when cancelled", async (subject, texts) => {
+    const h = await fixture(platform);
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    for (const [i, text] of texts.entries()) await h.command(`q${i}`, "queue", text);
+    await h.moved();
+    const card = h.batchCard();
+    await h.click(card, "Cancel");
+    await wait(() => expect(h.panels.get(card.messageId)?.panel.description)
+      .toContain(`🚫 Cancelled — ${subject} will not run.`));
   });
 
   it("gives a valid card when the waiting message is only a file", async () => {

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pino } from "pino";
@@ -12,6 +12,9 @@ import { discordRenderer } from "../packages/core/src/platforms/discord/renderer
 import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
+import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
+import { PARTICIPANT_CONFIG_REFUSAL } from "../packages/core/src/config.js";
+import { createThreadNamingPlugin } from "../packages/core/src/plugins/thread-naming/index.js";
 
 /** What an agent writes while no turn is running is posted when it arrives (#1422). */
 
@@ -446,4 +449,170 @@ describe("acknowledging between-turns output at shutdown (#1422)", () => {
     await settle(2_300);
     expect(h.bridge.acked).toBeLessThan(last);
   }, 15_000);
+});
+
+/** The real tool dispatcher over the real orchestrator, wired as index.ts does. */
+function tools(h: ReturnType<typeof thread>, orch: any = h.orch) {
+  const own = { ...h.store.get(h.record.id)!, parentRef: "parent" };
+  h.store.upsert(own);
+  h.store.upsert({ ...own, id: "discord:sibling", channelRef: "sibling", acpSessionId: "other" });
+  const queued: { restricted?: boolean }[] = [];
+  const rename = createThreadNamingPlugin({ threads: {}, internal: {} } as never).contributions.mcp![0]!;
+  const server = new SeamMcpServer({
+    logger: orch.logger,
+    pluginTools: { get: (name: string) => name === "mutating_probe" ? { access: "mutating", authorization: "user" }
+        : name === rename.descriptor.name ? rename : undefined,
+      dispatch: async () => ({ content: [{ type: "text", text: "ran" }] }) },
+    resolveSession: (token: string) => h.store.get(token) ?? undefined,
+    resolveThread: (id: string) => h.store.getByChannelRef(id),
+    getThreadLiveState: async () => ({ locked: false, archived: false }),
+    enqueueDispatch: async (spec: { restricted?: boolean }) => { queued.push(spec); },
+    restrictsWork: (caller: any) => orch.restrictsWork(caller),
+    currentSpeakerId: (record: any) => orch.speakerFor(record),
+    configParticipantUserIds: orch.config.SEAM_PARTICIPANT_USER_IDS,
+    scheduleWake: (record: any, request: any) => orch.scheduleWake(record, request),
+    createWatch: (record: any, request: any) => orch.createWatch(record, request),
+    createChoice: (record: any, spec: any) => orch.createChoice(record, spec),
+    cancelChoice: (record: any, id: string) => orch.cancelChoice(record, id),
+    createIngest: (record: any, spec: any) => orch.createIngest(record, spec),
+    cancelIngest: (record: any, id: string) => orch.cancelIngest(record, id),
+    proposeConfig: async () => ({ ok: true }),
+    createChain: () => ({ chainId: "chain", firstHop: "sibling" }),
+    compactThread: async () => {},
+    prepareSelfMigration: async () => ({ ok: true, migration: { agent: "fixture" } }),
+    interruptRedirect: (record: any, to: string, message: string, fresh: boolean) =>
+      orch.interruptRedirect(record, to, message, fresh),
+    selectChoice: (record: any, input: any) => orch.selectChoice(record, input),
+  } as never);
+  const call = async (name: string, args: object = {}): Promise<string> => {
+    const response = await (server as any).callTool(1, { name, arguments: args }, h.record.id);
+    return response.result.content.map((part: { text?: string }) => part.text ?? "").join("\n");
+  };
+  return { call, queued };
+}
+
+/** The same database and agents under a controller with nothing in memory. */
+function restarted(h: ReturnType<typeof thread>) {
+  const before = h.orch as any;
+  const orch = new Orchestrator({ logger: before.logger, modelCatalog: before.modelCatalog, store: h.store,
+    router: h.router, adapter: h.adapter as any, renderer: discordRenderer as any, config: before.config });
+  cleanups.push(() => orch.suspendForRestart());
+  return orch;
+}
+
+const CARD = { title: "Which one?", options: [{ label: "This", kind: "prompt", payload: "this" }] };
+
+/** What the agent's tools may do once no turn is running. */
+async function toolsAllow(h: ReturnType<typeof thread>, orch?: any) {
+  const { call, queued } = tools(h, orch);
+  await call("schedule_wake", { delaySeconds: 600, prompt: "carry on" });
+  await call("watch_create", { kind: "http", spec: "https://example.test/done", intervalSeconds: 60,
+    expiresInSeconds: 600, prompt: "ready" });
+  await call("handoff", { worker: "sibling", prompt: "work" });
+  await call("forward", { to: "sibling", content: "work" });
+  await call("steer", { thread: "sibling", prompt: "work" });
+  const cards = h.adapter.sendChoiceCard.mock.calls.length;
+  await call("create_choice", CARD);
+  return {
+    wake: h.store.listWakesByChannel("discord", "thread").at(-1)!.restricted === true,
+    watch: h.store.listWatchesByChannel("discord", "thread").at(-1)!.restricted === true,
+    dispatched: queued.map(spec => spec.restricted === true),
+    choice: h.adapter.sendChoiceCard.mock.calls.length > cards ? "published" : "refused",
+    plugin: await call("mutating_probe") === "ran" ? "ran" : "refused",
+    config: (await call("config_propose", { operation: "set" })).includes(PARTICIPANT_CONFIG_REFUSAL) ? "refused" : "allowed",
+  };
+}
+const limitedTools = { wake: true, watch: true, dispatched: [true, true, true], choice: "refused", plugin: "refused", config: "refused" };
+const freeTools = { wake: false, watch: false, dispatched: [false, false, false], choice: "published", plugin: "ran", config: "allowed" };
+
+describe("tool calls made after a turn ends", () => {
+  it.each([
+    ["a restricted handoff", {}, (h: ReturnType<typeof thread>) => h.handoff({ restricted: true })],
+    ["a participant's typed turn", { participants: ["user"] }, (h: ReturnType<typeof thread>) => h.typed()],
+  ])("keep the limits of %s, also after a restart", async (_name, options, turn) => {
+    const h = thread(options);
+    await turn(h);
+    await settle();
+    expect(await toolsAllow(h)).toEqual(limitedTools);
+    expect(await toolsAllow(h, restarted(h))).toEqual(limitedTools);
+  }, 15_000);
+
+  it("keep a participant from cancelling cards or managing endpoints", async () => {
+    const h = thread();
+    await h.handoff({ restricted: true });
+    await settle();
+    const { call } = tools(h);
+    expect(await call("cancel_choice", { choiceId: "none" })).toContain("Restricted participants");
+    expect(await call("create_ingest", { name: "endpoint" })).toContain("Restricted participants");
+    expect(await call("cancel_ingest", { ingestId: "none" })).toContain("Restricted participants");
+  }, 15_000);
+
+  it("are not limited in a thread a person uses normally, also after a restart", async () => {
+    const h = thread();
+    await h.handoff({ restricted: true });
+    await h.typed();
+    await settle();
+    expect(await toolsAllow(h)).toEqual(freeTools);
+    expect(await toolsAllow(h, restarted(h))).toEqual(freeTools);
+  }, 15_000);
+
+  it("publish no card after a turn another agent asked for", async () => {
+    const h = thread();
+    await h.handoff({ originThreadRef: "sibling" });
+    await settle();
+    expect(await tools(h).call("create_choice", CARD)).toContain("requested by thread sibling");
+    expect(h.adapter.sendChoiceCard).not.toHaveBeenCalled();
+  }, 15_000);
+
+  // Unlike written blocks: a tool call with nothing recorded stays as it was.
+  it("are unchanged where no turn was ever recorded", async () => {
+    const h = thread({ acpSessionId: "acp" });
+    h.rebind();
+    await settle();
+    expect(await toolsAllow(h)).toEqual(freeTools);
+  }, 15_000);
+});
+
+/** Dispatches the orchestrator wrote for the watcher. */
+function written(h: ReturnType<typeof thread>): { restricted?: boolean }[] {
+  const dir = path.join(h.dir, "dispatch", "pending");
+  return readdirSync(dir).map(file => JSON.parse(readFileSync(path.join(dir, file), "utf8")));
+}
+
+type Tools = ReturnType<typeof tools>;
+
+describe("the other tools that ask who the turn was for", () => {
+  const queuedLimited = (name: string, args: object) => async (_h: unknown, t: Tools) => {
+    await t.call(name, args);
+    expect(t.queued).toHaveLength(1);
+    return t.queued[0]!.restricted === true;
+  };
+  it.each([
+    ["chain", queuedLimited("chain", { workers: ["sibling"], prompt: "work" })],
+    ["compact", queuedLimited("compact", {})],
+    ["migrate_self", queuedLimited("migrate_self", { agent: "fixture", manifest: "go on" })],
+    ["send with interrupt", async (h: ReturnType<typeof thread>, t: Tools) => {
+      await t.call("send", { to: "sibling", message: "stop", interrupt: true });
+      expect(written(h)).toHaveLength(1);
+      return written(h)[0]!.restricted === true;
+    }],
+    ["select_choice", async (h: ReturnType<typeof thread>, t: Tools) => {
+      await t.call("select_choice", { choiceId: h.store.listOpenChoiceCards("discord", "thread")[0]!.id, optionIndex: 0 });
+      expect(written(h)).toHaveLength(1);
+      return written(h)[0]!.restricted === true;
+    }],
+    ["rename_thread", async (_h: unknown, t: Tools) =>
+      (await t.call("rename_thread", { name: "New title" })) === PARTICIPANT_CONFIG_REFUSAL],
+  ])("keep a restricted turn's limits for %s, and only then", async (_name, limited) => {
+    for (const restricted of [true, false]) {
+      const h = thread();
+      (h.orch as any).config.threadPresets.set("thread", { choiceSelectionChannels: ["parent"] });
+      const t = tools(h);
+      // A card from before the turn, for select_choice.
+      await t.call("create_choice", CARD);
+      await h.handoff({ restricted });
+      await settle();
+      expect(await limited(h, t)).toBe(restricted);
+    }
+  }, 30_000);
 });

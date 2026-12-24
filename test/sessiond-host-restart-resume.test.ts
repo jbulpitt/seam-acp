@@ -177,6 +177,46 @@ describe("#777 the retained adapter child decides reconciliation", () => {
 });
 
 describe("#631 host restart mid-turn", () => {
+  it("does not call a resumed turn unsent when the new agent dies while loading", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-1419r-"));
+    roots.push(root);
+    await fs.chmod(root, 0o700);
+    const loadGate = path.join(root, "load.ready");
+    const first = await host(root, undefined, { loadGate });
+    first.slots.configure(5, { agentId: "copilot", cwd: root, rung1Recovery: DEFAULT_REMOTE_RUNG1_POLICY });
+    await first.slots.writeInput(5, line({ id: 1, method: "initialize", params: { protocolVersion: 1 } }));
+    await first.slots.writeInput(5, line({ id: 2, method: "session/new", params: { cwd: root, mcpServers: [] } }));
+    await until(() => first.frames.find((f) => f.data?.includes("\"sessionId\":\"s1\"")), "session/new");
+    await first.slots.armRecovery(5, { submissionId: "sub-5", acpSessionId: "s1", continuation: "continue" });
+    await first.slots.writeInput(5, line({ id: 7, method: "session/prompt",
+      params: { sessionId: "s1", prompt: [{ type: "text", text: "long job" }] } }));
+    await until(() => first.frames.find((f) => f.data?.includes("working on it")), "the turn to start");
+    await until(() => existsSync(path.join(root, "resume", "5.json")) ? true : undefined, "the resume record");
+
+    // Host shutdown: sessiond stops, then every remaining process is killed.
+    await first.server.close();
+    servers.splice(servers.indexOf(first.server), 1);
+    first.client.close();
+    const state = JSON.parse(await fs.readFile(path.join(root, "slots.json"), "utf8")) as { slots: Array<{ identity: { pid: number; pgid: number } }> };
+    for (const slot of state.slots) try { process.kill(-slot.identity.pgid, "SIGKILL"); } catch { /* gone */ }
+    const pids = async () => (await fs.readFile(path.join(root, "agent.pids"), "utf8")).trim().split("\n").map(Number);
+    const before = await pids();
+    for (const pid of before) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    await until(() => [...state.slots.map(slot => slot.identity.pid), ...before]
+      .every(pid => !readSessiondProcessIdentity(pid)) ? true : undefined, "shutdown to finish");
+
+    const second = await host(root, undefined, { loadGate });
+    await second.slots.rebind();
+    const replay = await second.slots.replay(5, 0);
+    replay.activate();
+    const resumed = await until(async () => (await pids())[before.length], "the resumed agent");
+    process.kill(resumed, "SIGKILL");
+    const result = await until(() => [...replay.result.frames, ...second.frames]
+      .find((f) => f.type === "recovery_result"), "the recovery result");
+    expect(result.recoveryResult).toMatchObject({ status: "failed", errorKind: "connection_closed" });
+    expect(result.recoveryResult?.stopReason).toBeUndefined();
+  }, 60_000);
+
   it.each([
     { modeId: undefined, legacy: false },
     { modeId: "agent-full-access", legacy: false },

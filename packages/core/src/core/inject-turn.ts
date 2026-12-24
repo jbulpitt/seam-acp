@@ -164,6 +164,8 @@ export interface InjectTurnOptions {
   ) => ReturnType<AgentAdapter["spawn"]> | Promise<ReturnType<AgentAdapter["spawn"]>>;
   /** MCP servers injected into an isolated bridge spawn (token + reachable URL). */
   mcpServers?: McpServer[];
+  /** Whom the spawn's Seam tools authenticate as, when not the binding thread's session. */
+  toolSessionId?: string;
 
   /**
    * Isolated AGY print-mode structured output. When set, the AGY adapter

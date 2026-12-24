@@ -94,9 +94,13 @@ describe("isolated restart adoption services the surviving permission", () => {
       const replay = await h.client.replayOutput({ slot, afterSeq: 0 });
       await h.slots.ack(slot, replay.frames.at(-1)!.seq);
       await h.restartBridge();
+      // The run's Seam-tool identity lasts as long as the run does.
+      const tools = () => orch.resolveIngestJob(`scheduled-run:${attempt.id}`);
+      expect(tools()).toMatchObject({ id: h.record.id });
       const adoption = (orch as any).adoptRemoteRecoveryOwned(h.store.turnAttempts.get(attempt.id));
       await vi.waitFor(() => expect(h.store.scheduledOccurrences.get(attempt.id)?.settled).toBe(true), { timeout: 10_000 });
       await adoption;
+      expect(tools()).toBeUndefined();
       const requests = await h.requests();
       expect(requests.filter(row => row.id === permission.requestId && row.result)).toHaveLength(1);
       expect(requests.filter(row => row.method === "session/prompt")).toHaveLength(1);

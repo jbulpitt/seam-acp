@@ -96,8 +96,10 @@ function makeOrch(opts?: {
       async sendPanel(_ch: unknown, panel: { title?: string; description?: string }) {
         panels.push(panel);
         sent.push(`${panel.title ?? ""} ${panel.description ?? ""}`.trim());
-        return { channel: { platform: "discord", id: "thread-1" }, id: "notice-1" };
+        // Every post is a new message, as on the real platforms.
+        return { channel: { platform: "discord", id: "thread-1" }, id: `notice-${panels.length}` };
       },
+      async deleteMessage() {},
       async editMessage(_ref: unknown, text: string) {
         edited.push(text);
       },
@@ -141,7 +143,14 @@ describe("park while remote bridge offline (#88)", () => {
     const row = store.getParkedByChannel("discord", "thread-1");
     expect(row?.prompt).toBe("please keep going when you're back");
     expect(row?.location).toBe("mac");
-    expect(sent.join(" ")).toMatch(/will run when \*\*mac\*\* reconnects/);
+    expect(sent.join(" ")).toContain("⏳ Waiting for mac to reconnect");
+  });
+
+  it("sends the title as the message where there are no panels", async () => {
+    const { orch, sent } = makeOrch({ ready: false });
+    delete (orch as any).adapter.sendPanel;
+    await (orch as any).handleIncomingMessage(userMsg());
+    expect(sent).toContain("⏳ Waiting for mac to reconnect\n> please keep going when you're back");
   });
 
   it("skips oversized attachments and still parks the prompt", async () => {
@@ -258,8 +267,7 @@ describe("park while remote bridge offline (#88)", () => {
       channel: { parentId: "channel-1", isThread: () => true },
     }, acknowledged => (orch as any).cmdCancel(acknowledged));
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
-    expect(reply).toMatch(/Cancelled the parked prompt/);
-    expect(reply).toMatch(/\*\*mac\*\*/);
+    expect(reply).toMatch(/Cancelled the waiting message\./);
   });
 
   it("cmdAbort force:true on an idle parked thread clears it and says so", async () => {
@@ -277,7 +285,7 @@ describe("park while remote bridge offline (#88)", () => {
       channel: { parentId: "channel-1", isThread: () => true },
     });
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
-    expect(reply).toMatch(/Cancelled the parked prompt/);
+    expect(reply).toMatch(/Cancelled the waiting message\./);
   });
 
   it("cmdKill scope:all clears every parked row", async () => {
@@ -318,7 +326,7 @@ describe("park while remote bridge offline (#88)", () => {
       },
     }, acknowledged => (orch as any).cmdKill(acknowledged));
     expect(store.listParked()).toEqual([]);
-    expect(reply).toMatch(/Cleared 2 parked prompts/);
+    expect(reply).toMatch(/Cancelled 2 waiting messages\./);
   });
 
   it("fire drops a Discord-locked thread and does not enqueue a dispatch", async () => {
@@ -447,7 +455,7 @@ describe("park while remote bridge offline (#88)", () => {
     await orch.fireParked(store.getParked("park-back")!);
     expect(store.getParked("park-back")).not.toBeNull();
     expect(store.turnAttempts.list("pending")).toEqual([]);
-    expect(edited.join(" ")).toContain("waiting for **office** to reconnect");
+    expect(edited.join(" ")).toContain("⏳ Waiting for office to reconnect");
   });
 
   it("manager + ready event fires the parked row", async () => {
@@ -702,10 +710,9 @@ describe("/seam queue (#89)", () => {
     const row = store.getParkedByChannel("discord", "thread-1");
     expect(row?.prompt).toBe("do this next");
     expect(row?.kind).toBe("user_queue");
-    expect(sent.join(" ")).toMatch(/Queued/);
-    expect(sent.join(" ")).toMatch(/waiting for the current reply to finish/);
-    expect(sent.join(" ")).toMatch(/Anything else you queue joins it/);
-    expect(q.reply).toBe("📥 Queued. The waiting card shows what it's waiting for.");
+    // The title says why, and nothing else.
+    expect(sent).toContain("⏳ Waiting for the last reply to finish");
+    expect(q.reply).toBe("⏳ Queued. The waiting card shows what it's waiting for.");
   });
 
   it("second /seam queue appends to the same batch and updates its notice", async () => {
@@ -718,7 +725,7 @@ describe("/seam queue (#89)", () => {
     expect(second.prompt).toBe("first\n\n---\n\nsecond");
     expect(second.id).toBe(firstId);
     expect(store.listParked()).toHaveLength(1);
-    expect(edited.join(" ")).toMatch(/Queued/);
+    expect(edited).toContain("⏳ Waiting for the last reply to finish");
   });
 
   it("idle + host ready claims a sitting batch with the new contribution exactly once", async () => {
@@ -733,9 +740,10 @@ describe("/seam queue (#89)", () => {
     } as any);
     const q = queueIx("run me now");
     await (orch as any).cmdQueue(q.ix);
-    expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
+    // It starts once the card has moved below.
+    await vi.waitFor(() => expect(store.getParkedByChannel("discord", "thread-1")).toBeNull());
     expect(q.reply).toMatch(/Queued/);
-    expect(edited.join(" ")).toMatch(/Queued/);
+    expect(edited).toContain("⏳ Starting next");
     await vi.waitFor(async () => expect(await readdir(dispatchDirs(dir).pending)).toHaveLength(1));
     const pending = await readdir(dispatchDirs(dir).pending);
     expect(pending).toHaveLength(1);

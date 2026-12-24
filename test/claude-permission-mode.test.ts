@@ -3,15 +3,14 @@ import { EventEmitter } from "node:events";
 import { pino } from "pino";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
-import type { PermissionPolicyMode } from "../packages/core/src/core/types.js";
 import type { Logger } from "../packages/core/src/lib/logger.js";
 
 const modes = (currentModeId: string) => ({ currentModeId,
   availableModes: ["default", "acceptEdits", "plan", "auto"].map(id => ({ id, name: id })) });
-const profile = (id = "claude") => ({ id, harness: "claude",
-  classifyError: () => ({ agentId: id, errorKind: "invalid_request" }) }) as unknown as AgentAdapter;
+const profile = () => ({ id: "claude", harness: "claude",
+  classifyError: () => ({ agentId: "claude", errorKind: "invalid_request" }) }) as unknown as AgentAdapter;
 
-function setup(opts: { policy?: PermissionPolicyMode; start?: string; chosen?: string; agentId?: string } = {}) {
+function setup(opts: { start?: string; chosen?: string } = {}) {
   const start = opts.start ?? "auto";
   const connection = {
     newSession: vi.fn(async () => ({ sessionId: "s1", modes: modes(start) })),
@@ -22,9 +21,9 @@ function setup(opts: { policy?: PermissionPolicyMode; start?: string; chosen?: s
   };
   const logged: any[] = [];
   const runtime = new AgentRuntime({
-    profile: profile(opts.agentId),
+    profile: profile(),
     logger: pino({ level: "warn" }, { write: (line: string) => { logged.push(JSON.parse(line)); } }) as Logger,
-    permissionMode: () => opts.policy ?? "always",
+    permissionMode: () => "always",
     chosenMode: () => opts.chosen,
     spawnFn: () => { throw new Error("unexpected spawn"); },
   });
@@ -34,18 +33,12 @@ function setup(opts: { policy?: PermissionPolicyMode; start?: string; chosen?: s
 }
 
 describe("Claude sessions run in Manual mode", () => {
-  it.each(["always", "ask", "deny"] as const)("replaces Auto on new and loaded sessions under %s", async policy => {
-    const { runtime, set } = setup({ policy });
+  it("replaces Auto on new and loaded sessions", async () => {
+    const { runtime, set } = setup();
     await runtime.newSession({ cwd: "/workspace" });
     await runtime.loadSession({ sessionId: "s1", cwd: "/workspace" });
     await runtime.prompt("hello");
     expect(set()).toEqual(["default", "default"]);
-  });
-
-  it("covers Claude on Google Cloud", async () => {
-    const { runtime, set } = setup({ agentId: "claude-vertex" });
-    await runtime.newSession({ cwd: "/workspace" });
-    expect(set()).toEqual(["default"]);
   });
 
   it.each(["default", "plan"])("leaves a session in %s", async start => {

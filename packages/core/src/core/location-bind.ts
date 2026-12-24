@@ -23,11 +23,22 @@ export function isolatedBindSessionId(dispatchId: string): string {
   return `dispatch:${dispatchId}`;
 }
 
+/** The Seam-tool identity of a scheduled isolated run, apart from its thread's own. */
+export function scheduledRunSessionId(attemptId: string): string {
+  return `scheduled-run:${attemptId}`;
+}
+
+export function scheduledRunId(sessionId: string): string | undefined {
+  return sessionId.startsWith("scheduled-run:") ? sessionId.slice("scheduled-run:".length) : undefined;
+}
+
 export function planIsolatedBridgeSpawn(opts: {
   threadIdentity?: () => Promise<ThreadIdentity>;
   startupRecovery?: RemoteSlotStartupRecovery;
   hub: BridgeHub;
   sessionId: string;
+  /** Whom the run's Seam tools authenticate as, when not `sessionId`. */
+  toolSessionId?: string;
   location: string;
   /** Host of the thread's running agent; a shared session entry stays on it. */
   threadHost?: string;
@@ -50,7 +61,7 @@ export function planIsolatedBridgeSpawn(opts: {
   if (!mux) {
     throw new Error(`bridge "${loc}" is not connected`);
   }
-  const entry = opts.hub.mcpServersForBridgeSpawn(opts.sessionId, loc);
+  const entry = opts.hub.mcpServersForBridgeSpawn(opts.toolSessionId ?? opts.sessionId, loc);
   const mcpServers = entry
     ? [...(opts.globalMcpServers ?? []), entry]
     : (opts.globalMcpServers ?? []);

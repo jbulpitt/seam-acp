@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pino } from "pino";
@@ -14,6 +14,7 @@ import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
 import { PARTICIPANT_CONFIG_REFUSAL } from "../packages/core/src/config.js";
+import { createThreadNamingPlugin } from "../packages/core/src/plugins/thread-naming/index.js";
 
 /** What an agent writes while no turn is running is posted when it arrives (#1422). */
 
@@ -422,9 +423,11 @@ function tools(h: ReturnType<typeof thread>, orch: any = h.orch) {
   h.store.upsert(own);
   h.store.upsert({ ...own, id: "discord:sibling", channelRef: "sibling", acpSessionId: "other" });
   const queued: { restricted?: boolean }[] = [];
+  const rename = createThreadNamingPlugin({ threads: {}, internal: {} } as never).contributions.mcp![0]!;
   const server = new SeamMcpServer({
     logger: orch.logger,
-    pluginTools: { get: (name: string) => name === "mutating_probe" ? { access: "mutating", authorization: "user" } : undefined,
+    pluginTools: { get: (name: string) => name === "mutating_probe" ? { access: "mutating", authorization: "user" }
+        : name === rename.descriptor.name ? rename : undefined,
       dispatch: async () => ({ content: [{ type: "text", text: "ran" }] }) },
     resolveSession: (token: string) => h.store.get(token) ?? undefined,
     resolveThread: (id: string) => h.store.getByChannelRef(id),
@@ -440,6 +443,12 @@ function tools(h: ReturnType<typeof thread>, orch: any = h.orch) {
     createIngest: (record: any, spec: any) => orch.createIngest(record, spec),
     cancelIngest: (record: any, id: string) => orch.cancelIngest(record, id),
     proposeConfig: async () => ({ ok: true }),
+    createChain: () => ({ chainId: "chain", firstHop: "sibling" }),
+    compactThread: async () => {},
+    prepareSelfMigration: async () => ({ ok: true, migration: { agent: "fixture" } }),
+    interruptRedirect: (record: any, to: string, message: string, fresh: boolean) =>
+      orch.interruptRedirect(record, to, message, fresh),
+    selectChoice: (record: any, input: any) => orch.selectChoice(record, input),
   } as never);
   const call = async (name: string, args: object = {}): Promise<string> => {
     const response = await (server as any).callTool(1, { name, arguments: args }, h.record.id);
@@ -528,4 +537,48 @@ describe("tool calls made after a turn ends", () => {
     await settle();
     expect(await toolsAllow(h)).toEqual(freeTools);
   }, 15_000);
+});
+
+/** Dispatches the orchestrator wrote for the watcher. */
+function written(h: ReturnType<typeof thread>): { restricted?: boolean }[] {
+  const dir = path.join(h.dir, "dispatch", "pending");
+  return readdirSync(dir).map(file => JSON.parse(readFileSync(path.join(dir, file), "utf8")));
+}
+
+type Tools = ReturnType<typeof tools>;
+
+describe("the other tools that ask who the turn was for", () => {
+  const queuedLimited = (name: string, args: object) => async (_h: unknown, t: Tools) => {
+    await t.call(name, args);
+    expect(t.queued).toHaveLength(1);
+    return t.queued[0]!.restricted === true;
+  };
+  it.each([
+    ["chain", queuedLimited("chain", { workers: ["sibling"], prompt: "work" })],
+    ["compact", queuedLimited("compact", {})],
+    ["migrate_self", queuedLimited("migrate_self", { agent: "fixture", manifest: "go on" })],
+    ["send with interrupt", async (h: ReturnType<typeof thread>, t: Tools) => {
+      await t.call("send", { to: "sibling", message: "stop", interrupt: true });
+      expect(written(h)).toHaveLength(1);
+      return written(h)[0]!.restricted === true;
+    }],
+    ["select_choice", async (h: ReturnType<typeof thread>, t: Tools) => {
+      await t.call("select_choice", { choiceId: h.store.listOpenChoiceCards("discord", "thread")[0]!.id, optionIndex: 0 });
+      expect(written(h)).toHaveLength(1);
+      return written(h)[0]!.restricted === true;
+    }],
+    ["rename_thread", async (_h: unknown, t: Tools) =>
+      (await t.call("rename_thread", { name: "New title" })) === PARTICIPANT_CONFIG_REFUSAL],
+  ])("keep a restricted turn's limits for %s, and only then", async (_name, limited) => {
+    for (const restricted of [true, false]) {
+      const h = thread();
+      (h.orch as any).config.threadPresets.set("thread", { choiceSelectionChannels: ["parent"] });
+      const t = tools(h);
+      // A card from before the turn, for select_choice.
+      await t.call("create_choice", CARD);
+      await h.handoff({ restricted });
+      await settle();
+      expect(await limited(h, t)).toBe(restricted);
+    }
+  }, 30_000);
 });

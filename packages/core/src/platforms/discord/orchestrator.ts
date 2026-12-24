@@ -292,6 +292,8 @@ import {
   bindSessionLocation,
   isolatedBindSessionId,
   planIsolatedBridgeSpawn,
+  scheduledRunId,
+  scheduledRunSessionId,
 } from "../../core/location-bind.js";
 import { isBridgeWaitTimeout, remainingMaxAgeMs, waitUntilBridgeReady } from "../../core/bridge-resume.js";
 import {
@@ -5373,8 +5375,8 @@ export class Orchestrator {
     if (spec.restricted) return [{ id: UNKNOWN_AUTHOR_ID, name: null }];
     const row = spec.id.startsWith("inbound-") ? this.store.getInbound(spec.id.slice("inbound-".length)) : null;
     if (row) return row.authors ?? [{ id: row.authorId, name: row.authorName ?? null }];
-    // A live schedule runs as whoever created it.
-    if (spec.kind === "scheduled" && spec.session === "live") {
+    // A schedule runs as whoever created it.
+    if (spec.kind === "scheduled") {
       return [{ id: this.store.scheduledOccurrences.get(spec.id)?.row.createdBy || UNKNOWN_AUTHOR_ID, name: null }];
     }
     return spec.authors ?? (spec.kind === "parked" ? [{ id: UNKNOWN_AUTHOR_ID, name: null }] : undefined);
@@ -5406,12 +5408,15 @@ export class Orchestrator {
   /** Whose limits a tool call runs under. A headless worker answers from its own dispatch, never from the thread. */
   authorFor(record: SessionRecord): string | undefined {
     if (!record.actingDispatchId) return this.currentAuthorId(record.channelRef) ?? this.restrictedAuthorLeftBehind(record);
-    return this.store.turnAttempts.get(record.actingDispatchId)?.spec.restricted ? UNKNOWN_AUTHOR_ID : undefined;
+    const spec = this.store.turnAttempts.get(record.actingDispatchId)?.spec;
+    if (spec?.kind === "scheduled") return this.limitingAuthor(this.dispatchAuthors(spec)!);
+    return spec?.restricted ? UNKNOWN_AUTHOR_ID : undefined;
   }
 
   speakerFor(record: SessionRecord): string | undefined {
-    return record.actingDispatchId ? this.authorFor(record)
-      : this.currentSpeaker(record.channelRef) ?? this.restrictedAuthorLeftBehind(record);
+    if (!record.actingDispatchId) return this.currentSpeaker(record.channelRef) ?? this.restrictedAuthorLeftBehind(record);
+    const id = this.authorFor(record);
+    return id && this.speaks(id) ? id : undefined;
   }
 
   /** What an agent does after a turn keeps that turn's limits, never its permissions. */
@@ -6194,6 +6199,7 @@ export class Orchestrator {
             sessionId: (target && isSessionRecord(target) ? target.id : undefined)
               ?? restrictionChannelId
               ?? `isolated:${profile.id}`,
+            ...(opts.toolSessionId ? { toolSessionId: opts.toolSessionId } : {}),
             thread: target ? (isSessionRecord(target)
               ? { platform: target.platform, id: target.channelRef, parentId: target.parentRef ?? undefined }
               : target) : opts.bindingThread,
@@ -6948,6 +6954,7 @@ export class Orchestrator {
     effort?: string;
     mcpServers?: McpServer[];
     sessionId: string;
+    toolSessionId?: string;
     thread?: ChannelRef;
   }): { spawnFn: NonNullable<InjectTurnOptions["spawnFn"]>; mcpServers: McpServer[] } {
     const mcpServers = args.mcpServers ?? [];
@@ -6962,6 +6969,7 @@ export class Orchestrator {
       hub: this.bridgeHub,
       startupRecovery: args.startupRecovery,
       sessionId: args.sessionId,
+      ...(args.toolSessionId ? { toolSessionId: args.toolSessionId } : {}),
       location: args.location,
       threadHost: this.router.runtimeLocation(args.sessionId),
       agentId: args.profile.id,
@@ -13935,6 +13943,7 @@ export class Orchestrator {
       ?? this.router.describeConfig(record).location.value;
     let submitted = false;
     let completed = false;
+    const toolSessionId = attempt ? scheduledRunSessionId(attempt.id) : undefined;
     // Target = the binding thread's session (what the job belongs to);
     // outputTo = where the run reports, which may be a different channel when
     // the schedule sets an explicit target.
@@ -14020,9 +14029,8 @@ export class Orchestrator {
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
       outputTo: channel,
-      // Scheduled isolated turns belong to the authoring session. Reuse its
-      // token-scoped Seam-MCP server so tool-mediated vision can inspect only
-      // that session's staged files; never mint or rotate a second token.
+      ...(toolSessionId ? { toolSessionId } : {}),
+      // The thread's other MCP servers. The spawn replaces seam-mcp with the run's own token.
       mcpServers: this.router.reuseMcpServers(record.id),
       timeoutMs: this.config.TURN_TIMEOUT_SECONDS * 1000,
       // Drain trailing SerialQueue text before returning, so a scheduled job's
@@ -14038,6 +14046,8 @@ export class Orchestrator {
             resolveChannelPreset(this.config, record.parentRef ?? record.channelRef, record.channelRef).riders),
       options,
     );
+    // Kept when the run is suspended instead: its resume uses the same token.
+    if (toolSessionId && completed) this.router.revokeMcpSession(toolSessionId);
     return result;
   }
 
@@ -14054,7 +14064,8 @@ export class Orchestrator {
     job?: { location: string; cwd: string }
   ): Promise<void> {
     let prose = "";
-    await this.renderCapturedAgentText(channel, text, async (part) => { prose += part; }, undefined, undefined, job);
+    const origin = deliveryAttemptId ? this.store.turnAttempts.get(deliveryAttemptId)?.spec : undefined;
+    await this.renderCapturedAgentText(channel, text, async (part) => { prose += part; }, origin, undefined, job);
     if (prose.trim() || !text.trim()) {
       await this.postScheduledProse(channel, name, prose, outputType, identityFields, deliveryAttemptId);
     }
@@ -20872,10 +20883,18 @@ export class Orchestrator {
     return authors && this.limitingAuthor(authors);
   }
 
+  /** The schedule's own dispatch, when the caller is one of its isolated runs. */
+  private scheduledRunOrigin(record: SessionRecord): DispatchSpec | undefined {
+    const spec = record.actingDispatchId ? this.store.turnAttempts.get(record.actingDispatchId)?.spec : undefined;
+    return spec?.kind === "scheduled" ? spec : undefined;
+  }
+
   private choiceTurnOrigin(record: SessionRecord): DispatchSpec | undefined {
     if (record.id.startsWith("dispatch:")) {
       return this.store.turnAttempts.get(record.id.slice("dispatch:".length))?.spec;
     }
+    const scheduled = this.scheduledRunOrigin(record);
+    if (scheduled) return scheduled;
     const active = this.activeLiveDispatch.get(this.queueChannelRef(record.channelRef, record.platform));
     if (active) return this.store.turnAttempts.get(active)?.spec;
     // Adopted bridge turns keep their origin in the frozen attempt; with no turn, the last one's stands.
@@ -20965,6 +20984,8 @@ export class Orchestrator {
     const current = this.store.get(caller.id);
     // Refuse responder inheritance from a replaced session; dispatch still works.
     if (!current || current.acpSessionId !== caller.acpSessionId) return undefined;
+    // A scheduled run answers to its creator, not to whoever holds the thread's turn.
+    if (this.scheduledRunOrigin(caller)) return this.authorFor(caller);
     const active = this.activeLiveDispatch.get(this.queueChannelRef(caller.channelRef, caller.platform));
     if (active) {
       const attempt = this.store.turnAttempts.get(active);
@@ -21149,6 +21170,13 @@ export class Orchestrator {
   }
 
   resolveIngestJob(sessionId: string): SessionRecord | undefined {
+    // A scheduled isolated run sees what its thread sees, and is judged by its schedule.
+    const runId = scheduledRunId(sessionId);
+    if (runId) {
+      const row = this.store.scheduledOccurrences.get(runId)?.row;
+      const thread = row && this.store.getByChannel(row.platform, row.channelRef);
+      return thread ? { ...thread, actingDispatchId: runId } : undefined;
+    }
     const dispatchId = sessionId.startsWith("dispatch:") ? sessionId.slice("dispatch:".length) : sessionId;
     const job = this.ingestJobs.get(dispatchId);
     if (job) return job;

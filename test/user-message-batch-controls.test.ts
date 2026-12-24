@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { userQueueFixture, deferred } from "./helpers/user-message-queue.js";
+import { renderGoogleChatPanel } from "../packages/core/src/platforms/google-chat/card-renderer.js";
 const all: Awaited<ReturnType<typeof userQueueFixture>>[] = [];
 afterEach(async () => { for (const h of all.splice(0).reverse()) await h.close(); vi.restoreAllMocks(); });
 async function fixture(platform: string, options?: Parameters<typeof userQueueFixture>[2]) {
@@ -16,12 +17,12 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     await h.message("active", "ACTIVE"); await h.began.promise;
     await h.message("next", "NEXT");
     await wait(() => expect(h.batchCard().panel.title).toBe("⏳ Waiting for the last reply to finish"));
-    expect(h.batchCard().panel.description).toBeUndefined();
+    expect(h.batchCard().panel).toMatchObject({ description: "NEXT", fields: [] });
     const card = h.batchCard();
     const replies = await h.click(card, "Interrupt");
     expect(replies.join(" ")).toContain("your waiting messages go next");
     expect(h.panels.get(card.messageId)?.panel).toMatchObject({ title: "⏭️ Interrupted",
-      description: "⏭️ Interrupted — your waiting messages were moved to the front." });
+      description: "⏭️ Interrupted — your waiting messages were moved to the front.\n\nNEXT" });
     await wait(() => expect([...h.panels.values()].some(({ panel }) =>
       panel.title === "Interrupted" || panel.author === "Interrupted")).toBe(true));
   });
@@ -34,7 +35,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.panels.get(card.messageId)?.panel.description).toContain("will not run");
   });
 
-  it("names an away host, then says the waiting messages started", async () => {
+  it("names an away host, then shows Started over the message text", async () => {
     const h = await fixture(platform); h.setReady(false);
     await h.command("q", "queue", "LATER"); const card = h.batchCard();
     expect(card.panel.title).toMatch(/^⏳ Waiting for .+ to reconnect$/);
@@ -44,7 +45,36 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.output.editPanel.mock.calls.filter(([ref]: any[]) => ref.id === card.messageId)).toHaveLength(1);
     h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
     await wait(() => expect(h.panels.get(current.messageId)?.panel).toMatchObject({ title: "▶️ Started",
-      description: "▶️ Your waiting messages have started." }));
+      description: "LATER --- MORE", fields: [] }));
+  });
+
+  it("names the host in the title when the messages start somewhere else", async () => {
+    const h = await fixture(platform); h.setReady(false);
+    await h.command("q", "queue", "LATER"); const card = h.batchCard();
+    (h.host as any).config.threadPresets.set(h.channel.id, { location: "office" });
+    h.setReady(true); await h.host.tryFireParked(h.channel.id, platform);
+    await wait(() => expect(h.panels.get(card.messageId)?.panel).toMatchObject({
+      title: "▶️ Started on office", description: "LATER" }));
+  });
+
+  it("gives a valid card when the waiting message is only a file", async () => {
+    const h = await fixture(platform);
+    await h.command("mode", "queue-mode", "on");
+    await h.message("active", "ACTIVE"); await h.began.promise;
+    await h.message("file", "", "topic-a", [{ filename: "only.txt", contentType: "text/plain", size: 4,
+      url: "data:text/plain;base64,ZmlsZQ==" }]);
+    await h.moved();
+    const card = h.batchCard();
+    expect(card.panel).toMatchObject({ title: "⏳ Waiting for the last reply to finish", fields: [] });
+    expect(card.panel.description).toBeUndefined();
+    expect(card.panel.actions.flat()).toHaveLength(2);
+    h.active.resolve();
+    await wait(() => expect(h.panels.get(card.messageId)?.panel.title).toBe("▶️ Started"));
+    expect(h.panels.get(card.messageId)?.panel.description).toBeUndefined();
+    if (platform === "google-chat") {
+      expect(renderGoogleChatPanel(h.panels.get(card.messageId)!.panel, "c").cardsV2[0]!.card)
+        .toEqual({ header: { title: "▶️ Started" }, sections: [] });
+    }
   });
 
   it("keeps a turn that was cancelled first as cancelled when a newer message follows", async () => {

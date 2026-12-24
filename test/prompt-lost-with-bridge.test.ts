@@ -185,7 +185,7 @@ describe("a check that gets no answer", () => {
     await t.h.restartBridge();
     const asked = (times: number) => vi.waitFor(() => expect(check.mock.calls.length).toBeGreaterThanOrEqual(times),
       { timeout: 25_000 });
-    return { t, id, run, asked };
+    return { t, controller, id, run, asked };
   }
 
   it("sends nothing on error replies, then sends once when the answer comes", async () => {
@@ -197,6 +197,19 @@ describe("a check that gets no answer", () => {
     check.mockRestore();
     await t.sentOnce(id);
     await run;
+  }, 45_000);
+
+  it("logs a failing check again only when its message changes", async () => {
+    const check = vi.spyOn(SupervisedSlots.prototype, "reconcileRecovery")
+      .mockRejectedValue(new Error("fixture: first cause"));
+    const { t, controller, asked } = await lost(check);
+    const warn = vi.spyOn((controller.router.getRuntime(t.h.record.id) as any).logger, "warn");
+    const logged = () => warn.mock.calls.filter(call => String(call[1]).startsWith("could not check"))
+      .map(call => (call[0] as { err: Error }).err.message);
+    await asked(3);
+    check.mockRejectedValue(new Error("fixture: second cause"));
+    await asked(check.mock.calls.length + 3);
+    expect(logged()).toEqual(["fixture: first cause", "fixture: second cause"]);
   }, 45_000);
 
   it("asks again after the command times out", async () => {

@@ -124,6 +124,8 @@ describe("an agent that dies on every prompt", () => {
   it.each(["queue", "interrupt"] as const)("does not hold a new message back (%s mode)", async mode => {
     const t = await host("held");
     const { controller, id } = await delayed(t);
+    // A queued message runs as a dispatch.
+    controller.watcher.start();
     vi.spyOn(controller.orch as any, "messagesWhileBusy").mockReturnValue(mode);
     await t.flag("live");
     void controller.orch.handleIncomingMessage({ messageId: "1429-next",
@@ -146,17 +148,16 @@ describe("an agent that dies on every prompt", () => {
     for (const messageId of ["1429-third", "1429-fourth", "1429-fifth"]) await send(messageId);
     await settled();
     expect(await t.prompts()).toHaveLength(3);
-    expect(t.edits).toEqual([]);
+    expect(t.edits).toHaveLength(1);
     // The early try used no step: after the rest of the delay comes the next one.
     t.release();
     await t.sentNotice("in 30 seconds");
   }, 60_000);
 
-  it("is not restarted into the new session after a reset", async () => {
-    const t = await host(50);
+  it("is not restarted after a reset", async () => {
+    const t = await host("held");
     const { controller, id, run } = await delayed(t);
     await controller.orch.resetChannel({ platform: "discord", id: t.h.record.channelRef });
-    await t.sentNotice("stopped retrying");
     await run;
     await settled();
     expect(await t.prompts()).toHaveLength(2);

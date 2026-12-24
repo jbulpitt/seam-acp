@@ -16619,10 +16619,11 @@ export class Orchestrator {
       }
       await this.finishRemoteRecoveryCompletion(current, completed, delivery);
     };
+    let resultHandled: Promise<unknown> | undefined;
     child.on("remoteRecoveryResult", (result: RemoteRecoveryResult) => {
       if (result.submissionId !== binding.submissionId
         || result.acpSessionId !== binding.acpSessionId) return;
-      void finalize(result).catch((err) =>
+      resultHandled = finalize(result).catch((err) =>
         this.logger.warn({ err, attempt: attempt.id }, "remote recovery result adoption failed"))
         .finally(() => finishAdoption(true));
     });
@@ -16631,13 +16632,13 @@ export class Orchestrator {
       finishAdoption();
     });
     child.on("exit", () => {
-      // An exit with no result frame: the owner died with the turn unfinished.
-      setImmediate(() => {
+      // A result that came first is acted on first. Without one, the owner died with the turn unfinished.
+      setImmediate(() => void Promise.resolve(resultHandled).then(() => {
         if (this.store.turnAttempts.get(attempt.id)?.remoteRecovery) {
           this.continueLostRemoteTurn(attempt, "the slot exited without a result");
         }
         finishAdoption();
-      });
+      }));
     });
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot,
       phase: snapshot.recovery.phase, retry: snapshot.recovery.retry },
@@ -17008,11 +17009,6 @@ export class Orchestrator {
     const live = attempt.spec.session === "live";
     const platform = this.platformForAttempt(attempt);
     const queueRef = this.queueChannelRef(attempt.spec.target, platform);
-    const conversation = (): string => {
-      const record = live ? this.recordForChannel(attempt.spec.target, platform) : undefined;
-      return record ? `${this.router.describeConfig(record).agent.value}\n${record.acpSessionId}` : "";
-    };
-    const before = conversation();
     let ended = false;
     let wake = () => {};
     const end = () => { ended = true; wake(); };
@@ -17023,8 +17019,8 @@ export class Orchestrator {
     if (live) this.restartWaits.set(queueRef, retryNow);
     let left = delayMs;
     try {
-      // In steps, so a reset, an agent switch or a shutdown ends the wait too.
-      while (left > 0 && !ended && !this.restartCutoff && conversation() === before) {
+      // In steps, so a shutdown ends the wait too.
+      while (left > 0 && !ended && !this.restartCutoff) {
         await Promise.race([this.recoverySleep(Math.min(left, 1_000)), new Promise<void>(resolve => { wake = resolve; })]);
         if (!ended) left -= 1_000;
       }
@@ -17034,17 +17030,8 @@ export class Orchestrator {
     }
     const current = this.store.turnAttempts.get(attempt.id);
     if (this.restartCutoff || current?.state !== "suspended" || current.generation !== attempt.generation) return false;
-    if (conversation() === before) {
-      if (cut) this.restartOwed.set(attempt.id, left);
-      return true;
-    }
-    // "continue" would land in a conversation that never had this turn.
-    const outcome = await this.cancelTurnManually(attempt.id);
-    this.logger.info({ attempt: attempt.id, outcome }, "session changed while waiting to restart the agent");
-    await this.postResumeNotice(attempt.spec.target,
-      "⚠️ The session was reset or the agent changed, so Seam stopped retrying the interrupted turn. " +
-      "Send the message again if you still want it run.");
-    return false;
+    if (cut) this.restartOwed.set(attempt.id, left);
+    return true;
   }
 
   /** Rebind retained sessions; reap only proven orphans after adoption's grace. */

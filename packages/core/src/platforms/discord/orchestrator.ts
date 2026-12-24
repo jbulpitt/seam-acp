@@ -1321,6 +1321,13 @@ export class Orchestrator {
       // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
       const gone = this.store.turnAttempts.get(id);
       if (gone?.state === "cancelled" && gone.source === "inbound") this.finishCancelledInbound(gone);
+      // A parked batch turn holds no queue link, so cancelling it must start what waited behind it.
+      else if (gone?.state === "cancelled" && gone.spec.kind === "parked"
+        && gone.outcome?.error !== OPERATOR_SESSION_REPLACED_REASON) {
+        this.trackContinuation(new Promise<void>(resolve => setImmediate(resolve))
+          .then(() => this.tryFireParked(gone.spec.target, this.platformForAttempt(gone)))
+          .catch(err => this.logger.warn({ err, attemptId: id }, "waiting batch after a cancelled turn failed")));
+      }
       // Normally the queue link starts the next batch. After the watchdog dropped the link, only this does.
       if (gone?.state === "completed" && gone.source === "inbound") {
         this.trackContinuation(Promise.resolve()
@@ -2147,11 +2154,12 @@ export class Orchestrator {
     const id = typeof channel === "string" ? channel : channel.id;
     const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
     if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
-    return this.hasUnfinishedInbound(platform, id);
+    return this.hasUnfinishedTurn(platform, id);
   }
 
-  /** A message's turn that has not ended, including one waiting for a person. */
-  private hasUnfinishedInbound(platform: string, id: string): boolean {
+  /** A message's turn that has not ended, or any turn of a person's messages that waits for them. */
+  private hasUnfinishedTurn(platform: string, id: string): boolean {
+    if (this.batchTurnsWaitingForPerson(platform, id).length > 0) return true;
     return this.store.listInboundNonterminal(id).some(row => {
       if (row.platform !== platform || row.commandResult) return false;
       const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
@@ -2215,13 +2223,16 @@ export class Orchestrator {
     })().catch(err => this.logger.warn({ err, attemptId: attempt.id }, "cancelled turn follow-up failed")));
   }
 
-  /** A batch turn has no inbound row, so a newer message cancels it here, and only while it waits for a person. */
+  /** A batch turn has no inbound row, so it is found by its attempt. */
+  private batchTurnsWaitingForPerson(platform: string, id: string): TurnAttempt[] {
+    return this.store.turnAttempts.list("suspended").filter(attempt => attempt.source !== "inbound"
+      && attempt.spec.kind === "parked" && attempt.spec.target === id
+      && (attempt.spec.targetPlatform ?? PLATFORM) === platform && !this.attemptFinishesUnaided(attempt));
+  }
+
   private cancelWaitingBatchTurns(channel: ChannelRef): void {
-    for (const attempt of this.store.turnAttempts.list("suspended")) {
-      if (attempt.source !== "inbound" && attempt.spec.kind === "parked" && attempt.spec.target === channel.id
-        && (attempt.spec.targetPlatform ?? PLATFORM) === channel.platform && !this.attemptFinishesUnaided(attempt)) {
-        this.store.turnAttempts.cancel(attempt.id, REPLACED_BY_NEWER_MESSAGE_REASON);
-      }
+    for (const attempt of this.batchTurnsWaitingForPerson(channel.platform, channel.id)) {
+      this.store.turnAttempts.cancel(attempt.id, REPLACED_BY_NEWER_MESSAGE_REASON);
     }
   }
 
@@ -9010,7 +9021,7 @@ export class Orchestrator {
   private async admitWaitingMessage(channel: ChannelRef): Promise<void> {
     const parked = this.store.getParkedByChannel(channel.platform, channel.id);
     // It stays held behind an unfinished turn, such as one waiting on a sign-in or Resume/Cancel.
-    if (!parked || this.intakeStopped || this.hasUnfinishedInbound(channel.platform, channel.id)
+    if (!parked || this.intakeStopped || this.hasUnfinishedTurn(channel.platform, channel.id)
       || !this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) return;
     try {
       await this.fireParked(parked, undefined, true);

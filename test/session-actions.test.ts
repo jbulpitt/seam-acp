@@ -89,6 +89,7 @@ function fixture(location = "local") {
       compactionWindow: () => 100000, launch, cleanup, seed,
       buildSeed: vi.fn(async () => ({ seed: "SEED", keptTurns: 2, summarizedTurns: 3, pinnedCount: 1 })),
       rebuild: vi.fn(), compactFromThread: vi.fn(), premium: vi.fn(),
+      afterTurns: (_record: unknown, _newId: string, attach: () => unknown) => attach(),
       adoptMigration,
     },
   } as unknown as ConstructorParameters<typeof SessionActions>[0];

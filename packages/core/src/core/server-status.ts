@@ -176,7 +176,7 @@ export function bridgeFieldName(b: BridgeStatusRow): string {
 
 /** Value is icon groups separated by dots: os · up/down · agents · waiting. */
 export function bridgeFieldValue(b: BridgeStatusRow, nowUtc: number): string {
-  const waiting = b.waiting && b.waiting > 0 ? `📥 ${b.waiting} waiting` : "";
+  const waiting = b.waiting && b.waiting > 0 ? `⏳ ${b.waiting} waiting` : "";
   const groups = [
     formatOsIcons(b.os, b.arch),
     bridgeTimeGroup(b, nowUtc),

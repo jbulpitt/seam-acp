@@ -59,6 +59,7 @@ function fixture(profile: AgentAdapter) {
     services: {
       modelCatalog: fixtureModelCatalog([profile, target]), reposRoot: dir,
       compactionModel: () => "analysis-model", compactionWindow: () => 100000,
+      afterTurns: (_record: unknown, _newId: string, attach: () => unknown) => attach(),
       launch: () => ({ spawnFn: vi.fn(), mcpServers: [] }), cleanup: async () => {},
       seed: async () => "seeded", adoptMigration: async () => {},
     },

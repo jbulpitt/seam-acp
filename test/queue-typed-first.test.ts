@@ -144,7 +144,8 @@ describe.each(["discord", "google-chat"])("%s: a waiting message is the next tur
     const h = await fixture(platform, { config: { SEAM_MIDTURN_REPLY_MODE: "queue" } });
     turnWaitingForAPerson(h);
     await h.command("q", "queue", "TYPED_waits");
-    await wait(() => expect(h.batchCard().panel.description).toContain("the turn ahead needs you"));
+    await wait(() => expect(h.batchCard().panel.description).toContain("The reply ahead needs you"));
+    expect(h.batchCard().panel.title).toBe("⏳ Waiting for you");
 
     h.active.resolve();
     job(h, 2);

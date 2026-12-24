@@ -58,7 +58,7 @@ function setup({ cards = false } = {}) {
     getOrStartRuntime: vi.fn(async () => runtime),
   });
   /** What each status card last showed. `down` rejects edits, as a stopping controller loses them. */
-  const discord = { down: false, shown: new Map<string, string>(), edits: 0 };
+  const discord = { down: false, shown: new Map<string, string>(), edits: 0, onEdit: () => {} };
   const adapter = {
     sendPanel: async (channel: unknown, panel: { title?: string }) => {
       const id = `panel-${discord.shown.size + 1}`;
@@ -72,6 +72,7 @@ function setup({ cards = false } = {}) {
       if (discord.down) throw new Error("edit lost");
       discord.edits++;
       discord.shown.set(ref.id, panel.title ?? "");
+      discord.onEdit();
     },
   };
   const config = { DATA_DIR: dataDir, REPOS_ROOT: "/synthetic", TURN_TIMEOUT_SECONDS: 60,
@@ -287,7 +288,8 @@ describe("waiting report-backs share a turn (#1383)", () => {
     for (const n of [1, 2, 3]) expect(h.settled(n)).toEqual(h.ok(n));
   });
 
-  it("boot repaints the cards whose last edit was lost, once", async () => {
+  /** Three reports shared a turn, and every card edit from its end on was lost. */
+  const loseCardEdits = async () => {
     const h = setup({ cards: true });
     const before = await h.boot();
     h.queue(report(1), report(2), report(3));
@@ -305,6 +307,11 @@ describe("waiting report-backs share a turn (#1383)", () => {
     expect([...h.discord.shown.values()].filter(title => title.includes("Done"))).toEqual([]);
 
     h.discord.down = false;
+    return h;
+  };
+
+  it("boot repaints the cards whose last edit was lost, once", async () => {
+    const h = await loseCardEdits();
     const after = await h.boot();
     await (after.orch as any).settleTrackedContinuations();
     expect([...h.discord.shown.values()]).toEqual(Array(3).fill(expect.stringContaining("Done")));
@@ -315,6 +322,21 @@ describe("waiting report-backs share a turn (#1383)", () => {
     const again = await h.boot();
     await (again.orch as any).settleTrackedContinuations();
     expect(h.discord.edits).toBe(0);
+  });
+
+  it("leaves the rest of the repaint to the next start once a restart begins", async () => {
+    const h = await loseCardEdits();
+    const orch = h.makeOrch();
+    h.discord.onEdit = () => orch.stopIntake();
+    h.discord.edits = 0;
+    await h.boot(orch);
+    await (orch as any).settleTrackedContinuations();
+    expect(h.discord.edits).toBe(1);
+
+    h.discord.onEdit = () => {};
+    const next = await h.boot();
+    await (next.orch as any).settleTrackedContinuations();
+    expect([...h.discord.shown.values()]).toEqual(Array(3).fill(expect.stringContaining("Done")));
   });
 
   it("restart after the group turn but before the others settle: nothing is sent again", async () => {

@@ -310,7 +310,7 @@ describe.each(["discord", "google-chat"])("%s interrupt leaves waiting reports i
     });
     await h.message("next", "REPLACEMENT");
     await wait(() => expect(h.store.getParkedByChannel(h.channel.platform, h.channel.id)?.prompt).toBe("REPLACEMENT"));
-    await wait(() => expect(JSON.stringify(h.posted)).toContain("Queued — will run when"));
+    await wait(() => expect(JSON.stringify(h.posted)).toMatch(/⏳ Waiting for [^"]+ to reconnect/));
     // Nothing runs while the bridge is down, and the message is not left claimed by a report.
     await new Promise(resolve => setTimeout(resolve, 100));
     expect(ran(h)).toEqual(["ACTIVE"]);

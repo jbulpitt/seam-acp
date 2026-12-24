@@ -128,7 +128,7 @@ describe("Google Chat session Space priority interrupts", () => {
     await h.receive("B", !aInThread);
     await vi.waitFor(() => expect(h.router.abortTurn).toHaveBeenCalledOnce());
     await h.beganB.promise;
-    expect(h.router.abortTurn).toHaveBeenCalledWith(h.record.id, { force: true });
+    expect(h.router.abortTurn).toHaveBeenCalledWith(h.record.id, { force: true, byPerson: true });
     expect(h.store.getInbound(first.messageId)?.state).toBe("completed");
     expect(h.store.turnAttempts.get(`inbound-${first.messageId}`)?.state).toBe("cancelled");
     const card = h.store.turnAttempts.get(`inbound-${first.messageId}`)!.statusCard!;

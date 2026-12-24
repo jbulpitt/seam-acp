@@ -247,7 +247,7 @@ describe("Google Chat sessions use the existing host binding", () => {
       expect(h.store.getParkedByChannel(channel.platform, channel.id)?.location).toBe(remote);
       expect(h.prompts).toEqual([]);
       expect(h.launches).toEqual([]);
-      expect(h.request.mock.calls.some(([, req]) => JSON.stringify(req.data).includes("will run when"))).toBe(true);
+      expect(h.request.mock.calls.some(([, req]) => JSON.stringify(req.data).includes("⏳ Waiting for"))).toBe(true);
       h.setReady(true); await manager.drain();
       await watcher.tick();
       expect(h.prompts, JSON.stringify({ parked: h.store.listParked(), pending: h.store.turnAttempts.list("pending"),

@@ -270,7 +270,7 @@ describe("trusted Thread Voice dispatch boundary", () => {
       text: "typed correction",
       raw: { id: "discord-message" },
     } satisfies IncomingMessage);
-    await vi.waitFor(() => expect(abortTurn).toHaveBeenCalledWith("discord:thread-1", { force: true }));
+    await vi.waitFor(() => expect(abortTurn).toHaveBeenCalledWith("discord:thread-1", { force: true, byPerson: true }));
     expect((orch as any).channelGenerations.get("thread-1")).toBe(1);
     expect(markDispatchSettled).not.toHaveBeenCalled();
 

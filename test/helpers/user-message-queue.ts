@@ -77,6 +77,7 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
       panels.set(ref.id, { panel, channel: target }); return ref;
     }),
     editPanel: vi.fn(async (ref: any, panel: any) => { panels.set(ref.id, { panel, channel: ref.channel }); if (platform === "google-chat") await input.editPanel(ref, panel); }),
+    deleteMessage: vi.fn(async (ref: any) => { panels.delete(ref.id); if (platform === "google-chat") await input.deleteMessage(ref); }),
     sendMessage: vi.fn(async (target: ChannelRef, text: string, options?: any) => {
       posted.push({ channel: target, text });
       return platform === "google-chat" ? input.sendMessage(target, text, options) : { channel: target, id: `msg-${posted.length}` };
@@ -132,6 +133,8 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
       deferred: false, replied: false, reply: vi.fn(async () => {}), followUp: vi.fn(async () => {}) };
     await (host as any)[action === "queue" ? "cmdQueue" : "cmdInterrupt"](interaction);
   }
+  /** Admission returns before the card has finished moving. */
+  const moved = async () => { await Promise.all([...(host as any).cardMoves.values()]); };
   function batchCard() {
     const p = store.getParkedByChannel(channel.platform, channel.id)!;
     return { ...panels.get(p.noticeMessageId!)!, messageId: p.noticeMessageId!, batch: p };
@@ -159,7 +162,7 @@ export async function userQueueFixture(platform = "discord", inbox = false, opti
   let closed = false;
   return { dir, store, record, channel, host, router, runtime, input, api, output, prompts, posted, watcher, manager, hub, logs, panels, batchCard, click,
     installComponents() { host.install(); },
-    active, began, activeEnded, message, command,
+    active, began, activeEnded, message, command, moved,
     maxConcurrent: () => maxConcurrent, setReady(value: boolean) { ready = value; if (value) for (const listener of readyListeners) listener("local"); },
     async close(preserveFiles = false) {
       if (closed) return; closed = true;

@@ -246,6 +246,7 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
       return store;
     },
     dir, snapshot, loseSlot: () => { rows = []; },
+    disconnect: () => { socket.readyState = 3; socket.emit("close"); },
     losePrompt: () => { promptMissing = true; },
     unknownInventory: () => { inventoryUnknown = true; },
     failInventory: () => { inventoryError = true; },
@@ -345,6 +346,52 @@ describe("adoption preserves recorded stream delivery", () => {
       await h.run;
       expect(h.visible.join("\n")).toContain("missed middle");
       expect(h.files).toEqual(["report.pdf"]);
+    });
+  });
+
+  describe("blocks in a re-attached turn's result (#1371)", () => {
+    const block = "```bash\nls\n```";
+    const adopted = async (source: "inbound" | "dispatch" | "schedule" = "dispatch") => {
+      const h = await setup(source, "full", { stream: { texts: ["before restart"], delivered: 1 } });
+      vi.spyOn(h.orch as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+        h.visible.push(`file ${fence.content.trim()}`);
+      });
+      vi.spyOn(h.orch as any, "emitChoiceFence").mockImplementation(async () => { h.visible.push("choice card"); });
+      await drain();
+      return h;
+    };
+    const posted = (h: Awaited<ReturnType<typeof adopted>>) => h.visible.map(text => text.trim());
+
+    it.each(["inbound", "schedule", "dispatch"] as const)(
+      "posts a %s reply's blocks, files and cards after the text before them, once", async source => {
+        const h = await adopted(source);
+        h.complete(`before restart\n\nHere is the command:\n\n${block}\n\nThe log:\n\n` +
+          "```seam-attach\nreport.pdf\n```\n\nPick one:\n\n```seam-choice\n{}\n```\n\nend");
+        await h.run;
+        expect(posted(h)).toEqual(["before restart", "Here is the command:", block, "The log:",
+          "file report.pdf", "Pick one:", "choice card", "end"]);
+        expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+      });
+
+    it("posts replayed text still waiting to be sent before a block that follows it", async () => {
+      const h = await adopted();
+      h.text("Here is the command:\n\n");
+      await drain();
+      h.complete(`before restart\n\nHere is the command:\n\n${block}`);
+      await h.run;
+      expect(posted(h)).toEqual(["before restart", "Here is the command:", block]);
+    });
+
+    // The recorded block is lowercased, so it no longer matches this result word for word.
+    it("posts a recorded block once when the controller stops before recording the completion", async () => {
+      const h = await adopted();
+      const adopt = vi.spyOn(h.store.turnAttempts, "adoptRemoteResult").mockReturnValueOnce(false);
+      h.complete("before restart\n\n```Bash\nls\n```");
+      await h.run;
+      expect(posted(h)).toEqual(["before restart"]);
+      await (h.orch as any).adoptRemoteRecoveryOwned(h.store.turnAttempts.get("inbound-1"));
+      expect(adopt).toHaveBeenCalledTimes(2);
+      expect(posted(h)).toEqual(["before restart", block]);
     });
   });
 
@@ -478,6 +525,20 @@ describe("adoption preserves recorded stream delivery", () => {
       else h.store.turnAttempts.cancel("inbound-1", "cancelled by operator");
       await next;
       expect(h.visible.map(text => text.trim())).toEqual(["after restart", "next turn"]);
+    });
+
+    it("stops a turn cancelled while the bridge is away once it returns (#1406)", async () => {
+      const h = await setup("dispatch", "full", { observed: read, queue: true });
+      await h.run;
+      await drain();
+      const next = (h.orch as any).queueOnChannel("thread", async () => {});
+      const kills = () => h.commands.filter(command => command.type === "kill");
+      h.disconnect();
+      h.store.turnAttempts.cancel("inbound-1", "cancelled by operator");
+      await next;
+      expect(kills()).toEqual([]);
+      await h.reconnect();
+      expect(kills()).toEqual([{ slot: 6, type: "kill" }]);
     });
 
     it("leaves the text to the next re-attach when the controller stops", async () => {

@@ -21187,6 +21187,9 @@ export class Orchestrator {
     // A scheduled isolated run sees what its thread sees, and is judged by its schedule.
     const runId = scheduledRunId(sessionId);
     if (runId) {
+      // Checked on every call, so no way of ending a run has to remember its token.
+      const state = this.store.turnAttempts.get(runId)?.state;
+      if (!state || state === "completed" || state === "cancelled") return undefined;
       const row = this.store.scheduledOccurrences.get(runId)?.row;
       const thread = row && this.store.getByChannel(row.platform, row.channelRef);
       return thread ? { ...thread, actingDispatchId: runId } : undefined;

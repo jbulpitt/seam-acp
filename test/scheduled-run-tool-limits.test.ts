@@ -14,6 +14,7 @@ import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { testSessionRouter } from "./helpers/session-fixture.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
+import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 
 /** The disposable agent of an isolated run; the test says what it does when prompted. */
 const isolated = vi.hoisted(() => ({ run: vi.fn() }));
@@ -25,6 +26,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     constructor(options: { mcpServers: any[] }) { this.servers = options.mcpServers; }
     async start() {} supportsSessionLoad() { return true; }
     async newSession() { return { sessionId: "disposable" }; }
+    async loadSession(session: { sessionId: string }) { return { sessionId: session.sessionId }; }
     onEvent(handler: (event: unknown) => unknown) { this.handler = handler; }
     async prompt() { return isolated.run(this); }
     async idle() {} async dispose() {}
@@ -34,7 +36,8 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
 });
 
 const cleanups: (() => unknown)[] = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.clearAllMocks(); });
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.clearAllMocks(); vi.restoreAllMocks(); });
 
 const CARD = { title: "Which one?", options: [{ label: "This", kind: "prompt", payload: "this" }] };
 const BLOCKS = '```seam-wake\n{"delaySeconds":600,"prompt":"written"}\n```\n'
@@ -82,43 +85,54 @@ async function setup(createdBy: string) {
     findMessageByNonce: vi.fn(async () => ({ status: "absent" })),
     editPanel: vi.fn(async () => {}), editMessage: vi.fn(async () => {}),
   };
-  const orch = new Orchestrator({ logger: pino({ level: "silent" }) as any, store, router: router as any,
-    adapter: adapter as any, renderer: discordRenderer as any, modelCatalog: fixtureModelCatalog([profile]),
-    config: { DATA_DIR: dir, REPOS_ROOT: dir, REPO_EMOJIS: new Map(), TURN_TIMEOUT_SECONDS: 60,
-      SEAM_TURN_RESUME_ENABLED: true, SEAM_PARTICIPANT_USER_IDS: new Set(["participant"]),
-      channelPresets: new Map(), threadPresets: new Map() } as any });
   const wiring = localBridgeWiring([profile]);
-  orch.setBridgeHub(localBridgeHub([profile], dir, wiring));
+  /** A controller; the newest one answers tool calls. */
+  const make = () => {
+    const next = new Orchestrator({ logger: pino({ level: "silent" }) as any, store, router: router as any,
+      adapter: adapter as any, renderer: discordRenderer as any, modelCatalog: fixtureModelCatalog([profile]),
+      config: { DATA_DIR: dir, REPOS_ROOT: dir, REPO_EMOJIS: new Map(), TURN_TIMEOUT_SECONDS: 60,
+        SEAM_TURN_RESUME_ENABLED: true, SEAM_PARTICIPANT_USER_IDS: new Set(["participant"]),
+        channelPresets: new Map(), threadPresets: new Map() } as any });
+    next.setBridgeHub(localBridgeHub([profile], dir, wiring));
+    cleanups.push(() => next.suspendForRestart());
+    current = next;
+    return next;
+  };
+  let current: Orchestrator;
+  const orch = make();
   const queued: DispatchSpec[] = [];
   // Resolved as index.ts resolves a caller, and reached over HTTP.
   const server = new SeamMcpServer({
     logger: pino({ level: "silent" }) as any,
     resolveSession: (token: string | undefined) => {
       const id = wiring.registry.resolve(token);
-      return id ? store.get(id) ?? orch.resolveIngestJob(id) : undefined;
+      return id ? store.get(id) ?? current.resolveIngestJob(id) : undefined;
     },
     resolveThread: (id: string) => store.getByChannelRef(id),
     getThreadLiveState: async () => ({ locked: false, archived: false }),
     enqueueDispatch: async (spec: DispatchSpec) => { queued.push(spec); },
-    restrictsWork: (caller: any) => orch.restrictsWork(caller),
-    dispatchResponderUserId: (caller: any) => orch.dispatchResponderUserId(caller),
-    scheduleWake: (caller: any, request: any) => orch.scheduleWake(caller, request),
-    createChoice: (caller: any, spec: any) => orch.createChoice(caller, spec),
+    restrictsWork: (caller: any) => current.restrictsWork(caller),
+    dispatchResponderUserId: (caller: any) => current.dispatchResponderUserId(caller),
+    scheduleWake: (caller: any, request: any) => current.scheduleWake(caller, request),
+    createChoice: (caller: any, spec: any) => current.createChoice(caller, spec),
   } as never);
   await server.start();
-  cleanups.push(async () => { await server.stop(); orch.suspendForRestart(); });
-  const call = async (token: string, name: string, args: object): Promise<string> => {
+  cleanups.push(() => server.stop());
+  const request = async (token: string, name: string, args: object): Promise<any> => {
     const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, { method: "POST",
       headers: { "content-type": "application/json", "X-Seam-Session": token },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
-    const body = await response.json() as any;
+    return await response.json();
+  };
+  const call = async (token: string, name: string, args: object): Promise<string> => {
+    const body = await request(token, name, args);
     expect(body.error).toBeUndefined();
     return body.result.content.map((part: { text?: string }) => part.text ?? "").join("\n");
   };
   /** A handoff turn in the schedule's thread. */
   const turn = (extra: Partial<DispatchSpec>) => orch.dispatchInjectTurn({ id: "turn", target: "worker",
     prompt: "TASK", session: "live", kind: "handoff", reportBack: false, createdUtc: now, ...extra }) as Promise<unknown>;
-  return { dir, store, orch, row, wiring, queued, call, turn, thread, adapter, record };
+  return { dir, store, orch, make, row, wiring, queued, call, request, turn, thread, adapter, record };
 }
 
 type Harness = Awaited<ReturnType<typeof setup>>;
@@ -193,5 +207,62 @@ describe("a scheduled isolated run's tool calls", () => {
     expectOwnIdentity(h, run);
     release();
     await turn;
+  });
+});
+
+const tokenOf = (agent: any): string => agent.servers.find((s: any) => s.name === "seam-mcp").headers
+  .find((header: any) => header.name === "X-Seam-Session").value;
+
+describe("a scheduled isolated run's token", () => {
+  const wake = (prompt: string) => ({ delaySeconds: 600, prompt });
+  const wakes = (h: Harness) => h.store.listWakesByChannel("discord", "worker").map(row => row.prompt).sort();
+
+  // The two ways a person ends a run that is still going.
+  it.each([
+    ["this run", (h: Harness, id: string) => h.orch.cancelTurnManually(id)],
+    ["everything", (h: Harness) => (h.orch as any).clearAllTurnMarkers("cancelled")],
+  ])("stops working when a person cancels %s", async (_what, cancel) => {
+    const h = await setup("owner");
+    let after: any;
+    isolated.run.mockImplementation(async (agent: any) => {
+      const token = tokenOf(agent);
+      await h.call(token, "schedule_wake", wake("before"));
+      const id = h.wiring.registry.resolve(token)!.slice("scheduled-run:".length);
+      await cancel(h, id);
+      expect(h.store.turnAttempts.get(id)?.state).toBe("cancelled");
+      after = await h.request(token, "schedule_wake", wake("after"));
+      return { stopReason: "end_turn" };
+    });
+    await h.orch.runScheduledPrompt(h.row.id, scheduledOccurrenceKey(h.row.id, "2026-12-24T12:00:00.000Z"));
+    expect(after?.error?.message).toContain("unauthorized");
+    expect(wakes(h)).toEqual(["before"]);
+  });
+
+  it("is kept while the run is suspended and works when it resumes", async () => {
+    const h = await setup("owner");
+    simulateRetiredOwnerProcess();
+    const key = scheduledOccurrenceKey(h.row.id, "2026-12-24T12:00:00.000Z");
+    const tokens: string[] = [];
+    isolated.run.mockImplementationOnce(async (agent: any) => {
+      tokens.push(tokenOf(agent));
+      h.orch.suspendForRestart();
+      throw new Error("cut off");
+    });
+    await h.orch.runScheduledPrompt(h.row.id, key);
+    expect(h.store.turnAttempts.get(key.id)?.state).toBe("suspended");
+    // A call that arrives while it waits is still answered.
+    await h.call(tokens[0]!, "schedule_wake", wake("suspended"));
+
+    const next = h.make();
+    isolated.run.mockImplementationOnce(async (agent: any) => {
+      tokens.push(tokenOf(agent));
+      await h.call(tokens[1]!, "schedule_wake", wake("resumed"));
+      return { stopReason: "end_turn" };
+    });
+    await next.runScheduledPrompt(h.row.id, key);
+    expect(h.store.turnAttempts.get(key.id)?.state).toBe("completed");
+    expect(tokens[1]).toBe(tokens[0]);
+    expect(wakes(h)).toEqual(["resumed", "suspended"]);
+    expect((await h.request(tokens[0]!, "schedule_wake", wake("late"))).error?.message).toContain("unauthorized");
   });
 });

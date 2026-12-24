@@ -71,6 +71,7 @@ import {
 } from "./attachments.js";
 import { blockToFile, resourceLinkText } from "./agent-content.js";
 import { SerialQueue } from "../core/serial-queue.js";
+import { streamingMessageChunks } from "../core/streaming-message-renderer.js";
 import { HANG_SILENCE_MS, readHangProbeReport, watchRemoteHang, type HangAction } from "./hang-watch.js";
 import {
   fastModeAgentRefusal,
@@ -397,6 +398,9 @@ export class AgentRuntime {
   private observedContextUsed?: number;
   private lastModelFallbackNotice?: string;
   private readonly pendingModelNotices: string[] = [];
+  /** What a retained agent wrote before this controller's first prompt to it. It
+   *  answers an earlier turn, so it is posted apart from the next reply. */
+  private earlierOutput?: string;
   private cwdFallback?: { requested: string; used: string };
   private cwdFallbackPending = false;
   private readonly loadSessionTimeoutMs: number;
@@ -638,6 +642,7 @@ export class AgentRuntime {
     this.sessionInfo = { sessionId, availableModels: [], availableModes: [], ...modes };
     this.promptInFlight = retained?.busy ?? true;
     this.delegatedTurn = retained === undefined;
+    if (retained) this.earlierOutput = "";
     if (retained?.busy) {
       this.retainedPromptCompletion = new Promise<void>(resolve => {
         const finish = () => {
@@ -1596,6 +1601,9 @@ export class AgentRuntime {
           }).then(resolve, reject);
         });
 
+      // After the arm, so the bridge's replay of unread output has arrived.
+      await this.postEarlierOutput();
+
       // #448: one prompt owner replaces both #404's credential-file gate and
       // the orchestrator's rate-limit loop. Adapters own classification; a cold
       // credential cache or English prose cannot silently disable recovery.
@@ -2305,6 +2313,7 @@ export class AgentRuntime {
    * cancel and no kill reach the agent.
    */
   async detach(): Promise<void> {
+    this.warnUnpostedOutput();
     this.detached = true;
     this.abortRecovery("connection_closed", "controller detached before prompt submission");
     const child = this.child as { detach?: () => void } | undefined;
@@ -2324,6 +2333,7 @@ export class AgentRuntime {
 
   async disposeWithOutcome(): Promise<"clean" | "sigterm" | "sigkill"> {
     let outcome: "clean" | "sigterm" | "sigkill" = "clean";
+    this.warnUnpostedOutput();
     if (this.sessionId) {
       try {
         await Promise.race([
@@ -2393,8 +2403,30 @@ export class AgentRuntime {
     return this.sessionId;
   }
 
+  private async postEarlierOutput(): Promise<void> {
+    if (this.earlierOutput === undefined) return;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await this.sessionUpdates.idle();
+    const text = this.earlierOutput.trim();
+    this.earlierOutput = undefined;
+    if (!text) return;
+    for (const message of await streamingMessageChunks(`Late output from an earlier turn:\n\n${text}`)) {
+      await this.emit({ kind: "recovery", message });
+    }
+  }
+
+  private warnUnpostedOutput(): void {
+    if (!this.earlierOutput?.trim()) return;
+    this.logger.warn({ sessionId: this.sessionId, chars: this.earlierOutput.length },
+      "late output from an earlier turn was not posted before this controller let the agent go");
+  }
+
   private async emit(event: AgentEvent): Promise<void> {
     this.touchActivity();
+    if (this.earlierOutput !== undefined && event.kind === "agent-text") {
+      this.earlierOutput += event.text;
+      return;
+    }
     if (!this.eventHandler) return;
     try {
       for (const message of this.pendingModelNotices.splice(0)) {

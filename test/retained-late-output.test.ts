@@ -106,7 +106,8 @@ function thread(retained: { busy: boolean }) {
   store.claimInbound("1", 0, now);
   // The orchestrator's own poster, which needs the orchestrator built first.
   let poster: BetweenTurnsOutput;
-  const { runtime, bridge } = adopt(retained, { feed: (event, late) => poster.feed(event, late), end: () => poster.end() });
+  const { runtime, bridge } = adopt(retained, { feed: (event, late) => poster.feed(event, late), end: () => poster.end(),
+    turnStarted: (session, origin) => poster?.turnStarted(session, origin) });
   const router = testSessionRouter({ listProfiles: () => [], getProfile: () => undefined,
     describeConfig: () => ({ agent: { value: "codex" }, model: { value: "test" }, role: { value: null },
       disableThreadPrefix: { value: false }, effort: { value: null }, cwd: { value: dir },
@@ -189,7 +190,7 @@ describe("output an earlier turn left unread on a retained agent (#1413)", () =>
   it("reaches the poster before the next message is sent, and the reply does not", async () => {
     const got: string[] = [];
     const h = adopt({ busy: false }, { feed: (event, late) => { if (event.kind === "agent-text") got.push(`between ${late}: ${event.text}`); },
-      end: async () => { got.push("end"); } });
+      end: async () => { got.push("end"); return true; }, turnStarted: () => {} });
     await settle();
     expect(got).toEqual(["between false: Late line.\n\n"]);
     h.runtime.onEvent((event: AgentEvent) => { if (event.kind === "agent-text") got.push(`reply: ${event.text}`); });
@@ -202,7 +203,7 @@ describe("output an earlier turn left unread on a retained agent (#1413)", () =>
   it("marks text late only until the turn that was given up on ends", async () => {
     const got: string[] = [];
     const h = adopt({ busy: true }, { feed: (event, late) => { if (event.kind === "agent-text") got.push(`${late}: ${event.text}`); },
-      end: async () => {} });
+      end: async () => true, turnStarted: () => {} });
     await settle();
     h.bridge.finishRetained();
     await settle();
@@ -214,7 +215,7 @@ describe("output an earlier turn left unread on a retained agent (#1413)", () =>
   it("is the reply while a reattached turn is live, and between turns once it is released", async () => {
     const got: string[] = [];
     const h = adopt(undefined, { feed: event => { if (event.kind === "agent-text") got.push(`between: ${event.text}`); },
-      end: async () => {} });
+      end: async () => true, turnStarted: () => {} });
     h.runtime.onEvent((event: AgentEvent) => { if (event.kind === "agent-text") got.push(`reply: ${event.text}`); });
     await settle();
     h.bridge.write("Still this turn.");

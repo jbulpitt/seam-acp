@@ -7065,6 +7065,11 @@ export class Orchestrator {
         profile,
         logger: this.logger.child({ compaction: "seed" }),
         ...this.router.permissionOptions(args.sessionId ? this.store.get(args.sessionId) ?? undefined : undefined),
+        // This becomes the thread's session, so it gets the thread's picked mode.
+        chosenMode: () => {
+          const thread = args.sessionId ? this.store.get(args.sessionId) : null;
+          return thread ? this.store.readConfig(thread).mode : undefined;
+        },
         ...(effortDescriptor ? { effortDescriptor } : {}),
         mcpServers: launch.mcpServers,
         spawnFn: launch.spawnFn,

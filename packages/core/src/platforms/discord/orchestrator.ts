@@ -4668,6 +4668,8 @@ export class Orchestrator {
           }
           case "tool-update":
             refreshTyping();
+            // A tool that ends after the turn leaves its finished card alone.
+            if (terminalCardState(status.state)) return;
             if (event.status === "completed" || event.status === "failed") {
               status.setAction("Working…");
             } else if (event.title) {

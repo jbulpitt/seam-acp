@@ -14,7 +14,7 @@ const WAKE_ID = "44444444-4444-4444-8444-444444444444";
 const RESTARTS = ["restarted", "swept"] as const;
 
 async function parkThenSave(source: "message" | "wake" | "schedule", saved: "folder" | "model" | "effort" | "agent" | "newSessionModel",
-  apply = saved !== "agent", restart?: typeof RESTARTS[number], breakLoad = false) {
+  apply = saved !== "agent", restart?: typeof RESTARTS[number], broken?: "load" | "host") {
   const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"],
     promptGate: true });
   // Released up front: the fixture answers any prompt it is sent after sign-in.
@@ -96,7 +96,8 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
     }
   }
   await fs.rm(path.join(h.root, "auth.failure"), { force: true });
-  if (breakLoad) await fs.writeFile(path.join(h.root, "load.failure"), "fixture outage");
+  if (broken === "load") await fs.writeFile(path.join(h.root, "load.failure"), "fixture outage");
+  if (broken === "host") h.disconnectBridge();
   const sent = (await h.requests()).length;
   const parkedCards = cards.length;
 
@@ -174,10 +175,10 @@ describe("a setting saved while a turn waits for sign-in", () => {
 
   it.each(RESTARTS.flatMap(restart => (["message", "wake", "schedule"] as const).map(source => ({ source, restart }))))(
     "says how to run the parked $source when the replacement process can't load ($restart)", async ({ source, restart }) => {
-      const t = await parkThenSave(source, "folder", false, restart, true);
+      const t = await parkThenSave(source, "folder", false, restart, "load");
       try {
         expect(t.replies).toEqual([expect.stringMatching(
-          /^Authentication was recorded\. The parked turn did not continue: .+\. It is still parked; run it with `\/seam workflows resume:/s)]);
+          /^Authentication was recorded\. The parked turn did not continue: .+\. It is still parked; someone who can change this thread's settings can run it with `\/seam workflows resume:/s)]);
         expect(t.replies[0]).toContain(`/seam workflows resume:${t.id}`);
         expect(t.attempt.state).toBe("suspended");
         expect(t.prompts).toEqual([]);
@@ -195,6 +196,29 @@ describe("a setting saved while a turn waits for sign-in", () => {
         const rows = (await t.h.requests()).slice(t.sent);
         const prompt = rows.find(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"))!;
         expect(rows.find(row => row.pid === prompt.pid && row.method === "session/load")!.params.cwd).toBe(t.moved);
+      } finally { await t.close(); }
+    }, 60_000);
+
+  // The click comes before the boot sweep and the host is away, so the old process survives.
+  it.each(["message", "wake", "schedule"] as const)(
+    "resumes the parked %s with the saved folder after the host was unreachable for the click", async source => {
+      const t = await parkThenSave(source, "folder", false, "restarted", "host");
+      try {
+        expect(t.attempt.state).toBe("suspended");
+        t.h.reconnectController();
+        // Skip the router's 30s pause after a failed start.
+        (t.orch as any).router.lastStartFailure.clear();
+        const resumed = await (t.orch as any).performWorkflowAction("resume", t.id, t.h.record.channelRef);
+        expect(resumed).toContain("Continuation requested");
+        await t.watcher.tick();
+        await t.watcher.drain();
+        await (t.orch as any).settleTrackedContinuations();
+        await vi.waitFor(() => expect(t.h.store.turnAttempts.get(t.id)).toMatchObject({ state: "completed" }),
+          { timeout: 20_000 });
+        const requests = await t.h.requests();
+        const prompt = requests.slice(t.sent).find(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"))!;
+        const loaded = requests.find(row => row.pid === prompt.pid && row.method === "session/load")!;
+        expect(loaded.params.cwd).toBe(t.moved);
       } finally { await t.close(); }
     }, 60_000);
 

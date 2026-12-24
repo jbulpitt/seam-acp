@@ -736,6 +736,10 @@ export class TurnAttemptStore {
     return released;
   }
 
+  keptItsProcess(attemptId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM released_slots WHERE attempt_id=?").get(attemptId);
+  }
+
   findReleasedSlot(location: string, slot: number, acpSessionId: string): TurnAttempt | null {
     const row = this.db.prepare("SELECT attempt_id, identity FROM released_slots WHERE location=? AND slot=? AND acp_session_id=?")
       .get(location, slot, acpSessionId) as { attempt_id: string; identity: string | null } | undefined;

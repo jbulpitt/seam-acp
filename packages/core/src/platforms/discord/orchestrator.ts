@@ -18197,6 +18197,14 @@ export class Orchestrator {
   private async performWorkflowAction(action: ParkedTurnAction, id: string, channelRef?: string, assertCurrent?: () => void): Promise<string> {
     const refusal = await this.workflowActionRefusal(action, id, channelRef);
     if (refusal) return refusal;
+    const parked = action === "resume" ? this.store.turnAttempts.get(id) : null;
+    // A replacement that failed after sign-in leaves the old process for Resume to reattach.
+    if (parked?.state === "suspended" && !parked.remoteRecovery && !isAwaitingReauth(parked.stalledReason)
+      && this.store.turnAttempts.keptItsProcess(id)) {
+      const refused = await this.replaceProcessWithOldSettings(parked);
+      // The reason may already end in a full stop or a command.
+      if (refused) return `Cannot resume \`${id}\` — ${refused.replace(/\.$/, "")}.`;
+    }
     return action === "resume" ? this.resumeTurnManually(id)
       : assertCurrent ? this.cancelTurnManually(id, assertCurrent) : this.cancelTurnManually(id);
   }
@@ -22108,7 +22116,7 @@ export class Orchestrator {
 
   /** After a restart the kept process may still have the old folder, model or effort, and a
    * resumed turn keeps what its process has. An ordinary acquisition applies the change that
-   * the reattach, here or in the boot sweep, queues. */
+   * the reattach, here or in the boot sweep, queues. Returns why the turn can't go on. */
   private async replaceProcessWithOldSettings(attempt: TurnAttempt): Promise<string | null> {
     const record = attempt.acpSessionId ? this.store.findByAcpSessionId(attempt.acpSessionId)
       .find(candidate => candidate.channelRef === attempt.spec.target) : undefined;
@@ -22121,14 +22129,20 @@ export class Orchestrator {
       && parked.effort === (saved.effort.value ?? "")) return null;
     try {
       await this.router.getOrStartRuntime(record);
-      return null;
     } catch (err) {
-      this.logger.warn({ err, attemptId: attempt.id }, "saved settings could not be loaded after sign-in");
+      this.logger.warn({ err, attemptId: attempt.id }, "saved settings could not be loaded for a parked turn");
       const reason = err instanceof Error ? err.message : String(err);
-      // Not parked any more: the change cancelled it before the new process failed.
-      if (!this.store.turnAttempts.markStalled(attempt.id, reason)) return null;
-      return `${reason.replace(/\.$/, "")}. It is still parked; run it with \`/seam workflows resume:${attempt.id}\``;
+      // False when the change cancelled it before the new process failed.
+      if (this.store.turnAttempts.markStalled(attempt.id, reason)) {
+        return `${reason.replace(/\.$/, "")}. It is still parked; someone who can change this thread's settings ` +
+          `can run it with \`/seam workflows resume:${attempt.id}\``;
+      }
     }
+    const now = this.store.turnAttempts.get(attempt.id);
+    if (now?.state === "suspended") return null;
+    return now?.outcome?.error === OPERATOR_SESSION_REPLACED_REASON
+      ? "the saved settings start a new conversation, so it was cancelled. Send the request again."
+      : "the attempt is not suspended";
   }
 
   /** Shared executors retain session, identity and submission checks. */
@@ -22146,12 +22160,6 @@ export class Orchestrator {
     if (attempt.stalledReason === REAUTH_COMPLETED_TEXT) {
       const refused = await this.replaceProcessWithOldSettings(attempt);
       if (refused) return refused;
-      attempt = this.store.turnAttempts.get(attemptId);
-      if (!attempt || attempt.state !== "suspended") {
-        return attempt?.outcome?.error === OPERATOR_SESSION_REPLACED_REASON
-          ? "the saved settings start a new conversation, so it was cancelled. Send the request again."
-          : "the attempt is not suspended";
-      }
     }
     if (attempt.source === "schedule") {
       const occurrence = this.store.scheduledOccurrences.get(attemptId);

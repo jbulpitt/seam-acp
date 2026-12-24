@@ -883,9 +883,12 @@ export function makeMux(opts: {
         stdinPT.destroy();
         stdoutPT.push(null);
       },
-      detach() {
+      detach(opts?: { acknowledgeRead?: boolean }) {
         if (killed) return;
         killed = true;
+        // Ack now rather than on the timer, so the next controller is not sent it again.
+        const through = outputCursor.get(slot);
+        if (opts?.acknowledgeRead && through) void sendCmd("ackOutput", { slot, throughSeq: through }).catch(() => {});
         const entry = slots.get(slot);
         if (entry?.fake === fake) {
           entry.killed = true;

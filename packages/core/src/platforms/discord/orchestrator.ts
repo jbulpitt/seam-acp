@@ -1357,6 +1357,13 @@ export class Orchestrator {
           "Send the request again if you still want it.").then(() => undefined, err =>
           this.logger.warn({ err, attemptId: id }, "replaced parked-turn notice failed")));
       }
+      if (gone?.state === "cancelled" && gone.source === "dispatch"
+        && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
+        // Routed now: a turn still unwinding marks the ledger row terminal, and a terminal row owes nothing.
+        this.trackContinuation(this.finishReplacedDispatch(gone.outcome,
+          completionRoute(gone.outcome, this.store.getDelegation(id))).catch(err =>
+          this.logger.warn({ err, attemptId: id }, "replaced dispatch follow-up failed")));
+      }
       // Prompted turns finalize after output; early settlements have no live finalizer.
       this.trackContinuation(Promise.resolve().then(async () => {
         const attempt = this.store.turnAttempts.get(id);
@@ -10483,7 +10490,7 @@ export class Orchestrator {
         try { this.store.updateDelegationStatus(spec.id, "failed"); }
         catch { completionPending = true; }
         throw new DispatchTurnError("cancelled by operator", "", "cancelled", "failed",
-          "cancelled by operator", completionPending, true);
+          "cancelled by operator", completionPending, current.outcome?.suppressedOnward ?? true);
       }
       if (err instanceof DispatchSuspendedError) {
         // Refuse only the operation named by the inner error. Its shutdown
@@ -12550,6 +12557,12 @@ export class Orchestrator {
     // — retrying is safe, dropping it is not.
     const ledgerStatus = result.workerStatus ?? (result.status === "completed" ? "completed" : "failed");
     this.store.updateDelegationStatus(result.id, ledgerStatus);
+  }
+
+  /** A reset dispatch may have nothing running it, as before a restart re-adopts it, so finish it here. */
+  private async finishReplacedDispatch(result: DispatchResult, route: CompletionRoute): Promise<void> {
+    await this.dispatchWatcher?.publishAdoptedResult(result.id, result);
+    await this.replayCompletedDispatch(result, route);
   }
 
   private async advanceChain(spec: DispatchSpec, output: string, error?: string): Promise<void> {

@@ -11,16 +11,17 @@ import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
 const WAKE_ID = "44444444-4444-4444-8444-444444444444";
 
-async function parkThenSave(source: "message" | "wake" | "schedule", saved: "folder" | "model" | "effort" | "agent",
-  apply = saved !== "agent") {
+async function parkThenSave(source: "message" | "wake" | "schedule", saved: "folder" | "model" | "effort" | "agent" | "newSessionModel",
+  apply = saved !== "agent", restart = false) {
   const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"],
     promptGate: true });
   // Released up front: the fixture answers any prompt it is sent after sign-in.
   await h.releasePrompt();
   const cards: string[] = [];
   // The fixture gives a codex model change a new session; on claude it keeps the conversation.
-  if (saved === "model" && !apply) throw new Error("model cases apply");
+  if (saved === "model" && !apply && !restart) throw new Error("model cases apply");
   if (saved === "model") h.store.upsert({ ...h.record, agentId: "claude" });
+  const boot = () => {
   const router = h.makeRouter();
   const orch = h.makeOrchestrator(router, {
     sendChoiceCard: async (channel: unknown, card: { panel: unknown }) => {
@@ -32,6 +33,9 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
   const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
     dataDir: h.root, logger: pino({ level: "silent" }), pollMs: 1_000_000 });
   orch.setDispatchWatcher(watcher);
+  return { router, orch, watcher };
+  };
+  let { router, orch, watcher } = boot();
   await watcher.start();
   if (source === "schedule") {
     const now = new Date().toISOString();
@@ -63,9 +67,24 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
   if (saved === "folder") h.store.upsert({ ...record, repoPath: moved });
   else if (saved === "agent") h.store.upsert({ ...record, agentId: "claude" });
   else h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record),
-    ...(saved === "model" ? { model: "newer" } : { reasoningEffort: "high" }) }) });
+    ...(saved === "effort" ? { reasoningEffort: "high" } : { model: "newer" }) }) });
   // Not applying leaves the change saved only, as after a restart.
   if (apply) await router.applySavedRuntimeSelection(h.store.get(record.id)!, before, true);
+  // A restart keeps the agent process and drops the change that was queued for it.
+  if (restart) {
+    watcher.stop();
+    await router.disposeAll();
+    h.reconnectController(true);
+    // Both boots are this process, so record the first one as exited.
+    const db = (h.store as unknown as { db: import("better-sqlite3").Database }).db;
+    for (const row of db.prepare("SELECT id, process_json FROM turn_attempt_owners").all() as Array<{ id: string; process_json: string }>) {
+      db.prepare("UPDATE turn_attempt_owners SET process_json=? WHERE id=?")
+        .run(JSON.stringify({ ...JSON.parse(row.process_json), start: "0" }), row.id);
+    }
+    ({ router, orch, watcher } = boot());
+    await watcher.start();
+    await orch.reconcileRemoteRecoveries();
+  }
   await fs.rm(path.join(h.root, "auth.failure"), { force: true });
   const sent = (await h.requests()).length;
   const parkedCards = cards.length;
@@ -106,6 +125,37 @@ describe("a setting saved while a turn waits for sign-in", () => {
         if (saved === "effort") expect(loaded.params._meta.claudeCode.options.effort).toBe("high");
         if (saved === "model") expect(own.map(row => row.params?.value)).toContain("newer");
         expect(t.newCards).toEqual([]);
+      } finally { await t.close(); }
+    }, 30_000);
+
+  it.each((["message", "wake", "schedule"] as const).flatMap(source =>
+    (["folder", "effort", "model"] as const).map(saved => ({ source, saved }))))(
+    "runs the parked $source once with the $saved saved before a restart", async ({ source, saved }) => {
+      const t = await parkThenSave(source, saved, false, true);
+      try {
+        expect(t.replies).toEqual([expect.stringMatching(/^Continuing the parked turn\./)]);
+        expect(t.attempt).toMatchObject({ state: "completed", acpSessionId: SAVED_SESSION,
+          outcome: { status: "completed" } });
+        expect(t.prompts).toHaveLength(1);
+        expect(t.prompts[0].params.sessionId).toBe(SAVED_SESSION);
+        // The process that answered was started after the click, with what is saved.
+        const own = t.rows.filter(row => row.pid === t.prompts[0].pid);
+        const loaded = own.find(row => row.method === "session/load")!;
+        if (saved === "folder") expect(loaded.params.cwd).toBe(t.moved);
+        if (saved === "effort") expect(loaded.params._meta.claudeCode.options.effort).toBe("high");
+        if (saved === "model") expect(own.map(row => row.params?.value)).toContain("newer");
+        expect(t.newCards).toEqual([]);
+      } finally { await t.close(); }
+    }, 30_000);
+
+  it.each(["message", "wake", "schedule"] as const)(
+    "cancels the parked %s for a saved model that needs a new conversation, after a restart", async source => {
+      const t = await parkThenSave(source, "newSessionModel", false, true);
+      try {
+        expect(t.attempt.state).toBe("cancelled");
+        expect(t.prompts).toEqual([]);
+        // Both boots listen on this store, so the notice can appear once for each.
+        expect(t.h.notices.some(n => n.text.includes("Cancelled the parked turn"))).toBe(true);
       } finally { await t.close(); }
     }, 30_000);
 

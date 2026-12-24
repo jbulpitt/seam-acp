@@ -212,6 +212,7 @@ import {
 } from "../../core/dispatch/turn-resume.js";
 import {
   REAUTH_COMPLETED_PREFIX,
+  REAUTH_COMPLETED_TEXT,
   recoveryFactsFromAttempt,
   recoveryStory,
   type RecoveryAttemptSource,
@@ -21814,6 +21815,29 @@ export class Orchestrator {
     await this.refreshChoiceCard(fresh());
   }
 
+  /** After a restart the kept process may still have the old folder, model or effort, and a
+   * resumed turn keeps what its process has. An ordinary reattach replaces it first. */
+  private async replaceProcessWithOldSettings(attempt: TurnAttempt): Promise<string | null> {
+    const record = attempt.acpSessionId ? this.store.findByAcpSessionId(attempt.acpSessionId)
+      .find(candidate => candidate.channelRef === attempt.spec.target) : undefined;
+    if (!record || this.router.hasRuntime(record.id)) return null;
+    const parked = parseExecutionIdentity(attempt.identity);
+    const saved = this.router.describeConfig(record);
+    // A change of agent or host is refused at the claim; don't start it here.
+    if (parked?.agent !== saved.agent.value || parked.location !== saved.location.value) return null;
+    if (parked.cwd === (saved.cwd.value ?? "") && parked.model === saved.model.value
+      && parked.effort === (saved.effort.value ?? "")) return null;
+    try {
+      await this.router.getOrStartRuntime(record);
+      return null;
+    } catch (err) {
+      this.logger.warn({ err, attemptId: attempt.id }, "saved settings could not be loaded after sign-in");
+      const reason = err instanceof Error ? err.message : String(err);
+      this.store.turnAttempts.markStalled(attempt.id, reason);
+      return reason;
+    }
+  }
+
   /** Shared executors retain session, identity and submission checks. */
   private async continueSuspendedTurn(attemptId: string, manualResume: boolean, waitForSchedule = true): Promise<string | null> {
     let attempt = this.store.turnAttempts.get(attemptId);
@@ -21825,6 +21849,12 @@ export class Orchestrator {
       attempt = this.store.turnAttempts.get(attemptId);
       if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
       if (attempt.remoteRecovery) return null;
+    }
+    if (attempt.stalledReason === REAUTH_COMPLETED_TEXT) {
+      const refused = await this.replaceProcessWithOldSettings(attempt);
+      if (refused) return refused;
+      attempt = this.store.turnAttempts.get(attemptId);
+      if (!attempt || attempt.state !== "suspended") return "the attempt is not suspended";
     }
     if (attempt.source === "schedule") {
       const occurrence = this.store.scheduledOccurrences.get(attemptId);

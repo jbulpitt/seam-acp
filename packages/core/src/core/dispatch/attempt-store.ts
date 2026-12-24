@@ -297,9 +297,10 @@ export class TurnAttemptStore {
     -- a table scan.
     CREATE INDEX IF NOT EXISTS idx_turn_attempt_acp_session ON turn_attempts(acp_session_id);
     CREATE TABLE IF NOT EXISTS turn_attempt_owners (id TEXT PRIMARY KEY, process_json TEXT NOT NULL);
-    -- Which turn a process last served, once its link was released (#1302).
+    -- Which turn a process last served and what it was started with, once its link was released (#1302).
     CREATE TABLE IF NOT EXISTS released_slots (location TEXT NOT NULL, slot INTEGER NOT NULL,
-      acp_session_id TEXT NOT NULL, attempt_id TEXT NOT NULL, PRIMARY KEY (location, slot, acp_session_id));`);
+      acp_session_id TEXT NOT NULL, attempt_id TEXT NOT NULL, identity TEXT,
+      PRIMARY KEY (location, slot, acp_session_id));`);
     for (const ddl of [
       "ALTER TABLE turn_attempts ADD COLUMN source TEXT NOT NULL DEFAULT 'dispatch'",
       "ALTER TABLE turn_attempts ADD COLUMN delivery_done INTEGER NOT NULL DEFAULT 0",
@@ -321,6 +322,7 @@ export class TurnAttemptStore {
       "ALTER TABLE turn_attempts ADD COLUMN automatic_reauth_proof TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN resume_lookup_json TEXT",
       "ALTER TABLE turn_attempts ADD COLUMN stream_handoff_json TEXT",
+      "ALTER TABLE released_slots ADD COLUMN identity TEXT",
     ]) {
       try { db.exec(ddl); } catch (err) {
         if (!(err instanceof Error) || !err.message.includes("duplicate column name")) throw err;
@@ -712,16 +714,19 @@ export class TurnAttemptStore {
       .run(a.id, a.generation, a.ownerBoot, binding.submissionId,
         binding.acpSessionId, binding.location, binding.slot, binding.delegatedUtc).changes === 1;
     if (released) {
-      this.db.prepare("INSERT OR REPLACE INTO released_slots VALUES (?, ?, ?, ?)")
+      // Copied now: a later claim writes the settings the turn continues with.
+      this.db.prepare(`INSERT OR REPLACE INTO released_slots (location, slot, acp_session_id, attempt_id, identity)
+        SELECT ?, ?, ?, id, identity FROM turn_attempts WHERE id=?`)
         .run(binding.location, binding.slot, binding.acpSessionId, a.id);
     }
     return released;
   }
 
   findReleasedSlot(location: string, slot: number, acpSessionId: string): TurnAttempt | null {
-    const row = this.db.prepare("SELECT attempt_id FROM released_slots WHERE location=? AND slot=? AND acp_session_id=?")
-      .get(location, slot, acpSessionId) as { attempt_id: string } | undefined;
-    return row ? this.get(row.attempt_id) : null;
+    const row = this.db.prepare("SELECT attempt_id, identity FROM released_slots WHERE location=? AND slot=? AND acp_session_id=?")
+      .get(location, slot, acpSessionId) as { attempt_id: string; identity: string | null } | undefined;
+    const attempt = row ? this.get(row.attempt_id) : null;
+    return attempt && { ...attempt, identity: row!.identity ?? attempt.identity };
   }
 
   /** Release a suspended owner after disarm or loss, preserving continuation facts.

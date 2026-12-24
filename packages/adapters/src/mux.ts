@@ -378,7 +378,8 @@ export function makeMux(opts: {
     };
     entry.killed = true;
     slots.delete(slot);
-    entry.stdout.push(null);
+    // `push(null)` alone leaves the web stream open, and a later request waits forever.
+    entry.stdout.end();
     entry.fake.exitCode = frame.code ?? 1;
     entry.fake.signalCode = exitSignal(frame.signal);
     entry.fake.emit("exit", entry.fake.exitCode, entry.fake.signalCode);
@@ -769,7 +770,8 @@ export function makeMux(opts: {
             }
             for (const [slot, entry] of reconciliation) {
               if (slots.get(slot) === entry && !entry.killed && !entry.holdStdin && !liveOnBridge.has(slot)) {
-                send({ slot, type: "kill" });
+                // Recovery still has to read that this child never got its prompt, so keep the slot.
+                if (!health.some(row => row.slot === slot && row.recovery?.promptNotReceived)) send({ slot, type: "kill" });
                 entry.killed = true;
                 entry.stdout.push(null);
                 entry.fake.emit("exit", 1, null);

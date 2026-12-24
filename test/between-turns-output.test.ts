@@ -622,8 +622,10 @@ describe("a running turn whose thread has moved on to another session (#1338)", 
     prompt: "work", session: "live" as const, kind: "handoff" as const, createdUtc: h.now,
     ...(restricted ? { restricted: true } : {}) });
   /** A turn the last controller left running, adopted by this one. */
-  const adopted = async (restricted: boolean, beforeAdoption?: (h: ReturnType<typeof thread>) => void) => {
+  const adopted = async (restricted: boolean, beforeAdoption?: (h: ReturnType<typeof thread>) => unknown,
+    history?: (h: ReturnType<typeof thread>) => void) => {
     const h = thread({ acpSessionId: "acp" });
+    history?.(h);
     const spec = turnFor(h, restricted);
     h.store.turnAttempts.registerOwner("old-controller");
     const attempt = h.store.turnAttempts.claim(spec, "identity", "old-controller", "dispatch");
@@ -634,7 +636,7 @@ describe("a running turn whose thread has moved on to another session (#1338)", 
     h.store.turnAttempts.suspendBoot("old-controller");
     // What the last controller recorded when it sent the prompt.
     h.store.saveTurnOrigin("acp", spec);
-    beforeAdoption?.(h);
+    await beforeAdoption?.(h);
     h.bridge.rows = [{ slot: 6, alive: true, attached: true, outputAckedThrough: 10, recovery: {
       version: 1, owner: "bridge", submissionId: "submission", acpSessionId: "acp", rung: 1, phase: "executing",
       retry: 0, budget: 3, remaining: 3, disposition: "none", updatedUtc: h.now } }];
@@ -657,6 +659,23 @@ describe("a running turn whose thread has moved on to another session (#1338)", 
     const h = await adopted(true, attach);
     expect(await toolsAllow(h)).toEqual(limitedTools);
   }, 15_000);
+
+  /** The session list's Attach button. No runtime is held yet, so nothing is stopped. */
+  const pressAttach = (h: ReturnType<typeof thread>) => {
+    const record = h.store.get(h.record.id)!;
+    const described = h.router.describeConfig(record);
+    const binding = { agentId: described.agent.value, location: described.location.value };
+    return (h.orch as any).makeSessionActions(record, h.router.getProfile(binding.agentId, binding.location),
+      {}, binding, (h.orch as any).effectiveCwd(record)).attach("chosen");
+  };
+
+  it.each(["this thread", "sibling"])(
+    "keeps its limits when the attached session last ran an unrestricted turn in %s", async where => {
+      const h = await adopted(true, pressAttach, h => h.store.saveTurnOrigin("chosen",
+        { ...turnFor(h, false), id: "earlier", target: where === "sibling" ? "sibling" : "thread" }));
+      expect(h.store.get(h.record.id)!.acpSessionId).toBe("chosen");
+      expect(await toolsAllow(h)).toEqual(limitedTools);
+    }, 15_000);
 
   it("keeps its limits after the thread is reset", async () => {
     const h = await adopted(true);

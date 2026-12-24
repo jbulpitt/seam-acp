@@ -378,7 +378,8 @@ export function makeMux(opts: {
     };
     entry.killed = true;
     slots.delete(slot);
-    entry.stdout.push(null);
+    // `push(null)` alone leaves the web stream open, and a later request waits forever.
+    entry.stdout.end();
     entry.fake.exitCode = frame.code ?? 1;
     entry.fake.signalCode = exitSignal(frame.signal);
     entry.fake.emit("exit", entry.fake.exitCode, entry.fake.signalCode);

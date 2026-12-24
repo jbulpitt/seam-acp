@@ -127,7 +127,7 @@ import type { ParkedKind, ParkedPart, ParkedPrompt } from "../../core/parked-pro
 import { splitAtCommand } from "../../core/parked-prompts/split.js";
 import {
   cancelledNotice, goneNotice, interruptedNotice, MOVED_NOTICE, plainNotice, startedNotice, STARTING_NEXT,
-  theWaiting, waitingCount, WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
+  theWaiting, waitingCount, waitingExcerpt, WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
 } from "../../core/parked-prompts/notice.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
@@ -2795,7 +2795,8 @@ export class Orchestrator {
         // The Interrupt button runs the waiting messages; /interrupt replaces them.
         if (batch?.rest) await this.editParkedNotice(batch.rest, this.queuedNotice(msg.channel, this.parkedHost(batch.rest)));
         else await this.editParkedNotice(accepted.parked, batch
-          ? interruptedNotice("⏭️ Interrupted — your waiting messages were moved to the front.")
+          ? interruptedNotice(`⏭️ Interrupted — ${waitingCount(accepted.parked) === 1
+            ? "your waiting message was" : "your waiting messages were"} moved to the front.`)
           : cancelledNotice("🚫 Cancelled — an Interrupt message replaced what was waiting, so it will not run."));
         await this.cleanupParkedAttachments(accepted.parked).catch((err) =>
           this.logger.warn({ err, batch: accepted.parked!.id }, "interrupted batch file cleanup failed"));
@@ -8368,7 +8369,7 @@ export class Orchestrator {
   private async finishBatchCancellation(row: InboundAdmission): Promise<void> {
     const batch = row.commandResult?.batchCancellation;
     if (!batch) return;
-    await this.editParkedNotice(batch, cancelledNotice("🚫 Cancelled — these waiting messages will not run."));
+    await this.editParkedNotice(batch, cancelledNotice(`🚫 Cancelled — ${theWaiting(batch)} will not run.`));
     await this.cleanupParkedAttachments(batch);
     this.store.finishBatchCancellation(row.messageId);
   }
@@ -8597,8 +8598,8 @@ export class Orchestrator {
 
   /** The waiting messages' card: any line the person needs, then the message text
    *  itself, so it says which messages it is about. */
-  private parkedPanel(notice: ParkedNotice, prompt: string): StructuredPanel {
-    const description = [notice.text, promptExcerpt(prompt)].filter(Boolean).join("\n\n");
+  private parkedPanel(notice: ParkedNotice, batch: Pick<ParkedPrompt, "prompt" | "parts" | "revision">): StructuredPanel {
+    const description = [notice.text, waitingExcerpt(batch)].filter(Boolean).join("\n\n");
     return { color: PARKED_COLOR, title: notice.title, ...(description ? { description } : {}), fields: [] };
   }
 
@@ -8610,11 +8611,11 @@ export class Orchestrator {
   ): Promise<MessageRef | undefined> {
     try {
       const p: StructuredPanel = {
-        ...this.parkedPanel(notice, prompt),
+        ...this.parkedPanel(notice, parked ?? { prompt }),
         ...(parked ? { actions: queuedBatchActions(parked) } : {}),
       };
       if (this.adapter.sendPanel) return await this.adapter.sendPanel(channel, p);
-      const excerpt = promptExcerpt(prompt);
+      const excerpt = waitingExcerpt(parked ?? { prompt }).replaceAll("\n", "\n> ");
       return await this.adapter.sendMessage(
         channel,
         excerpt ? `${plainNotice(notice)}\n> ${excerpt}` : plainNotice(notice)
@@ -8707,7 +8708,7 @@ export class Orchestrator {
     const ref = this.parkedNoticeRef(parked, id);
     try {
       const p: StructuredPanel = {
-        ...this.parkedPanel(notice, parked.prompt),
+        ...this.parkedPanel(notice, parked),
         actions: notice.waiting ? queuedBatchActions(parked) : [],
       };
       if (this.adapter.editPanel) await this.adapter.editPanel(ref, p);
@@ -8827,7 +8828,7 @@ export class Orchestrator {
       if (!rest) await this.editParkedNotice(parked, started);
     } else {
       try {
-        const card = this.parkedPanel(started, head.prompt);
+        const card = this.parkedPanel(started, head);
         await this.sendResultCard(target, started.title, card.description ?? "", PARKED_COLOR);
       } catch (err) {
         this.logger.warn({ id: parked.id, err }, "parked: running-notice card failed");

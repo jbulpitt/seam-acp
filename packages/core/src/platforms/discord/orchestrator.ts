@@ -16263,6 +16263,9 @@ export class Orchestrator {
           this.router.releaseRecoveryRuntime(recoveryRecord.id, cached);
         }
       }
+      // Shutdown can only end an adoption whose finisher it can see. Nothing awaits
+      // between here and registering it, so a later cutoff always finds it.
+      if (this.restartCutoff) return true;
       const acked = Number.isSafeInteger(snapshot.outputAckedThrough) ? snapshot.outputAckedThrough : undefined;
       // The last ack may not have arrived; never replay what is in the saved text.
       const read = handoff?.submissionId === binding.submissionId ? handoff.seq ?? 0 : 0;
@@ -16589,9 +16592,9 @@ export class Orchestrator {
     child.on("remoteRecoveryResult", (result: RemoteRecoveryResult) => {
       if (result.submissionId !== binding.submissionId
         || result.acpSessionId !== binding.acpSessionId) return;
-      void finalize(result).catch((err) =>
-        this.logger.warn({ err, attempt: attempt.id }, "remote recovery result adoption failed"))
-        .finally(() => finishAdoption(true));
+      // Shutdown releases the adoption at once, so it waits for this separately.
+      this.trackContinuation(finalize(result).finally(() => finishAdoption(true)).catch((err) =>
+        this.logger.warn({ err, attempt: attempt.id }, "remote recovery result adoption failed")));
     });
     child.on("error", (err) => {
       this.continueLostRemoteTurn(attempt, `replay from the bridge failed (${err instanceof Error ? err.message : String(err)})`);

@@ -112,7 +112,7 @@ describe("slow edit log (#1432)", () => {
       takes(27_000);
       await run();
       expect(h.logger.info.mock.calls).toEqual([
-        [{ channelId: "thread", messageId: id, durationMs: 27_000, ageSeconds: 7_204 }, "slow message edit"],
+        [{ channelId: "thread", messageId: id, durationMs: 27_000, count: 1, ageSeconds: 7_204 }, "slow message edit"],
       ]);
     } finally { vi.useRealTimers(); }
   });

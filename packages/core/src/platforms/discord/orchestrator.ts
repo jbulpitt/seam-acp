@@ -21087,7 +21087,9 @@ export class Orchestrator {
         this.config.SEAM_CONFIG_ADMIN_USER_IDS
       )
     ) {
-      return { ok: false, error: "Restricted participants cannot publish choice cards." };
+      return { ok: false, error: origin?.id === "unknown-turn"
+        ? "This thread needs a new message before it can publish a choice card."
+        : "Restricted participants cannot publish choice cards." };
     }
     const parsed = parseChoiceSpec(specInput);
     if (!parsed.ok) return parsed;

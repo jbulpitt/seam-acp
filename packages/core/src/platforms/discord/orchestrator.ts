@@ -75,7 +75,7 @@ import type {
   MessageAttachment,
   SessionRecord,
 } from "../chat-adapter.js";
-import { AgentRuntime, slashCommandName, type AgentEventHandler, type PromptOutcome } from "../../agents/agent-runtime.js";
+import { AgentRuntime, slashCommandName, type AgentEventHandler, type LateOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
 import {
   isRemoteRecoverySnapshot,
   type BridgeSlotHealth,
@@ -4706,7 +4706,12 @@ export class Orchestrator {
             return;
         }
       };
-      activeRuntime.onEvent(eventHandler);
+      const lateOutput = this.lateOutputPoster(channel, { preferredRoot: effectiveCwd });
+      const listen = (runtime: AgentRuntime): void => {
+        runtime.onEvent(eventHandler);
+        runtime.postEarlierOutputTo?.(lateOutput);
+      };
+      listen(activeRuntime);
 
       // Voice notes are transcribed before the first card post so the Heard:
       // line lands above the status card, in the order the user reads them.
@@ -4931,7 +4936,7 @@ export class Orchestrator {
           contextIdentity = this.contextBudgetIdentity(record, activeRuntime.getSessionInfo()?.sessionId);
           observedContextBudget = undefined;
           acpUsageReceived = false;
-          activeRuntime.onEvent(eventHandler);
+          listen(activeRuntime);
           result = await raceWithTimeout(
           activeRuntime.prompt(promptText, promptAttachments),
           timeoutMs,
@@ -4945,7 +4950,7 @@ export class Orchestrator {
           contextIdentity = this.contextBudgetIdentity(record, activeRuntime.getSessionInfo()?.sessionId);
           observedContextBudget = undefined;
           acpUsageReceived = false;
-          activeRuntime.onEvent(eventHandler);
+          listen(activeRuntime);
           result = await raceWithTimeout(
           activeRuntime.prompt(promptText, promptAttachments),
           timeoutMs,
@@ -6391,6 +6396,7 @@ export class Orchestrator {
         }
       }
       rt.onEvent(handler);
+      if (opts.lateOutput) rt.postEarlierOutputTo?.(opts.lateOutput);
       if (opts.stageFiles) {
         const host = this.router.runtimeLocation(record.id) ?? liveConfig.location.value;
         await waitForHost(host);
@@ -11118,6 +11124,7 @@ export class Orchestrator {
           session: effectiveSession,
           // A started turn resumes with its own words.
           ...(spec.agentCommand && !isResume ? { agentCommand: spec.prompt } : {}),
+          lateOutput: this.lateOutputPoster(target, { turnOrigin: spec, preferredRoot: isolatedWorkerCwd }),
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
           ...(effectiveSession === "isolated" ? { cwd: isolatedWorkerCwd! } : {}),
           ...(workerProfile ? { profile: workerProfile } : {}),
@@ -20478,6 +20485,30 @@ export class Orchestrator {
   /** Render a fence through the shared directive and plugin paths. */
   private notePostedFence(attemptId: string | undefined, fence: CompletedFence): void {
     if (attemptId) this.store.turnAttempts.recordPostedFence(attemptId, fenceKey(fence));
+  }
+
+  /** An earlier turn's late output: its own reply, through the normal renderer. */
+  private lateOutputPoster(channel: ChannelRef,
+    fenceOptions: { preferredRoot?: string | null; turnOrigin?: DispatchSpec }): LateOutput {
+    let renderer: StreamingMessageRenderer | undefined;
+    let fences = 0;
+    return {
+      feed: (text) => {
+        if (!renderer) {
+          if (!text.trim()) return;
+          renderer = new StreamingMessageRenderer(
+            async message => { await this.adapter.sendMessage(channel, message); },
+            { logger: this.logger.child({ thread: channel.id }),
+              handleFence: async (fence, notice) => {
+                await this.emitClosedFence(channel, fence, ++fences, { ...fenceOptions, notice });
+                return true;
+              } });
+          renderer.feed("Late output from an earlier turn:\n\n");
+        }
+        renderer.feed(text);
+      },
+      end: async () => { await renderer?.finalize(); },
+    };
   }
 
   private async emitClosedFence(

@@ -92,6 +92,12 @@ const BRIDGE_RECONNECT_WAIT_MS = 15 * 60_000;
 /** The existing bridge control command, pinned to the mux that owns this child. */
 export type BridgeHealthSource = Pick<ReturnType<typeof makeMux>, "sendCmd">;
 
+/** Where a retained agent's output for an earlier turn is posted. */
+export interface LateOutput {
+  feed(text: string): void;
+  end(): Promise<void>;
+}
+
 export interface RemoteRecoveryDelegation {
   modelFallbackNotice?: string;
   version: 1;
@@ -397,6 +403,10 @@ export class AgentRuntime {
   private observedContextUsed?: number;
   private lastModelFallbackNotice?: string;
   private readonly pendingModelNotices: string[] = [];
+  /** Set while a retained agent's text answers an earlier turn, not one of ours:
+   *  until this controller's first prompt. Holds what nobody is waiting to see. */
+  private earlierOutput?: string;
+  private lateOutput?: LateOutput;
   private cwdFallback?: { requested: string; used: string };
   private cwdFallbackPending = false;
   private readonly loadSessionTimeoutMs: number;
@@ -626,6 +636,15 @@ export class AgentRuntime {
     this.eventHandler = handler;
   }
 
+  /** A message is waiting for this agent: hand `sink` what it wrote for an
+   *  earlier turn, and the rest as it arrives, until that message is sent. */
+  postEarlierOutputTo(sink: LateOutput): void {
+    if (this.earlierOutput === undefined || this.lateOutput) return;
+    this.lateOutput = sink;
+    sink.feed(this.earlierOutput);
+    this.earlierOutput = "";
+  }
+
   /** Reattach the application side while the bridge retains prompt ownership. */
   attachRecovery(child: ReturnType<AgentAdapter["spawn"]>, sessionId: string,
     modes?: Pick<SessionInfo, "availableModes" | "currentModeId">, lastActivityAtMs?: number,
@@ -638,6 +657,7 @@ export class AgentRuntime {
     this.sessionInfo = { sessionId, availableModels: [], availableModes: [], ...modes };
     this.promptInFlight = retained?.busy ?? true;
     this.delegatedTurn = retained === undefined;
+    if (retained) this.earlierOutput = "";
     if (retained?.busy) {
       this.retainedPromptCompletion = new Promise<void>(resolve => {
         const finish = () => {
@@ -1596,6 +1616,9 @@ export class AgentRuntime {
           }).then(resolve, reject);
         });
 
+      // After the arm, so the bridge's replay of unread output has arrived.
+      await this.endEarlierOutput();
+
       // #448: one prompt owner replaces both #404's credential-file gate and
       // the orchestrator's rate-limit loop. Adapters own classification; a cold
       // credential cache or English prose cannot silently disable recovery.
@@ -2316,6 +2339,7 @@ export class AgentRuntime {
     this.sessionInfo = undefined;
     this.sessionConfigOptions = [];
     this.child = undefined;
+    await this.endEarlierOutput();
   }
 
   async dispose(): Promise<void> {
@@ -2378,6 +2402,7 @@ export class AgentRuntime {
     this.sessionInfo = undefined;
     this.sessionConfigOptions = [];
     this.child = undefined;
+    await this.endEarlierOutput();
     return outcome;
   }
 
@@ -2393,8 +2418,27 @@ export class AgentRuntime {
     return this.sessionId;
   }
 
+  /** The next message is about to be sent, or the agent is being let go. */
+  private async endEarlierOutput(): Promise<void> {
+    if (this.earlierOutput === undefined) return;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await this.sessionUpdates.idle();
+    const sink = this.lateOutput;
+    if (this.earlierOutput?.trim()) {
+      this.logger.warn({ chars: this.earlierOutput.length }, "late output from an earlier turn was never posted");
+    }
+    this.earlierOutput = undefined;
+    this.lateOutput = undefined;
+    await sink?.end();
+  }
+
   private async emit(event: AgentEvent): Promise<void> {
     this.touchActivity();
+    if (this.earlierOutput !== undefined && event.kind === "agent-text") {
+      if (this.lateOutput) this.lateOutput.feed(event.text);
+      else this.earlierOutput += event.text;
+      return;
+    }
     if (!this.eventHandler) return;
     try {
       for (const message of this.pendingModelNotices.splice(0)) {

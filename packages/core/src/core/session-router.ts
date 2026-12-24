@@ -1494,8 +1494,10 @@ export class SessionRouter {
   /** What a retained slot's turn was started with; saved settings may be newer. */
   private startedIdentity(record: SessionRecord, location: string, slot: number | undefined,
     acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): ExecutionIdentity | null {
-    if (slot === undefined || !submissionId) return null;
-    const attempt = this.store.turnAttempts.findByRemoteSlot(location, slot, acpSessionId, submissionId);
+    if (slot === undefined) return null;
+    // A sign-in park releases the attempt's link, and the slot then reports no submission.
+    const attempt = submissionId ? this.store.turnAttempts.findByRemoteSlot(location, slot, acpSessionId, submissionId)
+      : this.store.turnAttempts.findReleasedSlot(location, slot, acpSessionId);
     if (!attempt || attempt.spec.target !== record.channelRef) return null;
     const identity = parseExecutionIdentity(attempt.identity);
     if (identity?.location !== location) return null;

@@ -2192,15 +2192,26 @@ export class AgentRuntime {
   /** Claude's Auto mode refuses actions itself; Manual mode asks Seam, which applies the policy. */
   private async applyClaudeManualMode(): Promise<void> {
     const chosen = this.chosenMode?.();
-    // A picked `default` is Manual mode itself, so it falls through.
-    if (chosen && chosen !== "default" && CLAUDE_MODES.has(chosen)) return;
+    if (chosen === "auto") return;
     const current = this.sessionInfo?.currentModeId;
-    // The agent enters plan mode itself and leaves it with an approved plan.
-    if (current === "default" || current === "plan") return;
+    if (chosen && chosen !== "default" && CLAUDE_MODES.has(chosen)) {
+      // Put the pick back only in place of Auto. Unknown after a re-attach, so it may be Auto.
+      if (current !== "auto" && current !== undefined) return;
+      if (await this.trySetClaudeMode(chosen)) return;
+    } else if (current === "default" || current === "plan") {
+      // The agent enters plan mode itself and leaves it with an approved plan.
+      return;
+    }
+    await this.trySetClaudeMode("default");
+  }
+
+  private async trySetClaudeMode(modeId: string): Promise<boolean> {
     try {
-      await this.setMode("default");
+      await this.setMode(modeId);
+      return true;
     } catch (err) {
-      this.logger.warn({ err, from: current ?? "unknown" }, "Claude session could not be set to Manual mode");
+      this.logger.warn({ err, mode: modeId }, "Claude session mode could not be set");
+      return false;
     }
   }
 

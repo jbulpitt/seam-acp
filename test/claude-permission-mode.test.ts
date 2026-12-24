@@ -55,8 +55,36 @@ describe("Claude sessions run in Manual mode", () => {
     expect(set()).toEqual([]);
   });
 
-  it("leaves a mode picked with /seam config mode", async () => {
-    const { runtime, set } = setup({ chosen: "plan" });
+  it.each([
+    ["new", (runtime: AgentRuntime) => runtime.newSession({ cwd: "/workspace" })],
+    ["loaded", (runtime: AgentRuntime) => runtime.loadSession({ sessionId: "s1", cwd: "/workspace" })],
+  ] as const)("puts a picked bypass mode back on a %s session in Auto", async (_name, open) => {
+    const { runtime, set } = setup({ chosen: "bypassPermissions" });
+    await open(runtime);
+    await runtime.prompt("hello");
+    expect(set()).toEqual(["bypassPermissions"]);
+  });
+
+  it.each(["default", "plan", "acceptEdits"])("leaves a session in %s when another mode was picked", async start => {
+    const { runtime, set } = setup({ chosen: "bypassPermissions", start });
+    await runtime.loadSession({ sessionId: "s1", cwd: "/workspace" });
+    await runtime.prompt("hello");
+    expect(set()).toEqual([]);
+  });
+
+  it("uses Manual and logs the cause when the pick cannot be set", async () => {
+    const { runtime, connection, logged, set } = setup({ chosen: "bypassPermissions" });
+    connection.setSessionMode.mockRejectedValueOnce(new Error("Mode bypassPermissions is not available in this session"));
+    await runtime.newSession({ cwd: "/workspace" });
+    await runtime.prompt("hello");
+    expect(set()).toEqual(["bypassPermissions", "default"]);
+    expect(logged).toContainEqual(expect.objectContaining({ mode: "bypassPermissions",
+      err: expect.objectContaining({ message: "Mode bypassPermissions is not available in this session" }) }));
+  });
+
+  it("leaves Auto when Auto itself was picked", async () => {
+    const { runtime, set } = setup({ chosen: "auto" });
+    await runtime.newSession({ cwd: "/workspace" });
     await runtime.loadSession({ sessionId: "s1", cwd: "/workspace" });
     await runtime.prompt("hello");
     expect(set()).toEqual([]);
@@ -88,7 +116,7 @@ describe("Claude sessions run in Manual mode", () => {
     await runtime.newSession({ cwd: "/workspace" });
     await expect(runtime.prompt("hello")).resolves.toMatchObject({ stopReason: "end_turn" });
     expect(connection.prompt).toHaveBeenCalledTimes(1);
-    expect(logged).toContainEqual(expect.objectContaining({ msg: "Claude session could not be set to Manual mode",
+    expect(logged).toContainEqual(expect.objectContaining({ msg: "Claude session mode could not be set",
       err: expect.objectContaining({ message: "Mode default is not available in this session" }) }));
   });
 
@@ -105,16 +133,22 @@ describe("Claude sessions run in Manual mode", () => {
     close() { this.readyState = 3; this.emit("close"); }
   }
 
-  it.each([true, false])("sets it on a retained session at re-attach, busy %s", async busy => {
+  it.each([
+    [undefined, true, "default"],
+    [undefined, false, "default"],
+    ["bypassPermissions", true, "bypassPermissions"],
+    ["bypassPermissions", false, "bypassPermissions"],
+  ] as const)("sets the mode on a retained session at re-attach: pick %s, busy %s", async (chosen, busy, modeId) => {
     const bridge = new Bridge();
     const mux = makeMux({ id: "retained" });
     mux.attach(bridge as never);
     const runtime = new AgentRuntime({ profile: profile(), logger: pino({ level: "silent" }) as Logger,
-      permissionMode: () => "always", spawnFn: () => { throw new Error("adoption must not spawn"); } });
+      permissionMode: () => "always", chosenMode: () => chosen,
+      spawnFn: () => { throw new Error("adoption must not spawn"); } });
     runtime.attachRecovery(mux.adopt(42, { allowAppTraffic: true, afterSeq: 0 }), "s1", undefined, undefined, { busy });
     for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
     expect(bridge.input.filter(frame => frame.method === "session/set_mode").map(frame => frame.params))
-      .toEqual([{ sessionId: "s1", modeId: "default" }]);
+      .toEqual([{ sessionId: "s1", modeId }]);
     await runtime.detach();
     bridge.close();
   });

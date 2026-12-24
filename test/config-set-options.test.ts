@@ -553,9 +553,9 @@ describe("/seam config set named parameters", () => {
       const { mode: _mode, ...cfg } = fresh.cfg;
       store.upsert({ ...fresh.record, configJson: store.writeConfig({ ...cfg, ...(mode ? { mode } : {}) }) });
     };
-    pick("plan");
+    pick("bypassPermissions");
     await runtime.applyPermissionMode();
-    expect(connection.setSessionMode).not.toHaveBeenCalled();
+    expect(connection.setSessionMode).toHaveBeenLastCalledWith({ sessionId: "s1", modeId: "bypassPermissions" });
     pick(undefined);
     await runtime.applyPermissionMode();
     expect(connection.setSessionMode).toHaveBeenLastCalledWith({ sessionId: "s1", modeId: "default" });

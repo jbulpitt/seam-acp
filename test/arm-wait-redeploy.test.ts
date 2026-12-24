@@ -5,6 +5,7 @@ import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 
 let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
 beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
@@ -19,8 +20,12 @@ afterEach(async () => {
 /** A host whose bridge drops as the first recovery arm reaches it.
  * `landed`: the child got that arm before the reply was lost. */
 async function host(landed = false) {
-  const h = await savedSessionHost({ ...executables });
+  const h = await savedSessionHost({ ...executables, promptGate: true });
   cleanups.push(() => h.close());
+  // The fixture agent finishes a turn only once its gate is open.
+  await h.releasePrompt();
+  // Both controllers run in this process; the first must count as exited.
+  simulateRetiredOwnerProcess();
   const arm = h.slots.armRecovery.bind(h.slots);
   vi.spyOn(h.slots, "armRecovery").mockImplementationOnce(async (slot, input) => {
     const armed = landed ? await arm(slot, input) : undefined;

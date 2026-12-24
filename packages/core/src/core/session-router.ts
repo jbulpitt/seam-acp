@@ -1526,12 +1526,20 @@ export class SessionRouter {
     }) ?? null;
   }
 
+  /** An abandoned arm reads as busy with no prompt behind it. The next arm releases it. */
+  private retainedBusy(record: SessionRecord, slot: BridgeSlotHealth): boolean {
+    const arm = slot.recovery;
+    if (arm?.phase === "armed" && this.store.turnAttempts.hasAbandonedRecoveryArm(
+      record.channelRef, arm.acpSessionId, arm.submissionId)) return false;
+    return slot.session?.busy ?? !!(arm && !["succeeded", "exhausted"].includes(arm.phase));
+  }
+
   rebindRetainedSlot(record: SessionRecord, slot: BridgeSlotHealth, location: string): AgentRuntime | undefined {
     const cached = this.runtimes.get(record.id);
     if (cached || this.creationLocks.has(record.id) || this.retirements.has(record.id)) return cached;
     const mux = this.executionBridge?.muxForLocation(location);
     if (!mux?.adopt || mux.isBound?.(slot.slot)) return undefined;
-    const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
+    const busy = this.retainedBusy(record, slot);
     const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
     try {
       const runtime = this.adoptRecoveryRuntime(record, child, record.acpSessionId, { busy }, slot.recovery?.submissionId,
@@ -1829,7 +1837,7 @@ export class SessionRouter {
       const slot = reply.health?.find(row => row.alive && this.retainedSlotSession(plan.location, row)?.id === record.id);
       if (slot) {
         const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
-        const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
+        const busy = this.retainedBusy(record, slot);
         try {
           return this.makeAttachedRuntime(record, plan.location, child, record.acpSessionId, { busy },
             slot.recovery?.submissionId, slot.session?.agentId);

@@ -390,14 +390,55 @@ describe("#467 bridge-owned rung 1", () => {
       continuation: "continue" });
     h.recovery.observeInput(2, line({ id: 3, method: "session/prompt",
       params: { sessionId: "session-death", prompt: [] } }));
-    h.recovery.childExited(2);
+    h.recovery.childExited(2, "SIGKILL");
     expect(h.recovery.snapshot(2)).toMatchObject({
       phase: "exhausted",
       errorKind: "connection_closed",
       terminalReason: "child_exited",
     });
+    expect(h.recovery.snapshot(2)?.promptNotReceived).toBeUndefined();
     expect(h.results).toEqual([expect.objectContaining({ status: "failed",
       errorKind: "connection_closed" })]);
+    expect(h.results[0]?.stopReason).toBeUndefined();
+  });
+
+  it("says when a dying child was never sent the prompt", () => {
+    const h = harness();
+    h.recovery.arm(2, { submissionId: "submission-unsent", acpSessionId: "session-unsent",
+      continuation: "continue" });
+    // Other input is not the prompt.
+    h.recovery.observeInput(2, line({ id: 2, method: "session/set_config_option",
+      params: { sessionId: "session-unsent" } }));
+    h.recovery.childExited(2, "SIGKILL");
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", stopReason: "prompt_not_received",
+      errorKind: "connection_closed",
+      error: "the agent process exited (SIGKILL) before it was sent this prompt" })]);
+    // The reason stays `child_exited`, which a controller watching a live child does not resend on.
+    expect(h.recovery.snapshot(2)).toMatchObject({ terminalReason: "child_exited", promptNotReceived: true });
+    expect(isRemoteRecoverySnapshot(h.recovery.snapshot(2))).toBe(true);
+  });
+
+  it.each([
+    ["a prompt for another session", line({ id: 3, method: "session/prompt", params: { sessionId: "other" } })],
+    ["part of a line", '{"jsonrpc":"2.0","id":3,"method":"session/pro'],
+  ])("cannot say so after %s went to the child", (_name, input) => {
+    const h = harness();
+    h.recovery.arm(2, { submissionId: "submission-unknown", acpSessionId: "session-unknown",
+      continuation: "continue" });
+    h.recovery.observeInput(2, input);
+    h.recovery.childExited(2, "code 1");
+    expect(h.recovery.snapshot(2)?.promptNotReceived).toBeUndefined();
+    expect(h.results[0]?.stopReason).toBeUndefined();
+  });
+
+  it("cannot say so for a turn an earlier child was already sent", () => {
+    const h = harness();
+    h.recovery.arm(2, { submissionId: "submission-resumed", acpSessionId: "session-resumed",
+      continuation: "continue" }, true);
+    // The resumed child dies while still loading the session.
+    h.recovery.childExited(2, "code 1");
+    expect(h.recovery.snapshot(2)?.promptNotReceived).toBeUndefined();
+    expect(h.results[0]?.stopReason).toBeUndefined();
   });
 
   it("never hands ownership back after any prompt bytes reached the child", () => {

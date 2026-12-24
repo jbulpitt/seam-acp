@@ -59,7 +59,7 @@ import { serializePanelText } from "../renderer.js";
 import { choicePickerPageCaption } from "./choice-picker.js";
 import { workflowLanding, workflowNavigation, workflowCategoryList, WORKFLOW_CATEGORIES, type WorkflowCategory } from "./workflow-category-view.js";
 import { workflowActionLabel } from "./workflows-view.js";
-import { discordMessageLink } from "./message-link.js";
+import { discordMessageAgeMs, discordMessageLink } from "./message-link.js";
 import { visibleWorkflowHistory, visibleWorkflowLedger, DAY_MS } from "./workflow-retention.js";
 import { getSlashCommandAccess, getSlashAcknowledgement, type SlashCommandAccess } from "./commands.js";
 import type {
@@ -333,6 +333,8 @@ const WATCH_COLOR = 0x22c55e;
 
 /** Accent color for parked-prompt notices (#88). */
 const PARKED_COLOR = 0x3498db;
+/** Discord holds edits to a message over an hour old, and later card edits in its channel wait behind them. */
+const STATUS_CARD_MOVE_AGE_MS = 55 * 60_000;
 
 const SCHEDULE_DEFAULT_TZ = "America/Chicago";
 const VOICE_CONSOLE_EDITOR_ACTIONS: ReadonlySet<string> = new Set([
@@ -348,7 +350,7 @@ const VOICE_CONSOLE_DURABLE_ACTIONS: ReadonlySet<string> = new Set([
   "output-all-on", "output-all-off", "page-prev", "page-next",
   "fanout-keep", "edit-save", "duplicate-confirm", "end-preserve", "end-discard",
 ]);
-import type { SessionStore } from "../../core/session-store.js";
+import type { RetiredCard, SessionStore } from "../../core/session-store.js";
 import { makeSessionId } from "../../core/session-store.js";
 import {
   ElicitationManager,
@@ -4083,6 +4085,10 @@ export class Orchestrator {
             channel: { platform: channel.platform, id: persistedStatusCard.channelId },
             id: persistedStatusCard.messageId,
           };
+          if (humanAttempt!.statusCardState?.status.input.state === "Waiting"
+              && this.tooOldToEdit(channel.platform, ref.id)) {
+            return this.moveAttemptCard(humanAttempt!, ref, initialRendered);
+          }
           try {
             if (this.adapter.editPanel) await this.adapter.editPanel(ref, initialRendered);
             else await this.adapter.editMessage(ref, serializePanelText(initialRendered));
@@ -8668,6 +8674,98 @@ export class Orchestrator {
     }
   }
 
+  /** The run is starting: replace a card too old to edit, so its held edit cannot delay the start. */
+  private async showStartedNotice(parked: ParkedPrompt, notice: ParkedNotice): Promise<void> {
+    const key = this.queueChannelRef(parked.channelRef, parked.platform);
+    const held = this.store.getParkedByChannel(parked.platform, parked.channelRef);
+    const old = held?.noticeMessageId;
+    // A move under way posts a fresh card, and the edit follows it there.
+    if (this.cardMoves.has(key) || held?.id !== parked.id || !old || !this.tooOldToEdit(parked.platform, old)) {
+      return this.editParkedNotice(parked, notice);
+    }
+    const { channel } = this.parkedNoticeRef(held, old);
+    let ref: MessageRef;
+    try {
+      ref = await this.sendMovedCard(channel, this.parkedPanel(notice, held), old);
+    } catch (err) {
+      this.logger.warn({ err, id: parked.id }, "old waiting card could not be moved");
+      this.trackContinuation(this.editParkedNotice(parked, notice));
+      return;
+    }
+    // A newer message may have moved the card while this posted.
+    await this.cardMoves.get(key);
+    const latest = this.store.getParkedByChannel(parked.platform, parked.channelRef);
+    if (latest?.id !== parked.id || latest.noticeMessageId !== old) {
+      this.trackContinuation(this.removeRetiredCard(
+        { platform: parked.platform, channelId: ref.channel.id, messageId: ref.id }));
+      return this.editParkedNotice(parked, notice);
+    }
+    const card = { platform: parked.platform, channelId: channel.id, messageId: old };
+    this.store.moveParkedCard(parked.id, ref.id, card);
+    this.movedNotices.set(old, ref.id);
+    this.trackContinuation(this.removeRetiredCard(card));
+  }
+
+  private tooOldToEdit(platform: string, messageId: string): boolean {
+    return platform === PLATFORM && (discordMessageAgeMs(messageId) ?? 0) >= STATUS_CARD_MOVE_AGE_MS
+      && Boolean(this.adapter.sendPanel && this.adapter.deleteMessage);
+  }
+
+  /** The nonce comes from the old card, so a repeat after a restart returns the same message. */
+  private sendMovedCard(channel: ChannelRef, panel: StructuredPanel, oldId: string): Promise<MessageRef> {
+    return this.adapter.sendPanel!(channel, panel,
+      { nonce: deliveryNonce(`moved-${oldId}`), enforceNonce: true, silent: true });
+  }
+
+  /** Post, record, then remove the old card. If the post fails, the old one stays. */
+  private async moveAttemptCard(attempt: TurnAttempt, old: MessageRef, panel: StructuredPanel): Promise<MessageRef> {
+    let ref: MessageRef;
+    try {
+      ref = await this.sendMovedCard(old.channel, panel, old.id);
+    } catch (err) {
+      this.logger.warn({ err, attempt: attempt.id }, "old status card could not be moved");
+      return old;
+    }
+    const platform = old.channel.platform;
+    const card = { platform, channelId: old.channel.id, messageId: old.id };
+    try {
+      this.store.moveStatusCard(attempt, { channelId: ref.channel.id, messageId: ref.id }, card);
+    } catch (err) {
+      this.trackContinuation(this.removeRetiredCard({ platform, channelId: ref.channel.id, messageId: ref.id }));
+      throw err;
+    }
+    // A panel already adopted for this attempt still points at the old card.
+    this.attemptStatusPanels.get(attempt.id)?.stop();
+    this.attemptStatusPanels.delete(attempt.id);
+    this.trackContinuation(this.removeRetiredCard(card));
+    return ref;
+  }
+
+  /** Delete a replaced card, or mark it if Discord refuses, so only one card looks alive. */
+  private async removeRetiredCard(card: RetiredCard): Promise<void> {
+    if (await this.threadLiveState(card.channelId) === "archived") return;
+    const ref: MessageRef = { channel: { platform: card.platform, id: card.channelId }, id: card.messageId };
+    try {
+      await this.adapter.deleteMessage!(ref);
+    } catch (err) {
+      const code = (err as { code?: number }).code;
+      // 10008 / 10003: the message or its channel is already gone.
+      if (code !== 10008 && code !== 10003) {
+        this.logger.warn({ err, channel: card.channelId }, "replaced card could not be deleted");
+        const moved: StructuredPanel = { color: PARKED_COLOR, title: MOVED_NOTICE.title, fields: [], actions: [] };
+        try {
+          if (this.adapter.editPanel) await this.adapter.editPanel(ref, moved);
+          else await this.adapter.editMessage(ref, plainNotice(MOVED_NOTICE));
+        } catch (editErr) {
+          // Kept on record; the next start tries again.
+          this.logger.warn({ err: editErr, channel: card.channelId }, "replaced card could not be marked");
+          return;
+        }
+      }
+    }
+    this.store.forgetRetiredCard(card.messageId);
+  }
+
   private async writeParkedNotice(parked: ParkedPrompt, id: string, notice: ParkedNotice): Promise<void> {
     const ref = this.parkedNoticeRef(parked, id);
     try {
@@ -8789,7 +8887,7 @@ export class Orchestrator {
     const started = startedNotice(host === parked.location ? undefined : this.parkedHostLabel(host));
     // With messages left over, the card stays theirs.
     if (parked.noticeMessageId) {
-      if (!rest) await this.editParkedNotice(parked, started);
+      if (!rest) await this.showStartedNotice(parked, started);
     } else {
       try {
         const card = this.parkedPanel(started, head);
@@ -12844,6 +12942,9 @@ export class Orchestrator {
                 channel: { platform: target.platform, id: existingCard.channelId },
                 id: existingCard.messageId,
               };
+              if (admitted && statusAttempt && this.tooOldToEdit(target.platform, ref.id)) {
+                return await this.moveAttemptCard(statusAttempt, ref, panel);
+              }
               try {
                 if (this.adapter.editPanel) await this.adapter.editPanel(ref, panel);
                 else await this.adapter.editMessage(ref, serializePanelText(panel));
@@ -17091,11 +17192,18 @@ export class Orchestrator {
     // A controller can stop between a job finishing and its card's last edit.
     // Not awaited: many edits are slow, and admission does not depend on them.
     const unpainted = this.store.turnAttempts.listUnpaintedCards();
-    if (unpainted.length > 0) {
+    const retired = this.store.listRetiredCards();
+    if (unpainted.length > 0 || retired.length > 0) {
       this.trackContinuation((async () => {
-        for (const attempt of unpainted) {
-          // A restart does not wait for the rest; the next boot finds them.
+        // A restart does not wait for the rest; the next boot finds them.
+        for (const card of retired) {
           if (this.intakeStopped) return;
+          await this.removeRetiredCard(card);
+        }
+        for (const attempt of unpainted) {
+          if (this.intakeStopped) return;
+          // Discord refuses edits in an archived thread; kept until a start finds it open.
+          if (await this.threadLiveState(attempt.statusCard!.channelId) === "archived") continue;
           await this.renderPersistedAttemptCard(attempt);
         }
       })());

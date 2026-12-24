@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { SnowflakeUtil } from "discord.js";
 import { DiscordAdapter } from "../packages/core/src/platforms/discord/adapter.js";
 import { renderStatusPanel, TurnStatus } from "../packages/core/src/core/status-panel.js";
 import type { StructuredPanel } from "../packages/core/src/core/types.js";
@@ -88,5 +89,31 @@ describe("terminal status PATCH receipts", () => {
     expect(h.logger.warn).not.toHaveBeenCalled();
     await h.adapter.editPanel(ref, terminal("Done"));
     expect(h.logger.info.mock.calls[0]![0].sequence).toBe(2);
+  });
+});
+
+describe("slow edit log (#1432)", () => {
+  it.each(["editPanel", "editMessage"] as const)("gives the message's age when %s takes over 5 seconds", async method => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const h = setup();
+      const id = SnowflakeUtil.generate({ timestamp: Date.now() - 7_200_000 }).toString();
+      const answer = h.edit.getMockImplementation()!;
+      const takes = (ms: number) => h.edit.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + ms);
+        return answer(id, { embeds: [{ toJSON: () => ({}) }] });
+      });
+      const run = () => method === "editPanel"
+        ? h.adapter.editPanel({ ...ref, id }, { title: "Card", color: 0, fields: [] })
+        : h.adapter.editMessage({ ...ref, id }, "text");
+      takes(4_000);
+      await run();
+      expect(h.logger.info).not.toHaveBeenCalled();
+      takes(27_000);
+      await run();
+      expect(h.logger.info.mock.calls).toEqual([
+        [{ channelId: "thread", messageId: id, durationMs: 27_000, ageSeconds: 7_204 }, "slow message edit"],
+      ]);
+    } finally { vi.useRealTimers(); }
   });
 });

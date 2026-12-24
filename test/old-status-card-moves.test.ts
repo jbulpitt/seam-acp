@@ -14,6 +14,8 @@ import { DiscordAdapter } from "../packages/core/src/platforms/discord/adapter.j
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { createRuntimeDispatchWatcher, type DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { deliveryNonce } from "../packages/core/src/core/dispatch/delivery-proof.js";
+import { DispatchStatusPanel } from "../packages/core/src/core/dispatch-status-panel.js";
+import { TurnStatus } from "../packages/core/src/core/status-panel.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { testSessionRouter } from "./helpers/session-fixture.js";
@@ -69,7 +71,8 @@ function setup() {
     SEAM_TURN_RESUME_ENABLED: true, DEFAULT_MODEL: "default", SEAM_DISPATCH_STATUS_PANEL: true,
     SEAM_DISPATCH_OUTPUT_STYLE: "messages", REPO_EMOJIS: new Map(), bridgePresets: new Map(),
     channelPresets: new Map(), threadPresets: new Map() };
-  const logger = pino({ level: "silent" }) as any;
+  const logs: any[] = [];
+  const logger = pino({ level: "info" }, { write: line => { logs.push(JSON.parse(line)); } }) as any;
   /** One controller: a new one over the same database is a restart. */
   const boot = async () => {
     const orch = attachLocalBridge(new Orchestrator({ logger, recoverySleep: async () => {},
@@ -99,7 +102,7 @@ function setup() {
   const card = () => store.turnAttempts.get(spec.id)!.statusCard!.messageId;
   const settle = (orch: Orchestrator) => (orch as any).settleTrackedContinuations() as Promise<void>;
   const editsOf = (id: string) => adapter.editPanel.mock.calls.filter(([ref]) => ref.id === id);
-  return { store, adapter, discord, hold, boot, queueWithCard, run, card, settle, editsOf, spec };
+  return { logs, store, runtime, adapter, discord, hold, boot, queueWithCard, run, card, settle, editsOf, spec };
 }
 
 describe("an old waiting status card at run start (#1432)", () => {
@@ -302,4 +305,156 @@ it("posts a silent panel without a notification or a ping (#1432)", async () => 
     { nonce: "n", enforceNonce: true, silent: true });
   expect(send.mock.calls[0]![0]).toMatchObject({ nonce: "n", enforceNonce: true,
     flags: MessageFlags.SuppressNotifications, allowedMentions: { parse: [] } });
+});
+
+/** Three reports waiting on cards posted `age` ago, delivered in one turn. */
+async function groupTurn(age: number, outcome: { stopReason?: string; fail?: boolean; refuseDelete?: number } = {}) {
+  const h = setup();
+  const { orch, watcher } = await h.boot();
+  if (outcome.refuseDelete) h.adapter.deleteMessage.mockRejectedValue(refused(outcome.refuseDelete));
+  if (outcome.stopReason || outcome.fail) h.runtime.prompt.mockImplementationOnce(async () => {
+    if (outcome.fail) throw new Error("provider refused");
+    return { stopReason: outcome.stopReason! };
+  });
+  const spec = (n: number): DispatchSpec => ({ id: `rb-${n}`, target: "lead", session: "live", kind: "report_back",
+    correlationId: `c${n}`, stream: false, prompt: `result ${n}`, createdUtc: new Date(n * 1000).toISOString() });
+  for (const n of [1, 2, 3]) {
+    h.store.recordDelegation({ id: `rb-${n}`, kind: "report_back", sourceRef: null, targetRef: "lead", worker: null,
+      promptPreview: "", correlationId: `c${n}`, status: "dispatched" });
+    h.store.turnAttempts.admit(spec(n));
+  }
+  h.discord.age = age;
+  for (const n of [1, 2, 3]) await orch.observeQueuedDispatch(spec(n));
+  h.discord.age = 0;
+  const posted = [1, 2, 3].map(n => h.store.turnAttempts.get(`rb-${n}`)!.statusCard!.messageId);
+  await h.run(watcher);
+  await h.settle(orch);
+  const card = (n: number) => h.store.turnAttempts.get(`rb-${n}`)!.statusCard;
+  const shown = () => [...h.discord.cards.values()];
+  const actions = (id: string) => h.editsOf(id).map(([, panel]: any[]) => panel.status?.action);
+  return { h, orch, watcher, posted, card, shown, actions };
+}
+
+describe("batched report-back cards (#1432)", () => {
+  it("removes an old member card once its report was delivered, and counts them on the turn's card", async () => {
+    const f = await groupTurn(2 * HOURS);
+
+    expect(f.shown()).toEqual([expect.stringContaining("Done")]);
+    expect(f.actions(f.h.card())).toContain("Delivered 3 reports");
+    for (const id of f.posted.slice(1)) expect(f.h.editsOf(id)).toEqual([]);
+    expect([f.card(2), f.card(3)]).toEqual([null, null]);
+    expect(f.h.store.turnAttempts.listUnpaintedCards()).toEqual([]);
+  });
+
+  it("keeps a young member card, painted once", async () => {
+    const f = await groupTurn(HOURS / 2);
+
+    expect(f.h.adapter.deleteMessage).not.toHaveBeenCalled();
+    for (const id of f.posted.slice(1)) {
+      expect(f.actions(id)).toEqual(["Delivered in one turn with other reports"]);
+    }
+  });
+
+  it.each([["failed", { fail: true }], ["was cut off", { stopReason: "cancelled" }]] as const)(
+    "keeps old member cards when the group turn %s", async (_name, outcome) => {
+      const f = await groupTurn(2 * HOURS, outcome);
+
+      expect(f.h.adapter.deleteMessage).not.toHaveBeenCalledWith(expect.objectContaining({ id: f.posted[1] }));
+      expect(f.shown()).toHaveLength(3);
+      expect([f.card(2), f.card(3)].map(c => c?.messageId)).toEqual(f.posted.slice(1));
+    });
+
+  it("edits the card instead when Discord refuses the delete", async () => {
+    const f = await groupTurn(2 * HOURS, { refuseDelete: 50013 });
+
+    for (const id of f.posted.slice(1)) {
+      expect(f.actions(id)).toEqual(["Delivered in one turn with other reports"]);
+    }
+  });
+});
+
+describe("a finished card is not repainted for its clock (#1432)", () => {
+  it("after a typed turn, only a real change edits it", async () => {
+    const h = await userQueueFixture("discord"); cleanups.push(() => h.close());
+    let feed!: (event: any) => Promise<void>;
+    const attach = h.runtime.onEvent.bind(h.runtime);
+    h.runtime.onEvent = handler => { feed = handler; attach(handler); };
+    await h.message("one", "ONE");
+    await vi.waitFor(() => expect([...h.panels.values()].map(card => card.panel.title)).toContain("Done"));
+    await (h.host as any).settleTrackedContinuations();
+    const before = h.output.editPanel.mock.calls.length;
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (let n = 0; n < 5; n++) {
+        vi.setSystemTime(Date.now() + 30_000);
+        await feed({ kind: "usage-update", used: 10, size: 100 });
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    } finally { vi.useRealTimers(); }
+
+    // One edit for the new context figure.
+    expect(h.output.editPanel.mock.calls.length - before).toBe(1);
+  });
+
+  it("when a dispatch panel reads Done from its attempt and keeps ticking", async () => {
+    vi.useFakeTimers();
+    try {
+      let done = false;
+      const edit = vi.fn(async (_ref: string, _panel: unknown) => true);
+      const panel = new DispatchStatusPanel(discordRenderer, new TurnStatus({ model: "m", repoDisplay: "/r" }),
+        { post: async () => "card", edit }, { heartbeatMs: 1_000, debounceMs: 0,
+          observe: status => { if (done) status.setState("Done"); } });
+      await panel.start("card");
+      done = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      const painted = edit.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(edit.mock.calls.length).toBe(painted);
+      panel.stop();
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+const within = (ms: number, work: Promise<unknown>) => Promise.race([work.then(() => "finished"),
+  new Promise<string>(resolve => setTimeout(() => resolve("still waiting"), ms))]);
+
+/** Hold the edit that shows the final state. */
+function holdFinalEdit(h: ReturnType<typeof setup>) {
+  let release!: () => void, fail!: (error: Error) => void;
+  const held = new Promise<void>((resolve, reject) => { release = resolve; fail = reject; });
+  const edit = h.adapter.editPanel.getMockImplementation()!;
+  h.adapter.editPanel.mockImplementation(async (ref, panel: any) => {
+    if (panel.status?.state === "Done") await held;
+    await edit(ref, panel);
+  });
+  return { release, fail };
+}
+
+describe("the final card edit (#1432)", () => {
+  it("is not waited for by the run, still holds shutdown, and logs why it failed", async () => {
+    const h = setup();
+    const { orch, watcher } = await h.boot();
+    await h.queueWithCard(orch, 0);
+    const final = holdFinalEdit(h);
+
+    expect(await within(3_000, h.run(watcher))).toBe("finished");
+    expect(h.store.turnAttempts.get(h.spec.id)?.state).toBe("completed");
+    const drained = h.settle(orch);
+    expect(await within(100, drained)).toBe("still waiting");
+    final.fail(new Error("Discord said no"));
+    await drained;
+    expect(h.logs.find(line => line.msg === "dispatch: status panel edit failed")?.err.message).toBe("Discord said no");
+  }, 15_000);
+
+  it("is still waited for by the self-canary, which reports it", async () => {
+    const h = setup();
+    const { orch } = await h.boot();
+    const final = holdFinalEdit(h);
+    const canary = orch.dispatchCanaryTurn({ ...h.spec, id: "canary", kind: "handoff", correlationId: "canary" });
+
+    expect(await within(300, canary)).toBe("still waiting");
+    final.release();
+    expect((await canary).statusCardDone).toBe(true);
+  });
 });

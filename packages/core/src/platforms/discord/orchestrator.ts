@@ -335,6 +335,8 @@ const WATCH_COLOR = 0x22c55e;
 const PARKED_COLOR = 0x3498db;
 /** Discord holds edits to a message over an hour old, and later card edits in its channel wait behind them. */
 const STATUS_CARD_MOVE_AGE_MS = 55 * 60_000;
+/** Unknown Message / Unknown Channel: it is already gone. */
+const isMessageGone = (err: unknown): boolean => [10008, 10003].includes((err as { code?: number }).code ?? 0);
 
 const SCHEDULE_DEFAULT_TZ = "America/Chicago";
 const VOICE_CONSOLE_EDITOR_ACTIONS: ReadonlySet<string> = new Set([
@@ -414,6 +416,7 @@ import {
   findQueuedReportBackSpec,
   isStatelessHandoffWorker,
   shouldInlineCardReportBack,
+  deliveredReports,
   type DispatchResult,
   type DispatchSpec,
   type ThreadWorkProgress,
@@ -443,6 +446,7 @@ import {
   formatAgentNotice,
   fmtTokens,
   hasOrigin,
+  terminalCardState,
 } from "../../core/status-panel.js";
 import { DispatchStatusPanel } from "../../core/dispatch-status-panel.js";
 import { StatusSnapshotCard, observationFromTurn } from "../../core/status-snapshot.js";
@@ -594,10 +598,6 @@ const STATUS_HEARTBEAT_MS = 5000;
 const BETWEEN_TURNS_QUIET_MS = 60_000;
 export const DISPATCH_SETTLEMENT_WARN_MS = 5_000;
 const PLATFORM = "discord";
-
-function terminalCardState(state: TurnState): boolean {
-  return state === "Done" || state === "Failed" || state === "Timed out" || state === "Interrupted";
-}
 
 function permanentDiscordDeliveryCause(err: unknown): string | null {
   const code = err !== null && typeof err === "object" && "code" in err ? err.code : undefined;
@@ -1349,7 +1349,7 @@ export class Orchestrator {
       this.trackContinuation(Promise.resolve().then(async () => {
         const attempt = this.store.turnAttempts.get(id);
         if (attempt) await this.refreshDispatchChoice(attempt.spec);
-        if (attempt && !attempt.promptStarted) await this.renderPersistedAttemptCard(attempt);
+        if (attempt && (!attempt.promptStarted || attempt.spec.batchedInto)) await this.renderPersistedAttemptCard(attempt);
       }).catch(err => this.logger.warn({ err, attempt: id }, "terminal status-card settlement failed")));
     });
 
@@ -3166,6 +3166,7 @@ export class Orchestrator {
   private async renderPersistedAttemptCard(attempt: TurnAttempt): Promise<void> {
     const latest = this.store.turnAttempts.get(attempt.id);
     if (!latest?.statusCard) return;
+    if (await this.removeDeliveredReportCard(latest)) return;
     const projection = projectAttemptCard(latest, latest);
     if (!projection) return;
     try {
@@ -3177,6 +3178,25 @@ export class Orchestrator {
       this.logger.warn({ err, attempt: latest.id },
         "durable status-card render failed");
     }
+  }
+
+  /** A delivered report-back's old card is deleted, since Discord would hold an edit to it. */
+  private async removeDeliveredReportCard(attempt: TurnAttempt): Promise<boolean> {
+    const card = attempt.statusCard!;
+    const platform = this.platformForAttempt(attempt);
+    // Only a group turn that ran to its end delivered the report.
+    if (attempt.state !== "completed" || !attempt.spec.batchedInto || attempt.outcome?.status !== "completed"
+      || attempt.outcome.stopReason !== "end_turn" || !this.tooOldToEdit(platform, card.messageId)) return false;
+    try {
+      await this.adapter.deleteMessage!({ channel: { platform, id: card.channelId }, id: card.messageId });
+    } catch (err) {
+      if (!isMessageGone(err)) {
+        this.logger.warn({ err, attempt: attempt.id }, "delivered report's card could not be deleted");
+        return false;
+      }
+    }
+    this.store.turnAttempts.forgetStatusCard(attempt.id);
+    return true;
   }
 
   private attemptTurnStatus(attempt: TurnAttempt): TurnStatus {
@@ -4129,6 +4149,7 @@ export class Orchestrator {
     let pendingRefresh: NodeJS.Timeout | undefined;
     const statusEditQueue = new SerialQueue();
     let statusCardSettled = false;
+    let finishedAt: number | undefined;
     // Keep live edits current; freeze terminal projections before later output arrives.
     // Status I/O must never hold the ACP answer-processing queue.
     const editStatusSnapshot = (settlement = false): void => {
@@ -4138,8 +4159,10 @@ export class Orchestrator {
         if (statusCardSettled && !settlement) return;
         if (humanAttempt) this.store.turnAttempts.saveStatusCardState(humanAttempt, renderedStatus.snapshot());
         const now = Date.now();
+        // A finished card's clock stops, so a later event with nothing new edits nothing.
+        finishedAt = terminalCardState(renderedStatus.state) ? finishedAt ?? now : undefined;
         const viewed = observationFromTurn(renderedStatus);
-        statusCard.publish(viewed.observation, viewed.contextWindow, now);
+        statusCard.publish(viewed.observation, viewed.contextWindow, finishedAt ?? now);
         if (statusCard.plan().action === "skip") return;
         const stamped = renderedStatus.startedUtc + (statusCard.current()?.elapsedSeconds ?? 0) * 1000;
         const panel = renderStatusPanel(this.renderer, renderedStatus.toInput(), stamped);
@@ -8748,9 +8771,7 @@ export class Orchestrator {
     try {
       await this.adapter.deleteMessage!(ref);
     } catch (err) {
-      const code = (err as { code?: number }).code;
-      // 10008 / 10003: the message or its channel is already gone.
-      if (code !== 10008 && code !== 10003) {
+      if (!isMessageGone(err)) {
         this.logger.warn({ err, channel: card.channelId }, "replaced card could not be deleted");
         const moved: StructuredPanel = { color: PARKED_COLOR, title: MOVED_NOTICE.title, fields: [], actions: [] };
         try {
@@ -10285,9 +10306,8 @@ export class Orchestrator {
     // Ledger first: until the attempt completes, a restart settles this again.
     this.store.updateDelegationStatus(id,
       outcome.workerStatus ?? (outcome.status === "completed" ? "completed" : "failed"));
+    // The settlement listener paints the card.
     this.store.turnAttempts.completePending(id, outcome);
-    const attempt = this.store.turnAttempts.get(id);
-    if (attempt) void this.renderPersistedAttemptCard(attempt);
   }
 
   async observeQueuedDispatch(spec: DispatchSpec): Promise<void> {
@@ -10328,7 +10348,7 @@ export class Orchestrator {
 
   async dispatchCanaryTurn(spec: DispatchSpec): Promise<DispatchInjectTurnResult> {
     try {
-      return await this.dispatchInjectTurnWithEvidence(spec);
+      return await this.dispatchInjectTurnWithEvidence(spec, false, undefined, true);
     } catch (error) {
       let attempt: TurnAttempt | null | undefined;
       try {
@@ -10350,7 +10370,7 @@ export class Orchestrator {
   }
 
   private async dispatchInjectTurnWithEvidence(spec: DispatchSpec, operatorResume = false,
-    queueFence?: ChannelQueueFence): Promise<DispatchInjectTurnResult> {
+    queueFence?: ChannelQueueFence, awaitFinalCard = false): Promise<DispatchInjectTurnResult> {
     const prior = this.store.turnAttempts.get(spec.id);
     if (prior?.state === "completed") {
       // Completed-output ownership never re-enters a provider. Boot projection
@@ -10394,7 +10414,7 @@ export class Orchestrator {
         executionSpec = { ...executionSpec, preset: undefined, agentId: undefined,
           location: current.location.value, model: current.model.value, effort: current.effort.value ?? undefined, cwd: current.cwd.value };
       }
-      const run = () => this.dispatchInjectTurnOwned(executionSpec, phase, operatorResume, queueFence);
+      const run = () => this.dispatchInjectTurnOwned(executionSpec, phase, operatorResume, queueFence, awaitFinalCard);
       // #421: stagger the provider acquisition itself, after target FIFO and
       // readiness checks. Staggering only the earlier SQL requeue looked safe
       // but the watcher admitted every recovered target together once the boot
@@ -10465,7 +10485,7 @@ export class Orchestrator {
   }
 
   private async dispatchInjectTurnOwned(spec: DispatchSpec, phase: DispatchAcquisitionPhase, operatorResume = false,
-    inheritedFence?: ChannelQueueFence): Promise<DispatchInjectTurnResult> {
+    inheritedFence?: ChannelQueueFence, awaitFinalCard = false): Promise<DispatchInjectTurnResult> {
     // Compact dispatches don't inject a turn — they run the compaction pipeline
     // on the target thread and post a result card there. Same start-indicator +
     // ledger + done-file plumbing, different body (see dispatchCompact).
@@ -11430,15 +11450,18 @@ export class Orchestrator {
             ? result.error.slice(0, 200)
             : outputPresentation.status === "failed"
               ? `Output delivery failed; turn completed: ${String(outputPresentation.err).slice(0, 200)}`
-              : (result.stopReason || "Completed");
-        const cardSettlement = await this.awaitBoundedDispatchSettlement(
+              : deliveredReports(batched ?? spec, result.stopReason) ?? (result.stopReason || "Completed");
+        const settling = this.awaitBoundedDispatchSettlement(
           spec.id,
           "status-card-finalize",
           statusPanel.finalize(finalState, finalAction)
         );
-        statusCardDone = cardSettlement.outcome === "completed" &&
+        // Only the self-canary reads the result; shutdown still waits for the other edits.
+        if (!awaitFinalCard) this.trackContinuation(settling.then(() => {}));
+        const cardSettlement = awaitFinalCard ? await settling : undefined;
+        statusCardDone = cardSettlement?.outcome === "completed" &&
           finalState === "Done" && statusPanel.lastEditSucceeded;
-        if (cardSettlement.outcome === "timed_out") {
+        if (cardSettlement?.outcome === "timed_out") {
           statusCardFinalizeTimeout = {
             durationMs: cardSettlement.durationMs,
             timeoutMs: cardSettlement.timeoutMs,

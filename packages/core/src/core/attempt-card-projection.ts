@@ -1,6 +1,6 @@
 import { REPLACED_BY_NEWER_MESSAGE_REASON, type TurnAttempt } from "./dispatch/attempt-store.js";
 import type { TurnState } from "./types.js";
-import { isStatelessHandoffWorker } from "./dispatch/types.js";
+import { deliveredReports, isStatelessHandoffWorker } from "./dispatch/types.js";
 
 export interface AttemptCardProjection {
   state: TurnState;
@@ -53,7 +53,7 @@ export function projectAttemptCard(
   if (latest.state === "completed") {
     if (latest.outcome?.status === "completed") {
       return { state: "Done", action: latest.spec.batchedInto ? "Delivered in one turn with other reports"
-        : latest.outcome.stopReason || "Completed" };
+        : deliveredReports(latest.spec, latest.outcome.stopReason) ?? (latest.outcome.stopReason || "Completed") };
     }
     if (latest.outcome?.status === "failed") {
       return {

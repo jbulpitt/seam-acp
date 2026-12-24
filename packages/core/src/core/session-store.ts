@@ -2796,14 +2796,22 @@ export class SessionStore {
 
   /** Who asked for the latest turn on this session, kept so it survives a restart. */
   saveTurnOrigin(acpSessionId: string, spec: DispatchSpec): void {
-    this.db.prepare(`INSERT INTO turn_origins (acp_session_id, spec_json) VALUES (?, ?)
-      ON CONFLICT(acp_session_id) DO UPDATE SET spec_json=excluded.spec_json`)
+    // Replaced, not updated: the newest row is the last one.
+    this.db.prepare("INSERT OR REPLACE INTO turn_origins (acp_session_id, spec_json) VALUES (?, ?)")
       .run(acpSessionId, JSON.stringify({ ...spec, prompt: "" }));
   }
 
   turnOrigin(acpSessionId: string): DispatchSpec | undefined {
     const row = this.db.prepare("SELECT spec_json FROM turn_origins WHERE acp_session_id=?")
       .get(acpSessionId) as { spec_json: string } | undefined;
+    return row && JSON.parse(row.spec_json) as DispatchSpec;
+  }
+
+  /** The latest turn started in this thread, on whichever session. */
+  lastTurnOrigin(channelRef: string): DispatchSpec | undefined {
+    const row = this.db.prepare(`SELECT spec_json FROM turn_origins
+      WHERE json_extract(spec_json, '$.target')=? ORDER BY rowid DESC LIMIT 1`)
+      .get(channelRef) as { spec_json: string } | undefined;
     return row && JSON.parse(row.spec_json) as DispatchSpec;
   }
 

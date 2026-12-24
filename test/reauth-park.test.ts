@@ -17,6 +17,7 @@ import { discordRenderer } from "../packages/core/src/platforms/discord/renderer
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { pino } from "pino";
+import { SnowflakeUtil } from "discord.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { acceptReauthWait, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
 import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
@@ -107,6 +108,7 @@ function harness(facts: () => { refreshTokenExpiresAt: number | null } | undefin
         if (ref.id === unavailableCard) throw new Error("Unknown Message");
         cards.set(ref.id, panel); edits.push({ ref, panel });
       },
+      async deleteMessage(ref: MessageRef) { cards.delete(ref.id); },
       async sendChoiceCard(channel: unknown) { return { channel, id: "reauth-choice" }; },
       async editChoiceCard(_ref: MessageRef, view: { panel: StructuredPanel }) { choiceEdits.push(view.panel); },
       async sendMessage(_channel: unknown, text: string) { messages.push(text); return { channel: _channel, id: "message" }; },
@@ -338,6 +340,49 @@ describe("reauth resume status-card settlement", () => {
     expect(h.cards.size).toBe(1);
     expect(h.cards.get(finished.statusCard!.messageId)?.title).toContain("Done");
     expect(h.messages.filter(text => text === "RESUMED-ONCE")).toHaveLength(1);
+    h.store.close();
+  });
+
+  it("posts a new card below a message card too old to edit, then removes it (#1432)", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    const id = await parkMessage(h);
+    const posted = h.store.turnAttempts.get(id)!.statusCard!.messageId;
+    const old = SnowflakeUtil.generate({ timestamp: Date.now() - 2 * 3_600_000 }).toString();
+    (h.store as any).db.prepare("UPDATE turn_attempts SET status_card_message=? WHERE id=?").run(old, id);
+    h.cards.set(old, h.cards.get(posted)!);
+    h.cards.delete(posted);
+    resumeOutcome(h, false);
+    await clickReauth(h);
+    await settleContinuations(h);
+    const finished = h.store.turnAttempts.get(id)!;
+    expect(finished.state).toBe("completed");
+    expect(finished.statusCard!.messageId).not.toBe(old);
+    expect(h.edits.filter(edit => edit.ref.id === old)).toEqual([]);
+    expect([...h.cards.keys()]).toEqual([finished.statusCard!.messageId]);
+    expect(h.cards.get(finished.statusCard!.messageId)?.title).toContain("Done");
+    h.store.close();
+  });
+
+  it("does not fail a resumed message cancelled while its new card posts (#1432)", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    const id = await parkMessage(h);
+    const posted = h.store.turnAttempts.get(id)!.statusCard!.messageId;
+    const old = SnowflakeUtil.generate({ timestamp: Date.now() - 2 * 3_600_000 }).toString();
+    (h.store as any).db.prepare("UPDATE turn_attempts SET status_card_message=? WHERE id=?").run(old, id);
+    h.cards.set(old, h.cards.get(posted)!);
+    h.cards.delete(posted);
+    const adapter = (h.orch as any).adapter;
+    const send = adapter.sendPanel;
+    vi.spyOn(adapter, "sendPanel").mockImplementationOnce(async (...args: unknown[]) => {
+      h.store.turnAttempts.cancel(id);
+      return send(...args);
+    });
+    const move = vi.spyOn(h.orch as any, "moveAttemptCard");
+    await clickReauth(h);
+    await settleContinuations(h);
+
+    await expect(move.mock.results[0]!.value).resolves.toMatchObject({ id: old });
+    expect([...h.cards.keys()]).toEqual([old]);
     h.store.close();
   });
 

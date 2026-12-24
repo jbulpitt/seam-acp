@@ -289,7 +289,10 @@ export class TurnAttemptStore {
     -- 2026-09-10 shared 624a55a4), so "which work belongs to this session" was
     -- a table scan.
     CREATE INDEX IF NOT EXISTS idx_turn_attempt_acp_session ON turn_attempts(acp_session_id);
-    CREATE TABLE IF NOT EXISTS turn_attempt_owners (id TEXT PRIMARY KEY, process_json TEXT NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS turn_attempt_owners (id TEXT PRIMARY KEY, process_json TEXT NOT NULL);
+    -- Which turn a process last served, once its link was released (#1302).
+    CREATE TABLE IF NOT EXISTS released_slots (location TEXT NOT NULL, slot INTEGER NOT NULL,
+      acp_session_id TEXT NOT NULL, attempt_id TEXT NOT NULL, PRIMARY KEY (location, slot, acp_session_id));`);
     for (const ddl of [
       "ALTER TABLE turn_attempts ADD COLUMN source TEXT NOT NULL DEFAULT 'dispatch'",
       "ALTER TABLE turn_attempts ADD COLUMN delivery_done INTEGER NOT NULL DEFAULT 0",
@@ -586,6 +589,12 @@ export class TurnAttemptStore {
     a.statusCard = { ...ref };
   }
 
+  /** The card was deleted: nothing is left to repaint. */
+  forgetStatusCard(id: string): void {
+    this.db.prepare(`UPDATE turn_attempts SET status_card_channel=NULL, status_card_message=NULL
+      WHERE id=? AND state='completed'`).run(id);
+  }
+
   saveStatusCardState(a: TurnAttempt, status: TurnStatusSnapshot, gifMessageId?: string): void {
     const gifId = gifMessageId ?? this.get(a.id)?.statusCardState?.gifMessageId;
     const state = { status, ...(gifId ? { gifMessageId: gifId } : {}) };
@@ -697,7 +706,7 @@ export class TurnAttemptStore {
 
   /** Release a bridge-acknowledged pre-write arm or terminal auth failure. */
   releaseRemoteRecovery(a: TurnAttempt, binding: RemoteRecoveryBinding): boolean {
-    return this.db.prepare(`UPDATE turn_attempts
+    const released = this.db.prepare(`UPDATE turn_attempts
       SET runtime_json=json_remove(runtime_json, '$.remoteRecovery')
       WHERE id=? AND generation=? AND owner_boot=? AND state='active'
         AND json_extract(runtime_json, '$.remoteRecovery.submissionId')=?
@@ -707,6 +716,17 @@ export class TurnAttemptStore {
         AND json_extract(runtime_json, '$.remoteRecovery.delegatedUtc')=?`)
       .run(a.id, a.generation, a.ownerBoot, binding.submissionId,
         binding.acpSessionId, binding.location, binding.slot, binding.delegatedUtc).changes === 1;
+    if (released) {
+      this.db.prepare("INSERT OR REPLACE INTO released_slots (location, slot, acp_session_id, attempt_id) VALUES (?, ?, ?, ?)")
+        .run(binding.location, binding.slot, binding.acpSessionId, a.id);
+    }
+    return released;
+  }
+
+  findReleasedSlot(location: string, slot: number, acpSessionId: string): TurnAttempt | null {
+    const row = this.db.prepare("SELECT attempt_id FROM released_slots WHERE location=? AND slot=? AND acp_session_id=?")
+      .get(location, slot, acpSessionId) as { attempt_id: string } | undefined;
+    return row ? this.get(row.attempt_id) : null;
   }
 
   /** Release a suspended owner after disarm or loss, preserving continuation facts.

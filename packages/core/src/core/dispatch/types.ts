@@ -193,6 +193,11 @@ export function reportBatchPrompt(prompts: readonly string[]): string {
     `oldest first; handle each one.`, ...prompts].join("\n\n");
 }
 
+/** What the card of a turn that carried several report-backs says when it ends. */
+export function deliveredReports(spec: Pick<DispatchSpec, "reportBatch">, stopReason?: string): string | undefined {
+  return spec.reportBatch && stopReason === "end_turn" ? `Delivered ${spec.reportBatch.length + 1} reports` : undefined;
+}
+
 /** A failed worker turn can still have useful partial output. */
 export class DispatchTurnError extends Error {
   constructor(

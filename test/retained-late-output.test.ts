@@ -197,7 +197,8 @@ describe("output an earlier turn left unread on a retained agent (#1413)", () =>
     const h = adopt(undefined);
     const got: string[] = [];
     h.runtime.onEvent((event: AgentEvent) => { if (event.kind === "agent-text") got.push(`reply: ${event.text}`); });
-    h.runtime.postEarlierOutputTo({ feed: text => got.push(`late: ${text}`), end: async () => {} });
+    // Optional so that this guard also runs against code without the method.
+    h.runtime.postEarlierOutputTo?.({ feed: text => got.push(`late: ${text}`), end: async () => {} });
     await settle();
     h.bridge.write("Still this turn.");
     await settle();

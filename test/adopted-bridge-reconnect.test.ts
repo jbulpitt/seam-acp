@@ -246,6 +246,7 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
       return store;
     },
     dir, snapshot, loseSlot: () => { rows = []; },
+    disconnect: () => { socket.readyState = 3; socket.emit("close"); },
     losePrompt: () => { promptMissing = true; },
     unknownInventory: () => { inventoryUnknown = true; },
     failInventory: () => { inventoryError = true; },
@@ -524,6 +525,20 @@ describe("adoption preserves recorded stream delivery", () => {
       else h.store.turnAttempts.cancel("inbound-1", "cancelled by operator");
       await next;
       expect(h.visible.map(text => text.trim())).toEqual(["after restart", "next turn"]);
+    });
+
+    it("stops a turn cancelled while the bridge is away once it returns (#1406)", async () => {
+      const h = await setup("dispatch", "full", { observed: read, queue: true });
+      await h.run;
+      await drain();
+      const next = (h.orch as any).queueOnChannel("thread", async () => {});
+      const kills = () => h.commands.filter(command => command.type === "kill");
+      h.disconnect();
+      h.store.turnAttempts.cancel("inbound-1", "cancelled by operator");
+      await next;
+      expect(kills()).toEqual([]);
+      await h.reconnect();
+      expect(kills()).toEqual([{ slot: 6, type: "kill" }]);
     });
 
     it("leaves the text to the next re-attach when the controller stops", async () => {

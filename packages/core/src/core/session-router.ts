@@ -1209,10 +1209,11 @@ export class SessionRouter {
    *  which a healthy turn honors). With `force`, escalate: if the turn is still
    *  running shortly after the cancel (a hung turn ignoring it), invalidate the
    *  runtime — which disposes it and force-kills the agent process group.
+   *  `byPerson` (their Interrupt or Cancel) keeps that kill for an absent bridge.
    *  Returns "idle" | "cancelled" | "unacknowledged" | "killed". */
   async abortTurn(
     sessionId: string,
-    opts?: { force?: boolean; graceMs?: number }
+    opts?: { force?: boolean; graceMs?: number; byPerson?: boolean }
   ): Promise<"idle" | "cancelled" | "unacknowledged" | "killed"> {
     const rt = this.runtimes.get(sessionId);
     if (!rt) return "idle";
@@ -1263,6 +1264,7 @@ export class SessionRouter {
     // Still hung — force-kill by disposing the runtime (keeps the session id so
     // the next message can resume cleanly).
     this.logger.warn({ sessionId }, "turn did not cancel; force-killing runtime");
+    if (opts.byPerson) rt.holdKill?.();
     await this.invalidate(sessionId, { clearAcpSession: false });
     return "killed";
   }
@@ -1273,6 +1275,7 @@ export class SessionRouter {
   async killAll(opts?: { exceptId?: string }): Promise<number> {
     const ids = Array.from(this.runtimes.keys()).filter((id) => id !== opts?.exceptId);
     for (const id of ids) {
+      this.runtimes.get(id)?.holdKill?.();
       await this.invalidate(id, { clearAcpSession: false }).catch((err) =>
         this.logger.warn({ err, id }, "killAll: invalidate failed")
       );
@@ -1825,9 +1828,17 @@ export class SessionRouter {
     const plan = this.planRuntimeSpawn(record);
     const mux = this.executionBridge?.muxForLocation(plan.location);
     if (record.acpSessionId && mux?.adopt && plan.bridgeHealth?.sendCmd) {
-      const reply = await plan.bridgeHealth.sendCmd("listSlots", {}) as { health?: BridgeSlotHealth[] };
-      const slot = reply.health?.find(row => row.alive && this.retainedSlotSession(plan.location, row)?.id === record.id);
-      if (slot) {
+      const retained = async () => {
+        const reply = await plan.bridgeHealth!.sendCmd!("listSlots", {}) as { health?: BridgeSlotHealth[] };
+        return reply.health?.find(row => row.alive && this.retainedSlotSession(plan.location, row)?.id === record.id);
+      };
+      let slot = await retained();
+      // A kill sent as the bridge returned takes a moment to end the process.
+      for (let check = 0; check < 20 && slot && mux.killHeld?.(slot.slot); check += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        slot = await retained();
+      }
+      if (slot && !mux.killHeld?.(slot.slot)) {
         const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
         const busy = slot.session?.busy ?? !!(slot.recovery && !["succeeded", "exhausted"].includes(slot.recovery.phase));
         try {

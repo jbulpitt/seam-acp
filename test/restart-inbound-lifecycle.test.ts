@@ -413,6 +413,21 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(h.store.turnAttempts.get("inbound-1")).toMatchObject({ state: "completed", deliveryDone: true });
   });
 
+  it("ends a delayed agent restart at shutdown without reading the database", async () => {
+    const h = setup();
+    const attempt = h.store.turnAttempts.claim({ id: "inbound-1", target: "worker", prompt: "work",
+      session: "isolated", kind: "parked", createdUtc: new Date().toISOString() },
+    "synthetic-identity", "owner", "inbound");
+    const waiting = (h.orch as any).waitToRestartAgent(attempt, 30_000, false) as Promise<boolean>;
+    h.orch.suspendForRestart();
+    const read = vi.spyOn(h.store.turnAttempts, "get");
+
+    await expect(waiting).resolves.toBe(false);
+
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+  });
+
   it("a saved session reported missing recovers the ordinary human turn with a named notice", async () => {
     const h = setup();
     Object.assign(h.router, { invalidate: vi.fn(async () => {}) });

@@ -17060,8 +17060,10 @@ export class Orchestrator {
       unsubscribe();
       if (this.restartWaits.get(queueRef) === retryNow) this.restartWaits.delete(queueRef);
     }
+    // Shutdown first: it does not wait for this, so the database may be closed.
+    if (this.restartCutoff) return false;
     const current = this.store.turnAttempts.get(attempt.id);
-    if (this.restartCutoff || current?.state !== "suspended" || current.generation !== attempt.generation) return false;
+    if (current?.state !== "suspended" || current.generation !== attempt.generation) return false;
     if (cut) this.restartOwed.set(attempt.id, left);
     return true;
   }

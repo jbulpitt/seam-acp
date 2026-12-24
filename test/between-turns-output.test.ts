@@ -25,7 +25,10 @@ class Bridge extends EventEmitter {
   rows: object[] = [];
   acked = 0;
   prompts = 0;
+  cancels = 0;
   answerPrompts = true;
+  /** What the agent says in answer to a prompt. */
+  reply = ["The reply."];
 
   send(raw: string): void {
     const frame = JSON.parse(raw);
@@ -75,6 +78,7 @@ class Bridge extends EventEmitter {
     this.slot = frame.slot;
     for (const line of String(frame.data).split("\n").filter(Boolean)) {
       const request = JSON.parse(line);
+      if (request.method === "session/cancel") this.cancels += 1;
       if (request.id === undefined || !request.method) continue;
       const reply = (result: object) => this.deliver(this.line({ id: request.id, result }));
       if (request.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
@@ -82,7 +86,7 @@ class Bridge extends EventEmitter {
       else if (request.method === "session/prompt") {
         this.prompts += 1;
         if (!this.answerPrompts) continue;
-        this.write("The reply.");
+        for (const piece of this.reply) this.write(piece);
         reply({ stopReason: "end_turn" });
       } else reply({});
     }
@@ -96,7 +100,7 @@ const lateHeading = "Late output from an earlier turn:";
 const FILE_BLOCK = "```seam-attach\nchart.png\n```\n";
 
 /** The real router, runtime and orchestrator over the bridge above. */
-function thread(options: { acpSessionId?: string; timeoutSeconds?: number } = {}) {
+function thread(options: { acpSessionId?: string; timeoutSeconds?: number; participants?: string[] } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-1422-"));
   cleanups.push(() => rmSync(dir, { force: true, recursive: true }));
   writeFileSync(path.join(dir, "chart.png"), "png");
@@ -121,6 +125,7 @@ function thread(options: { acpSessionId?: string; timeoutSeconds?: number } = {}
     sendMessage: vi.fn(async (channel: unknown, text: string) => { posted.push(text); return { channel, id: "message" }; }),
     sendFile: vi.fn(async (_channel: unknown, file: { filename: string }) => { posted.push(`FILE ${file.filename}`); }),
     sendPanel: vi.fn(async (channel: unknown) => ({ channel, id: "panel" })),
+    sendChoiceCard: vi.fn(async (channel: unknown) => ({ channel, id: "choice" })),
     findMessageByNonce: vi.fn(async () => ({ status: "absent" })),
     deleteMessage: vi.fn(async () => {}),
     editPanel: vi.fn(async () => {}), editMessage: vi.fn(async () => {}),
@@ -129,7 +134,8 @@ function thread(options: { acpSessionId?: string; timeoutSeconds?: number } = {}
     store, router, adapter: adapter as any, renderer: discordRenderer as any,
     config: { DATA_DIR: dir, REPOS_ROOT: dir, ATTACH_ROOTS: [], TURN_TIMEOUT_SECONDS: options.timeoutSeconds ?? 60,
       DEFAULT_MODEL: "default", REPO_EMOJIS: new Map(), SEAM_TURN_RESUME_ENABLED: true,
-      channelPresets: new Map(), threadPresets: new Map() } as any });
+      channelPresets: new Map(), threadPresets: new Map(),
+      ...(options.participants ? { SEAM_PARTICIPANT_USER_IDS: new Set(options.participants) } : {}) } as any });
   cleanups.push(async () => { await router.disposeAll(); orch.suspendForRestart(); });
   const typed = () => {
     store.admitInbound({ messageId: "1", platform: "discord", channelRef: "thread", parentRef: null,
@@ -139,8 +145,9 @@ function thread(options: { acpSessionId?: string; timeoutSeconds?: number } = {}
     return (orch as any).handleIncomingMessageInner({ messageId: "1", channel: { platform: "discord", id: "thread" },
       authorId: "user", authorIsBot: false, text: "MESSAGE" }) as Promise<void>;
   };
-  const handoff = () => (orch as any).dispatchInjectTurn({ id: "handoff-1", target: "thread",
-    prompt: "TASK", session: "live", kind: "handoff", reportBack: false, createdUtc: now }) as Promise<unknown>;
+  const handoff = (spec: Record<string, unknown> = {}) => (orch as any).dispatchInjectTurn({ id: "handoff-1",
+    target: "thread", prompt: "TASK", session: "live", kind: "handoff", reportBack: false, createdUtc: now,
+    ...spec }) as Promise<unknown>;
   /** What the sweep does for an agent still running with no turn after a restart. */
   const rebind = () => router.rebindRetainedSlot(store.get(record.id)!, { slot: 6, alive: true, outputAckedThrough: 10,
     session: { agentId: "fixture", acpSessionId: "acp", threadId: "thread", busy: false, updatedUtc: now } } as any,
@@ -227,11 +234,12 @@ describe("text written while no turn is running (#1422)", () => {
     const before = h.posted.length;
     for (const note of ["first", "second"]) {
       h.bridge.write(`The ${note} check: `);
-      for (let piece = 0; piece < 18; piece += 1) h.bridge.write("ok ");
+      for (let piece = 0; piece < 18; piece += 1) h.bridge.write(`${piece} `);
       h.bridge.tool(note);
     }
+    const pieces = [...Array(18).keys()].join(" ");
     await later(() => expect(h.messages().slice(before)).toEqual(
-      [`The first check: ${"ok ".repeat(18)}`.trim(), `The second check: ${"ok ".repeat(18)}`.trim()]));
+      [`The first check: ${pieces}`, `The second check: ${pieces}`]));
   }, 30_000);
 
   it("is posted once, and acknowledged, when a redeploy lands in the middle of it", async () => {
@@ -274,5 +282,134 @@ describe("text written while no turn is running (#1422)", () => {
         phase: "succeeded", retry: 0, budget: 3, remaining: 3, disposition: "none", updatedUtc: h.now } } as any,
       "local");
     await later(() => expect(h.messages()).toEqual([`${lateHeading}\n\nFinished after all.`]));
+  }, 15_000);
+});
+
+const WAKE = '```seam-wake\n{"delaySeconds":600,"reason":"later","prompt":"carry on"}\n```\n';
+const WATCH = '```seam-watch\n{"kind":"file","spec":"/tmp/flag","intervalSeconds":60,"prompt":"ready","expiresInSeconds":3600}\n```\n';
+const CHOICE = '```seam-choice\n{"title":"Which one?","options":[{"label":"This","kind":"prompt","payload":"this"},{"label":"That","kind":"prompt","payload":"that"}]}\n```\n';
+const refused = "Restricted participants cannot publish choice cards.";
+
+/** The agent writes all three blocks on its own; what each was allowed to do. */
+async function leftBehind(h: ReturnType<typeof thread>) {
+  h.bridge.write(`${WAKE}${WATCH}${CHOICE}`);
+  await later(() => {
+    expect(h.store.listWakesByChannel("discord", "thread")).toHaveLength(1);
+    expect(h.store.listWatchesByChannel("discord", "thread")).toHaveLength(1);
+    expect(h.store.listOpenChoiceCards("discord", "thread").length + Number(h.posted.join().includes(refused))).toBe(1);
+  });
+  return { wake: h.store.listWakesByChannel("discord", "thread")[0]!.restricted === true,
+    watch: h.store.listWatchesByChannel("discord", "thread")[0]!.restricted === true,
+    choice: h.store.listOpenChoiceCards("discord", "thread").length ? "published" : "refused" };
+}
+const limited = { wake: true, watch: true, choice: "refused" };
+const free = { wake: false, watch: false, choice: "published" };
+
+describe("what text written between turns may do (#1422)", () => {
+  it("stays restricted after a restricted handoff ends", async () => {
+    const h = thread();
+    await h.handoff({ restricted: true });
+    await settle();
+    expect(await leftBehind(h)).toEqual(limited);
+  }, 15_000);
+
+  it("is unrestricted after an unrestricted handoff ends", async () => {
+    const h = thread();
+    await h.handoff();
+    await settle();
+    expect(await leftBehind(h)).toEqual(free);
+  }, 15_000);
+
+  it("is restricted after a restricted participant's typed turn", async () => {
+    const h = thread({ participants: ["user"] });
+    await h.typed();
+    await settle();
+    expect(await leftBehind(h)).toEqual(limited);
+  }, 15_000);
+
+  it("follows the later turn: restricted, then an ordinary one", async () => {
+    const h = thread();
+    await h.handoff({ restricted: true });
+    await h.typed();
+    await settle();
+    expect(await leftBehind(h)).toEqual(free);
+  }, 15_000);
+
+  it("follows the later turn: ordinary, then a restricted one", async () => {
+    const h = thread();
+    await h.typed();
+    await h.handoff({ restricted: true });
+    await settle();
+    expect(await leftBehind(h)).toEqual(limited);
+  }, 15_000);
+
+  it("keeps the origin of the turn that wrote it when the next one starts first", async () => {
+    const h = thread();
+    await h.handoff({ restricted: true });
+    await settle();
+    h.bridge.write(WAKE.replace(/```\n$/, ""));
+    await settle();
+    await h.typed();
+    await later(() => expect(h.store.listWakesByChannel("discord", "thread")[0]?.restricted).toBe(true));
+  }, 15_000);
+
+  it.each([[true, limited], [false, free]])("survives a re-attach after a handoff (restricted: %s)", async (restricted, allowed) => {
+    const h = thread();
+    await h.handoff({ restricted });
+    await h.router.disposeAll();
+    h.bridge.slot = 6;
+    h.router.rebindRetainedSlot(h.store.get(h.record.id)!, { slot: 6, alive: true, outputAckedThrough: h.bridge.acked,
+      session: { agentId: "fixture", acpSessionId: "acp", threadId: "thread", busy: false, updatedUtc: h.now } } as any,
+      "local");
+    await settle();
+    expect(await leftBehind(h)).toEqual(allowed);
+  }, 15_000);
+
+  it("is restricted on a re-attached agent whose turn was never recorded", async () => {
+    const h = thread({ acpSessionId: "acp" });
+    h.rebind();
+    await settle();
+    expect(await leftBehind(h)).toEqual(limited);
+  }, 15_000);
+});
+
+describe("an agent stuck repeating itself (#1422)", () => {
+  const piece = "again and again. ";
+  const notices = (h: ReturnType<typeof thread>) => h.posted.filter(text => text.includes("stuck repeating"));
+
+  it("is stopped during a typed turn", async () => {
+    const h = thread();
+    h.bridge.reply = Array(20).fill(piece);
+    await h.typed();
+    expect(notices(h)).toHaveLength(1);
+    expect(h.bridge.cancels).toBe(1);
+  }, 15_000);
+
+  it("is stopped between turns, with the same notice", async () => {
+    const h = thread();
+    await h.handoff();
+    await settle();
+    const before = h.posted.length;
+    for (let count = 0; count < 600; count += 1) h.bridge.write(piece);
+    await later(() => expect(notices(h)).toHaveLength(1));
+    await settle(500);
+    expect(h.bridge.cancels).toBe(1);
+    // What it wrote before the guard tripped, then the notice, and nothing after.
+    expect(h.messages().slice(before)).toEqual([piece.repeat(11).trim(), notices(h)[0]!.trim()]);
+  }, 15_000);
+});
+
+describe("acknowledging between-turns output at shutdown (#1422)", () => {
+  it("leaves it unacknowledged when it could not be posted", async () => {
+    const h = thread({ acpSessionId: "acp" });
+    h.rebind();
+    await settle();
+    const last = h.bridge.write("Half a thought");
+    await settle();
+    h.adapter.sendMessage.mockRejectedValue(new Error("Discord is unavailable"));
+    await h.router.disposeAll();
+    // Longer than the acknowledgement timer.
+    await settle(2_300);
+    expect(h.bridge.acked).toBeLessThan(last);
   }, 15_000);
 });

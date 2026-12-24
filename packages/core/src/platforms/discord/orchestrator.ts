@@ -547,6 +547,7 @@ import {
 } from "../../core/vision/ollama-image-inspector.js";
 import { splitForFlush } from "../../core/stream-flush.js";
 import { FenceStream, type CompletedFence } from "../../core/fence-stream.js";
+import { RunawayOutputGuard } from "../../core/runaway-output.js";
 import { SerialQueue } from "../../core/serial-queue.js";
 import { CardResultVault, type ClaimedCardResult } from "../../core/card-result-vault.js";
 import { StreamingPanel } from "../../core/streaming-panel.js";
@@ -4340,16 +4341,7 @@ export class Orchestrator {
     const RETRY_MARKER = "— 🔁 retried — output above may repeat —";
     const RETRY_REGEX = /response was interrupted.*retrying/i;
     let postedRetryNotice = false;
-    // Repeated long chunks are a stronger loop signal than short tokens.
-    const LOOP_THRESHOLD_SHORT = 12; // for chunks <= 40 chars
-    const LOOP_THRESHOLD_LONG = 4; // for longer chunks
-    const LOOP_SHORT_MAX = 40;
-    let loopChunk: string | null = null;
-    let loopCount = 0;
-    let loopAborted = false;
-    // Blank chunks bypass the trimmed-text repeat counter; track them separately.
-    const WHITESPACE_RUN_THRESHOLD = 30;
-    let whitespaceRun = 0;
+    const runaway = new RunawayOutputGuard();
     const noteRetry = async () => {
       this.assertQueueFence(queueFence);
       if (postedRetryNotice) return;
@@ -4394,6 +4386,10 @@ export class Orchestrator {
     this.resetTurnAuthors(record.channelRef);
     const turnAuthors = msg.authors ?? (msg.authorId ? [{ id: msg.authorId, name: msg.authorName ?? null }] : undefined);
     const authorsEntry = turnAuthors ? this.setTurnAuthors(record.channelRef, turnAuthors) : undefined;
+    // Who this turn runs for, kept for what its agent writes after it.
+    const turnOrigin: DispatchSpec = humanAttempt?.spec ?? { id: liveMarkerId, target: channel.id, prompt: "",
+      session: "live", kind: "parked", createdUtc: new Date().toISOString(),
+      ...(turnAuthors ? { authors: turnAuthors } : {}) };
     /** Output after the turn ended puts its card back to Working, then Done once quiet. */
     const noteResumedActivity = (): void => {
       if (!turnFinalized || statusCardSettled) return;
@@ -4519,67 +4515,23 @@ export class Orchestrator {
               postedRetryNotice = false; // allow future retries to notify again
             }
             // Runaway-loop check (cheap; runs before buffering).
-            if (!loopAborted) {
-              const trimmed = event.text.trim();
-              if (trimmed) {
-                whitespaceRun = 0;
-                if (trimmed === loopChunk) {
-                  loopCount += 1;
-                } else {
-                  loopChunk = trimmed;
-                  loopCount = 1;
-                }
-              } else {
-                // pure-whitespace chunk: track separately so a runaway
-                // newline loop still trips the canary.
-                whitespaceRun += 1;
+            const stuck = runaway.feed(event.text);
+            if (stuck) {
+              this.logger.warn({ session: record.id, ...stuck.detail },
+                "runaway agent output detected; cancelling turn");
+              try {
+                await activeRuntime.cancel();
+              } catch (err) {
+                this.logger.warn({ err }, "cancel after loop failed");
               }
-              const repeatThreshold =
-                loopChunk && loopChunk.length <= LOOP_SHORT_MAX
-                  ? LOOP_THRESHOLD_SHORT
-                  : LOOP_THRESHOLD_LONG;
-              const repeatTripped =
-                loopChunk !== null && loopCount >= repeatThreshold;
-              const whitespaceTripped =
-                whitespaceRun >= WHITESPACE_RUN_THRESHOLD;
-              if (repeatTripped || whitespaceTripped) {
-                loopAborted = true;
-                const reason = whitespaceTripped
-                  ? "whitespace"
-                  : "repeated chunk";
-                this.logger.warn(
-                  {
-                    session: record.id,
-                    reason,
-                    chunkLen: loopChunk?.length ?? 0,
-                    chunkPreview: loopChunk?.slice(0, 80),
-                    repeats: loopCount,
-                    whitespaceRun,
-                  },
-                  "runaway agent output detected; cancelling turn"
-                );
-                try {
-                  await activeRuntime.cancel();
-                } catch (err) {
-                  this.logger.warn({ err }, "cancel after loop failed");
-                }
-                try {
-                  await flushChunks();
-                  const notice = whitespaceTripped
-                    ? "⚠️ Agent got stuck emitting blank output — turn cancelled. Try rephrasing."
-                    : (() => {
-                        const c = loopChunk ?? "";
-                        const preview =
-                          c.length > 80 ? `${c.slice(0, 77)}...` : c;
-                        return `⚠️ Agent got stuck repeating the same output (\`${preview}\`) — turn cancelled. Try rephrasing.`;
-                      })();
-                  await this.adapter.sendMessage(channel, notice);
-                  textSent = true;
-                } catch (err) {
-                  this.logger.warn({ err }, "loop notice send failed");
-                }
-                return;
+              try {
+                await flushChunks();
+                await this.adapter.sendMessage(channel, stuck.notice);
+                textSent = true;
+              } catch (err) {
+                this.logger.warn({ err }, "loop notice send failed");
               }
+              return;
             }
             totalAgentChars += event.text.length;
             if (voiceConsoleSpeech) {
@@ -4915,6 +4867,7 @@ export class Orchestrator {
           binding: { agentId: described.agent.value, location: described.location.value, account: described.agent.value, sessionId: record.id } });
         result = await raceWithTimeout(
           activeRuntime.prompt(promptText, promptAttachments, {
+            origin: turnOrigin,
             submissionEvidence,
             ...(humanAttempt ? {
               onRemoteRecovery: (binding: import("../../agents/agent-runtime.js").RemoteRecoveryDelegation) => {
@@ -4961,7 +4914,7 @@ export class Orchestrator {
           acpUsageReceived = false;
           activeRuntime.onEvent(eventHandler, noteResumedActivity);
           result = await raceWithTimeout(
-          activeRuntime.prompt(promptText, promptAttachments),
+          activeRuntime.prompt(promptText, promptAttachments, { origin: turnOrigin }),
           timeoutMs,
           () => activeRuntime.lastActivityAtMs,
         );
@@ -4975,7 +4928,7 @@ export class Orchestrator {
           acpUsageReceived = false;
           activeRuntime.onEvent(eventHandler, noteResumedActivity);
           result = await raceWithTimeout(
-          activeRuntime.prompt(promptText, promptAttachments),
+          activeRuntime.prompt(promptText, promptAttachments, { origin: turnOrigin }),
           timeoutMs,
           () => activeRuntime.lastActivityAtMs,
         );
@@ -6161,6 +6114,7 @@ export class Orchestrator {
       // Provider-generated ACP ids do not encode isolation; retain its scope
       // in the recovery directive. Rung 1 continues the same live session.
       const promptOptions = { ...(opts.jsonSchema ? { jsonSchema: opts.jsonSchema } : {}),
+        ...(opts.origin ? { origin: opts.origin } : {}),
         ...(submissionEvidence ? { submissionEvidence } : {}),
         ...(opts.lifecycle?.onRemoteRecovery
           ? {
@@ -11144,6 +11098,7 @@ export class Orchestrator {
       try {
         result = await this.injectTurn(record, promptForExecution, {
           session: effectiveSession,
+          origin: spec,
           // A started turn resumes with its own words.
           ...(spec.agentCommand && !isResume ? { agentCommand: spec.prompt } : {}),
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
@@ -20524,45 +20479,86 @@ export class Orchestrator {
     const channel: ChannelRef = { platform: record.platform, id: record.channelRef,
       ...(record.parentRef ? { parentId: record.parentRef } : {}) };
     const logger = this.logger.child({ thread: record.channelRef });
+    let unposted = 0;
     // A send left to throw inside the renderer is an unhandled rejection.
-    const failed = (err: unknown) => logger.warn({ err }, "between-turns output was not posted");
+    const failed = (err: unknown) => {
+      unposted += 1;
+      logger.warn({ err }, "between-turns output was not posted");
+    };
+    let sessionId = record.acpSessionId;
     let renderer: StreamingMessageRenderer | undefined;
     let earlier: Promise<void> = Promise.resolve();
     let quiet: NodeJS.Timeout | undefined;
     let fences = 0;
-    const end = (): Promise<void> => {
-      clearTimeout(quiet);
+    let runaway = new RunawayOutputGuard();
+    let stuck = false;
+    const close = (): Promise<void> => {
       if (renderer) earlier = renderer.finalize().catch(failed);
       renderer = undefined;
       return earlier;
     };
+    const open = (): StreamingMessageRenderer => {
+      const before = earlier;
+      // Read now: these words answer this turn, whatever has started by the time they post.
+      // Unknown means restricted.
+      const turnOrigin = this.store.turnOrigin(sessionId) ?? { id: "unknown-turn", target: channel.id,
+        prompt: "", session: "live", kind: "parked", createdUtc: new Date().toISOString(), restricted: true };
+      return new StreamingMessageRenderer(
+        async text => { await before; await this.adapter.sendMessage(channel, text).catch(failed); },
+        { logger, handleFence: async (fence, notice) => {
+          await before;
+          const cwd = this.router.describeConfig(this.store.get(record.id) ?? record).cwd.value;
+          await this.emitClosedFence(channel, fence, ++fences, { preferredRoot: cwd, notice, turnOrigin }).catch(failed);
+          return true;
+        } });
+    };
+    const quietened = (): void => {
+      void close();
+      stuck = false;
+      runaway = new RunawayOutputGuard();
+    };
+    /** Nothing marks the end of this text, so a quiet minute does. */
+    const waitForQuiet = (): void => {
+      clearTimeout(quiet);
+      quiet = setTimeout(quietened, BETWEEN_TURNS_QUIET_MS);
+      quiet.unref?.();
+    };
     return {
-      end,
+      turnStarted: (session, origin) => {
+        clearTimeout(quiet);
+        quietened();
+        sessionId = session;
+        if (origin) this.store.saveTurnOrigin(session, origin);
+      },
+      end: () => {
+        clearTimeout(quiet);
+        const before = unposted;
+        return close().then(() => unposted === before);
+      },
       feed: (event, late) => {
         if (event.kind === "tool-start") void renderer?.flush();
         if (event.kind === "agent-file") {
-          void end();
+          void close();
           earlier = earlier.then(() => this.sendAgentFile(channel, event)).catch(failed);
         }
         if (event.kind !== "agent-text") return;
+        waitForQuiet();
+        // Cancelled as stuck: the rest of the same burst is the same loop.
+        if (stuck) return;
+        const loop = runaway.feed(event.text);
+        if (loop) {
+          stuck = true;
+          logger.warn(loop.detail, "runaway agent output detected between turns; cancelling");
+          void close();
+          earlier = earlier.then(async () => { await this.adapter.sendMessage(channel, loop.notice); }).catch(failed);
+          return true;
+        }
         if (!renderer) {
           if (!event.text.trim()) return;
-          const before = earlier;
-          renderer = new StreamingMessageRenderer(
-            async text => { await before; await this.adapter.sendMessage(channel, text).catch(failed); },
-            { logger, handleFence: async (fence, notice) => {
-              await before;
-              const cwd = this.router.describeConfig(this.store.get(record.id) ?? record).cwd.value;
-              await this.emitClosedFence(channel, fence, ++fences, { preferredRoot: cwd, notice }).catch(failed);
-              return true;
-            } });
+          renderer = open();
           if (late) renderer.feed("Late output from an earlier turn:\n\n");
         }
         renderer.feed(event.text);
-        // Nothing marks the end of this text, so a quiet minute does.
-        clearTimeout(quiet);
-        quiet = setTimeout(() => { void end(); }, BETWEEN_TURNS_QUIET_MS);
-        quiet.unref?.();
       },
     };
   }

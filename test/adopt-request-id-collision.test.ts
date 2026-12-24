@@ -40,7 +40,7 @@ function setup(afterSeq = 0) {
     profile: { id: "fixture", classifyError: () => ({ agentId: "fixture", errorKind: "invalid_request" }) } as AgentAdapter,
     logger: pino({ level: "silent" }), permissionPolicy: permission,
     spawnFn: () => { throw new Error("adoption must not spawn"); },
-    betweenTurns: { feed: event => { between.push(event); }, end: async () => {} },
+    betweenTurns: { feed: event => { between.push(event); }, end: async () => true, turnStarted: () => {} },
   });
   runtime.onEvent(event => { events.push(event); });
   runtime.attachRecovery(child, "same-acp", undefined, undefined, { busy: false });

@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { adoptedAcpStream } from "./adopted-acp-stream.js";
 import { buildRecoveryDirective, runBoundedRecovery } from "../core/recovery-directive.js";
 import { newSubmissionEvidence, observeClaudeSubmission, observePromptWrites, type SubmissionEvidence } from "./submission-evidence.js";
+import type { DispatchSpec } from "../core/dispatch/types.js";
 import {
   negotiateReauth,
   ReauthParked,
@@ -96,10 +97,14 @@ export type BridgeHealthSource = Pick<ReturnType<typeof makeMux>, "sendCmd">;
 
 /** Takes the text and files an agent writes while no turn is running (#1422). */
 export interface BetweenTurnsOutput {
-  /** `late`: it belongs to a turn that timed out. A tool start only flushes. */
-  feed(event: AgentEvent, late: boolean): void;
-  /** Post what is buffered; the next feed starts a new message. */
-  end(): Promise<void>;
+  /** `late`: it belongs to a turn that timed out. A tool start only flushes.
+   *  True means the agent is stuck repeating itself and should be cancelled. */
+  feed(event: AgentEvent, late: boolean): boolean | void;
+  /** A turn takes over the agent's output: post what is buffered. `origin` is that
+   *  turn's dispatch, which limits what text it leaves behind may do. */
+  turnStarted(sessionId: string, origin?: DispatchSpec): void;
+  /** Post what is buffered. False if some of it could not be posted. */
+  end(): Promise<boolean>;
 }
 
 export interface RemoteRecoveryDelegation {
@@ -120,6 +125,8 @@ interface PromptOptions {
   /** Removes that exact durable binding only when the bridge proves it never
    * observed the prompt request. This is a failed operation, never fail-back. */
   onRemoteRecoveryReleased?: (binding: RemoteRecoveryDelegation) => void | Promise<void>;
+  /** Who asked for this turn, for what its agent writes after it. */
+  origin?: DispatchSpec;
 }
 
 /** Events surfaced from the ACP `session/update` stream. */
@@ -661,6 +668,7 @@ export class AgentRuntime {
     this.sessionInfo = { sessionId, availableModels: [], availableModes: [], ...modes };
     this.promptInFlight = retained?.busy ?? true;
     this.delegatedTurn = retained === undefined;
+    this.betweenTurns?.turnStarted(sessionId);
     if (!retained) this.turn = {};
     else {
       this.turnEnded = true;
@@ -1680,7 +1688,7 @@ export class AgentRuntime {
           if (this.lateTurn !== turn) {
             this.turn = turn;
             this.lateTurn = undefined;
-            void this.betweenTurns?.end();
+            this.betweenTurns?.turnStarted(sid, opts?.origin);
           }
           conn.prompt(params).then(async result => {
             await this.sessionUpdates.idle();
@@ -2434,11 +2442,13 @@ export class AgentRuntime {
   async detach(): Promise<void> {
     this.detached = true;
     this.abortRecovery("connection_closed", "controller detached before prompt submission");
-    const child = this.child as { detach?: (opts?: { acknowledgeRead?: boolean }) => void } | undefined;
-    // With no turn to rebuild, what was read is posted here; the next controller must not repeat it.
-    const between = this.turnEnded && !this.turn;
-    child?.detach?.(between ? { acknowledgeRead: true } : undefined);
-    if (between) await this.flushBetweenTurns();
+    const child = this.child as
+      { detach?: (opts?: { holdAck?: boolean }) => (() => void) | undefined } | undefined;
+    // With no turn to rebuild, what was read is posted here, and acked only once it is:
+    // the next controller is sent it again after a failed send, and not otherwise.
+    const between = this.betweenTurns !== undefined && this.turnEnded && !this.turn;
+    const acknowledge = child?.detach?.(between ? { holdAck: true } : undefined);
+    if (between && await this.flushBetweenTurns()) acknowledge?.();
     this.transportConnection?.close();
     this.transportConnection = undefined;
     this.connection = undefined;
@@ -2525,12 +2535,12 @@ export class AgentRuntime {
   }
 
   /** Post what arrived between turns, before the next message or letting the agent go. */
-  private async flushBetweenTurns(): Promise<void> {
-    if (!this.betweenTurns || !this.turnEnded || this.turn) return;
+  private async flushBetweenTurns(): Promise<boolean> {
+    if (!this.betweenTurns || !this.turnEnded || this.turn) return false;
     // Frames the bridge has just replayed may still be on their way to the queue.
     await new Promise<void>(resolve => setImmediate(resolve));
     await this.sessionUpdates.idle();
-    await this.betweenTurns.end();
+    return this.betweenTurns.end();
   }
 
   private async emit(event: AgentEvent): Promise<void> {
@@ -2538,7 +2548,9 @@ export class AgentRuntime {
     if (this.betweenTurns && this.turnEnded && !this.turn) {
       const late = this.lateTurn !== undefined;
       if (event.kind === "agent-text" || event.kind === "agent-file") {
-        this.betweenTurns.feed(event, late);
+        if (this.betweenTurns.feed(event, late)) {
+          void this.cancel().catch(err => this.logger.warn({ err }, "cancel after loop failed"));
+        }
         this.onResumedOutput?.();
         return;
       }

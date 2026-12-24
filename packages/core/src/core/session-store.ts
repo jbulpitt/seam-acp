@@ -123,6 +123,11 @@ CREATE TABLE IF NOT EXISTS agy_identity_restore (
   after_json TEXT NOT NULL,
   rebuild_required INTEGER NOT NULL DEFAULT 0
 );
+-- The dispatch of the latest turn on each ACP session (#1422).
+CREATE TABLE IF NOT EXISTS turn_origins (
+  acp_session_id TEXT PRIMARY KEY,
+  spec_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   id              TEXT PRIMARY KEY,
   platform        TEXT NOT NULL,
@@ -2787,6 +2792,19 @@ export class SessionStore {
         .run(input.createdUtc, input.messageId);
       return message;
     })();
+  }
+
+  /** Who asked for the latest turn on this session, kept so it survives a restart. */
+  saveTurnOrigin(acpSessionId: string, spec: DispatchSpec): void {
+    this.db.prepare(`INSERT INTO turn_origins (acp_session_id, spec_json) VALUES (?, ?)
+      ON CONFLICT(acp_session_id) DO UPDATE SET spec_json=excluded.spec_json`)
+      .run(acpSessionId, JSON.stringify({ ...spec, prompt: "" }));
+  }
+
+  turnOrigin(acpSessionId: string): DispatchSpec | undefined {
+    const row = this.db.prepare("SELECT spec_json FROM turn_origins WHERE acp_session_id=?")
+      .get(acpSessionId) as { spec_json: string } | undefined;
+    return row && JSON.parse(row.spec_json) as DispatchSpec;
   }
 
   getInbound(messageId: string): InboundAdmission | null {

@@ -6,7 +6,7 @@ import path from "node:path";
 import { pino } from "pino";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
-import { AgentRuntime, type AgentEvent } from "../packages/core/src/agents/agent-runtime.js";
+import { AgentRuntime, type AgentEvent, type BetweenTurnsOutput } from "../packages/core/src/agents/agent-runtime.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
@@ -76,14 +76,14 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 const settle = () => new Promise(resolve => setTimeout(resolve, 50));
 const heading = "Late output from an earlier turn:";
 
-function adopt(retained: { busy: boolean } | undefined) {
+function adopt(retained: { busy: boolean } | undefined, betweenTurns: BetweenTurnsOutput) {
   const mux = makeMux({ id: "late-output" });
   const bridge = new Bridge();
   mux.attach(bridge as never);
   const child = mux.adopt(slot, { allowAppTraffic: true, afterSeq: 10 });
   const runtime = new AgentRuntime({ profile: { id: "fixture" } as AgentAdapter,
     logger: pino({ level: "silent" }) as any, spawnFn: () => { throw new Error("must not spawn"); },
-    bridgeHealth: { sendCmd: mux.sendCmd } });
+    bridgeHealth: { sendCmd: mux.sendCmd }, betweenTurns });
   runtime.attachRecovery(child, "acp", undefined, Date.now(), retained);
   cleanups.push(() => runtime.releaseRecovery());
   return { runtime, bridge };
@@ -104,7 +104,10 @@ function thread(retained: { busy: boolean }) {
     sessionRecordId: record.id, authorId: "user", authorName: "User", text: "NEXT MESSAGE", attachments: [],
     createdUtc: now });
   store.claimInbound("1", 0, now);
-  const { runtime, bridge } = adopt(retained);
+  // The orchestrator's own poster, which needs the orchestrator built first.
+  let poster: BetweenTurnsOutput;
+  const { runtime, bridge } = adopt(retained, { feed: (event, late) => poster.feed(event, late), end: () => poster.end(),
+    turnStarted: (session, origin) => poster?.turnStarted(session, origin) });
   const router = testSessionRouter({ listProfiles: () => [], getProfile: () => undefined,
     describeConfig: () => ({ agent: { value: "codex" }, model: { value: "test" }, role: { value: null },
       disableThreadPrefix: { value: false }, effort: { value: null }, cwd: { value: dir },
@@ -123,6 +126,7 @@ function thread(retained: { busy: boolean }) {
     config: { DATA_DIR: dir, REPOS_ROOT: dir, ATTACH_ROOTS: [], TURN_TIMEOUT_SECONDS: 60, DEFAULT_MODEL: "test",
       REPO_EMOJIS: new Map(), SEAM_TURN_RESUME_ENABLED: true, channelPresets: new Map(),
       threadPresets: new Map() } as any });
+  poster = (orch as any).betweenTurnsOutput(record);
   const send = () => (orch as any).handleIncomingMessageInner({ messageId: "1",
     channel: { platform: "discord", id: "worker" }, authorId: "user", authorIsBot: false,
     text: "NEXT MESSAGE" }) as Promise<void>;
@@ -135,7 +139,8 @@ describe("output an earlier turn left unread on a retained agent (#1413)", () =>
   it("is posted on its own, ahead of the next reply", async () => {
     const h = thread({ busy: false });
     await h.send();
-    expect(h.posted).toEqual([`${heading}\n\nLate line.`, "New reply."]);
+    // Nothing timed out, so it carries no heading.
+    expect(h.posted).toEqual(["Late line.", "New reply."]);
   });
 
   it("is posted as it arrives while the earlier turn still runs, under one heading", async () => {
@@ -167,8 +172,8 @@ describe("output an earlier turn left unread on a retained agent (#1413)", () =>
     const h = thread({ busy: false });
     await h.dispatch();
     const text = h.posted.map(message => message.trim());
-    expect(text.filter(message => message.startsWith(heading))).toEqual([`${heading}\n\nLate line.`]);
-    expect(text.indexOf(`${heading}\n\nLate line.`)).toBeLessThan(text.indexOf("New reply."));
+    expect(text.indexOf("Late line.")).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf("Late line.")).toBeLessThan(text.indexOf("New reply."));
     expect(text.filter(message => message.includes("Late line."))).toHaveLength(1);
   });
 
@@ -182,26 +187,42 @@ describe("output an earlier turn left unread on a retained agent (#1413)", () =>
     expect(h.posted).toEqual([`${heading}\n\nLate line.\n\nSecond line.`]);
   });
 
-  it("is kept until a message is waiting when nobody was listening", async () => {
-    const h = adopt({ busy: false });
-    await settle();
+  it("reaches the poster before the next message is sent, and the reply does not", async () => {
     const got: string[] = [];
+    const h = adopt({ busy: false }, { feed: (event, late) => { if (event.kind === "agent-text") got.push(`between ${late}: ${event.text}`); },
+      end: async () => { got.push("end"); return true; }, turnStarted: () => {} });
+    await settle();
+    expect(got).toEqual(["between false: Late line.\n\n"]);
     h.runtime.onEvent((event: AgentEvent) => { if (event.kind === "agent-text") got.push(`reply: ${event.text}`); });
-    h.runtime.postEarlierOutputTo({ feed: text => got.push(`late: ${text}`), end: async () => { got.push("end"); } });
     await h.runtime.prompt("Next message");
     await h.runtime.idle();
-    expect(got).toEqual(["late: Late line.\n\n", "end", "reply: New reply."]);
+    expect(got.filter(line => line !== "end")).toEqual(["between false: Late line.\n\n", "reply: New reply."]);
+    expect(got.indexOf("end")).toBeLessThan(got.indexOf("reply: New reply."));
   });
 
-  it("does not hold back a live turn that was reattached", async () => {
-    const h = adopt(undefined);
+  it("marks text late only until the turn that was given up on ends", async () => {
     const got: string[] = [];
+    const h = adopt({ busy: true }, { feed: (event, late) => { if (event.kind === "agent-text") got.push(`${late}: ${event.text}`); },
+      end: async () => true, turnStarted: () => {} });
+    await settle();
+    h.bridge.finishRetained();
+    await settle();
+    h.bridge.write("On its own.");
+    await settle();
+    expect(got).toEqual(["true: Late line.\n\n", "false: On its own."]);
+  });
+
+  it("is the reply while a reattached turn is live, and between turns once it is released", async () => {
+    const got: string[] = [];
+    const h = adopt(undefined, { feed: event => { if (event.kind === "agent-text") got.push(`between: ${event.text}`); },
+      end: async () => true, turnStarted: () => {} });
     h.runtime.onEvent((event: AgentEvent) => { if (event.kind === "agent-text") got.push(`reply: ${event.text}`); });
-    // Optional so that this guard also runs against code without the method.
-    h.runtime.postEarlierOutputTo?.({ feed: text => got.push(`late: ${text}`), end: async () => {} });
     await settle();
     h.bridge.write("Still this turn.");
     await settle();
-    expect(got).toEqual(["reply: Late line.\n\n", "reply: Still this turn."]);
+    h.runtime.releaseRecovery(true);
+    h.bridge.write("After it.");
+    await settle();
+    expect(got).toEqual(["reply: Late line.\n\n", "reply: Still this turn.", "between: After it."]);
   });
 });

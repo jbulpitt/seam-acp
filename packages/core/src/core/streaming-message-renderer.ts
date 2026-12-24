@@ -75,12 +75,14 @@ const DEFAULT_FENCE_BUFFER_CEILING = 16_000;
 
 export class StreamingMessageRenderer {
   private readonly fenceStream = new FenceStream();
-  private textBuffer = "";
+  /** Unsent text, oldest first. Each commit ends a part, and work queued before
+   *  that commit reads no further, so later text cannot be sent ahead of it. */
+  private parts = [""];
   // Serialize every drain. maybeFlush(), the idle timer, fence boundaries, and
   // finalize all trigger drains; without this they could run concurrently, each
-  // reassigning `textBuffer` and issuing an independent send whose delivery
-  // order isn't guaranteed — reordering output. Enqueueing is synchronous, so
-  // drains (and their sends) run strictly in call order.
+  // issuing an independent send whose delivery order isn't guaranteed —
+  // reordering output. Enqueueing is synchronous, so drains (and their sends)
+  // run strictly in call order.
   private readonly flushQueue = new SerialQueue();
   private stopped = false;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -136,7 +138,7 @@ export class StreamingMessageRenderer {
   stop(): void {
     this.stopped = true;
     this.finalized = true;
-    this.textBuffer = "";
+    this.parts = [""];
     this.cancelIdleTimer();
   }
 
@@ -176,7 +178,7 @@ export class StreamingMessageRenderer {
     for (const seg of result.segments) {
       if (seg.kind === "prose") {
         if (seg.text) {
-          this.textBuffer += seg.text;
+          this.append(seg.text);
           this.maybeFlush();
           this.armIdleFlush();
         }
@@ -224,7 +226,7 @@ export class StreamingMessageRenderer {
     const tail = this.fenceStream.flush();
     for (const seg of tail.segments) {
       if (seg.kind === "prose") {
-        if (seg.text) this.textBuffer += seg.text;
+        if (seg.text) this.append(seg.text);
       } else if (seg.kind === "fence-open") {
         // Shouldn't appear in flush output, but handle defensively.
         void this.commitBuffer();
@@ -288,7 +290,7 @@ export class StreamingMessageRenderer {
         rest = split?.send ? split.keep : rest.slice(next.length);
       }
     } catch (err) {
-      if (!this.stopped) this.textBuffer = rest + this.textBuffer;
+      if (!this.stopped) this.parts[0] = rest + this.parts[0];
       throw err;
     }
   }
@@ -315,8 +317,8 @@ export class StreamingMessageRenderer {
   }
 
   private async drainBufferInner(force: boolean, allowUnsafeCut = false): Promise<void> {
-    while (this.textBuffer && !this.stopped) {
-      const buffered = this.textBuffer;
+    while (this.parts[0] && !this.stopped) {
+      const buffered = this.parts[0];
       const split = splitForFlush(buffered, {
         maxLen: this.hardMax,
         softMin: this.softMin,
@@ -326,12 +328,12 @@ export class StreamingMessageRenderer {
       if (!split) return;
       // Keep the pending prefix locally so a fence commit cannot send it twice.
       const pending = buffered.slice(0, buffered.length - split.keep.length);
-      this.textBuffer = split.keep;
+      this.parts[0] = split.keep;
       if (split.send) {
         try {
           await this.sendText(split.send);
         } catch (err) {
-          if (!this.stopped) this.textBuffer = pending + this.textBuffer;
+          if (!this.stopped) this.parts[0] = pending + this.parts[0];
           throw err;
         }
       }
@@ -339,21 +341,30 @@ export class StreamingMessageRenderer {
     }
   }
 
-  /** Send everything buffered so far, taken now rather than when the queue
-   *  reaches it: prose fed after this call (e.g. after the fence) must not
-   *  join it. */
+  /** End the current part here and send what is left of it. Text fed after this
+   *  call (e.g. after a fence) starts the next part. */
   private commitBuffer(): Promise<void> {
-    const text = this.textBuffer;
-    this.textBuffer = "";
-    return this.flushQueue.run(() => this.sendBounded(text));
+    this.parts.push("");
+    return this.flushQueue.run(async () => {
+      if (!this.stopped) await this.sendBounded(this.parts.shift()!);
+    });
   }
 
   private drainBuffer(force: boolean, allowUnsafeCut = false): Promise<void> {
     return this.flushQueue.run(() => this.drainBufferInner(force, allowUnsafeCut));
   }
 
+  private append(text: string): void {
+    this.parts[this.parts.length - 1] += text;
+  }
+
+  /** The part still being fed. */
+  private get openPart(): string {
+    return this.parts[this.parts.length - 1]!;
+  }
+
   private maybeFlush(): void {
-    if (this.textBuffer.length >= this.hardMax) {
+    if (this.openPart.length >= this.hardMax) {
       void this.drainBuffer(true);
       return;
     }
@@ -369,12 +380,12 @@ export class StreamingMessageRenderer {
 
   private armIdleFlush(): void {
     this.cancelIdleTimer();
-    if (!this.textBuffer) return;
+    if (!this.openPart) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
       // Idle for idleFlushMs — any open markdown link is probably never going to
       // close. Allow unsafe cuts so we don't strand the buffer.
-      if (this.textBuffer) void this.drainBuffer(true, true);
+      if (this.openPart) void this.drainBuffer(true, true);
     }, this.idleFlushMs);
     // Don't let a pending idle flush keep the process alive; finalize() clears it
     // in the normal path anyway.

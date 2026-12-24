@@ -66,6 +66,8 @@ interface SessionActionServices {
     stats: PremiumCompactionResult["stats"]; analysisExecutor: PremiumCompactionResult["analysisExecutor"];
   }>;
   adoptMigration: RuntimeTransition["adoptMigratedSession"];
+  /** Runs `attach` once no turn is left on the thread. */
+  afterTurns<T>(record: SessionRecord, newSessionId: string, attach: () => Promise<T>, ifRestarted?: string): Promise<T>;
 }
 
 export interface SessionBrowserCapabilities {
@@ -194,7 +196,8 @@ export class SessionActions {
     });
     if (!built) throw new Error("Nothing to compact (empty transcript or no summarizer model).");
     const newId = await this.seedThread(cwd, built.seed);
-    const attachment = await this.attachCompacted({ sourceId: sessionId, newId, observedAtStart, intent: "attach" });
+    const attachment = await services.afterTurns(record, newId,
+      () => this.attachCompacted({ sourceId: sessionId, newId, observedAtStart, intent: "attach" }));
     return { newId, attachment, keptTurns: built.keptTurns, summarizedTurns: built.summarizedTurns, pinnedCount: built.pinnedCount };
   }
 
@@ -279,16 +282,19 @@ export class SessionActions {
     const startCwd = router.describeConfig(store.get(record.id) ?? record).cwd.value;
     return this.summarize(sessionId, "import", targetCwd, async (summary) => {
       const newSessionId = await this.seedThread(targetCwd, summary);
-      assertConversationFits(router, store.get(record.id) ?? record,
-        { agent: binding.agentId, location: binding.location, cwd: startCwd }, newSessionId);
-      await router.invalidate(record.id);
-      const current = store.get(record.id) ?? record;
-      const importedCfg = store.readConfig(current);
-      importedCfg.sessionCwdExplicit = true;
-      store.upsert({
-        ...current, repoPath: targetCwd, acpSessionId: newSessionId,
-        configJson: store.writeConfig(importedCfg), updatedUtc: new Date().toISOString(),
-      }, { source: "SessionActions.import", cause: "attach imported provider session" });
+      await this.deps.services.afterTurns(record, newSessionId, async () => {
+        assertConversationFits(router, store.get(record.id) ?? record,
+          { agent: binding.agentId, location: binding.location, cwd: startCwd }, newSessionId);
+        await router.invalidate(record.id);
+        const current = store.get(record.id) ?? record;
+        const importedCfg = store.readConfig(current);
+        importedCfg.sessionCwdExplicit = true;
+        store.upsert({
+          ...current, repoPath: targetCwd, acpSessionId: newSessionId,
+          configJson: store.writeConfig(importedCfg), updatedUtc: new Date().toISOString(),
+        }, { source: "SessionActions.import", cause: "attach imported provider session" });
+      // The session is in the import's folder, which the thread's session list may not show.
+      }, "Run Import again after the restart.");
       await complete(newSessionId);
     }, failed, compactionModel);
   }

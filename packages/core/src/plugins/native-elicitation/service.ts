@@ -4,7 +4,7 @@ import type { DispatchSpec } from "../../core/dispatch/types.js";
 import { SECRET_TTL_MS } from "../../core/thread-secrets.js";
 import type { ChatAdapter, ComponentEvent, ElicitationCardPost } from "../../platforms/chat-adapter.js";
 import {
-  ANSWER_MAX_LENGTH, FORM_TTL_MS, NATIVE_ELICITATION_PREFIX, NATIVE_ELICITATION_DISPATCH_PREFIX, requestSchema,
+  ANSWER_MAX_LENGTH, CODE_TTL_MS, FORM_TTL_MS, NATIVE_ELICITATION_PREFIX, NATIVE_ELICITATION_DISPATCH_PREFIX, requestSchema,
   type NativeElicitationRequests, type NativeRequest, type RequestOwner, type RequestStatus,
 } from "./requests.js";
 
@@ -15,6 +15,23 @@ const titles: Record<RequestStatus, string> = {
   cancelled: "Request cancelled",
   expired: "Request expired",
 };
+
+const TOKEN_OR_KEY = /api[ _-]?key|access[ _-]?token|private[ _-]?key/iu;
+const CODE_OR_SETUP_KEY = /one[ _-]?time[ _-]?(?:code|pass|pin)|otp(?![a-z])|2fa|mfa|two[ _-]?factor|(?:verification|login|sign[ _-]?in)[ _-]?code|setup[ _-]?key|authenticator/iu;
+
+/** Tokens and keys are refused everywhere; logins only where `loginsAllowed` is false. */
+function refusal(form: { reason: string; fields: NativeRequest["fields"] }, loginsAllowed: boolean): string | undefined {
+  const texts = [["", form.reason], ...form.fields.map(field => [field.name, field.label])] as [string, string][];
+  if (texts.some(([name, label]) => TOKEN_OR_KEY.test(name) || TOKEN_OR_KEY.test(label))) {
+    return "Use the provider's sign-in or the credential store for tokens and keys.";
+  }
+  const login = form.fields.some(field => field.kind === "password" || field.kind === "code") ||
+    texts.some(([name, label]) => CODE_OR_SETUP_KEY.test(name) || CODE_OR_SETUP_KEY.test(label) ||
+      metadataLooksSensitive(name, { type: "string", title: label }));
+  return login && !loginsAllowed
+    ? "Logins can't be asked for here. Use the provider's sign-in or the credential store."
+    : undefined;
+}
 
 function sameOwner(left: RequestOwner, right: RequestOwner): boolean {
   return left.userId === right.userId && left.sessionId === right.sessionId &&
@@ -38,10 +55,12 @@ function card(request: NativeRequest): ElicitationCardPost {
 export interface NativeElicitationPorts {
   requests: NativeElicitationRequests;
   cards: Pick<ChatAdapter, "sendElicitationCard" | "editElicitationCard">;
+  /** Platforms whose private forms may ask for logins. */
+  loginPlatforms: ReadonlySet<string>;
   isCurrent(owner: RequestOwner): boolean;
   writeAnswer(location: string, directory: string, bytes: Buffer, expiresAt: number): Promise<{ path: string }>;
   admit(spec: DispatchSpec, consume: () => void): Promise<void>;
-  warn(message: string): void;
+  warn(message: string, err?: string): void;
   now?: () => number;
 }
 
@@ -58,10 +77,8 @@ export class NativeElicitation {
     if (!parsed.success) {
       throw new Error("Provide a reason and 1–5 uniquely named text fields, with labels up to 45 characters.");
     }
-    if (metadataLooksSensitive("", { type: "string", title: parsed.data.reason }) ||
-        parsed.data.fields.some(field => metadataLooksSensitive(field.name, { type: "string", title: field.label }))) {
-      throw new Error("Use the provider's sign-in or the credential store for credentials.");
-    }
+    const refused = refusal(parsed.data, this.ports.loginPlatforms.has(owner.channel.platform));
+    if (refused) throw new Error(refused);
     if (!this.ports.isCurrent(owner) || !this.ports.cards.sendElicitationCard) {
       throw new Error("The requesting session is unavailable.");
     }
@@ -127,6 +144,7 @@ export class NativeElicitation {
   private async open(request: NativeRequest, event: ComponentEvent): Promise<void> {
     const form = {
       customId: `${NATIVE_ELICITATION_PREFIX}submit:${request.id}`, title: request.reason,
+      note: "What you type is visible on screen.",
       inputs: request.fields.map(field => ({
         id: field.name, label: field.label, style: field.style ?? "short",
         required: field.required ?? true, maxLength: ANSWER_MAX_LENGTH,
@@ -164,7 +182,7 @@ export class NativeElicitation {
 
     this.working.add(request.id);
     try {
-      const expiresAt = this.now() + SECRET_TTL_MS;
+      const expiresAt = this.now() + (request.fields.some(field => field.kind === "code") ? CODE_TTL_MS : SECRET_TTL_MS);
       const bytes = Buffer.from(JSON.stringify(Object.fromEntries(answers)), "utf8");
       const result = await this.ports.writeAnswer(request.location, "native-" + randomUUID(), bytes, expiresAt);
       const current = this.ports.requests.get(request.id);
@@ -174,9 +192,12 @@ export class NativeElicitation {
         return await event.replyEphemeral("This request is closed.");
       }
       await this.finish({ ...current, answer: { path: result.path, expiresAt } }, "answered");
-    } catch {
-      this.ports.warn("Native elicitation answer could not be delivered to its session.");
-      return await event.replyEphemeral("Could not deliver the response. Open the request and try again.");
+    } catch (error) {
+      // The real cause, with anything that was typed taken out.
+      const cause = [...answers.values()].reduce((text, value) => text.split(value).join("[redacted]"),
+        error instanceof Error ? error.message : String(error));
+      this.ports.warn("Native elicitation answer could not be delivered to its session.", cause);
+      return await event.replyEphemeral(`Could not deliver the response (${cause}). Open the request and try again.`);
     } finally {
       this.working.delete(request.id);
     }
@@ -192,6 +213,9 @@ export class NativeElicitation {
         target: request.channel.id, targetPlatform: request.channel.platform,
         correlationId: request.id, responderUserId: request.userId,
         originPrompt: titles[status], prompt: `${titles[status]}. Follow the native elicitation instructions.`,
+        // The person is waiting and a code is short-lived: the answer goes ahead of waiting reports.
+        ...(status === "answered" ? { interrupt: { fresh: false } } : {}),
+        ...(request.restricted ? { restricted: true } : {}),
         createdUtc: new Date(this.now()).toISOString(),
       }, consume);
     } else {
@@ -243,9 +267,12 @@ export class NativeElicitation {
     if (request.answer.expiresAt <= this.now()) {
       return ["The native elicitation response expired. Ask again if the work still needs it."];
     }
+    const keys = request.fields.map(field => `${field.name} (${field.kind ?? "text"})`).join(", ");
     return [
-      `Continue the task for native elicitation ${request.id}. Its response is a JSON object at ${request.answer.path}.`,
-      "Use the response only for the requested task. Keep its values and file path out of chat and logs.",
+      `Continue the task for native elicitation ${request.id}. Its response is a JSON object at ${request.answer.path}, with string values under: ${keys}.`,
+      "Use the response only for the requested task, from inside a script that reads the file. Never print its values, and keep them and the file path out of chat and logs.",
+      ...(request.fields.some(field => field.kind === "code")
+        ? ["It holds a one-time code: use it now. The file is deleted about five minutes after submission."] : []),
     ];
   }
 }

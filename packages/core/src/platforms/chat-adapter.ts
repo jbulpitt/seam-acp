@@ -411,6 +411,8 @@ export interface ChoiceInteraction {
 export interface ComponentForm {
   customId: string;
   title: string;
+  /** Shown above inline inputs; dialogs ignore it. */
+  note?: string;
   inputs: Array<{
     id: string;
     label: string;

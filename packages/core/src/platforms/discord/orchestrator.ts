@@ -1963,28 +1963,36 @@ export class Orchestrator {
       )
     );
     this.adapter.onComponent?.((evt) => {
+      const run = async () => {
+        await this.loadPlugins();
+        const contribution = this.plugins.components.get(evt.customId, evt.kind);
+        if (contribution) {
+          const queueControl = contribution.namespace === QUEUED_BATCH_COMPONENT;
+          const access = queueControl ? Orchestrator.slashAccess("queue")
+            : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
+          const scope = evt.channel.parentId ?? evt.channel.id;
+          const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
+          const platformUsers = queueControl || contribution.platformUsers === true;
+          const refusal = !(platformUsers ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
+            : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
+            : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
+            : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
+          if (refusal) { await evt.replyEphemeral(refusal); return; }
+          await this.plugins.components.dispatch(evt);
+          return;
+        }
+      };
+      // A submitted form is saved before the process exits.
+      if (this.admissionClosed && evt.kind === "modal" &&
+          this.plugins.components.get(evt.customId, evt.kind)?.submitsWhileRestarting) {
+        const saving = run();
+        this.trackContinuation(saving);
+        return saving;
+      }
       // Admission and shutdown tracking cover every persistent contribution.
       return this.runInbound(
         "component",
-        async () => {
-          await this.loadPlugins();
-          const contribution = this.plugins.components.get(evt.customId, evt.kind);
-          if (contribution) {
-            const queueControl = contribution.namespace === QUEUED_BATCH_COMPONENT;
-            const access = queueControl ? Orchestrator.slashAccess("queue")
-              : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
-            const scope = evt.channel.parentId ?? evt.channel.id;
-            const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
-            const platformUsers = queueControl || contribution.platformUsers === true;
-            const refusal = !(platformUsers ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
-              : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
-              : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
-              : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
-            if (refusal) { await evt.replyEphemeral(refusal); return; }
-            await this.plugins.components.dispatch(evt);
-            return;
-          }
-        },
+        run,
         async () => {
           await evt
             .replyEphemeral("♻️ Restarting — that action was not taken. Try again in a moment.")
@@ -20834,18 +20842,24 @@ export class Orchestrator {
     const service = new NativeElicitation({
       requests: this.store.openNativeElicitationRequests(),
       cards: this.adapter,
+      loginPlatforms: this.config.SEAM_NATIVE_ELICITATION_LOGIN_PLATFORMS,
       isCurrent: owner => {
         const record = this.store.get(owner.sessionId);
         return !!record && record.acpSessionId === owner.acpSessionId &&
           record.platform === owner.channel.platform && record.channelRef === owner.channel.id &&
           this.nativeElicitationLocation(record) === owner.location;
       },
-      writeAnswer: (location, directory, bytes, expiresAt) => {
-        if (!this.bridgeHub) throw new Error("Bridge is unavailable.");
-        return this.bridgeHub.writeSecret(location, directory, "answers.json", bytes, expiresAt);
+      writeAnswer: async (location, directory, bytes, expiresAt) => {
+        const hub = this.bridgeHub;
+        if (!hub) throw new Error("Bridge is unavailable.");
+        // Just after a restart the host may not have reconnected yet.
+        if (!hub.isBridgeReady(location)) {
+          await waitUntilBridgeReady(hub, location, { deadlineMs: 60_000, signal: this.restartAbort?.signal });
+        }
+        return hub.writeSecret(location, directory, "answers.json", bytes, expiresAt);
       },
       admit: (spec, consume) => this.admitTriggeredDispatch(spec, consume),
-      warn: message => this.logger.warn(message),
+      warn: (message, cause) => this.logger.warn({ ...(cause ? { cause } : {}) }, message),
     });
     await this.plugins.loadBuiltins([{ id: "native-elicitation", load: async () =>
       createNativeElicitationPlugin(service, call => this.nativeElicitationOwner(call)) }]);
@@ -20870,6 +20884,8 @@ export class Orchestrator {
     return {
       channel: { platform: record.platform, id: record.channelRef, parentId: record.parentRef ?? undefined },
       sessionId: record.id, acpSessionId: record.acpSessionId, location: this.nativeElicitationLocation(record), userId,
+      restricted: this.restrictsWork(record, this.choiceTurnOrigin(record)) || isRestrictedParticipant(
+        userId, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS),
     };
   }
 

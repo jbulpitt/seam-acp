@@ -9,10 +9,13 @@ import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrato
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/adapter.js";
 import { PubSubPullTransport } from "../packages/core/src/platforms/google-chat/transport.js";
+import { SECRET_TTL_MS } from "../packages/core/src/core/thread-secrets.js";
 import { PluginHost } from "../packages/core/src/plugins/host.js";
 import { NativeElicitation } from "../packages/core/src/plugins/native-elicitation/service.js";
-import { FORM_TTL_MS, NATIVE_ELICITATION_DISPATCH_PREFIX } from "../packages/core/src/plugins/native-elicitation/requests.js";
+import { CODE_TTL_MS, FORM_TTL_MS, NATIVE_ELICITATION_DISPATCH_PREFIX } from "../packages/core/src/plugins/native-elicitation/requests.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
+import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { userQueueFixture } from "./helpers/user-message-queue.js";
 import { testSessionRouter } from "./helpers/session-fixture.js";
 
 const logger = pino({ level: "silent" });
@@ -23,8 +26,8 @@ const form = {
   fields: [{ name: "summary", label: "Summary", style: "paragraph" }, { name: "date", label: "Date", required: false }],
 };
 const answer = "A private synthetic answer\nsecond line";
-const temporary: Array<() => void> = [];
-afterEach(() => { for (const cleanup of temporary.splice(0).reverse()) cleanup(); });
+const temporary: Array<() => unknown> = [];
+afterEach(async () => { for (const cleanup of temporary.splice(0).reverse()) await cleanup(); });
 
 function fixture() {
   let now = Date.now(), current = true;
@@ -36,11 +39,13 @@ function fixture() {
     editElicitationCard: vi.fn(async () => {}),
   };
   const writeAnswer = vi.fn(async (_location: string, _dir: string, _bytes: Buffer, _expiresAt: number) => ({ path: "/host/native/answers.json" }));
+  const warn = vi.fn();
   const service = new NativeElicitation({
-    requests, cards, writeAnswer, isCurrent: () => current, now: () => now, warn: vi.fn(),
+    requests, cards, writeAnswer, isCurrent: () => current, now: () => now, warn,
+    loginPlatforms: new Set(["google-chat"]),
     admit: async (spec, consume) => { store.admitTriggeredDispatch(spec, consume); },
   });
-  return { store, requests, cards, writeAnswer, service, advance: (delta: number) => { now += delta; }, replaceSession: () => { current = false; } };
+  return { store, requests, cards, writeAnswer, warn, service, now: () => now, advance: (delta: number) => { now += delta; }, replaceSession: () => { current = false; } };
 }
 
 function click(id: string, action: string, options: Partial<ComponentEvent> = {}): ComponentEvent {
@@ -122,7 +127,8 @@ describe("native elicitation lifecycle", () => {
     f.writeAnswer.mockRejectedValueOnce(new Error(answer));
     const submit = click(requestId, "submit", { fields: { summary: answer } });
     await f.service.interact(submit);
-    expect(submit.replyEphemeral).toHaveBeenCalledWith(expect.stringContaining("Could not deliver"));
+    expect(submit.replyEphemeral).toHaveBeenCalledWith(expect.stringContaining("Could not deliver the response ([redacted])"));
+    expect(JSON.stringify(f.warn.mock.calls)).not.toContain(JSON.stringify(answer).slice(1, -1));
     expect(f.requests.get(requestId)?.status).toBe("open");
     f.writeAnswer.mockImplementationOnce(async () => {
       await transferring;
@@ -164,11 +170,12 @@ describe("native Google Chat elicitation through the plugin and Pub/Sub", () => 
     const orch = new Orchestrator({
       logger, modelCatalog: fixtureModelCatalog([]), store, router, adapter, renderer: discordRenderer, plugins,
       config: { DATA_DIR: dir, REPOS_ROOT: dir, DISCORD_ALLOWED_USER_IDS: new Set(),
-        REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map() } as never,
+        REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map(),
+        SEAM_NATIVE_ELICITATION_LOGIN_PLATFORMS: new Set(["google-chat"]) } as never,
     });
     temporary.push(() => { orch.suspendForRestart(); });
     const writeSecret = vi.fn(async () => ({ path: "/remote/answers.json" }));
-    Object.assign(orch, { bridgeHub: { sessionBridgeId: () => "dev", writeSecret } });
+    Object.assign(orch, { bridgeHub: { sessionBridgeId: () => "dev", isBridgeReady: () => true, writeSecret } });
     (orch as any).currentAuthorIds.set(record.channelRef, "42");
     const binding = { threadId: record.channelRef, sessionId: record.id, acpSessionId: "acp", platform: "google-chat" };
     expect(plugins.mcp.get("request_native_input", binding)).toBeUndefined();
@@ -217,5 +224,240 @@ describe("native Google Chat elicitation through the plugin and Pub/Sub", () => 
     expect(readdirSync(pending)).toEqual([`${NATIVE_ELICITATION_DISPATCH_PREFIX}${requestId}.json`]);
     expect(readFileSync(path.join(pending, readdirSync(pending)[0]!), "utf8")).not.toContain(answer);
     expect(JSON.stringify([get(), request.mock.calls])).not.toContain(answer);
+  });
+});
+
+const password = "synthetic-pass-9f3k";
+const code = "009317";
+const login = {
+  reason: "Sign in to the demo site",
+  fields: [{ name: "username", label: "Username" }, { name: "password", label: "Password", kind: "password" },
+    { name: "otp", label: "One-time code", kind: "code" }],
+};
+
+describe("login fields", () => {
+  const google = { ...owner, channel: { platform: "google-chat", id: "dm.thread", parentId: "dm" } };
+  const one = (label: string, kind?: string) =>
+    ({ reason: "Details", fields: [{ name: "value", label, ...(kind ? { kind } : {}) }] });
+
+  it.each([["Password", undefined], ["Value", "password"], ["Value", "code"], ["One-time code", undefined],
+    ["Authenticator setup key", undefined], ["Passcode", undefined]])(
+    "are asked for on Google Chat and refused on Discord: %s %s", async (label, kind) => {
+      const f = fixture();
+      await expect(f.service.request(owner, one(label, kind))).rejects.toThrow(/credential store/);
+      expect(f.cards.sendElicitationCard).not.toHaveBeenCalled();
+      await expect(f.service.request(google, one(label, kind))).resolves.toMatchObject({ status: "open" });
+    });
+
+  it.each(["API key", "Access token", "Private key"])("never include tokens or keys: %s", async label => {
+    const f = fixture();
+    for (const who of [owner, google]) {
+      await expect(f.service.request(who, one(label, "password"))).rejects.toThrow(/tokens and keys/);
+    }
+    expect(f.cards.sendElicitationCard).not.toHaveBeenCalled();
+  });
+
+  it("leaves a username alone on Discord, as before", async () => {
+    await expect(fixture().service.request(owner, one("Username"))).resolves.toMatchObject({ status: "open" });
+  });
+
+  it("keeps a code's leading zeros and deletes its file sooner", async () => {
+    const f = fixture();
+    for (const [form_, fields, ttl] of [
+      [login, { username: "someone", password, otp: code }, CODE_TTL_MS],
+      [form, { summary: "s" }, SECRET_TTL_MS],
+    ] as const) {
+      const { requestId } = await f.service.request(google, form_);
+      f.requests.attach(requestId, "privateForm", { channel: google.channel, id: "private" });
+      await f.service.interact(click(requestId, "submit", { channel: google.channel, messageId: "private", fields }));
+      const [, , bytes, expiresAt] = f.writeAnswer.mock.calls.at(-1)!;
+      expect(JSON.parse(bytes.toString())).toEqual(fields);
+      expect(expiresAt - f.now()).toBe(ttl);
+      const spec = f.store.turnAttempts.get(NATIVE_ELICITATION_DISPATCH_PREFIX + requestId)!.spec;
+      const told = f.service.instructions(spec, google).join(" ");
+      expect(told).toContain("Never print its values");
+      expect(told.includes("one-time code")).toBe(ttl === CODE_TTL_MS);
+    }
+  });
+});
+
+/** The real orchestrator, message intake and dispatch watcher, with the form plugin installed. */
+async function live(platform: string, options: Parameters<typeof userQueueFixture>[2] = {}) {
+  const h = await userQueueFixture(platform, false, { ...options,
+    config: { SEAM_NATIVE_ELICITATION_LOGIN_PLATFORMS: new Set(["google-chat"]), ...options.config } });
+  temporary.push(() => h.close(Boolean(options.directory)));
+  let component!: (event: ComponentEvent) => Promise<void>;
+  const register = h.output.onComponent;
+  h.output.onComponent = (handler: any, acknowledgement: any) => { component = handler; register(handler, acknowledgement); };
+  Object.assign(h.output, platform === "google-chat" ? {
+    sendElicitationCard: (target: any, card: any) => h.input.sendElicitationCard(target, card),
+    editElicitationCard: (ref: any, card: any) => h.input.editElicitationCard(ref, card),
+  } : {
+    sendElicitationCard: async (target: any) => ({ channel: target, id: "form-card" }),
+    editElicitationCard: async () => {},
+  });
+  const writeSecret = vi.fn(async (..._args: unknown[]) => ({ path: "/host/native/answers.json" }));
+  Object.assign(h.hub, { sessionBridgeId: () => undefined, writeSecret });
+  await h.host.installNativeElicitation();
+  h.installComponents();
+  const plugins = (h.host as any).plugins as PluginHost;
+  const replies: string[] = [];
+  const requests = h.store.openNativeElicitationRequests();
+  const who = platform === "google-chat" ? "users/42" : "42";
+
+  /** Called by the agent while its turn runs. */
+  async function ask(args: object) {
+    const result = await plugins.mcp.dispatch("request_native_input", { threadId: h.channel.id, sessionId: h.record.id,
+      acpSessionId: "same-acp", platform, args });
+    if (result.isError) throw new Error(JSON.stringify(result.content));
+    return (result.structuredContent as { requestId: string }).requestId;
+  }
+  async function press(requestId: string, action: "open" | "submit", fields?: Record<string, string>) {
+    const request = requests.get(requestId)!;
+    const customId = `native-elicitation:${action}:${requestId}`;
+    if (platform === "google-chat") {
+      await h.input.receiveEvent({ type: "CARD_CLICKED", space: { name: "spaces/home", spaceType: "SPACE" },
+        user: { name: who, displayName: "Tester", type: "HUMAN" },
+        message: { name: (action === "open" ? request.message : request.privateForm)!.id,
+          thread: { name: "spaces/home/threads/topic-a" } },
+        action: { actionMethodName: "seam_component", parameters: [{ key: "customId", value: customId },
+          ...(fields ? [{ key: "operation", value: "form" }] : [])] },
+        ...(fields ? { common: { formInputs: Object.fromEntries(Object.entries(fields)
+          .map(([name, value]) => [name, { stringInputs: { value: [value] } }])) } } : {}),
+      }, undefined, `${action}-${requestId}-${replies.length}-${Math.random()}`);
+      return;
+    }
+    if (action === "open") return;
+    const reply = async (text: string) => { replies.push(text); };
+    await component({ interactionId: `${action}-${requestId}`, customId, userId: who, userName: "Tester", channel: h.channel,
+      messageId: "", kind: "modal", fields, replyEphemeral: reply, showModal: async () => {} } as ComponentEvent);
+  }
+  const answers: Record<string, string> = platform === "google-chat"
+    ? { username: "someone", password, otp: code } : { summary: answer };
+  const asked = platform === "google-chat" ? login : form;
+  const continuations = () => h.prompts.filter(text => text.includes("Private details received"));
+  return { ...h, ask, press, asked, answers, writeSecret, replies, requests, continuations,
+    spec: (requestId: string) => h.store.turnAttempts.get(NATIVE_ELICITATION_DISPATCH_PREFIX + requestId)!.spec };
+}
+type Live = Awaited<ReturnType<typeof live>>;
+const wait = (check: () => void) => vi.waitFor(check, { timeout: 4000, interval: 10 });
+/** The agent asks during a typed turn, and the person opens the form. */
+async function askedDuringTurn(h: Live) {
+  await h.message("active", "ACTIVE"); await h.began.promise;
+  const requestId = await h.ask(h.asked);
+  await h.press(requestId, "open");
+  return requestId;
+}
+/** Everything Seam wrote down or sent: database, spool, logs, posts, card edits and prompts. */
+function everything(h: Live) {
+  const db = (h.store as any).db;
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()
+    .map((t: { name: string }) => db.prepare(`SELECT * FROM "${t.name}"`).all());
+  const files = readdirSync(path.join(h.dir, "dispatch"), { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile()).map(entry => readFileSync(path.join(entry.parentPath, entry.name), "utf8"));
+  return JSON.stringify([tables, files, h.logs, h.posted, h.api.request.mock.calls, h.prompts, h.replies]);
+}
+
+describe.each(["discord", "google-chat"])("%s form answer through the real dispatch path", platform => {
+  it("goes next, ahead of waiting reports, as one turn of its own", async () => {
+    const h = await live(platform);
+    const requestId = await askedDuringTurn(h);
+    const target = (h.host as any).queueChannelRef(h.channel.id, h.channel.platform);
+    for (const [i, name] of ["REPORT_1", "REPORT_2"].entries()) {
+      await enqueueDispatchSpec(h.dir, { id: name, target: h.channel.id, targetPlatform: platform, prompt: name,
+        session: "live", kind: "report_back", createdUtc: `2026-01-01T00:00:0${i}.000Z` }, h.store.turnAttempts);
+    }
+    void h.watcher.tick();
+    await wait(() => expect(h.watcher.inFlightIdsForTarget(target)).toHaveLength(2));
+    // Production polls the spool once a second.
+    const poll = setInterval(() => void h.watcher.tick(), 1000);
+    temporary.push(() => clearInterval(poll));
+    const submitted = Date.now();
+    await h.press(requestId, "submit", h.answers);
+    h.active.resolve();
+    await wait(() => expect(h.continuations()).toHaveLength(1));
+    const elapsed = Date.now() - submitted;
+    console.info(`${platform}: submit to agent prompt, two reports waiting: ${elapsed} ms`);
+    expect(elapsed).toBeLessThan(2500);
+    await wait(() => expect(h.store.turnAttempts.get("REPORT_2")?.state).toBe("completed"));
+    const order = h.prompts.map(text => text.includes("Private details received") ? "FORM"
+      : /REPORT_\d/.test(text) ? "REPORTS" : "ACTIVE");
+    expect(order).toEqual(["ACTIVE", "FORM", "REPORTS"]);
+    expect(h.continuations()[0]).not.toContain("REPORT_");
+    expect(h.continuations()[0]).toContain("/host/native/answers.json");
+    expect(h.spec(requestId).restricted).toBeUndefined();
+    const kept = everything(h);
+    for (const value of Object.values(h.answers).filter(value => value !== "someone")) {
+      expect(kept).not.toContain(JSON.stringify(value).slice(1, -1));
+    }
+  });
+
+  it("reaches an idle thread within one poll", async () => {
+    const h = await live(platform);
+    const requestId = await askedDuringTurn(h);
+    h.active.resolve();
+    await wait(() => expect((h.host as any).hasWorkInProgress(h.channel)).toBe(false));
+    const poll = setInterval(() => void h.watcher.tick(), 1000);
+    temporary.push(() => clearInterval(poll));
+    const submitted = Date.now();
+    await h.press(requestId, "submit", h.answers);
+    await wait(() => expect(h.continuations()).toHaveLength(1));
+    console.info(`${platform}: submit to agent prompt, idle thread: ${Date.now() - submitted} ms`);
+  });
+
+  it("stays restricted when the turn that asked was restricted", async () => {
+    const h = await live(platform, { config: { SEAM_PARTICIPANT_USER_IDS: new Set(["42", "users/42"]),
+      SEAM_CONFIG_ADMIN_USER_IDS: new Set(["99"]) } });
+    const requestId = await askedDuringTurn(h);
+    await h.press(requestId, "submit", h.answers);
+    expect(h.spec(requestId).restricted).toBe(true);
+  });
+
+  it("is delivered once when submitted before the host has reconnected after a restart", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "native-restart-"));
+    temporary.push(() => rmSync(dir, { recursive: true, force: true }));
+    const before = await live(platform, { directory: dir });
+    const requestId = await askedDuringTurn(before);
+    before.active.resolve();
+    await wait(() => expect((before.host as any).hasWorkInProgress(before.channel)).toBe(false));
+    await before.close(true);
+
+    const after = await live(platform, { directory: dir });
+    after.setReady(false);
+    const submitting = after.press(requestId, "submit", after.answers);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(after.writeSecret).not.toHaveBeenCalled();
+    after.setReady(true);
+    await submitting;
+    await after.watcher.tick();
+    await wait(() => expect(after.continuations()).toHaveLength(1));
+    await after.press(requestId, "submit", after.answers);
+    await after.watcher.tick();
+    expect(after.writeSecret).toHaveBeenCalledOnce();
+    expect(after.continuations()).toHaveLength(1);
+    expect(after.continuations()[0]).toContain("/host/native/answers.json");
+  });
+
+  it("is saved when submitted while restarting, and runs once after the restart", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "native-restart-"));
+    temporary.push(() => rmSync(dir, { recursive: true, force: true }));
+    const before = await live(platform, { directory: dir });
+    const requestId = await askedDuringTurn(before);
+    before.active.resolve();
+    await wait(() => expect((before.host as any).hasWorkInProgress(before.channel)).toBe(false));
+    before.watcher.stop();
+    before.host.closeAdmission();
+    await before.press(requestId, "submit", before.answers);
+    expect(before.writeSecret).toHaveBeenCalledOnce();
+    expect(before.requests.get(requestId)?.status).toBe("answered");
+    expect(before.replies.join(" ")).not.toContain("Restarting");
+    expect(before.continuations()).toHaveLength(0);
+    await before.close(true);
+
+    const after = await live(platform, { directory: dir });
+    await after.watcher.tick();
+    await wait(() => expect(after.continuations()).toHaveLength(1));
+    await after.watcher.tick();
+    expect(after.continuations()).toHaveLength(1);
   });
 });

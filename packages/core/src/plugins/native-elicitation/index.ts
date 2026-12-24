@@ -32,7 +32,7 @@ export function createNativeElicitationPlugin(
         ...common,
         descriptor: {
           name: "request_native_input",
-          description: "Ask the current human for confidential details in a native Discord modal or private Google Chat card. Use labels only. For credentials, use the provider's sign-in or the existing credential store.",
+          description: "Ask the current human for confidential details in a native Discord modal or private Google Chat card. Use labels only, and give a secret field kind password or code. Logins are accepted only on platforms this deployment allows; tokens and API keys never are.",
           inputSchema: {
             type: "object", required: ["reason", "fields"], additionalProperties: false,
             properties: {
@@ -46,13 +46,14 @@ export function createNativeElicitationPlugin(
                     label: { type: "string", minLength: 1, maxLength: 45 },
                     style: { type: "string", enum: ["short", "paragraph"] },
                     required: { type: "boolean" },
+                    kind: { type: "string", enum: ["text", "password", "code"] },
                   },
                 },
               },
             },
           },
         },
-        instruction: "Use request_native_input for confidential text details. End the turn after the request and wait for the automatic continuation. Do not use it for passwords, tokens or login codes.",
+        instruction: "Use request_native_input for confidential text details. Set each field's kind (text, password or code). End the turn after the request and wait for the automatic continuation. If a login is refused on this platform, use the provider's sign-in or the credential store.",
         handle: call => invoke(() => service.request(currentOwner(call), call.args)),
       }, {
         ...common,
@@ -69,6 +70,7 @@ export function createNativeElicitationPlugin(
         namespace: NATIVE_ELICITATION_PREFIX, lifetime: "persistent", types: ["button", "modal"],
         access: "read-only", authorization: "user",
         platformUsers: true,
+        submitsWhileRestarting: true,
         acknowledgement: event => event.kind === "button" &&
           event.customId.startsWith(NATIVE_ELICITATION_PREFIX + "open:") ? "modal" : "ephemeral",
         handle: event => service.interact(event),

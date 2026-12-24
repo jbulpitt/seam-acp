@@ -5,6 +5,8 @@ import type { ChannelRef, MessageRef } from "../../platforms/chat-adapter.js";
 
 export const FORM_TTL_MS = 15 * 60_000;
 export const ANSWER_MAX_LENGTH = 4000;
+/** One-time codes live about 30 seconds, so their file goes much sooner than other answers. */
+export const CODE_TTL_MS = 5 * 60_000;
 export const NATIVE_ELICITATION_PREFIX = "native-elicitation:";
 export const NATIVE_ELICITATION_DISPATCH_PREFIX = "native-elicitation-";
 
@@ -15,6 +17,7 @@ export const requestSchema = z.object({
     label: z.string().trim().min(1).max(45),
     style: z.enum(["short", "paragraph"]).optional(),
     required: z.boolean().optional(),
+    kind: z.enum(["text", "password", "code"]).optional(),
   }).strict()).min(1).max(5),
 }).strict().refine(form =>
   new Set(form.fields.map(field => field.name)).size === form.fields.length
@@ -26,6 +29,8 @@ export interface RequestOwner {
   sessionId: string;
   acpSessionId: string;
   location: string;
+  /** The asking turn ran restricted, so its continuation does too. */
+  restricted?: boolean;
 }
 
 export type RequestStatus = "open" | "answered" | "declined" | "cancelled" | "expired";

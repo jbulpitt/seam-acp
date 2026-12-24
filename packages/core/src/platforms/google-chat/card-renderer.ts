@@ -145,7 +145,7 @@ export function renderGoogleChatPrivateForm(form: ComponentForm, cardId: string)
   controls.push(buttonList([button("Submit", action(GOOGLE_CHAT_COMPONENT_ACTION, {
     customId: form.customId, operation: "form",
   }), false, "primary")]));
-  return panelMessage({ title: form.title, fields: [], color: 0x315cc5 }, cardId, controls);
+  return panelMessage({ title: form.title, description: form.note, fields: [], color: 0x315cc5 }, cardId, controls);
 }
 
 /** Measures the message as JSON; transport adds any text/thread fields afterward. */

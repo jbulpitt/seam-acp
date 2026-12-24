@@ -539,6 +539,29 @@ describe("/seam config set named parameters", () => {
     store.close();
   });
 
+  it("gives a Claude thread's runtime the mode picked with /seam config mode", async () => {
+    const { orch, router, store } = makeHarness();
+    const bind = interaction({ agent: "claude@local" });
+    await acknowledgedHandler(bind.i, () => (orch as any).cmdConfigSet(bind.i));
+    const record = read(store).record;
+    const connection = { setSessionMode: vi.fn(async () => ({})) };
+    const runtime = (router as any).makeRuntime(record, router.planRuntimeSpawn(record), "claude-opus-5", undefined);
+    Object.assign(runtime, { connection, sessionId: "s1", profile: { ...(runtime as any).profile, harness: "claude" },
+      sessionInfo: { sessionId: "s1", availableModels: [], availableModes: [], currentModeId: "auto" } });
+    const pick = (mode: string | undefined) => {
+      const fresh = read(store);
+      const { mode: _mode, ...cfg } = fresh.cfg;
+      store.upsert({ ...fresh.record, configJson: store.writeConfig({ ...cfg, ...(mode ? { mode } : {}) }) });
+    };
+    pick("plan");
+    await runtime.applyPermissionMode();
+    expect(connection.setSessionMode).not.toHaveBeenCalled();
+    pick(undefined);
+    await runtime.applyPermissionMode();
+    expect(connection.setSessionMode).toHaveBeenLastCalledWith({ sessionId: "s1", modeId: "default" });
+    store.close();
+  });
+
   it.each(["always", "ask"] as const)("uses the resolved %s policy for a fresh isolated Codex turn", async policy => {
     const { orch, store } = makeHarness();
     await acknowledgedHandler(interaction({ agent: "codex@local", permissions: policy }).i, () => (orch as any).cmdConfigSet(interaction({ agent: "codex@local", permissions: policy }).i));

@@ -127,7 +127,7 @@ import type { ParkedKind, ParkedPart, ParkedPrompt } from "../../core/parked-pro
 import { splitAtCommand } from "../../core/parked-prompts/split.js";
 import {
   cancelledNotice, goneNotice, interruptedNotice, MOVED_NOTICE, plainNotice, startedNotice, STARTING_NEXT,
-  WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
+  theWaiting, waitingCount, WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
 } from "../../core/parked-prompts/notice.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
@@ -8485,7 +8485,7 @@ export class Orchestrator {
   }): Promise<ParkedPrompt> {
     const previous = this.store.getParkedByChannel(args.channel.platform, args.channel.id);
     if (previous) {
-      await this.editParkedNotice(previous, cancelledNotice("🚫 Cancelled — replaced by a newer parked prompt."));
+      await this.editParkedNotice(previous, cancelledNotice("🚫 Cancelled — replaced by a newer waiting message."));
       this.store.deleteParked(previous.id);
       await this.cleanupParkedAttachments(previous).catch(() => {});
     }
@@ -8611,7 +8611,9 @@ export class Orchestrator {
     if (moving) await moving;
     let id = parked.noticeMessageId;
     for (let next = this.movedNotices.get(id); next; next = this.movedNotices.get(id)) id = next;
-    await this.writeParkedNotice(parked, id, notice);
+    // A waiting card's buttons come from what is waiting now, not from the row read before the wait.
+    const held = this.store.getParkedByChannel(parked.platform, parked.channelRef);
+    await this.writeParkedNotice(notice.waiting && held?.noticeMessageId === id ? held : parked, id, notice);
   }
 
   private parkedNoticeRef(parked: ParkedPrompt, id: string): MessageRef {
@@ -8660,14 +8662,15 @@ export class Orchestrator {
     if (!ref) return;
     this.movedNotices.set(old, ref.id);
     // Whatever row holds the old card now: a command may have split the batch while this posted.
-    const latest = this.store.getParkedByChannel(channel.platform, channel.id);
-    if (latest?.noticeMessageId === old) {
-      this.store.setParkedNotice(latest.id, ref.id);
-      // Messages may have joined while it posted.
-      if (latest.revision !== batch.revision) {
-        await this.writeParkedNotice(latest, ref.id, this.queuedNotice(channel, this.parkedHost(latest)));
-      }
+    let latest = this.store.getParkedByChannel(channel.platform, channel.id);
+    // Draw what joined while it posted before recording it, so the recorded card's buttons stay current.
+    for (let drawn = batch; latest?.noticeMessageId === old
+      && (latest.id !== drawn.id || latest.revision !== drawn.revision);) {
+      drawn = latest;
+      await this.writeParkedNotice(latest, ref.id, this.queuedNotice(channel, this.parkedHost(latest)));
+      latest = this.store.getParkedByChannel(channel.platform, channel.id);
     }
+    if (latest?.noticeMessageId === old) this.store.setParkedNotice(latest.id, ref.id);
     try {
       if (!this.adapter.deleteMessage) throw new Error("this platform cannot delete messages");
       await this.adapter.deleteMessage(this.parkedNoticeRef(batch, old));
@@ -9002,7 +9005,7 @@ export class Orchestrator {
   }
 
   private parkedCancelMessage(parked: ParkedPrompt): string {
-    return `Cancelled the waiting message${(parked.parts?.length ?? 1) > 1 ? "s" : ""}.`;
+    return `Cancelled ${theWaiting(parked)}.`;
   }
 
   private async clearParkedForChannel(
@@ -12601,7 +12604,7 @@ export class Orchestrator {
       case "peek": return "peek";
       case "compact": return "compact";
       case "scheduled": return "scheduled";
-      case "parked": return "parked prompt";
+      case "parked": return "waiting message";
       case "choice": return "choice";
       case "ingest": return "ingest";
       case "migrate_self": return "self migration";
@@ -15663,7 +15666,7 @@ export class Orchestrator {
     await replyToInteraction(i,
       outcome === "idle"
         ? cancelled.cancelled
-          ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? " Also cancelled the queued prompt." : ""}`
+          ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
           : parked
           ? this.parkedCancelMessage(parked)
           : queue.state === "wedged"
@@ -15672,9 +15675,9 @@ export class Orchestrator {
               ? `No ACP turn is active, but ${queue.queued} durable item(s) remain queued. Nothing was discarded.`
               : "No active turn."
         : outcome === "unacknowledged"
-          ? `🟡 Cancel requested, but not confirmed: the cancel signal did not complete within ${CANCEL_SIGNAL_TIMEOUT_MS / 1000}s. Work may still be running. Use \`/seam cancel force:true\` to force it.${parked ? " Also cancelled the queued prompt." : ""}`
+          ? `🟡 Cancel requested, but not confirmed: the cancel signal did not complete within ${CANCEL_SIGNAL_TIMEOUT_MS / 1000}s. Work may still be running. Use \`/seam cancel force:true\` to force it.${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
         : `🟡 Cancel sent. If the turn doesn't stop shortly, use \`/seam cancel force:true\` to force it.${
-            parked ? " Also cancelled the queued prompt." : ""
+            parked ? ` Also cancelled ${theWaiting(parked)}.` : ""
           }`
     );
   }
@@ -15714,7 +15717,7 @@ export class Orchestrator {
       const queue = this.inspectChannelQueue(record.channelRef);
       await replyToInteraction(i, {
         content: cancelled.cancelled
-          ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? " Also cancelled the queued prompt." : ""}`
+          ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
           : parked
           ? this.parkedCancelMessage(parked)
           : queue.state === "wedged"
@@ -15761,9 +15764,11 @@ export class Orchestrator {
     // dispose). Involuntary deaths (onDead, SIGTERM) do not take this path.
     await this.clearAllTurnMarkers("cancelled");
     const killed = await this.router.killAll();
-    // One row per thread can hold several messages.
-    const messages = parked.reduce((count, batch) => count + (batch.parts?.length ?? 1), 0);
-    const cancelled = `${messages} waiting message${messages === 1 ? "" : "s"}`;
+    // One row per thread can hold several messages; say no number if any row's count is unknown.
+    const counts = parked.map(waitingCount);
+    const messages = counts.every(n => n !== undefined) ? counts.reduce<number>((sum, n) => sum + n!, 0) : undefined;
+    const cancelled = messages === undefined ? "the waiting messages"
+      : `${messages} waiting message${messages === 1 ? "" : "s"}`;
     const parkedNote = parked.length === 0 ? "" : ` Also cancelled ${cancelled}.`;
     await replyToInteraction(i,
       killed === 0

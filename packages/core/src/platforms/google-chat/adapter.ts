@@ -3,6 +3,7 @@ import type { Logger } from "pino";
 import type { ChatAdapter, ChannelRef, DeliveryChannelContext, DeliveryNonceLookup, DeliveryNonceOptions, IncomingMessage,
   MessageAttachment, MessageRef, ChoiceCardPost, ChoiceInteraction, ComponentEvent, ElicitationCardPost } from "../chat-adapter.js";
 import type { StructuredPanel, StructuredLayout } from "../../core/types.js";
+import { theWaiting } from "../../core/parked-prompts/notice.js";
 import { serializePanelText } from "../renderer.js";
 import type { SessionStore } from "../../core/session-store.js";
 import { makeSessionId } from "../../core/session-store.js";
@@ -381,7 +382,7 @@ export class GoogleChatAdapter implements ChatAdapter {
             if ("error" in outcome) text = `Cancel requested, but not confirmed: ${
               outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}. Work may still be running.`;
             else if (outcome.outcome === "idle") text = outcome.cancelled.cancelled ? "Turn cancelled."
-              : outcome.parked ? "Queued prompt cancelled."
+              : outcome.parked ? `Cancelled ${theWaiting(outcome.parked)}.`
               : outcome.queue.queued ? `No active turn; ${outcome.queue.queued} durable items remain queued. Nothing was discarded.`
               : "No active turn.";
             else text = outcome.outcome === "unacknowledged"

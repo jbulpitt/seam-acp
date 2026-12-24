@@ -24,6 +24,8 @@ export type RecoveryCause = "process_restart" | "classified_retry" | "reauthenti
 /** Attempt `stalled_reason` prefixes (#454). One spelling, shared with the negotiator. */
 export const REAUTH_WAITING_PREFIX = "reauth-waiting:";
 export const REAUTH_COMPLETED_PREFIX = "reauth-completed:";
+export const REAUTH_COMPLETED_TEXT =
+  `${REAUTH_COMPLETED_PREFIX} provider authentication was completed outside this turn`;
 export const REAUTH_CHECKING_TEXT = `${REAUTH_COMPLETED_PREFIX} rechecking provider sign-in`;
 export const REAUTH_SCHEDULE_RETRY_TEXT = `${REAUTH_COMPLETED_PREFIX} scheduled tick authorized one sign-in retry`;
 export const REAUTH_PROVEN_REPLY_TEXT = `${REAUTH_COMPLETED_PREFIX} provider reply confirmed sign-in automatically`;

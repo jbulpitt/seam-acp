@@ -3,10 +3,10 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import { reportBatchPrompt, type DispatchResult, type DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "./execution-identity.js";
+import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity, type IdentityComparison } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
-import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
+import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_COMPLETED_TEXT, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
 
 export interface ReplyAudio {
   requestKey: string;
@@ -75,6 +75,13 @@ export function runningIdentity(a: TurnAttempt, effort?: string): string {
   if (!moved || !claimed) return a.identity;
   return executionIdentity({ ...claimed, agent: moved.agent, model: moved.model,
     effort: (!moved.inheritSelection && moved.effort) || effort });
+}
+
+/** A sign-in click asks for this turn now, so it runs with the settings saved since.
+ * A started conversation can't follow the thread to another agent or host. */
+export function signInClickAccepts(a: Pick<TurnAttempt, "stalledReason" | "promptStarted">, drift: IdentityComparison): boolean {
+  return a.stalledReason === REAUTH_COMPLETED_TEXT
+    && !(a.promptStarted && !drift.match && (drift.field === "agent" || drift.field === "location"));
 }
 
 export interface SettledUnstartedAttempt {
@@ -493,7 +500,9 @@ export class TurnAttemptStore {
           promptStarted: old.promptStarted,
           acpSessionId: old.acpSessionId,
         });
-        if (!operatorResume && !drift.match) throw DispatchSuspendedError.defect(spec.id, drift.reason);
+        if (!operatorResume && !drift.match && !signInClickAccepts(old, drift)) {
+          throw DispatchSuspendedError.defect(spec.id, drift.reason);
+        }
         // `startPrompt` only sets prompt_started when a session id is already
         // recorded, so this pairing cannot occur. If it ever does we recorded
         // that we prompted without recording where the work went, and replaying
@@ -527,7 +536,7 @@ export class TurnAttemptStore {
           stall_notice_reason=CASE WHEN stall_notice_utc IS NOT NULL
             THEN COALESCE(stall_notice_reason, stalled_reason) ELSE stall_notice_reason END,
           updated_utc=? WHERE id=? AND state='suspended'`)
-          .run(ownerBoot, operatorResume ? identity : old.identity,
+          .run(ownerBoot, operatorResume || !drift.match ? identity : old.identity,
             JSON.stringify(operatorResume ? spec : old.spec),
             source === "schedule" && !operatorResume && old.resumeLookupFailure?.waiting
               ? JSON.stringify(old.resumeLookupFailure) : null, new Date().toISOString(), spec.id);

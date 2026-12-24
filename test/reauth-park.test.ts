@@ -239,6 +239,19 @@ describe("sign-in confirmation authorizes recovery", () => {
     h.store.close();
   });
 
+  it.each(["schedule-tick", "provider-reply"] as const)("only a click runs past a saved change, not %s", async trigger => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const spec: DispatchSpec = { id: "reauth-drift", target: h.record.channelRef, prompt: "ORIGINAL-ONCE",
+      session: "live", kind: "wake", createdUtc: h.record.createdUtc, stream: false };
+    await expect(h.orch.dispatchInjectTurn(spec)).rejects.toMatchObject({ name: "DispatchSuspendedError" });
+    expect(acceptReauthWait(h.store.turnAttempts, spec.id, new Date(), trigger)).not.toBeNull();
+    h.described.model.value = "changed-model";
+    await expect(h.orch.dispatchInjectTurn(spec)).rejects.toMatchObject({
+      reason: "model changed from fixture-model to changed-model" });
+    expect(h.prompt).toHaveBeenCalledTimes(1);
+    h.store.close();
+  });
+
   it("retains an exhausted pre-prompt acquisition without treating it as auth confirmation", async () => {
     const h = harness(() => undefined);
     const id = await parkMessage(h);

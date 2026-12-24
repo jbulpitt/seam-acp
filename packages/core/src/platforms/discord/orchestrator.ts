@@ -25,6 +25,7 @@ import {
   OPERATOR_SESSION_REPLACED_REASON,
   REPLACED_BY_NEWER_MESSAGE_REASON,
   runningIdentity,
+  signInClickAccepts,
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
@@ -13412,7 +13413,7 @@ export class Orchestrator {
       promptStarted: prior.promptStarted,
       acpSessionId: prior.acpSessionId,
     } : undefined);
-    if (!manualResume && !drift.match) {
+    if (!manualResume && !drift.match && !(prior && signInClickAccepts(prior, drift))) {
       if (prior) this.store.turnAttempts.markStalled(prior.id, drift.reason);
       this.patchScheduledStatus(row.id, `retained: ${drift.reason}`);
       const parked = prior ? this.store.turnAttempts.get(prior.id) : null;
@@ -21842,7 +21843,10 @@ export class Orchestrator {
       const pending = this.store.recoverInboundChannel(row.channelRef, new Date().toISOString(), row.messageId);
       if (!pending) return "admission is terminal";
       await this.startRecoveredInbound(pending);
-      return null;
+      // The turn was awaited: a refusal has replaced the accepted sign-in by now.
+      const after = this.store.turnAttempts.get(attemptId);
+      return after?.state === "suspended" && after.generation === attempt.generation
+        && !after.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) ? after.stalledReason : null;
     }
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
     const spec = stale.find((item) => item.id === attemptId);

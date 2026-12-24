@@ -15,6 +15,7 @@ import type { SubmissionEvidence } from "../agents/submission-evidence.js";
 import { DispatchSuspendedError } from "./dispatch/attempt-store.js";
 import {
   REAUTH_COMPLETED_PREFIX,
+  REAUTH_COMPLETED_TEXT,
   REAUTH_WAITING_PREFIX,
   REAUTH_SCHEDULE_RETRY_TEXT,
   REAUTH_PROVEN_REPLY_TEXT,
@@ -31,11 +32,9 @@ import {
 
 const REASON_MAX = 500;
 export const REAUTH_WAITING_TEXT = `${REAUTH_WAITING_PREFIX} provider authentication expired`;
-export const REAUTH_COMPLETED_TEXT =
-  `${REAUTH_COMPLETED_PREFIX} provider authentication was completed outside this turn`;
 export const SHARED_REAUTH_TASK_REFUSAL =
   "This shared session has multiple recorded tasks. Sign-in confirmation cannot identify which submitted task to continue; the work and receipts remain parked. Use ‘Cancel parked turn’ for this run, then send the intended task as a new message.";
-export { isAwaitingReauth, REAUTH_CHECKING_TEXT } from "./dispatch/recovery-story.js";
+export { isAwaitingReauth, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_TEXT } from "./dispatch/recovery-story.js";
 
 export type ReauthDecision =
   | { action: "retry"; reason: string }

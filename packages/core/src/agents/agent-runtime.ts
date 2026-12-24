@@ -383,11 +383,15 @@ function bridgeCloseCode(error: unknown): number | undefined {
 /** The command `text` starts with, if it starts like one. */
 export const slashCommandName = (text: string): string | undefined => /^\/(\S+)/.exec(text)?.[1];
 
+/** Claude Code's permission modes, as the ACP wrapper names them. */
+const CLAUDE_MODES: ReadonlySet<string> = new Set(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]);
+
 export class AgentRuntime {
   private readonly profile: AgentAdapter;
   private readonly logger: Logger;
   private readonly permissionPolicy: PermissionPolicy;
   private readonly permissionMode?: () => PermissionPolicyMode;
+  private readonly chosenMode?: () => string | undefined;
   private readonly onSessionModes?: (info: SessionInfo) => void;
   private readonly onCommands?: (sessionId: string, names: string[]) => void;
   private commandNames: ReadonlySet<string> = new Set();
@@ -573,6 +577,8 @@ export class AgentRuntime {
     logger: Logger;
     permissionPolicy?: PermissionPolicy;
     permissionMode?: () => PermissionPolicyMode;
+    /** The thread's `/seam config mode` pick, if it has one. */
+    chosenMode?: () => string | undefined;
     onSessionModes?: (info: SessionInfo) => void;
     onCommands?: (sessionId: string, names: string[]) => void;
     mcpServers?: McpServer[];
@@ -612,6 +618,7 @@ export class AgentRuntime {
   }) {
     this.profile = opts.profile;
     this.permissionMode = opts.permissionMode;
+    this.chosenMode = opts.chosenMode;
     this.onSessionModes = opts.onSessionModes;
     this.onCommands = opts.onCommands;
     this.logger = opts.logger.child({ agent: opts.profile.id });
@@ -697,6 +704,8 @@ export class AgentRuntime {
 
     Object.assign(child, { remoteRung1Recovery: true });
     this.connectClient(child, true, true);
+    // A retained Claude session can be in Auto, including mid-turn. Not awaited: the prompt path retries.
+    if (this.profile.harness === "claude") void this.applyPermissionMode();
   }
 
   /** A person stopped this turn: its kill waits for an absent bridge. */
@@ -1306,6 +1315,7 @@ export class AgentRuntime {
     try {
       // Only a lost socket puts the write in doubt. After it, commands arrive behind anything that did.
       await once(child, "bridgeLost", { signal });
+      let reported: string | undefined;
       for (;;) {
         await delay(1_000, undefined, { signal });
         try {
@@ -1319,7 +1329,8 @@ export class AgentRuntime {
           if (reply.state === "missing" || (recovery && recovery.submissionId !== submissionId)) break;
         } catch (error) {
           // A timeout or an error reply is no answer, so ask again. A slot that is gone ends the turn itself.
-          if (!(error instanceof BridgeUnreachableError)) {
+          if (!(error instanceof BridgeUnreachableError) && errorMessage(error) !== reported) {
+            reported = errorMessage(error);
             this.logger.warn({ err: error, slot }, "could not check whether the agent got this prompt; asking again");
           }
         }
@@ -2160,7 +2171,9 @@ export class AgentRuntime {
 
   /** Codex approvals and its sandbox are separate controls. */
   async applyPermissionMode(): Promise<void> {
-    if (this.profile.id !== "codex" || !this.permissionMode) return;
+    if (!this.permissionMode) return;
+    if (this.profile.harness === "claude") return this.applyClaudeManualMode();
+    if (this.profile.id !== "codex") return;
     const policy = this.permissionMode();
     const info = this.sessionInfo;
     if (!info) throw new Error(`Codex session has no advertised modes for permission policy "${policy}"`);
@@ -2174,6 +2187,32 @@ export class AgentRuntime {
       if (info.currentModeId !== selected.id) await this.setMode(selected.id);
     }
     this.onSessionModes?.(this.sessionInfo!);
+  }
+
+  /** Claude's Auto mode refuses actions itself; Manual mode asks Seam, which applies the policy. */
+  private async applyClaudeManualMode(): Promise<void> {
+    const chosen = this.chosenMode?.();
+    if (chosen === "auto") return;
+    const current = this.sessionInfo?.currentModeId;
+    if (chosen && chosen !== "default" && CLAUDE_MODES.has(chosen)) {
+      // Put the pick back only in place of Auto. Unknown after a re-attach, so it may be Auto.
+      if (current !== "auto" && current !== undefined) return;
+      if (await this.trySetClaudeMode(chosen)) return;
+    } else if (current === "default" || current === "plan") {
+      // The agent enters plan mode itself and leaves it with an approved plan.
+      return;
+    }
+    await this.trySetClaudeMode("default");
+  }
+
+  private async trySetClaudeMode(modeId: string): Promise<boolean> {
+    try {
+      await this.setMode(modeId);
+      return true;
+    } catch (err) {
+      this.logger.warn({ err, mode: modeId }, "Claude session mode could not be set");
+      return false;
+    }
   }
 
   async setMode(modeId: string): Promise<void> {
@@ -2771,6 +2810,10 @@ export class AgentRuntime {
         return;
       }
       case "current_mode_update": {
+        // Claude also changes mode itself (plan approval, model fallback).
+        if (this.profile.harness === "claude" && this.sessionInfo) {
+          this.sessionInfo = { ...this.sessionInfo, currentModeId: update.currentModeId };
+        }
         await this.emit({ kind: "mode-changed", modeId: update.currentModeId });
         return;
       }

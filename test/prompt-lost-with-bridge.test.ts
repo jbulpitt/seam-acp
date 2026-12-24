@@ -1,4 +1,6 @@
 /** A prompt written into a socket that dies is sent once, when its agent never got it (#1412). */
+import { promises as fs } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { pino } from "pino";
 import { SAVED_SESSION, savedSessionHost } from "./helpers/saved-session-recovery.js";
@@ -8,6 +10,7 @@ import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { newSubmissionEvidence } from "../packages/core/src/agents/submission-evidence.js";
 import { SupervisedSlots } from "../packages/bridge/src/supervised-slots.js";
+import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 
 let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
 beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
@@ -19,8 +22,8 @@ afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 
-async function host() {
-  const h = await savedSessionHost({ ...executables, promptGate: true });
+async function host(options: Parameters<typeof savedSessionHost>[0] = {}) {
+  const h = await savedSessionHost({ ...executables, promptGate: true, ...options });
   cleanups.push(() => h.close());
   // Both controllers run in this process; the first must count as exited.
   simulateRetiredOwnerProcess();
@@ -41,25 +44,26 @@ async function host() {
     const watcher = createRuntimeDispatchWatcher({ attempts: h.store.turnAttempts, dataDir: h.root,
       logger: pino({ level: "silent" }) as any, resumeEnabled: true, pollMs: 200, runtime: orch as any });
     orch.setDispatchWatcher(watcher);
-    cleanups.push(() => watcher.stop());
+    // A report-back turn may still be running; stop as `index.ts` would, so nothing recovers it after the store closes.
+    cleanups.push(() => { watcher.stop(); orch.suspendForRestart(); });
     return { router, orch, watcher };
   }
 
-  function typed(controller: Awaited<ReturnType<typeof boot>>) {
+  function typed(controller: Awaited<ReturnType<typeof boot>>, extra: { text?: string; attachments?: unknown[] } = {}) {
     const message = { messageId: "1412-typed", channel: { platform: "discord", id: h.record.channelRef },
-      authorId: "fixture-user", authorName: "Fixture", authorIsBot: false, text: "ORIGINAL-WORK" };
+      authorId: "fixture-user", authorName: "Fixture", authorIsBot: false, text: "ORIGINAL-WORK", ...extra };
     const now = new Date().toISOString();
     h.store.admitInbound({ ...message, platform: "discord", channelRef: h.record.channelRef,
-      parentRef: null, sessionRecordId: h.record.id, attachments: [], createdUtc: now });
+      parentRef: null, sessionRecordId: h.record.id, attachments: (extra.attachments ?? []) as never, createdUtc: now });
     h.store.claimInbound(message.messageId, 0, now);
     const run = ((controller.orch as any).handleIncomingMessageInner(message) as Promise<void>).catch(() => {});
     return { id: `inbound-${message.messageId}`, run };
   }
 
-  async function dispatch(controller: Awaited<ReturnType<typeof boot>>) {
+  async function dispatch(controller: Awaited<ReturnType<typeof boot>>, extra: { returnTo?: string } = {}) {
     const id = "1412-dispatch";
     await enqueueDispatchSpec(h.root, { id, target: h.record.channelRef, prompt: "ORIGINAL-WORK",
-      session: "live", kind: "handoff", stream: false, createdUtc: new Date().toISOString() },
+      session: "live", kind: "handoff", stream: false, createdUtc: new Date().toISOString(), ...extra },
     h.store.turnAttempts);
     await controller.watcher.start({ waitForInitialDispatches: false });
     return { id, run: Promise.resolve() };
@@ -185,7 +189,7 @@ describe("a check that gets no answer", () => {
     await t.h.restartBridge();
     const asked = (times: number) => vi.waitFor(() => expect(check.mock.calls.length).toBeGreaterThanOrEqual(times),
       { timeout: 25_000 });
-    return { t, id, run, asked };
+    return { t, controller, id, run, asked };
   }
 
   it("sends nothing on error replies, then sends once when the answer comes", async () => {
@@ -197,6 +201,19 @@ describe("a check that gets no answer", () => {
     check.mockRestore();
     await t.sentOnce(id);
     await run;
+  }, 45_000);
+
+  it("logs a failing check again only when its message changes", async () => {
+    const check = vi.spyOn(SupervisedSlots.prototype, "reconcileRecovery")
+      .mockRejectedValue(new Error("fixture: first cause"));
+    const { t, controller, asked } = await lost(check);
+    const warn = vi.spyOn((controller.router.getRuntime(t.h.record.id) as any).logger, "warn");
+    const logged = () => warn.mock.calls.filter(call => String(call[1]).startsWith("could not check"))
+      .map(call => (call[0] as { err: Error }).err.message);
+    await asked(3);
+    check.mockRejectedValue(new Error("fixture: second cause"));
+    await asked(check.mock.calls.length + 3);
+    expect(logged()).toEqual(["fixture: first cause", "fixture: second cause"]);
   }, 45_000);
 
   it("asks again after the command times out", async () => {
@@ -247,4 +264,148 @@ describe("an owner that never received a delegated prompt", () => {
     expect(after.promptStarted).toBe(true);
     expect(after.submissions?.map(send => send.outcome)).toEqual(["unknown", "not_sent"]);
   });
+});
+
+describe.each(["typed", "dispatch"] as const)("a %s prompt when the bridge drops and the agent dies", kind => {
+  const attachment = { url: `data:text/plain;base64,${Buffer.from("ATTACHED-NOTES").toString("base64")}`,
+    filename: "notes.txt", contentType: "text/plain", size: 14 };
+
+  async function agents(t: Awaited<ReturnType<typeof host>>) {
+    return (await fs.readFile(`${t.h.root}/agent.pids`, "utf8")).trim().split("\n").map(Number);
+  }
+
+  /** The socket drops on the prompt, then the agent dies before the bridge is back. */
+  async function dropThenDie(how: "lost" | "delivered") {
+    const t = await host();
+    const controller = await t.boot();
+    const reports = vi.spyOn(Orchestrator.prototype as any, "enqueueReportBack");
+    t.h.dropAtNextPrompt(how);
+    const { id, run } = kind === "typed" ? t.typed(controller, { attachments: [attachment] })
+      : await t.dispatch(controller, { returnTo: "return-thread" });
+    await t.dropped();
+    if (how === "delivered") await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 10_000 });
+    const [pid] = await agents(t);
+    process.kill(pid!, "SIGKILL");
+    await vi.waitFor(async () => expect((await t.h.client.listSlots()).health.every(row => !row.alive)).toBe(true),
+      { timeout: 10_000 });
+    return { t, controller, id, run, reports };
+  }
+
+  /** The slot of each prompt frame the controller wrote, lost ones included. */
+  const promptSlots = (t: Awaited<ReturnType<typeof host>>) => t.h.commands
+    .filter(frame => frame.type === "data" && frame.data.includes('"session/prompt"')).map(frame => frame.slot as number);
+
+  /** The worker's session gets the original once, with what came with it. */
+  async function sentToNewAgent({ t, id, reports }: Awaited<ReturnType<typeof dropThenDie>>) {
+    await t.h.releasePrompt();
+    await vi.waitFor(() => expect(t.h.store.turnAttempts.get(id)?.outcome).toMatchObject({ status: "completed" }),
+      { timeout: 20_000 });
+    // Long enough for a second send to reach the agent.
+    await new Promise(resolve => setTimeout(resolve, 1_500));
+    // A report-back is a prompt too, in the other thread's session.
+    const sent = (await t.h.requests()).filter(row => row.method === "session/prompt"
+      && row.params.sessionId === SAVED_SESSION);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.params.prompt[0].text).toContain("ORIGINAL-WORK");
+    expect(sent[0]!.params.prompt[0].text).not.toMatch(/^continue\b/);
+    const [dead, ...later] = promptSlots(t);
+    expect(later.length).toBeGreaterThan(0);
+    expect(later).not.toContain(dead);
+    expect(t.h.notices.map(notice => notice.text)).toContain(
+      "⚠️ the agent process exited (SIGKILL) before it was sent this prompt\nSending the message again in its recorded session.");
+    if (kind === "typed") expect(JSON.stringify(sent[0]!.params.prompt)).toContain("notes.txt");
+    else {
+      await vi.waitFor(() => expect(reports).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      expect(reports.mock.calls[0]![0]).toMatchObject({ id, returnTo: "return-thread" });
+    }
+  }
+
+  it("sends the original once to a new agent when the bridge returns", async () => {
+    const lost = await dropThenDie("lost");
+    const warn = vi.spyOn((lost.controller.orch as any).logger, "warn");
+    await lost.t.h.restartBridge();
+    await sentToNewAgent(lost);
+    await lost.run;
+    expect(warn.mock.calls.map(call => (call[0] as { cause?: string }).cause))
+      .toContain("the agent process exited (SIGKILL) before it was sent this prompt");
+  }, 45_000);
+
+  it("sends the original once to a new agent after a controller restart", async () => {
+    const lost = await dropThenDie("lost");
+    await lost.t.redeploy(lost.controller, lost.run, kind);
+    await sentToNewAgent(lost);
+  }, 45_000);
+
+  it.each(["the bridge returns", "a controller restart"])(
+    "does not send it again when the agent had it, after %s", async way => {
+      const { t, controller, id, run } = await dropThenDie("delivered");
+      if (way === "the bridge returns") await t.h.restartBridge();
+      else await t.redeploy(controller, run, kind);
+      await t.h.releasePrompt();
+      await vi.waitFor(() => expect(t.h.store.turnAttempts.get(id)?.state).toBe("completed"), { timeout: 20_000 });
+      const [first, ...rest] = await t.prompts();
+      expect(first).toContain("ORIGINAL-WORK");
+      expect(rest).toEqual([expect.stringMatching(/^continue\b/)]);
+    }, 45_000);
+
+  it("says it is continuing when the lost send was the \"continue\"", async () => {
+    const { t, id, run } = await dropThenDie("delivered");
+    // The recovery's own "continue" is lost the same way.
+    t.h.dropAtNextPrompt("lost");
+    await t.h.restartBridge();
+    await t.dropped();
+    process.kill((await agents(t)).at(-1)!, "SIGKILL");
+    await vi.waitFor(async () => expect((await t.h.client.listSlots()).health.every(row => !row.alive)).toBe(true),
+      { timeout: 10_000 });
+    await t.h.restartBridge();
+    await t.h.releasePrompt();
+    await vi.waitFor(() => expect(t.h.store.turnAttempts.get(id)?.state).toBe("completed"), { timeout: 20_000 });
+    await run;
+    const notices = t.h.notices.map(notice => notice.text).filter(text => text.includes("before it was sent this prompt"));
+    expect(notices).toEqual([expect.stringContaining("\nContinuing the interrupted turn in its recorded session.")]);
+  }, 45_000);
+
+  it("sends nothing after a Cancel before the bridge returns", async () => {
+    const { t, controller } = await dropThenDie("lost");
+    await controller.orch.cancelChannel({ platform: "discord", id: t.h.record.channelRef });
+    await t.h.restartBridge();
+    await t.h.releasePrompt();
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    expect(await t.prompts()).toEqual([]);
+  }, 45_000);
+
+  it("sends nothing after a Cancel on the restarted controller", async () => {
+    const { t, controller, id, run } = await dropThenDie("lost");
+    controller.watcher.stop();
+    controller.orch.suspendForRestart();
+    await controller.router.disposeAll();
+    await run;
+    t.h.reconnectController(true);
+    t.h.disconnectBridge();
+    const next = await t.boot();
+    if (kind === "typed") void next.orch.recoverInterruptedTurns().catch(() => {});
+    await next.watcher.start({ waitForInitialDispatches: false });
+    await next.orch.cancelChannel({ platform: "discord", id: t.h.record.channelRef });
+    await t.h.restartBridge();
+    await t.h.releasePrompt();
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    expect(await t.prompts()).toEqual([]);
+    expect(t.h.store.turnAttempts.get(id)?.state).toBe("cancelled");
+  }, 45_000);
+});
+
+describe("an agent that dies while its prompt is being written", () => {
+  it("counts as having it", async () => {
+    const fixture = fileURLToPath(new URL("./fixtures/die-on-prompt-agent.mjs", import.meta.url));
+    const t = await host({ agentFixture: fixture });
+    const controller = await t.boot();
+    const { id, run } = t.typed(controller, { text: `ORIGINAL-WORK ${"x".repeat(2_000_000)}` });
+    await t.h.releasePrompt();
+    await vi.waitFor(() => expect(t.h.store.turnAttempts.get(id)?.state).toBe("completed"), { timeout: 30_000 });
+    await run;
+    await new Promise(resolve => setTimeout(resolve, 1_500));
+    // The dead agent never logged it, so these are only the replacement's. Which of the dying
+    // process's two events arrives first decides between "continue" and a failed turn.
+    expect((await t.prompts()).filter(text => text.includes("ORIGINAL-WORK"))).toEqual([]);
+  }, 45_000);
 });

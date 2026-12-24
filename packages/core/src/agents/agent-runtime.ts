@@ -94,9 +94,11 @@ const BRIDGE_RECONNECT_WAIT_MS = 15 * 60_000;
 /** The existing bridge control command, pinned to the mux that owns this child. */
 export type BridgeHealthSource = Pick<ReturnType<typeof makeMux>, "sendCmd">;
 
-/** Where a retained agent's output for an earlier turn is posted. */
-export interface LateOutput {
-  feed(text: string): void;
+/** Takes the text and files an agent writes while no turn is running (#1422). */
+export interface BetweenTurnsOutput {
+  /** `late`: it belongs to a turn that timed out. A tool start only flushes. */
+  feed(event: AgentEvent, late: boolean): void;
+  /** Post what is buffered; the next feed starts a new message. */
   end(): Promise<void>;
 }
 
@@ -405,10 +407,14 @@ export class AgentRuntime {
   private observedContextUsed?: number;
   private lastModelFallbackNotice?: string;
   private readonly pendingModelNotices: string[] = [];
-  /** Set while a retained agent's text answers an earlier turn, not one of ours:
-   *  until this controller's first prompt. Holds what nobody is waiting to see. */
-  private earlierOutput?: string;
-  private lateOutput?: LateOutput;
+  private readonly betweenTurns?: BetweenTurnsOutput;
+  /** The turn this runtime is running, for whoever is waiting on it. */
+  private turn?: object;
+  /** Set once a turn has ended: text that then arrives with no turn goes to `betweenTurns`. */
+  private turnEnded = false;
+  /** A turn that timed out while its agent still works. */
+  private lateTurn?: object;
+  private onResumedOutput?: () => void;
   private cwdFallback?: { requested: string; used: string };
   private cwdFallbackPending = false;
   private readonly loadSessionTimeoutMs: number;
@@ -580,6 +586,7 @@ export class AgentRuntime {
     /** Refresh this runtime's exact host binding after adapter-owned metadata changes. */
     onCatalogRefresh?: (candidate?: AdapterCatalogCandidate) => void | Promise<void>;
     catalogContext?: (model: string) => AgyContextWindowSeed | undefined;
+    betweenTurns?: BetweenTurnsOutput;
     /** Spawn through the process that owns the child (a bridge in production). */
     spawnFn: (
       model?: string,
@@ -612,6 +619,7 @@ export class AgentRuntime {
     this.onDead = opts.onDead;
     this.onCatalogRefresh = opts.onCatalogRefresh;
     this.catalogContext = opts.catalogContext;
+    this.betweenTurns = opts.betweenTurns;
     this.spawnFn = opts.spawnFn;
     this.elicitationHandler = opts.elicitationHandler;
     this.completeElicitationHandler = opts.completeElicitationHandler;
@@ -634,23 +642,17 @@ export class AgentRuntime {
       });
   }
 
-  onEvent(handler: AgentEventHandler): void {
+  onEvent(handler: AgentEventHandler, onResumedOutput?: () => void): void {
     this.eventHandler = handler;
-  }
-
-  /** A message is waiting for this agent: hand `sink` what it wrote for an
-   *  earlier turn, and the rest as it arrives, until that message is sent. */
-  postEarlierOutputTo(sink: LateOutput): void {
-    if (this.earlierOutput === undefined || this.lateOutput) return;
-    this.lateOutput = sink;
-    sink.feed(this.earlierOutput);
-    this.earlierOutput = "";
+    // Told of output that went to `betweenTurns` instead of this handler.
+    this.onResumedOutput = onResumedOutput;
   }
 
   /** Reattach the application side while the bridge retains prompt ownership. */
   attachRecovery(child: ReturnType<AgentAdapter["spawn"]>, sessionId: string,
     modes?: Pick<SessionInfo, "availableModes" | "currentModeId">, lastActivityAtMs?: number,
-    retained?: { busy: boolean }, promptCapabilities?: PromptCapabilities, commandNames?: readonly string[]): void {
+    retained?: { busy: boolean; timedOut?: boolean }, promptCapabilities?: PromptCapabilities,
+    commandNames?: readonly string[]): void {
     if (this.connection || this.child) throw new Error("runtime is already attached");
     this.commandNames = new Set(commandNames);
     this.child = child;
@@ -659,12 +661,19 @@ export class AgentRuntime {
     this.sessionInfo = { sessionId, availableModels: [], availableModes: [], ...modes };
     this.promptInFlight = retained?.busy ?? true;
     this.delegatedTurn = retained === undefined;
-    if (retained) this.earlierOutput = "";
+    if (!retained) this.turn = {};
+    else {
+      this.turnEnded = true;
+      if (retained.busy || retained.timedOut) this.lateTurn = {};
+    }
+    const retainedTurn = this.lateTurn;
     if (retained?.busy) {
       this.retainedPromptCompletion = new Promise<void>(resolve => {
         const finish = () => {
           this.promptInFlight = false;
           this.retainedPromptCompletion = undefined;
+          // Queued behind what that turn already sent.
+          void this.sessionUpdates.run(() => this.settleTurn(retainedTurn!));
           child.removeListener("remoteSession", settled);
           child.removeListener("exit", finish);
           resolve();
@@ -687,8 +696,29 @@ export class AgentRuntime {
     (this.child as { holdKill?: () => void } | undefined)?.holdKill?.();
   }
 
+  /** The caller is done with this turn: what the agent writes next is its own. */
+  endTurn(): void {
+    this.turn = undefined;
+    this.turnEnded = true;
+  }
+
+  /** The caller gave up on a turn the agent is still working on. */
+  abandonTurn(): void {
+    this.lateTurn = this.turn ?? this.lateTurn;
+    this.endTurn();
+  }
+
+  private settleTurn(turn: object): void {
+    if (this.lateTurn === turn) {
+      this.lateTurn = undefined;
+      void this.betweenTurns?.end();
+    }
+    if (this.turn === turn) this.endTurn();
+  }
+
   /** Release a completed adopted prompt without sending cancel or killing twice. */
   releaseRecovery(retainChild = false): void {
+    this.endTurn();
     this.promptInFlight = false;
     this.delegatedTurn = false;
     if (retainChild) return;
@@ -1564,6 +1594,7 @@ export class AgentRuntime {
     // the RPC rejects (dispose/child-death) — which is itself an abnormal end.
     let outcomeStopReason: string | undefined;
     let lastErrorKind: string | undefined;
+    const turn = {};
     try {
       const delegate = async (send: BridgeHealthSource["sendCmd"], slot: number): Promise<void> => {
         try {
@@ -1645,6 +1676,12 @@ export class AgentRuntime {
             }
           }
           this.submissionRequests.set(params, receipt.submission);
+          // Unless the caller gave this turn up, what arrives from here answers it.
+          if (this.lateTurn !== turn) {
+            this.turn = turn;
+            this.lateTurn = undefined;
+            void this.betweenTurns?.end();
+          }
           conn.prompt(params).then(async result => {
             await this.sessionUpdates.idle();
             const failure = sessionFailureError(result) ?? this.providerReplyGate?.failure();
@@ -1656,7 +1693,7 @@ export class AgentRuntime {
         });
 
       // After the arm, so the bridge's replay of unread output has arrived.
-      await this.endEarlierOutput();
+      await this.flushBetweenTurns();
 
       // #448: one prompt owner replaces both #404's credential-file gate and
       // the orchestrator's rate-limit loop. Adapters own classification; a cold
@@ -1868,6 +1905,9 @@ export class AgentRuntime {
         this.resumeEchoBuffer = "";
         this.resumePromptText = undefined;
       }
+      // What is already queued is still this turn's.
+      await this.sessionUpdates.idle();
+      this.settleTurn(turn);
     }
   }
 
@@ -2394,8 +2434,11 @@ export class AgentRuntime {
   async detach(): Promise<void> {
     this.detached = true;
     this.abortRecovery("connection_closed", "controller detached before prompt submission");
-    const child = this.child as { detach?: () => void } | undefined;
-    child?.detach?.();
+    const child = this.child as { detach?: (opts?: { acknowledgeRead?: boolean }) => void } | undefined;
+    // With no turn to rebuild, what was read is posted here; the next controller must not repeat it.
+    const between = this.turnEnded && !this.turn;
+    child?.detach?.(between ? { acknowledgeRead: true } : undefined);
+    if (between) await this.flushBetweenTurns();
     this.transportConnection?.close();
     this.transportConnection = undefined;
     this.connection = undefined;
@@ -2403,7 +2446,6 @@ export class AgentRuntime {
     this.sessionInfo = undefined;
     this.sessionConfigOptions = [];
     this.child = undefined;
-    await this.endEarlierOutput();
   }
 
   async dispose(): Promise<void> {
@@ -2466,7 +2508,7 @@ export class AgentRuntime {
     this.sessionInfo = undefined;
     this.sessionConfigOptions = [];
     this.child = undefined;
-    await this.endEarlierOutput();
+    await this.flushBetweenTurns();
     return outcome;
   }
 
@@ -2482,26 +2524,25 @@ export class AgentRuntime {
     return this.sessionId;
   }
 
-  /** The next message is about to be sent, or the agent is being let go. */
-  private async endEarlierOutput(): Promise<void> {
-    if (this.earlierOutput === undefined) return;
+  /** Post what arrived between turns, before the next message or letting the agent go. */
+  private async flushBetweenTurns(): Promise<void> {
+    if (!this.betweenTurns || !this.turnEnded || this.turn) return;
+    // Frames the bridge has just replayed may still be on their way to the queue.
     await new Promise<void>(resolve => setImmediate(resolve));
     await this.sessionUpdates.idle();
-    const sink = this.lateOutput;
-    if (this.earlierOutput?.trim()) {
-      this.logger.warn({ chars: this.earlierOutput.length }, "late output from an earlier turn was never posted");
-    }
-    this.earlierOutput = undefined;
-    this.lateOutput = undefined;
-    await sink?.end();
+    await this.betweenTurns.end();
   }
 
   private async emit(event: AgentEvent): Promise<void> {
     this.touchActivity();
-    if (this.earlierOutput !== undefined && event.kind === "agent-text") {
-      if (this.lateOutput) this.lateOutput.feed(event.text);
-      else this.earlierOutput += event.text;
-      return;
+    if (this.betweenTurns && this.turnEnded && !this.turn) {
+      const late = this.lateTurn !== undefined;
+      if (event.kind === "agent-text" || event.kind === "agent-file") {
+        this.betweenTurns.feed(event, late);
+        this.onResumedOutput?.();
+        return;
+      }
+      if (event.kind === "tool-start") this.betweenTurns.feed(event, late);
     }
     if (!this.eventHandler) return;
     try {

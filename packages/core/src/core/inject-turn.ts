@@ -18,7 +18,7 @@ import type { AgentAdapter } from "@seam/adapters";
 import type { RemoteSlotStartupRecovery } from "./remote-spawn.js";
 import type { SubmissionEvidence } from "../agents/submission-evidence.js";
 import type { McpServer } from "@agentclientprotocol/sdk";
-import type { AgentEventHandler, LateOutput, RemoteRecoveryDelegation } from "../agents/agent-runtime.js";
+import type { AgentEventHandler, RemoteRecoveryDelegation } from "../agents/agent-runtime.js";
 import type { ISessionManager } from "@seam/adapters";
 import type { ChannelRef, MessageAttachment } from "../platforms/chat-adapter.js";
 import type { SessionRecord } from "./types.js";
@@ -33,8 +33,6 @@ export function isSessionRecord(target: InjectTarget): target is SessionRecord {
 }
 
 export interface InjectTurnOptions {
-  /** Live turns: where the agent's output for an earlier turn goes. */
-  lateOutput?: LateOutput;
   /** Live turns: sent alone, in place of the prompt, when the session's agent advertises it. */
   agentCommand?: string;
   /**

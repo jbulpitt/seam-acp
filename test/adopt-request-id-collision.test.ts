@@ -35,14 +35,16 @@ function setup(afterSeq = 0) {
   const child = mux.adopt(42, { allowAppTraffic: true, afterSeq });
   const permission = vi.fn(async () => ({ outcome: { outcome: "selected" as const, optionId: "allow" } }));
   const events: AgentEvent[] = [];
+  const between: AgentEvent[] = [];
   const runtime = new AgentRuntime({
     profile: { id: "fixture", classifyError: () => ({ agentId: "fixture", errorKind: "invalid_request" }) } as AgentAdapter,
     logger: pino({ level: "silent" }), permissionPolicy: permission,
     spawnFn: () => { throw new Error("adoption must not spawn"); },
+    betweenTurns: { feed: event => { between.push(event); }, end: async () => {} },
   });
   runtime.onEvent(event => { events.push(event); });
   runtime.attachRecovery(child, "same-acp", undefined, undefined, { busy: false });
-  return { bridge, runtime, permission, events, async close() { await runtime.detach(); bridge.close(); } };
+  return { bridge, runtime, permission, events, between, async close() { await runtime.detach(); bridge.close(); } };
 }
 
 describe("adopted ACP request-id collision", () => {
@@ -136,10 +138,8 @@ describe("adopted ACP request-id collision", () => {
       expect(h.bridge.input.filter(frame => frame.id === 0 && frame.result)).toEqual([
         { jsonrpc: "2.0", id: 0, result: { outcome: { outcome: "selected", optionId: "allow" } } },
       ]);
-      // Replayed text answers an earlier turn, so it goes to whoever posts that (#1413).
-      let late = "";
-      h.runtime.postEarlierOutputTo({ feed: text => { late += text; }, end: async () => {} });
-      expect(late).toBe("retained output");
+      // Replayed text answers no turn of this controller's (#1413).
+      expect(h.between).toEqual([{ kind: "agent-text", text: "retained output" }]);
     } finally { await h.close(); }
   });
 

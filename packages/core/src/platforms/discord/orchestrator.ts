@@ -75,7 +75,7 @@ import type {
   MessageAttachment,
   SessionRecord,
 } from "../chat-adapter.js";
-import { AgentRuntime, slashCommandName, type AgentEventHandler, type LateOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
+import { AgentRuntime, slashCommandName, type AgentEventHandler, type BetweenTurnsOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
 import {
   isRemoteRecoverySnapshot,
   type BridgeSlotHealth,
@@ -588,6 +588,7 @@ import {
 
 const STATUS_EDIT_DEBOUNCE_MS = 2500;
 const STATUS_HEARTBEAT_MS = 5000;
+const BETWEEN_TURNS_QUIET_MS = 60_000;
 export const DISPATCH_SETTLEMENT_WARN_MS = 5_000;
 const PLATFORM = "discord";
 
@@ -1148,6 +1149,7 @@ export class Orchestrator {
         return result.state === "gone" && result.pid > 0 && result.detail === undefined ? undefined : result;
       },
     });
+    this.router.setBetweenTurnsOutput?.(record => this.betweenTurnsOutput(record));
     this.router.setElicitationHandlers({
       create: (record, request, context) => this.elicitations.create(record, request, context),
       complete: async (record, notification) => {
@@ -4380,6 +4382,22 @@ export class Orchestrator {
     this.resetTurnAuthors(record.channelRef);
     const turnAuthors = msg.authors ?? (msg.authorId ? [{ id: msg.authorId, name: msg.authorName ?? null }] : undefined);
     const authorsEntry = turnAuthors ? this.setTurnAuthors(record.channelRef, turnAuthors) : undefined;
+    /** Output after the turn ended puts its card back to Working, then Done once quiet. */
+    const noteResumedActivity = (): void => {
+      if (!turnFinalized || statusCardSettled) return;
+      if (status.state !== "Working") {
+        status.setState("Working");
+        status.setAction("Resumed — background activity");
+        void refresh();
+      }
+      if (bgSettleTimer) clearTimeout(bgSettleTimer);
+      bgSettleTimer = setTimeout(() => {
+        bgSettleTimer = undefined;
+        status.setState("Done");
+        status.setAction("Resumed — output complete");
+        void refresh(true);
+      }, BG_SETTLE_MS);
+    };
     const waitForHost = async (): Promise<void> => {
       const action = status.action;
       await this.waitForTurnHost(liveMarkerId, described.location.value, undefined, async () => {
@@ -4459,24 +4477,8 @@ export class Orchestrator {
         // output that actually resumed. Flip the card back to Working and,
         // after it goes quiet, back to Done. Display-only — no session state
         // touched. A tool title is not evidence of pending work.
-        if (
-          turnFinalized && !statusCardSettled &&
-          (event.kind === "agent-text" ||
-            event.kind === "agent-thought" ||
-            event.kind === "tool-start")
-        ) {
-          if (status.state !== "Working") {
-            status.setState("Working");
-            status.setAction("Resumed — background activity");
-            void refresh();
-          }
-          if (bgSettleTimer) clearTimeout(bgSettleTimer);
-          bgSettleTimer = setTimeout(() => {
-            bgSettleTimer = undefined;
-            status.setState("Done");
-            status.setAction("Resumed — output complete");
-            void refresh(true);
-          }, BG_SETTLE_MS);
+        if (event.kind === "agent-text" || event.kind === "agent-thought" || event.kind === "tool-start") {
+          noteResumedActivity();
         }
         switch (event.kind) {
           case "notice":
@@ -4720,12 +4722,7 @@ export class Orchestrator {
             return;
         }
       };
-      const lateOutput = this.lateOutputPoster(channel, { preferredRoot: effectiveCwd });
-      const listen = (runtime: AgentRuntime): void => {
-        runtime.onEvent(eventHandler);
-        runtime.postEarlierOutputTo?.(lateOutput);
-      };
-      listen(activeRuntime);
+      activeRuntime.onEvent(eventHandler, noteResumedActivity);
 
       // Voice notes are transcribed before the first card post so the Heard:
       // line lands above the status card, in the order the user reads them.
@@ -4950,7 +4947,7 @@ export class Orchestrator {
           contextIdentity = this.contextBudgetIdentity(record, activeRuntime.getSessionInfo()?.sessionId);
           observedContextBudget = undefined;
           acpUsageReceived = false;
-          listen(activeRuntime);
+          activeRuntime.onEvent(eventHandler, noteResumedActivity);
           result = await raceWithTimeout(
           activeRuntime.prompt(promptText, promptAttachments),
           timeoutMs,
@@ -4964,7 +4961,7 @@ export class Orchestrator {
           contextIdentity = this.contextBudgetIdentity(record, activeRuntime.getSessionInfo()?.sessionId);
           observedContextBudget = undefined;
           acpUsageReceived = false;
-          listen(activeRuntime);
+          activeRuntime.onEvent(eventHandler, noteResumedActivity);
           result = await raceWithTimeout(
           activeRuntime.prompt(promptText, promptAttachments),
           timeoutMs,
@@ -5162,7 +5159,7 @@ export class Orchestrator {
           }
         }
         if (!sideChannelEmitted && described.agent.value.startsWith("copilot")) {
-          await wrapUpStep("copilot-context-probe", () => this.probeCopilotContext(activeRuntime, eventHandler, refresh));
+          await wrapUpStep("copilot-context-probe", () => this.probeCopilotContext(activeRuntime, eventHandler, refresh, noteResumedActivity));
         }
 
         // Observations are persisted on receipt, including interrupted turns.
@@ -5815,7 +5812,8 @@ export class Orchestrator {
   private async probeCopilotContext(
     runtime: AgentRuntime,
     realHandler: AgentEventHandler,
-    refresh: () => void
+    refresh: () => void,
+    onResumedOutput: () => void
   ): Promise<void> {
     let captured = "";
     runtime.onEvent(async (event) => {
@@ -5847,7 +5845,7 @@ export class Orchestrator {
     } catch (err) {
       this.logger.warn({ err }, "copilot /context probe failed");
     } finally {
-      runtime.onEvent(realHandler);
+      runtime.onEvent(realHandler, onResumedOutput);
     }
   }
 
@@ -6410,7 +6408,6 @@ export class Orchestrator {
         }
       }
       rt.onEvent(handler);
-      if (opts.lateOutput) rt.postEarlierOutputTo?.(opts.lateOutput);
       if (opts.stageFiles) {
         const host = this.router.runtimeLocation(record.id) ?? liveConfig.location.value;
         await waitForHost(host);
@@ -6419,6 +6416,8 @@ export class Orchestrator {
       if (opts.agentCommand && rt.advertisesCommand(opts.agentCommand)) prompt = opts.agentCommand;
       const outcome = await runPrompt(rt);
       if (outcome === "timeout") {
+        // The thread's agent keeps working; its answer is posted apart, as late.
+        rt.abandonTurn?.();
         return settle({
           text,
           timedOut: true,
@@ -11135,7 +11134,6 @@ export class Orchestrator {
           session: effectiveSession,
           // A started turn resumes with its own words.
           ...(spec.agentCommand && !isResume ? { agentCommand: spec.prompt } : {}),
-          lateOutput: this.lateOutputPoster(target, { turnOrigin: spec, preferredRoot: isolatedWorkerCwd }),
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
           ...(effectiveSession === "isolated" ? { cwd: isolatedWorkerCwd! } : {}),
           ...(workerProfile ? { profile: workerProfile } : {}),
@@ -16543,6 +16541,8 @@ export class Orchestrator {
         // The result frame can arrive before the ACP reader queues preceding stdout.
         await new Promise<void>((resolve) => setImmediate(resolve));
         await recoveryRuntime.idle();
+        // The reply is in hand; anything after it is not part of it.
+        recoveryRuntime.endTurn?.();
       }
       if (adoptedRenderer) {
         await adoptedRenderer.whenIdle();
@@ -20507,27 +20507,51 @@ export class Orchestrator {
     if (attemptId) this.store.turnAttempts.recordPostedFence(attemptId, fenceKey(fence));
   }
 
-  /** An earlier turn's late output: its own reply, through the normal renderer. */
-  private lateOutputPoster(channel: ChannelRef,
-    fenceOptions: { preferredRoot?: string | null; turnOrigin?: DispatchSpec }): LateOutput {
+  /** Posts what a thread's agent writes while no turn is running, as its own messages in order. */
+  private betweenTurnsOutput(record: SessionRecord): BetweenTurnsOutput {
+    const channel: ChannelRef = { platform: record.platform, id: record.channelRef,
+      ...(record.parentRef ? { parentId: record.parentRef } : {}) };
+    const logger = this.logger.child({ thread: record.channelRef });
+    // A send left to throw inside the renderer is an unhandled rejection.
+    const failed = (err: unknown) => logger.warn({ err }, "between-turns output was not posted");
     let renderer: StreamingMessageRenderer | undefined;
+    let earlier: Promise<void> = Promise.resolve();
+    let quiet: NodeJS.Timeout | undefined;
     let fences = 0;
+    const end = (): Promise<void> => {
+      clearTimeout(quiet);
+      if (renderer) earlier = renderer.finalize().catch(failed);
+      renderer = undefined;
+      return earlier;
+    };
     return {
-      feed: (text) => {
-        if (!renderer) {
-          if (!text.trim()) return;
-          renderer = new StreamingMessageRenderer(
-            async message => { await this.adapter.sendMessage(channel, message); },
-            { logger: this.logger.child({ thread: channel.id }),
-              handleFence: async (fence, notice) => {
-                await this.emitClosedFence(channel, fence, ++fences, { ...fenceOptions, notice });
-                return true;
-              } });
-          renderer.feed("Late output from an earlier turn:\n\n");
+      end,
+      feed: (event, late) => {
+        if (event.kind === "tool-start") void renderer?.flush();
+        if (event.kind === "agent-file") {
+          void end();
+          earlier = earlier.then(() => this.sendAgentFile(channel, event)).catch(failed);
         }
-        renderer.feed(text);
+        if (event.kind !== "agent-text") return;
+        if (!renderer) {
+          if (!event.text.trim()) return;
+          const before = earlier;
+          renderer = new StreamingMessageRenderer(
+            async text => { await before; await this.adapter.sendMessage(channel, text).catch(failed); },
+            { logger, handleFence: async (fence, notice) => {
+              await before;
+              const cwd = this.router.describeConfig(this.store.get(record.id) ?? record).cwd.value;
+              await this.emitClosedFence(channel, fence, ++fences, { preferredRoot: cwd, notice }).catch(failed);
+              return true;
+            } });
+          if (late) renderer.feed("Late output from an earlier turn:\n\n");
+        }
+        renderer.feed(event.text);
+        // Nothing marks the end of this text, so a quiet minute does.
+        clearTimeout(quiet);
+        quiet = setTimeout(() => { void end(); }, BETWEEN_TURNS_QUIET_MS);
+        quiet.unref?.();
       },
-      end: async () => { await renderer?.finalize(); },
     };
   }
 

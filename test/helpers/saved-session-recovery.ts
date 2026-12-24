@@ -75,6 +75,7 @@ export async function savedSessionHost(options: {
   const commands: any[] = [];
   const inputFailures: Array<{ slot: number; reason: string }> = [];
   let slots!: SupervisedSlots;
+  let dropAtPrompt: "lost" | "delivered" | undefined;
   class Socket extends EventEmitter {
     readyState = 1;
     deliver(frame: unknown) { if (this.readyState === 1) this.emit("message", Buffer.from(JSON.stringify(frame))); }
@@ -88,12 +89,17 @@ export async function savedSessionHost(options: {
     }
     async handle(frame: any) {
       if (frame.type === "data") {
+        const drop = dropAtPrompt && frame.data.includes('"session/prompt"') ? dropAtPrompt : undefined;
+        if (drop) dropAtPrompt = undefined;
+        // The controller has written the frame; the socket dies with it unread.
+        if (drop === "lost") { this.close(); return; }
         await forwardInput(slots, frame.slot, frame.data,
           (slot, reason) => {
             inputFailures.push({ slot, reason });
             this.deliver({ slot, type: "exit", code: 1, spawnError: reason });
           },
           (slot, error) => { this.close(); options.onInputUnavailable?.(slot, error); });
+        if (drop === "delivered") this.close();
         return;
       }
       if (frame.type === "kill") { await slots.kill(frame.slot); return; }
@@ -202,6 +208,9 @@ export async function savedSessionHost(options: {
     .trim().split("\n").map(line => JSON.parse(line));
   return { root, db, record, store, get mux() { return mux; }, server, get slots() { return slots; }, get client() { return client; },
     catalog, commands, inputFailures, notices, makeRouter, makeOrchestrator, requests,
+    /** The socket drops as the next `session/prompt` crosses it, before or after the bridge passes it on. */
+    dropAtNextPrompt(how: "lost" | "delivered") { dropAtPrompt = how; },
+    promptStillToDrop: () => dropAtPrompt !== undefined,
     /** The bridge socket drops and stays down until `reconnectController`. */
     disconnectBridge: () => socket.close(),
     reconnectController(cold = false) {

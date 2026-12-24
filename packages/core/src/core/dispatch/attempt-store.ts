@@ -170,6 +170,15 @@ export interface StreamHandoff {
 // A turn started before the handoff existed has none yet.
 const STREAM_HANDOFF = `COALESCE(stream_handoff_json, '{"from":0,"fences":[]}')`;
 
+/** Every recorded send is proven unsent, so a resume must send the original. */
+const NEVER_SENT = `json_array_length(runtime_json, '$.submissions') > 0
+  AND json_extract(runtime_json, '$.remoteRecovery') IS NULL
+  AND json_extract(runtime_json, '$.stdoutFallback') IS NULL
+  AND (generation <= 1 OR EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
+    WHERE json_extract(value, '$.generation') < turn_attempts.generation))
+  AND NOT EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
+    WHERE json_extract(value, '$.outcome') IS NOT 'not_sent' OR json_extract(value, '$.outputGap'))`;
+
 /** Not a worker failure. Callers must retain the logical job and emit nothing
  * onward. Also fences obsolete callbacks after a replacement/cancel winner. */
 export class DispatchSuspendedError extends Error {
@@ -692,12 +701,13 @@ export class TurnAttemptStore {
         binding.acpSessionId, binding.location, binding.slot, binding.delegatedUtc).changes === 1;
   }
 
-  /** Release a suspended owner after disarm or loss, preserving continuation facts. */
-  releaseLostRemoteRecovery(a: TurnAttempt, binding: RemoteRecoveryBinding): boolean {
+  /** Release a suspended owner after disarm or loss, preserving continuation facts.
+   * `neverReceived`: the owner proved the delegated prompt did not reach it. */
+  releaseLostRemoteRecovery(a: TurnAttempt, binding: RemoteRecoveryBinding, neverReceived = false): boolean {
     return this.db.transaction(() => {
       const current = this.get(a.id);
       if (current?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) && !this.canConfirmReauth(a.id)) return false;
-      return this.db.prepare(`UPDATE turn_attempts
+      const released = this.db.prepare(`UPDATE turn_attempts
       SET runtime_json=NULLIF(json_remove(runtime_json, '$.remoteRecovery'), '{}'), updated_utc=?
       WHERE id=? AND generation=? AND state='suspended'
         AND COALESCE(stalled_reason, '') NOT LIKE ?
@@ -706,6 +716,15 @@ export class TurnAttemptStore {
         AND json_extract(runtime_json, '$.remoteRecovery.slot')=?`)
       .run(new Date().toISOString(), a.id, a.generation, `${REAUTH_WAITING_PREFIX}%`,
         `${REAUTH_CHECKING_TEXT}%`, binding.submissionId, binding.slot).changes === 1;
+      if (released && neverReceived) {
+        this.db.prepare(`UPDATE turn_attempts SET runtime_json=json_set(runtime_json,
+            (SELECT '$.submissions[' || key || '].outcome' FROM json_each(runtime_json, '$.submissions')
+              WHERE json_extract(value, '$.id')=?), 'not_sent')
+          WHERE id=? AND EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
+            WHERE json_extract(value, '$.id')=?)`).run(binding.submissionId, a.id, binding.submissionId);
+        this.db.prepare(`UPDATE turn_attempts SET prompt_started=0 WHERE id=? AND ${NEVER_SENT}`).run(a.id);
+      }
+      return released;
     }).immediate();
   }
 
@@ -1222,15 +1241,7 @@ export class TurnAttemptStore {
    * generation also needs an earlier one on record. */
   suspendBoot(ownerBoot: string): number {
     return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?,
-      prompt_started=CASE
-        WHEN json_array_length(runtime_json, '$.submissions') > 0
-          AND json_extract(runtime_json, '$.remoteRecovery') IS NULL
-          AND json_extract(runtime_json, '$.stdoutFallback') IS NULL
-          AND (generation <= 1 OR EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
-            WHERE json_extract(value, '$.generation') < turn_attempts.generation))
-          AND NOT EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
-            WHERE json_extract(value, '$.outcome') IS NOT 'not_sent' OR json_extract(value, '$.outputGap'))
-        THEN 0 ELSE prompt_started END
+      prompt_started=CASE WHEN ${NEVER_SENT} THEN 0 ELSE prompt_started END
       WHERE owner_boot=? AND state='active'`).run(new Date().toISOString(), ownerBoot).changes;
   }
 

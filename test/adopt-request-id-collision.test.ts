@@ -132,11 +132,14 @@ describe("adopted ACP request-id collision", () => {
           options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } },
       ].map(message => JSON.stringify(message)).join("\n") + "\n" }] });
       await flush();
-      expect(h.events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "agent-text", text: "retained output" })]));
       expect(h.permission).toHaveBeenCalledOnce();
       expect(h.bridge.input.filter(frame => frame.id === 0 && frame.result)).toEqual([
         { jsonrpc: "2.0", id: 0, result: { outcome: { outcome: "selected", optionId: "allow" } } },
       ]);
+      // Replayed text answers an earlier turn, so it goes to whoever posts that (#1413).
+      let late = "";
+      h.runtime.postEarlierOutputTo({ feed: text => { late += text; }, end: async () => {} });
+      expect(late).toBe("retained output");
     } finally { await h.close(); }
   });
 

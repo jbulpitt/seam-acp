@@ -75,7 +75,7 @@ import type {
   MessageAttachment,
   SessionRecord,
 } from "../chat-adapter.js";
-import { AgentRuntime, slashCommandName, type AgentEventHandler, type PromptOutcome } from "../../agents/agent-runtime.js";
+import { AgentRuntime, slashCommandName, type AgentEventHandler, type LateOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
 import {
   isRemoteRecoverySnapshot,
   type BridgeSlotHealth,
@@ -491,6 +491,8 @@ import { ATTACH_FENCE_LANG, WAKE_FENCE_LANG, WATCH_FENCE_LANG, CHOICE_FENCE_LANG
 
 import { PluginHost } from "../../plugins/host.js";
 import type { McpInvocation } from "../../plugins/mcp-registry.js";
+import { NATIVE_ELICITATION_PREFIX, type RequestOwner } from "../../plugins/native-elicitation/requests.js";
+import type { NativeElicitation } from "../../plugins/native-elicitation/service.js";
 import { ExplicitReplyAudio } from "../../core/audio/explicit-reply-audio.js";
 import type { SpeechInput } from "../../core/audio/speech-input.js";
 import { replyTtsSettings } from "../../core/audio/reply-tts-settings.js";
@@ -924,6 +926,7 @@ export class Orchestrator {
   /** #179: private hand-off for results whose card died before showing them. */
   private readonly cardResults: CardResultVault;
   private readonly elicitations: ElicitationManager;
+  private nativeElicitation?: NativeElicitation;
   private readonly actionCards: ActionCardManager;
 
   /**
@@ -1017,6 +1020,8 @@ export class Orchestrator {
    * nonce-backed first send; every other completed attempt still recovers. */
   private readonly adoptingRemoteResults = new Set<string>();
   private readonly remoteAdoptionFinishers = new Map<string, (retainChild?: boolean) => void>();
+  /** Attempts whose child never got the prompt: it is healthy, so it stays. */
+  private readonly unreceivedPrompts = new Set<string>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
   private resumeLookupRetries?: Map<string, { generation: number; nextCheck: number; expiresAt: number; running?: boolean }>;
@@ -1960,27 +1965,36 @@ export class Orchestrator {
       )
     );
     this.adapter.onComponent?.((evt) => {
+      const run = async () => {
+        await this.loadPlugins();
+        const contribution = this.plugins.components.get(evt.customId, evt.kind);
+        if (contribution) {
+          const queueControl = contribution.namespace === QUEUED_BATCH_COMPONENT;
+          const access = queueControl ? Orchestrator.slashAccess("queue")
+            : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
+          const scope = evt.channel.parentId ?? evt.channel.id;
+          const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
+          const platformUsers = queueControl || contribution.platformUsers === true;
+          const refusal = !(platformUsers ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
+            : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
+            : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
+            : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
+          if (refusal) { await evt.replyEphemeral(refusal); return; }
+          await this.plugins.components.dispatch(evt);
+          return;
+        }
+      };
+      // A submitted form is saved before the process exits.
+      if (this.admissionClosed && evt.kind === "modal" &&
+          this.plugins.components.get(evt.customId, evt.kind)?.submitsWhileRestarting) {
+        const saving = run();
+        this.trackContinuation(saving);
+        return saving;
+      }
       // Admission and shutdown tracking cover every persistent contribution.
       return this.runInbound(
         "component",
-        async () => {
-          await this.loadPlugins();
-          const contribution = this.plugins.components.get(evt.customId, evt.kind);
-          if (contribution) {
-            const queueControl = contribution.namespace === QUEUED_BATCH_COMPONENT;
-            const access = queueControl ? Orchestrator.slashAccess("queue")
-              : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
-            const scope = evt.channel.parentId ?? evt.channel.id;
-            const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
-            const refusal = !(queueControl ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
-              : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
-              : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
-              : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
-            if (refusal) { await evt.replyEphemeral(refusal); return; }
-            await this.plugins.components.dispatch(evt);
-            return;
-          }
-        },
+        run,
         async () => {
           await evt
             .replyEphemeral("♻️ Restarting — that action was not taken. Try again in a moment.")
@@ -4706,7 +4720,12 @@ export class Orchestrator {
             return;
         }
       };
-      activeRuntime.onEvent(eventHandler);
+      const lateOutput = this.lateOutputPoster(channel, { preferredRoot: effectiveCwd });
+      const listen = (runtime: AgentRuntime): void => {
+        runtime.onEvent(eventHandler);
+        runtime.postEarlierOutputTo?.(lateOutput);
+      };
+      listen(activeRuntime);
 
       // Voice notes are transcribed before the first card post so the Heard:
       // line lands above the status card, in the order the user reads them.
@@ -4931,7 +4950,7 @@ export class Orchestrator {
           contextIdentity = this.contextBudgetIdentity(record, activeRuntime.getSessionInfo()?.sessionId);
           observedContextBudget = undefined;
           acpUsageReceived = false;
-          activeRuntime.onEvent(eventHandler);
+          listen(activeRuntime);
           result = await raceWithTimeout(
           activeRuntime.prompt(promptText, promptAttachments),
           timeoutMs,
@@ -4945,7 +4964,7 @@ export class Orchestrator {
           contextIdentity = this.contextBudgetIdentity(record, activeRuntime.getSessionInfo()?.sessionId);
           observedContextBudget = undefined;
           acpUsageReceived = false;
-          activeRuntime.onEvent(eventHandler);
+          listen(activeRuntime);
           result = await raceWithTimeout(
           activeRuntime.prompt(promptText, promptAttachments),
           timeoutMs,
@@ -6391,6 +6410,7 @@ export class Orchestrator {
         }
       }
       rt.onEvent(handler);
+      if (opts.lateOutput) rt.postEarlierOutputTo?.(opts.lateOutput);
       if (opts.stageFiles) {
         const host = this.router.runtimeLocation(record.id) ?? liveConfig.location.value;
         await waitForHost(host);
@@ -8406,11 +8426,11 @@ export class Orchestrator {
       try { await this.finishBatchCancellation(this.store.getInbound(messageId)!); }
       catch (err) {
         this.logger.error({ err, batch: batch.id }, "cancelled batch attachment cleanup failed");
-        await evt.replyEphemeral(`The waiting messages were cancelled; the current reply was not touched. File cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+        await evt.replyEphemeral(`Cancelled ${theWaiting(batch)}; the current reply was not touched. File cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
         return;
       }
       this.onParkedChange?.();
-      await evt.replyEphemeral("Cancelled the waiting messages. Nothing else was changed.");
+      await evt.replyEphemeral(`Cancelled ${theWaiting(batch)}. Nothing else was changed.`);
       return;
     }
     // A command takes its own turn, so only up to the first one moves to the front.
@@ -10596,6 +10616,10 @@ export class Orchestrator {
     // that path refuses.
     const framed = (body: string) => withHarnessPreamble(body, [
           ...resolveChannelPreset(this.config, record.parentRef ?? record.channelRef, record.channelRef).riders,
+          ...(this.nativeElicitation?.instructions(spec, {
+            channel: { platform: record.platform, id: record.channelRef },
+            sessionId: record.id, acpSessionId: record.acpSessionId ?? "", location: workerLocation,
+          }) ?? []),
           ...(authors && authors.length > 1 ? [sharedTurnRule(authors)] : []),
           ...(choiceRefusal ? [choiceRefusal] : choiceAuthoringRules({ fence: !restricted, mcp: seamMcp && !restricted })),
         ], speaker, {
@@ -11118,6 +11142,7 @@ export class Orchestrator {
           session: effectiveSession,
           // A started turn resumes with its own words.
           ...(spec.agentCommand && !isResume ? { agentCommand: spec.prompt } : {}),
+          lateOutput: this.lateOutputPoster(target, { turnOrigin: spec, preferredRoot: isolatedWorkerCwd }),
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
           ...(effectiveSession === "isolated" ? { cwd: isolatedWorkerCwd! } : {}),
           ...(workerProfile ? { profile: workerProfile } : {}),
@@ -16505,6 +16530,12 @@ export class Orchestrator {
       if (!current || current.state !== "suspended"
         || current.generation !== attempt.generation
         || current.remoteRecovery?.submissionId !== binding.submissionId) return;
+      if (result.stopReason === "prompt_not_received"
+        && current.submissions?.some(send => send.id === result.submissionId)) {
+        // The agent's process never got this recorded send, so there is no result to report.
+        this.continueLostRemoteTurn(current, result.error ?? "the agent never received the prompt", true);
+        return;
+      }
       if (result.status === "failed" && result.errorKind === "connection_closed") {
         // The agent process died mid-turn. Its session is intact on disk.
         try { child.kill(); } catch { /* already gone */ }
@@ -16909,12 +16940,13 @@ export class Orchestrator {
   }
 
   /** Continue the recorded ACP session when its bridge owner cannot return a result. */
-  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string): boolean {
+  private continueLostRemoteTurn(attempt: TurnAttempt, cause: string, neverReceived = false): boolean {
     const binding = attempt.remoteRecovery;
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The SQL release is the single gate: exactly one caller gets past it.
-    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding)) return false;
-    this.remoteAdoptionFinishers.get(attempt.id)?.();
+    if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding, neverReceived)) return false;
+    if (neverReceived) this.unreceivedPrompts.add(attempt.id);
+    this.remoteAdoptionFinishers.get(attempt.id)?.(neverReceived);
     this.remoteAdoptionWaiters.get(attempt.id)?.();
     this.logger.warn({ attempt: attempt.id, location: binding.location, slot: binding.slot, cause },
       "delegated turn lost its bridge owner; continuing it in its recorded session");
@@ -16926,8 +16958,11 @@ export class Orchestrator {
 
   private async requestLostRemoteContinuation(attempt: TurnAttempt,
     binding: NonNullable<TurnAttempt["remoteRecovery"]>, queueFence?: ChannelQueueFence): Promise<void> {
-    // Never run two processes on one session: the old slot is gone first.
-    await this.stopLingeringSlot(binding.location, binding.slot);
+    const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
+    const warm = this.unreceivedPrompts.delete(attempt.id) && !!record
+      && this.router.getRuntime(record.id)?.getSlot() === binding.slot;
+    // Never run two processes on one session: the old slot goes first, unless it is the session's warm child.
+    if (!warm) await this.stopLingeringSlot(binding.location, binding.slot);
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
     const message = await this.resumeTurnManually(attempt.id, queueFence);
@@ -20480,6 +20515,30 @@ export class Orchestrator {
     if (attemptId) this.store.turnAttempts.recordPostedFence(attemptId, fenceKey(fence));
   }
 
+  /** An earlier turn's late output: its own reply, through the normal renderer. */
+  private lateOutputPoster(channel: ChannelRef,
+    fenceOptions: { preferredRoot?: string | null; turnOrigin?: DispatchSpec }): LateOutput {
+    let renderer: StreamingMessageRenderer | undefined;
+    let fences = 0;
+    return {
+      feed: (text) => {
+        if (!renderer) {
+          if (!text.trim()) return;
+          renderer = new StreamingMessageRenderer(
+            async message => { await this.adapter.sendMessage(channel, message); },
+            { logger: this.logger.child({ thread: channel.id }),
+              handleFence: async (fence, notice) => {
+                await this.emitClosedFence(channel, fence, ++fences, { ...fenceOptions, notice });
+                return true;
+              } });
+          renderer.feed("Late output from an earlier turn:\n\n");
+        }
+        renderer.feed(text);
+      },
+      end: async () => { await renderer?.finalize(); },
+    };
+  }
+
   private async emitClosedFence(
     channel: ChannelRef,
     fence: CompletedFence,
@@ -20818,6 +20877,64 @@ export class Orchestrator {
     const cause = threadTtsDisabledReason(this.config, presetKey);
     if (cause) throw new Error(cause);
     return this.replyAudio.prepare(matches[0]!, input, presetKey);
+  }
+
+  async installNativeElicitation(): Promise<void> {
+    const { createNativeElicitationPlugin } = await import("../../plugins/native-elicitation/index.js");
+    const { NativeElicitation } = await import("../../plugins/native-elicitation/service.js");
+    const service = new NativeElicitation({
+      requests: this.store.openNativeElicitationRequests(),
+      cards: this.adapter,
+      loginPlatforms: this.config.SEAM_NATIVE_ELICITATION_LOGIN_PLATFORMS,
+      isCurrent: owner => {
+        const record = this.store.get(owner.sessionId);
+        return !!record && record.acpSessionId === owner.acpSessionId &&
+          record.platform === owner.channel.platform && record.channelRef === owner.channel.id &&
+          this.nativeElicitationLocation(record) === owner.location;
+      },
+      writeAnswer: async (location, directory, bytes, expiresAt) => {
+        const hub = this.bridgeHub;
+        if (!hub) throw new Error("Bridge is unavailable.");
+        // Just after a restart the host may not have reconnected yet.
+        if (!hub.isBridgeReady(location)) {
+          await waitUntilBridgeReady(hub, location, { deadlineMs: 60_000, signal: this.restartAbort.signal })
+            // The shared shutdown reason speaks of files.
+            .catch(error => {
+              throw this.restartAbort.signal.aborted
+                ? new Error("Seam restarted while waiting for the host to reconnect", { cause: error }) : error;
+            });
+        }
+        return hub.writeSecret(location, directory, "answers.json", bytes, expiresAt);
+      },
+      admit: (spec, consume) => this.admitTriggeredDispatch(spec, consume),
+      warn: (message, cause) => this.logger.warn({ ...(cause ? { cause } : {}) }, message),
+    });
+    await this.plugins.loadBuiltins([{ id: "native-elicitation", load: async () =>
+      createNativeElicitationPlugin(service, call => this.nativeElicitationOwner(call)) }]);
+    this.nativeElicitation = service;
+  }
+
+  private nativeElicitationLocation(record: SessionRecord): string {
+    return this.bridgeHub?.sessionBridgeId(record.id) ?? this.router.describeConfig(record).location.value ??
+      resolveThreadLocation(this.config, record.channelRef);
+  }
+
+  private nativeElicitationOwner(call: McpInvocation): RequestOwner {
+    const record = call.sessionId && this.store.get(call.sessionId);
+    if (!record || record.channelRef !== call.threadId || record.platform !== call.platform ||
+        !call.acpSessionId || record.acpSessionId !== call.acpSessionId) {
+      throw new Error("Native elicitation needs the requesting chat session.");
+    }
+    const userId = this.dispatchResponderUserId(record);
+    if (!userId || !this.userAllowed(record.platform, userId)) {
+      throw new Error("Native elicitation needs a current human requester.");
+    }
+    return {
+      channel: { platform: record.platform, id: record.channelRef, parentId: record.parentRef ?? undefined },
+      sessionId: record.id, acpSessionId: record.acpSessionId, location: this.nativeElicitationLocation(record), userId,
+      restricted: this.restrictsWork(record, this.choiceTurnOrigin(record)) || isRestrictedParticipant(
+        userId, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS),
+    };
   }
 
   /** Snapshot only the requesting conversation's trusted human. No inference

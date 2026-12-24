@@ -192,8 +192,8 @@ describe("text attachment delivery", () => {
         capabilities: { image: true, embeddedContext },
       });
       expect(hostWriter).toHaveBeenCalledOnce();
-      expect(hostWriter.mock.calls[0]![1]).toEqual(bytes);
-      expect(await fs.readFile(stagedPath)).toEqual(bytes);
+      expect(hostWriter.mock.calls[0]![1].equals(bytes)).toBe(true);
+      expect((await fs.readFile(stagedPath)).equals(bytes)).toBe(true);
       expect(path.dirname(stagedPath)).toBe(path.join(cwd, ".seam-attachments"));
       expect(result.hint).toContain(`\`${stagedPath}\``);
       expect(result.hint).toContain("saved on the agent host");
@@ -226,7 +226,7 @@ describe("text attachment delivery", () => {
       resource: { uri: "attachment://notes.txt", mimeType: "text/plain" },
     });
     const resource = (mapped.blocks[0] as { resource: { text: string } }).resource;
-    expect(Buffer.from(resource.text, "utf8")).toEqual(bytes);
+    expect(Buffer.from(resource.text, "utf8").equals(bytes)).toBe(true);
   });
 
   it("stages text above 5 MiB with its real bytes and host path", async () => {

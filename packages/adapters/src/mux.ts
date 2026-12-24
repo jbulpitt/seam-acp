@@ -509,6 +509,8 @@ export function makeMux(opts: {
       pendingCmds.delete(id);
       reject(new BridgeUnreachableError(why, true));
     }
+    // Input written to that socket may not have arrived; a slot's owner can check.
+    for (const { fake } of slots.values()) fake.emit("bridgeLost");
   }
 
   /**

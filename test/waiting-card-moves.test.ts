@@ -33,6 +33,28 @@ function holdNextCard(h: Fixture) {
   return { posting: posting.promise, release: release.resolve };
 }
 
+/** A thread whose session advertised `/review`, so it takes its own turn. */
+async function waitingBehindReplyWithCommand(platform = "discord") {
+  const { h, first } = await waitingBehindReply(platform);
+  const record = h.store.get(h.record.id)!;
+  h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record),
+    advertisedCommands: { sessionId: "same-acp", names: ["review"] } }) });
+  Object.assign(h.runtime, { advertisesCommand: (text: string) => text === "/review" });
+  return { h, first };
+}
+
+/** Hold the first redraw of a card other than the one given. */
+function holdRedraw(h: Fixture, oldCard: string) {
+  const redrawing = deferred(), proceed = deferred();
+  const edit = h.output.editPanel.getMockImplementation()!;
+  h.output.editPanel.mockImplementation(async (ref: any, panel: any) => {
+    if (ref.id !== oldCard && panel.title?.startsWith("⏳")) { redrawing.resolve(); await proceed.promise; }
+    return edit(ref, panel);
+  });
+  held.push(proceed.resolve);
+  return { redrawing: redrawing.promise, proceed: proceed.resolve };
+}
+
 describe.each(["discord", "google-chat"])("%s waiting card moves below a new message", platform => {
   it("ends with one card after quick messages, moving once for those that arrive mid-post", async () => {
     const { h, first } = await waitingBehindReply(platform);
@@ -66,6 +88,37 @@ describe.each(["discord", "google-chat"])("%s waiting card moves below a new mes
     expect(h.panels.has(first.messageId)).toBe(false);
     expect([...h.panels.values()].filter(({ panel }) => panel.title === "🚫 Cancelled")).toHaveLength(1);
     expect(waitingCards(h)).toHaveLength(0);
+  });
+
+  it("gives the leftover batch's card current buttons when a message joins after a split mid-move", async () => {
+    const { h } = await waitingBehindReplyWithCommand(platform);
+    const { posting, release } = holdNextCard(h);
+    const edit = vi.spyOn(h.host as any, "editParkedNotice");
+    await h.message("second", "/review"); await posting;
+    // The reply ends and FIRST starts, so the card is owed to what is left.
+    h.active.resolve();
+    await vi.waitFor(() => expect(edit).toHaveBeenCalled());
+    await h.message("third", "THIRD");
+    release(); await h.moved();
+    await Promise.all(edit.mock.results.map(result => result.value));
+
+    expect(row(h)?.prompt).toBe("/review\n\n---\n\nTHIRD");
+    await h.click(h.batchCard(), "Cancel");
+    expect(row(h)).toBeNull();
+  });
+
+  it("records the new card only once it shows what joined while it posted", async () => {
+    const { h, first } = await waitingBehindReply(platform);
+    const { posting, release } = holdNextCard(h);
+    await h.message("second", "SECOND"); await posting;
+    await h.message("third", "THIRD");
+    const { redrawing, proceed } = holdRedraw(h, first.messageId);
+    release(); await redrawing;
+    // A restart here leaves the old card recorded, with current buttons.
+    expect(h.batchCard().messageId).toBe(first.messageId);
+    proceed(); await h.moved();
+    await h.click(h.batchCard(), "Cancel");
+    expect(row(h)).toBeNull();
   });
 
   it("keeps the old card working when the new one cannot be posted", async () => {
@@ -114,15 +167,18 @@ it("gives the new card current buttons when a message from another topic arrives
   expect(row(h)).toBeNull();
 });
 
-/** A thread whose session advertised `/review`, so it takes its own turn. */
-async function waitingBehindReplyWithCommand() {
-  const { h, first } = await waitingBehindReply("discord");
-  const record = h.store.get(h.record.id)!;
-  h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record),
-    advertisedCommands: { sessionId: "same-acp", names: ["review"] } }) });
-  Object.assign(h.runtime, { advertisesCommand: (text: string) => text === "/review" });
-  return { h, first };
-}
+it("redraws again for a message that joins while the new card is being redrawn", async () => {
+  const { h, first } = await waitingBehindReply("google-chat");
+  const { posting, release } = holdNextCard(h);
+  await h.message("second", "SECOND"); await posting;
+  await h.message("third", "THIRD", "topic-b");
+  const { redrawing, proceed } = holdRedraw(h, first.messageId);
+  release(); await redrawing;
+  await h.message("fourth", "FOURTH", "topic-b");
+  proceed(); await h.moved();
+  await h.click(h.batchCard(), "Cancel");
+  expect(row(h)).toBeNull();
+});
 
 it("keeps the moved card on what an Interrupt leaves behind when it is pressed mid-move", async () => {
   const { h, first } = await waitingBehindReplyWithCommand();

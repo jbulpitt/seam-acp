@@ -1,3 +1,5 @@
+import type { ParkedPrompt } from "./types.js";
+
 /**
  * What the waiting message's card says. A waiting card names its reason in the
  * title and keeps its buttons; `text` is for what the person has to know.
@@ -18,6 +20,12 @@ export const goneNotice = (text: string): ParkedNotice => ({ waiting: false, tit
 export const cancelledNotice = (text: string): ParkedNotice => ({ waiting: false, title: "🚫 Cancelled", text });
 /** A card left behind by a move that could not be deleted. */
 export const MOVED_NOTICE: ParkedNotice = { waiting: false, title: "Moved below" };
+
+/** How many messages a batch holds; undefined when some joined and the count was not kept. */
+export const waitingCount = (batch: Pick<ParkedPrompt, "parts" | "revision">): number | undefined =>
+  batch.parts?.length ?? (batch.revision ? undefined : 1);
+export const theWaiting = (batch: Pick<ParkedPrompt, "parts" | "revision">): string =>
+  `the waiting message${waitingCount(batch) === 1 ? "" : "s"}`;
 
 /** For a platform with no panels. An ended card's text already says its state. */
 export const plainNotice = (notice: ParkedNotice): string =>

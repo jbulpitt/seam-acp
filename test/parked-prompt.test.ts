@@ -213,7 +213,7 @@ describe("park while remote bridge offline (#88)", () => {
     expect(second.prompt).toBe("second");
     expect(second.id).not.toBe(firstId);
     expect(store.listParked()).toHaveLength(1);
-    expect(edited.join(" ")).toMatch(/replaced by a newer parked prompt/);
+    expect(edited.join(" ")).toMatch(/replaced by a newer waiting message/);
   });
 
   it("live user message after reconnect cancels the parked prompt (D2)", async () => {
@@ -327,6 +327,35 @@ describe("park while remote bridge offline (#88)", () => {
     }, acknowledged => (orch as any).cmdKill(acknowledged));
     expect(store.listParked()).toEqual([]);
     expect(reply).toMatch(/Cancelled 2 waiting messages\./);
+  });
+
+  /** Parked for an away host, then joined: the row keeps no message count. */
+  async function twoForAnAwayHost(orch: any) {
+    await orch.handleIncomingMessage(userMsg({ text: "first" }));
+    await orch.cmdQueue(queueIx("second").ix);
+    expect(store.getParkedByChannel("discord", "thread-1")).toMatchObject({ prompt: "first\n\n---\n\nsecond" });
+    expect(store.getParkedByChannel("discord", "thread-1")!.parts).toBeUndefined();
+  }
+
+  it.each([
+    ["cmdCancel", { getString: () => null, getBoolean: () => false }],
+    ["cmdKill", { getString: () => null, getBoolean: () => false }],
+  ])("%s says messages, and no number, for a batch with no count", async (command, options) => {
+    const { orch } = makeOrch({ ready: false });
+    await twoForAnAwayHost(orch);
+    let reply = "";
+    await acknowledgedHandler({
+      options,
+      deferReply: async () => {},
+      editReply: async (text: string | { content?: string }) => {
+        reply = typeof text === "string" ? text : text.content ?? "";
+      },
+      reply: async () => {},
+      channelId: "thread-1",
+      channel: { parentId: "channel-1", isThread: () => true },
+    }, acknowledged => (orch as any)[command](acknowledged));
+    expect(reply).toMatch(/Cancelled the waiting messages\./);
+    expect(reply).not.toMatch(/\d waiting/);
   });
 
   it("fire drops a Discord-locked thread and does not enqueue a dispatch", async () => {
@@ -903,7 +932,7 @@ describe("/seam queue (#89)", () => {
     }, acknowledged => (orch as any).cmdCancel(acknowledged));
     expect(store.getParkedByChannel("discord", "thread-1")).toBeNull();
     expect(abortTurn).toHaveBeenCalled();
-    expect(reply).toMatch(/queued prompt|Cancel sent/i);
+    expect(reply).toMatch(/Also cancelled the waiting message\./);
     (orch as any).channelQueues.delete("thread-1");
     await orch.tryFireParked("thread-1");
     const pending = await readdir(dispatchDirs(dir).pending).catch(() => []);

@@ -77,11 +77,11 @@ export function runningIdentity(a: TurnAttempt, effort?: string): string {
     effort: (!moved.inheritSelection && moved.effort) || effort });
 }
 
-/** A sign-in click asks for this turn now, so it runs with the settings saved since.
- * A started conversation can't follow the thread to another agent or host. */
-export function signInClickAccepts(a: Pick<TurnAttempt, "stalledReason" | "promptStarted">, drift: IdentityComparison): boolean {
+/** A sign-in click asks for this turn now, so it runs with the folder, model and
+ * effort saved since. Its conversation can't follow to another agent or host. */
+export function signInClickAccepts(a: Pick<TurnAttempt, "stalledReason">, drift: IdentityComparison): boolean {
   return a.stalledReason === REAUTH_COMPLETED_TEXT
-    && !(a.promptStarted && !drift.match && (drift.field === "agent" || drift.field === "location"));
+    && (drift.match || ["cwd", "model", "effort"].includes(drift.field));
 }
 
 export interface SettledUnstartedAttempt {

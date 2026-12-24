@@ -13,7 +13,10 @@ const WAKE_ID = "44444444-4444-4444-8444-444444444444";
 
 async function parkThenSave(source: "message" | "wake" | "schedule", saved: "folder" | "model" | "effort" | "agent",
   apply = saved !== "agent") {
-  const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"] });
+  const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"],
+    promptGate: true });
+  // Released up front: the fixture answers any prompt it is sent after sign-in.
+  await h.releasePrompt();
   const cards: string[] = [];
   // The fixture gives a codex model change a new session; on claude it keeps the conversation.
   if (saved === "model" && !apply) throw new Error("model cases apply");
@@ -117,7 +120,7 @@ describe("a setting saved while a turn waits for sign-in", () => {
       } finally { await t.close(); }
     }, 30_000);
 
-  it("says a started message did not continue when the thread's agent changed", async () => {
+  it("says a message did not continue when the thread's agent changed", async () => {
     const t = await parkThenSave("message", "agent");
     try {
       expect(t.replies).toEqual(["Authentication was recorded. The parked turn did not continue: " +

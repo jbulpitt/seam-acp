@@ -590,6 +590,9 @@ const STATUS_EDIT_DEBOUNCE_MS = 2500;
 const STATUS_HEARTBEAT_MS = 5000;
 export const DISPATCH_SETTLEMENT_WARN_MS = 5_000;
 const PLATFORM = "discord";
+/** Delay before each restart of an agent that keeps dying without doing work; one more death ends the turn. */
+const AGENT_RESTART_DELAYS_MS = [0, ...providerRetryBackoff("unclassified")!];
+const AGENT_WORK_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
 function terminalCardState(state: TurnState): boolean {
   return state === "Done" || state === "Failed" || state === "Timed out" || state === "Interrupted";
@@ -1022,6 +1025,10 @@ export class Orchestrator {
   private readonly remoteAdoptionFinishers = new Map<string, (retainChild?: boolean) => void>();
   /** Attempts whose child never got the prompt: it is healthy, so it stays. */
   private readonly unreceivedPrompts = new Set<string>();
+  /** The delay owed before the next restart of a turn whose agent just died. */
+  private readonly restartDelays = new Map<string, number>();
+  /** Ends a restart delay early, by queue channel. */
+  private readonly restartWaits = new Map<string, () => void>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
   private resumeLookupRetries?: Map<string, { generation: number; nextCheck: number; expiresAt: number; running?: boolean }>;
@@ -2812,6 +2819,8 @@ export class Orchestrator {
           (!recovered && !preemptive && parkedPrompt && msg.messageId && /^\d+$/.test(msg.messageId) &&
             this.store.hasNewerInboundMessage(msg.channel.platform, channelId, msg.messageId))))) {
       await this.appendQueuedUserMessage(msg);
+      // Someone is waiting: restart a delayed agent now.
+      this.restartWaits?.get(this.queueChannelRef(channelId, msg.channel.platform))?.();
       // The running turn may be waiting for this very answer. Close its question so the turn can end.
       const asking = !msg.userMessageAction && preemptive && this.store.getByChannel(msg.channel.platform, channelId);
       if (asking) await this.elicitations.cancelForSession(asking.id, "superseded", "Answered in a new message, which runs next.");
@@ -2931,7 +2940,8 @@ export class Orchestrator {
       });
       // Queue links include finalization and delivery after the prompt ends.
       // Only cancel an active prompt; queue new messages behind its post-turn tail.
-      const promptInFlight = this.router.isBusy(record.id);
+      // A turn waiting to restart its agent is still the running turn.
+      const promptInFlight = this.router.isBusy(record.id) || !!this.restartWaits?.has(queueRef);
       if (!promptInFlight) {
         this.logger.info(
           { channelId, sessionId: record.id },
@@ -16535,13 +16545,24 @@ export class Orchestrator {
         try { child.kill(); } catch { /* already gone */ }
         if (adoptedRenderer && openingHeld) heldText = withHeldText(result.text);
         const cause = result.error || "the agent process exited before the turn finished";
-        if (this.continueLostRemoteTurn(current, cause, unsent, false)) {
-          // With an earlier send that arrived, the turn stays started and "continue" is what goes out.
-          const resending = unsent && !this.store.turnAttempts.get(current.id)?.promptStarted;
-          void this.postResumeNotice(current.spec.target,
-            `⚠️ ${cause}\n${resending ? "Sending the message again" : "Continuing the interrupted turn"} in its recorded session.`, target);
+        const exit = this.countAgentExit(current, result);
+        const delayMs = AGENT_RESTART_DELAYS_MS[exit.count - 1];
+        if (delayMs !== undefined) {
+          this.restartDelays.set(current.id, delayMs);
+          if (this.continueLostRemoteTurn(current, cause, unsent, false)) {
+            // With an earlier send that arrived, the turn stays started and "continue" is what goes out.
+            const resending = unsent && !this.store.turnAttempts.get(current.id)?.promptStarted;
+            const next = resending ? "Sending the message again" : "Continuing the interrupted turn";
+            void this.postExitNotice(current, result.submissionId, exit, delayMs
+              ? `⚠️ ${cause}\nThe agent stopped ${exit.count} times in a row without doing any work. ${next} in ${
+                delayMs < 60_000 ? `${delayMs / 1_000} seconds` : `${delayMs / 60_000} minutes`}.`
+              : `⚠️ ${cause}\n${next} in its recorded session.`, target);
+          } else this.restartDelays.delete(current.id);
+          return;
         }
-        return;
+        const stopped = `Stopped after the agent stopped ${exit.count} times in a row without doing any work.`;
+        await this.postExitNotice(current, result.submissionId, exit, `⚠️ ${cause}\n${stopped}`, target);
+        result = { ...result, error: `${cause}. ${stopped} Send the message again to retry.` };
       }
       if (recoveryRuntime) {
         // The result frame can arrive before the ACP reader queues preceding stdout.
@@ -16958,8 +16979,11 @@ export class Orchestrator {
     const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
     const warm = this.unreceivedPrompts.delete(attempt.id) && !!record
       && this.router.getRuntime(record.id)?.getSlot() === binding.slot;
+    const delayMs = this.restartDelays.get(attempt.id);
+    this.restartDelays.delete(attempt.id);
     // Never run two processes on one session: the old slot goes first, unless it is the session's warm child.
     if (!warm) await this.stopLingeringSlot(binding.location, binding.slot);
+    if (delayMs && !await this.waitToRestartAgent(attempt, delayMs)) return;
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
     const message = await this.resumeTurnManually(attempt.id, queueFence);
@@ -16968,6 +16992,73 @@ export class Orchestrator {
       await this.postResumeNotice(attempt.spec.target,
         `⚠️ An interrupted turn could not continue on its own: ${message}`);
     }
+  }
+
+  /** How many sends in a row, ending with this one, lost their agent without doing any work. */
+  private countAgentExit(attempt: TurnAttempt, result: RemoteRecoveryResult): { count: number; notice?: MessageRef } {
+    const sends = attempt.submissions ?? [];
+    const dead = sends.findIndex(send => send.id === result.submissionId);
+    let last = dead - 1;
+    while (last >= 0 && !sends[last]!.agentExit) last--;
+    const prior = sends[last]?.agentExit;
+    const worked = !!result.text || sends.slice(last + 1, dead + 1)
+      .some(send => send.observedUpdateTypes?.some(type => AGENT_WORK_UPDATES.has(type)));
+    return worked || !prior ? { count: 1 } : { count: prior.count + 1, ...(prior.notice ? { notice: prior.notice } : {}) };
+  }
+
+  /** One notice for a run of exits, edited as it goes on. The count is saved before anything can fail. */
+  private async postExitNotice(attempt: TurnAttempt, submissionId: string,
+    exit: { count: number; notice?: MessageRef }, text: string, channel: ChannelRef): Promise<void> {
+    this.store.turnAttempts.recordAgentExit(attempt.id, submissionId, exit);
+    let { notice } = exit;
+    try {
+      if (notice) await this.adapter.editMessage(notice, text);
+    } catch (err) {
+      this.logger.warn({ err, attempt: attempt.id }, "exit notice could not be updated; posting it again");
+      notice = undefined;
+    }
+    try {
+      notice ??= await this.adapter.sendMessage(channel, text);
+      this.store.turnAttempts.recordAgentExit(attempt.id, submissionId, { count: exit.count, notice });
+    } catch (err) {
+      this.logger.warn({ err, attempt: attempt.id }, "exit notice failed");
+    }
+  }
+
+  /** Holds a restart back. False when the turn no longer wants one. */
+  private async waitToRestartAgent(attempt: TurnAttempt, delayMs: number): Promise<boolean> {
+    const live = attempt.spec.session === "live";
+    const platform = this.platformForAttempt(attempt);
+    const queueRef = this.queueChannelRef(attempt.spec.target, platform);
+    const conversation = (): string => {
+      const record = live ? this.recordForChannel(attempt.spec.target, platform) : undefined;
+      return record ? `${this.router.describeConfig(record).agent.value}\n${record.acpSessionId}` : "";
+    };
+    const before = conversation();
+    let ended = false;
+    let wake = () => {};
+    const end = () => { ended = true; wake(); };
+    const unsubscribe = this.store.turnAttempts.onSettled(id => { if (id === attempt.id) end(); });
+    if (live) this.restartWaits.set(queueRef, end);
+    try {
+      // In steps, so a reset, an agent switch or a shutdown ends the wait too.
+      for (let left = delayMs; left > 0 && !ended && !this.restartCutoff && conversation() === before; left -= 1_000) {
+        await Promise.race([this.recoverySleep(Math.min(left, 1_000)), new Promise<void>(resolve => { wake = resolve; })]);
+      }
+    } finally {
+      unsubscribe();
+      if (this.restartWaits.get(queueRef) === end) this.restartWaits.delete(queueRef);
+    }
+    const current = this.store.turnAttempts.get(attempt.id);
+    if (this.restartCutoff || current?.state !== "suspended" || current.generation !== attempt.generation) return false;
+    if (conversation() === before) return true;
+    // "continue" would land in a conversation that never had this turn.
+    const outcome = await this.cancelTurnManually(attempt.id);
+    this.logger.info({ attempt: attempt.id, outcome }, "session changed while waiting to restart the agent");
+    await this.postResumeNotice(attempt.spec.target,
+      "⚠️ The session was reset or the agent changed, so Seam stopped retrying the interrupted turn. " +
+      "Send the message again if you still want it run.");
+    return false;
   }
 
   /** Rebind retained sessions; reap only proven orphans after adoption's grace. */

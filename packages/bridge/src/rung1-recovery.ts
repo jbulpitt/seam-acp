@@ -534,7 +534,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         errorKind: "connection_closed",
         ...(unsent ? { promptNotReceived: true } : {}),
       }, unsent ? "prompt_not_received" : undefined,
-      unsent ? `the agent process exited (${how}) before it was sent this prompt` : undefined);
+      `the agent process exited (${how}) before ${unsent ? "it was sent this prompt" : "the turn finished"}`);
     },
 
     disarm(slot: number, submissionId: unknown): boolean {

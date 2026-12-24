@@ -275,8 +275,8 @@ describe.each(["typed", "dispatch"] as const)("a %s prompt when the bridge drops
   }
 
   /** The socket drops on the prompt, then the agent dies before the bridge is back. */
-  async function dropThenDie(how: "lost" | "delivered") {
-    const t = await host();
+  async function dropThenDie(how: "lost" | "delivered", options: Parameters<typeof host>[0] = {}) {
+    const t = await host(options);
     const controller = await t.boot();
     const reports = vi.spyOn(Orchestrator.prototype as any, "enqueueReportBack");
     t.h.dropAtNextPrompt(how);
@@ -349,7 +349,8 @@ describe.each(["typed", "dispatch"] as const)("a %s prompt when the bridge drops
     }, 45_000);
 
   it("says it is continuing when the lost send was the \"continue\"", async () => {
-    const { t, id, run } = await dropThenDie("delivered");
+    // A second death without work waits before the restart.
+    const { t, id, run } = await dropThenDie("delivered", { recoverySleep: async () => {} });
     // The recovery's own "continue" is lost the same way.
     t.h.dropAtNextPrompt("lost");
     await t.h.restartBridge();
@@ -362,7 +363,7 @@ describe.each(["typed", "dispatch"] as const)("a %s prompt when the bridge drops
     await vi.waitFor(() => expect(t.h.store.turnAttempts.get(id)?.state).toBe("completed"), { timeout: 20_000 });
     await run;
     const notices = t.h.notices.map(notice => notice.text).filter(text => text.includes("before it was sent this prompt"));
-    expect(notices).toEqual([expect.stringContaining("\nContinuing the interrupted turn in its recorded session.")]);
+    expect(notices).toEqual([expect.stringContaining("Continuing the interrupted turn in 10 seconds.")]);
   }, 45_000);
 
   it("sends nothing after a Cancel before the bridge returns", async () => {

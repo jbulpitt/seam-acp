@@ -5475,11 +5475,15 @@ export class Orchestrator {
 
   /** What an agent does after a turn keeps that turn's limits, never its permissions. */
   private restrictedAuthorLeftBehind(record: SessionRecord): string | undefined {
-    const origin = this.store.turnOrigin(record.acpSessionId);
-    const authors = origin && this.dispatchAuthors(origin);
-    const id = authors && this.limitingAuthor(authors);
-    return id && isRestrictedParticipant(
-      id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS) ? id : undefined;
+    // The thread may have moved to another session while the last turn's agent still runs,
+    // and an attached session brings turns of its own. A limit from either holds.
+    for (const origin of [this.store.turnOrigin(record.acpSessionId), this.store.lastTurnOrigin(record.channelRef)]) {
+      const authors = origin && this.dispatchAuthors(origin);
+      const id = authors && this.limitingAuthor(authors);
+      if (id && isRestrictedParticipant(
+        id, this.config.SEAM_PARTICIPANT_USER_IDS, this.config.SEAM_CONFIG_ADMIN_USER_IDS)) return id;
+    }
+    return undefined;
   }
 
   /** Whether work started here stays restricted. `origin` is the dispatch whose output asked for it. */

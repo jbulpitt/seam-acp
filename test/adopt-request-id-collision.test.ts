@@ -136,13 +136,10 @@ describe("adopted ACP request-id collision", () => {
       expect(h.bridge.input.filter(frame => frame.id === 0 && frame.result)).toEqual([
         { jsonrpc: "2.0", id: 0, result: { outcome: { outcome: "selected", optionId: "allow" } } },
       ]);
-      // Replayed text answers an earlier turn, so it is posted before the next prompt (#1413).
-      const next = h.runtime.prompt("next request");
-      await flush();
-      h.bridge.data({ jsonrpc: "2.0", id: h.bridge.input.find(frame => frame.method === "session/prompt").id,
-        result: { stopReason: "end_turn" } });
-      await next;
-      expect(h.events).toContainEqual({ kind: "recovery", message: "Late output from an earlier turn:\n\nretained output" });
+      // Replayed text answers an earlier turn, so it goes to whoever posts that (#1413).
+      let late = "";
+      h.runtime.postEarlierOutputTo({ feed: text => { late += text; }, end: async () => {} });
+      expect(late).toBe("retained output");
     } finally { await h.close(); }
   });
 

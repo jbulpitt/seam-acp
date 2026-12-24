@@ -1,8 +1,16 @@
+import { testSessionRouter } from "./helpers/session-fixture.js";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { pino } from "pino";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
 import { AgentRuntime, type AgentEvent } from "../packages/core/src/agents/agent-runtime.js";
+import { SessionStore } from "../packages/core/src/core/session-store.js";
+import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
+import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
+import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 
 /**
  * A turn that timed out while its bridge was away leaves its agent running. The
@@ -28,18 +36,21 @@ class Bridge extends EventEmitter {
   private line(value: object) {
     return { slot, seq: ++this.seq, type: "data", data: `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n` };
   }
-  chunk(text: string) {
+  private chunk(text: string) {
     return this.line({ method: "session/update", params: { sessionId: "acp",
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
   }
-  /** The retained turn ends. */
+  /** The retained turn writes more. */
+  write(text: string): void {
+    this.deliver(this.chunk(text));
+  }
   finishRetained(): void {
     this.deliver({ slot, seq: ++this.seq, type: "session",
       session: { agentId: "codex", acpSessionId: "acp", busy: false, updatedUtc: new Date().toISOString() } });
   }
   private answer(frame: Record<string, any>): void {
     if (frame.type === "cmd") {
-      const payload = frame.action === "replayOutput" ? { slot, frames: [this.chunk("Late line.")] }
+      const payload = frame.action === "replayOutput" ? { slot, frames: [this.chunk("Late line.\n\n")] }
         : frame.action === "armRung1Recovery" ? { version: 1, owner: "bridge", rung: 1, phase: "armed",
           submissionId: frame.payload.submissionId, acpSessionId: "acp", retry: 0, budget: 3, remaining: 3,
           disposition: "none", updatedUtc: new Date().toISOString() }
@@ -50,68 +61,146 @@ class Bridge extends EventEmitter {
     if (frame.type !== "data") return;
     for (const text of String(frame.data).split("\n").filter(Boolean)) {
       const request = JSON.parse(text);
-      if (request.method !== "session/prompt") continue;
-      this.deliver(this.chunk("New reply."));
-      this.deliver(this.line({ id: request.id, result: { stopReason: "end_turn" } }));
+      if (request.method === "session/prompt") {
+        this.write("New reply.");
+        this.deliver(this.line({ id: request.id, result: { stopReason: "end_turn" } }));
+      } else if (request.id !== undefined && request.method) {
+        this.deliver(this.line({ id: request.id, result: {} }));
+      }
     }
   }
 }
 
-const runtimes: AgentRuntime[] = [];
-afterEach(() => { for (const runtime of runtimes.splice(0)) runtime.releaseRecovery(); });
-const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+const cleanups: (() => void)[] = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.restoreAllMocks(); });
+const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+const heading = "Late output from an earlier turn:";
 
-function adopt(busy: boolean) {
+function adopt(retained: { busy: boolean } | undefined) {
   const mux = makeMux({ id: "late-output" });
   const bridge = new Bridge();
   mux.attach(bridge as never);
   const child = mux.adopt(slot, { allowAppTraffic: true, afterSeq: 10 });
-  const runtime = new AgentRuntime({ profile: { id: "codex" } as AgentAdapter,
+  const runtime = new AgentRuntime({ profile: { id: "fixture" } as AgentAdapter,
     logger: pino({ level: "silent" }) as any, spawnFn: () => { throw new Error("must not spawn"); },
     bridgeHealth: { sendCmd: mux.sendCmd } });
-  runtime.attachRecovery(child, "acp", undefined, Date.now(), { busy });
-  runtimes.push(runtime);
-  const posted: string[] = [];
-  const listen = () => runtime.onEvent((event: AgentEvent) => {
-    if (event.kind === "agent-text") posted.push(`reply: ${event.text}`);
-    else if (event.kind === "recovery") posted.push(`notice: ${event.message}`);
-  });
-  const prompt = async (text: string) => {
-    await runtime.prompt(text, undefined, {
-      onRemoteRecovery: async () => {}, onRemoteRecoveryReleased: async () => {},
-    });
-    await runtime.idle();
-  };
-  return { runtime, bridge, posted, listen, prompt };
+  runtime.attachRecovery(child, "acp", undefined, Date.now(), retained);
+  cleanups.push(() => runtime.releaseRecovery());
+  return { runtime, bridge };
 }
 
-const late = "notice: Late output from an earlier turn:\n\nLate line.";
+/** The real typed-message path over a retained agent. */
+function thread(retained: { busy: boolean }) {
+  const dir = mkdtempSync(path.join(tmpdir(), "seam-1413-"));
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }));
+  writeFileSync(path.join(dir, "chart.png"), "png");
+  const store = new SessionStore(path.join(dir, "test.db"));
+  cleanups.push(() => store.close());
+  const now = new Date().toISOString();
+  const record = { id: "discord:worker", platform: "discord", channelRef: "worker", parentRef: null,
+    agentId: "codex", acpSessionId: "acp", repoPath: dir, configJson: "{}", createdUtc: now, updatedUtc: now };
+  store.upsert(record);
+  store.admitInbound({ messageId: "1", platform: "discord", channelRef: "worker", parentRef: null,
+    sessionRecordId: record.id, authorId: "user", authorName: "User", text: "NEXT MESSAGE", attachments: [],
+    createdUtc: now });
+  store.claimInbound("1", 0, now);
+  const { runtime, bridge } = adopt(retained);
+  const router = testSessionRouter({ listProfiles: () => [], getProfile: () => undefined,
+    describeConfig: () => ({ agent: { value: "codex" }, model: { value: "test" }, role: { value: null },
+      disableThreadPrefix: { value: false }, effort: { value: null }, cwd: { value: dir },
+      location: { value: "local" }, fastMode: { value: false } }),
+    ensureSessionRecord: () => ({ ...record }), getOrStartRuntime: vi.fn(async () => runtime) });
+  const posted: string[] = [];
+  const adapter = {
+    sendMessage: vi.fn(async (channel: unknown, text: string) => { posted.push(text); return { channel, id: "message" }; }),
+    sendFile: vi.fn(async (_channel: unknown, file: { filename: string }) => { posted.push(`FILE ${file.filename}`); }),
+    sendPanel: vi.fn(async (channel: unknown) => ({ channel, id: "panel" })),
+    findMessageByNonce: vi.fn(async () => ({ status: "absent" })),
+    editPanel: vi.fn(async () => {}), editMessage: vi.fn(async () => {}),
+  };
+  const orch = new Orchestrator({ logger: pino({ level: "silent" }) as any, modelCatalog: fixtureModelCatalog([]),
+    store, router: router as any, adapter: adapter as any, renderer: discordRenderer as any,
+    config: { DATA_DIR: dir, REPOS_ROOT: dir, ATTACH_ROOTS: [], TURN_TIMEOUT_SECONDS: 60, DEFAULT_MODEL: "test",
+      REPO_EMOJIS: new Map(), SEAM_TURN_RESUME_ENABLED: true, channelPresets: new Map(),
+      threadPresets: new Map() } as any });
+  const send = () => (orch as any).handleIncomingMessageInner({ messageId: "1",
+    channel: { platform: "discord", id: "worker" }, authorId: "user", authorIsBot: false,
+    text: "NEXT MESSAGE" }) as Promise<void>;
+  const dispatch = () => (orch as any).dispatchInjectTurn({ id: "handoff-1", target: "worker",
+    prompt: "NEXT TASK", session: "live", kind: "handoff", reportBack: false, createdUtc: now }) as Promise<unknown>;
+  return { runtime, bridge, posted, send, dispatch };
+}
 
 describe("output an earlier turn left unread on a retained agent (#1413)", () => {
-  it("is posted on its own, not as part of the next reply", async () => {
-    const h = adopt(false);
-    h.listen();
-    await h.prompt("Next message");
-    expect(h.posted).toEqual([late, "reply: New reply."]);
+  it("is posted on its own, ahead of the next reply", async () => {
+    const h = thread({ busy: false });
+    await h.send();
+    expect(h.posted).toEqual([`${heading}\n\nLate line.`, "New reply."]);
   });
 
-  it("is kept until the next message when the agent was reattached with nobody listening", async () => {
-    const h = adopt(false);
+  it("is posted as it arrives while the earlier turn still runs, under one heading", async () => {
+    const h = thread({ busy: true });
+    const [second, third] = ["b".repeat(900), "c".repeat(900)];
+    const sent = h.send();
     await settle();
-    h.listen();
-    await h.prompt("Next message");
-    await h.prompt("Another message");
-    expect(h.posted).toEqual([late, "reply: New reply.", "reply: New reply."]);
-  });
-
-  it("is posted once the earlier turn ends, before the waiting message is sent", async () => {
-    const h = adopt(true);
-    h.listen();
-    const next = h.prompt("Next message");
-    await settle();
-    expect(h.posted).toEqual([]);
+    h.bridge.write(`${second}\n\n`);
+    await vi.waitFor(() => expect(h.posted).toEqual([`${heading}\n\nLate line.\n\n${second}`]));
+    h.bridge.write(`${third}\n\n`);
+    await vi.waitFor(() => expect(h.posted.slice(1)).toEqual([third]));
     h.bridge.finishRetained();
-    await next;
-    expect(h.posted).toEqual([late, "reply: New reply."]);
+    await sent;
+    expect(h.posted.slice(2)).toEqual(["New reply."]);
+  });
+
+  it("acts on a block in it, as a reply would", async () => {
+    const h = thread({ busy: true });
+    const sent = h.send();
+    await settle();
+    h.bridge.write("```seam-attach\nchart.png\n```\nAfter the file.");
+    h.bridge.finishRetained();
+    await sent;
+    expect(h.posted.map(text => text.trim()))
+      .toEqual([`${heading}\n\nLate line.`, "FILE chart.png", "After the file.", "New reply."]);
+  });
+
+  it("is posted the same way ahead of a dispatched turn's reply", async () => {
+    const h = thread({ busy: false });
+    await h.dispatch();
+    const text = h.posted.map(message => message.trim());
+    expect(text.filter(message => message.startsWith(heading))).toEqual([`${heading}\n\nLate line.`]);
+    expect(text.indexOf(`${heading}\n\nLate line.`)).toBeLessThan(text.indexOf("New reply."));
+    expect(text.filter(message => message.includes("Late line."))).toHaveLength(1);
+  });
+
+  it("is not lost when the controller detaches while a message waits", async () => {
+    const h = thread({ busy: true });
+    void h.send().catch(() => {});
+    await settle();
+    h.bridge.write("Second line.");
+    await settle();
+    await h.runtime.detach();
+    expect(h.posted).toEqual([`${heading}\n\nLate line.\n\nSecond line.`]);
+  });
+
+  it("is kept until a message is waiting when nobody was listening", async () => {
+    const h = adopt({ busy: false });
+    await settle();
+    const got: string[] = [];
+    h.runtime.onEvent((event: AgentEvent) => { if (event.kind === "agent-text") got.push(`reply: ${event.text}`); });
+    h.runtime.postEarlierOutputTo({ feed: text => got.push(`late: ${text}`), end: async () => { got.push("end"); } });
+    await h.runtime.prompt("Next message");
+    await h.runtime.idle();
+    expect(got).toEqual(["late: Late line.\n\n", "end", "reply: New reply."]);
+  });
+
+  it("does not hold back a live turn that was reattached", async () => {
+    const h = adopt(undefined);
+    const got: string[] = [];
+    h.runtime.onEvent((event: AgentEvent) => { if (event.kind === "agent-text") got.push(`reply: ${event.text}`); });
+    h.runtime.postEarlierOutputTo({ feed: text => got.push(`late: ${text}`), end: async () => {} });
+    await settle();
+    h.bridge.write("Still this turn.");
+    await settle();
+    expect(got).toEqual(["reply: Late line.\n\n", "reply: Still this turn."]);
   });
 });

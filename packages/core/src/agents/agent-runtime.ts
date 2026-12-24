@@ -71,7 +71,6 @@ import {
 } from "./attachments.js";
 import { blockToFile, resourceLinkText } from "./agent-content.js";
 import { SerialQueue } from "../core/serial-queue.js";
-import { streamingMessageChunks } from "../core/streaming-message-renderer.js";
 import { HANG_SILENCE_MS, readHangProbeReport, watchRemoteHang, type HangAction } from "./hang-watch.js";
 import {
   fastModeAgentRefusal,
@@ -92,6 +91,12 @@ const BRIDGE_RECONNECT_WAIT_MS = 15 * 60_000;
 
 /** The existing bridge control command, pinned to the mux that owns this child. */
 export type BridgeHealthSource = Pick<ReturnType<typeof makeMux>, "sendCmd">;
+
+/** Where a retained agent's output for an earlier turn is posted. */
+export interface LateOutput {
+  feed(text: string): void;
+  end(): Promise<void>;
+}
 
 export interface RemoteRecoveryDelegation {
   modelFallbackNotice?: string;
@@ -398,9 +403,10 @@ export class AgentRuntime {
   private observedContextUsed?: number;
   private lastModelFallbackNotice?: string;
   private readonly pendingModelNotices: string[] = [];
-  /** What a retained agent wrote before this controller's first prompt to it. It
-   *  answers an earlier turn, so it is posted apart from the next reply. */
+  /** Set while a retained agent's text answers an earlier turn, not one of ours:
+   *  until this controller's first prompt. Holds what nobody is waiting to see. */
   private earlierOutput?: string;
+  private lateOutput?: LateOutput;
   private cwdFallback?: { requested: string; used: string };
   private cwdFallbackPending = false;
   private readonly loadSessionTimeoutMs: number;
@@ -628,6 +634,15 @@ export class AgentRuntime {
 
   onEvent(handler: AgentEventHandler): void {
     this.eventHandler = handler;
+  }
+
+  /** A message is waiting for this agent: hand `sink` what it wrote for an
+   *  earlier turn, and the rest as it arrives, until that message is sent. */
+  postEarlierOutputTo(sink: LateOutput): void {
+    if (this.earlierOutput === undefined || this.lateOutput) return;
+    this.lateOutput = sink;
+    sink.feed(this.earlierOutput);
+    this.earlierOutput = "";
   }
 
   /** Reattach the application side while the bridge retains prompt ownership. */
@@ -1602,7 +1617,7 @@ export class AgentRuntime {
         });
 
       // After the arm, so the bridge's replay of unread output has arrived.
-      await this.postEarlierOutput();
+      await this.endEarlierOutput();
 
       // #448: one prompt owner replaces both #404's credential-file gate and
       // the orchestrator's rate-limit loop. Adapters own classification; a cold
@@ -2313,7 +2328,6 @@ export class AgentRuntime {
    * cancel and no kill reach the agent.
    */
   async detach(): Promise<void> {
-    this.warnUnpostedOutput();
     this.detached = true;
     this.abortRecovery("connection_closed", "controller detached before prompt submission");
     const child = this.child as { detach?: () => void } | undefined;
@@ -2325,6 +2339,7 @@ export class AgentRuntime {
     this.sessionInfo = undefined;
     this.sessionConfigOptions = [];
     this.child = undefined;
+    await this.endEarlierOutput();
   }
 
   async dispose(): Promise<void> {
@@ -2333,7 +2348,6 @@ export class AgentRuntime {
 
   async disposeWithOutcome(): Promise<"clean" | "sigterm" | "sigkill"> {
     let outcome: "clean" | "sigterm" | "sigkill" = "clean";
-    this.warnUnpostedOutput();
     if (this.sessionId) {
       try {
         await Promise.race([
@@ -2388,6 +2402,7 @@ export class AgentRuntime {
     this.sessionInfo = undefined;
     this.sessionConfigOptions = [];
     this.child = undefined;
+    await this.endEarlierOutput();
     return outcome;
   }
 
@@ -2403,28 +2418,25 @@ export class AgentRuntime {
     return this.sessionId;
   }
 
-  private async postEarlierOutput(): Promise<void> {
+  /** The next message is about to be sent, or the agent is being let go. */
+  private async endEarlierOutput(): Promise<void> {
     if (this.earlierOutput === undefined) return;
     await new Promise<void>(resolve => setImmediate(resolve));
     await this.sessionUpdates.idle();
-    const text = this.earlierOutput.trim();
-    this.earlierOutput = undefined;
-    if (!text) return;
-    for (const message of await streamingMessageChunks(`Late output from an earlier turn:\n\n${text}`)) {
-      await this.emit({ kind: "recovery", message });
+    const sink = this.lateOutput;
+    if (this.earlierOutput?.trim()) {
+      this.logger.warn({ chars: this.earlierOutput.length }, "late output from an earlier turn was never posted");
     }
-  }
-
-  private warnUnpostedOutput(): void {
-    if (!this.earlierOutput?.trim()) return;
-    this.logger.warn({ sessionId: this.sessionId, chars: this.earlierOutput.length },
-      "late output from an earlier turn was not posted before this controller let the agent go");
+    this.earlierOutput = undefined;
+    this.lateOutput = undefined;
+    await sink?.end();
   }
 
   private async emit(event: AgentEvent): Promise<void> {
     this.touchActivity();
     if (this.earlierOutput !== undefined && event.kind === "agent-text") {
-      this.earlierOutput += event.text;
+      if (this.lateOutput) this.lateOutput.feed(event.text);
+      else this.earlierOutput += event.text;
       return;
     }
     if (!this.eventHandler) return;

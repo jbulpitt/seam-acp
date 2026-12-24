@@ -102,11 +102,54 @@ describe("native elicitation lifecycle", () => {
     expect(f.requests.get(requestId)?.status).toBe("open");
   });
 
-  it.each(["declined", "cancelled", "expired"] as const)("closes %s requests and admits one continuation", async status => {
+  it("closes a cancelled card without a follow-up turn", async () => {
+    const f = fixture();
+    const { requestId } = await f.service.request(owner, form);
+    await expect(f.service.cancel(owner, requestId)).resolves.toMatchObject({ status: "cancelled" });
+    await f.service.sweep();
+    expect(f.requests.get(requestId)?.status).toBe("cancelled");
+    expect(f.cards.editElicitationCard).toHaveBeenCalledOnce();
+    expect(f.store.turnAttempts.get(NATIVE_ELICITATION_DISPATCH_PREFIX + requestId)).toBeNull();
+  });
+
+  it("carries the cause of a failed card post to the agent and the log", async () => {
+    const f = fixture();
+    f.cards.sendElicitationCard.mockRejectedValueOnce(new Error("Request failed with status code 403"));
+    await expect(f.service.request(owner, form)).rejects.toThrow("status code 403");
+    expect(f.warn).toHaveBeenCalledWith(expect.stringContaining("post"), "Request failed with status code 403");
+  });
+
+  it("logs why a form did not open or a card did not update", async () => {
+    const f = fixture();
+    const { requestId } = await f.service.request(owner, form);
+    await f.service.interact(click(requestId, "open", { showModal: vi.fn(async () => { throw new Error("modal refused"); }) }));
+    expect(f.warn).toHaveBeenLastCalledWith(expect.stringContaining("open"), "modal refused");
+    f.cards.editElicitationCard.mockRejectedValue(new Error("edit refused"));
+    await f.service.interact(click(requestId, "submit", { fields: { summary: answer } }));
+    expect(f.warn).toHaveBeenLastCalledWith(expect.stringContaining("card update"), "edit refused");
+    await f.service.sweep();
+    expect(f.warn).toHaveBeenLastCalledWith(expect.stringContaining("card update"), "edit refused");
+    vi.spyOn(f.requests, "due").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    await f.service.sweep();
+    expect(f.warn).toHaveBeenLastCalledWith(expect.stringContaining("sweep"), "database is locked");
+    expect(JSON.stringify(f.warn.mock.calls)).not.toContain(JSON.stringify(answer).slice(1, -1));
+  });
+
+  it.each([[false, "Open the request and try again."], [true, "Press Submit again."]])(
+    "says how to retry a failed delivery (inline form: %s)", async (inline, retry) => {
+      const f = fixture();
+      const { requestId } = await f.service.request(owner, form);
+      if (inline) f.requests.attach(requestId, "privateForm", { channel, id: "private" });
+      f.writeAnswer.mockRejectedValueOnce(new Error("bridge \"dev\" is not connected"));
+      const submit = click(requestId, "submit", { fields: { summary: answer } });
+      await f.service.interact(submit);
+      expect(submit.replyEphemeral).toHaveBeenCalledWith(expect.stringContaining(`is not connected). ${retry}`));
+    });
+
+  it.each(["declined", "expired"] as const)("closes %s requests and admits one continuation", async status => {
     const f = fixture();
     const { requestId } = await f.service.request(owner, form);
     if (status === "declined") await f.service.interact(click(requestId, "decline"));
-    if (status === "cancelled") await f.service.cancel(owner, requestId);
     if (status === "expired") {
       f.advance(FORM_TTL_MS);
       await f.service.sweep();
@@ -436,6 +479,19 @@ describe.each(["discord", "google-chat"])("%s form answer through the real dispa
     expect(after.writeSecret).toHaveBeenCalledOnce();
     expect(after.continuations()).toHaveLength(1);
     expect(after.continuations()[0]).toContain("/host/native/answers.json");
+  });
+
+  it("says Seam restarted, not to ask for a file, when the host is away at shutdown", async () => {
+    const h = await live(platform);
+    const requestId = await askedDuringTurn(h);
+    h.setReady(false);
+    h.host.closeAdmission();
+    await h.press(requestId, "submit", h.answers);
+    expect(h.writeSecret).not.toHaveBeenCalled();
+    const logged = JSON.stringify(h.logs);
+    expect(logged).toContain("Seam restarted while waiting for the host to reconnect");
+    expect(logged).not.toContain("ask for the file again");
+    expect(h.requests.get(requestId)?.status).toBe("open");
   });
 
   it("is saved when submitted while restarting, and runs once after the restart", async () => {

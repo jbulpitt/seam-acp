@@ -50,10 +50,10 @@ provider's own sign-in or the credential store.
 
 ## After the request
 
-End your turn after creating the request. Submitting answers, declining,
-cancelling with `cancel_native_input({requestId})`, or letting the request expire
-queues one continuation in the original session when it is still bound to the
-same host. Requests expire after 15 minutes. A submitted answer runs next, ahead
+End your turn after creating the request. Submitting answers, declining, or
+letting the request expire queues one continuation in the original session when
+it is still bound to the same host. `cancel_native_input({requestId})` only
+closes the card. Requests expire after 15 minutes. A submitted answer runs next, ahead
 of waiting reports and directives; a person's waiting message still goes first.
 A follow-up to a restricted turn stays restricted.
 
@@ -75,7 +75,8 @@ python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); ...' <path>
   database, the dispatch spool, the prompt or the logs.
 - Google Chat replaces the private card with a status card after submit,
   decline, cancel or expiry. The click event, with the typed text, stays in the
-  Pub/Sub subscription until Seam acknowledges it, after the file is written.
+  Pub/Sub subscription until Seam acknowledges it. That happens once Seam has
+  handled the click, whether the file was written or the write failed.
 - Discord sends a modal submission once and does not queue it.
 
 A form submitted just after a restart waits up to a minute for the host to

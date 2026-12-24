@@ -397,8 +397,8 @@ describe("#467 bridge-owned rung 1", () => {
       terminalReason: "child_exited",
     });
     expect(h.recovery.snapshot(2)?.promptNotReceived).toBeUndefined();
-    expect(h.results).toEqual([expect.objectContaining({ status: "failed",
-      errorKind: "connection_closed" })]);
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", errorKind: "connection_closed",
+      error: "the agent process exited (SIGKILL) before the turn finished" })]);
     expect(h.results[0]?.stopReason).toBeUndefined();
   });
 

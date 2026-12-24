@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AdapterErrorKind } from "@seam/adapters";
 import type { Stream } from "@agentclientprotocol/sdk";
+import type { MessageRef } from "../platforms/chat-adapter.js";
 
 /** #536: one submission is one call, not the logical turn and not its retry
  * announcement. Stored only in turn_attempts.runtime_json. No text, argv,
@@ -24,6 +25,8 @@ export interface SubmissionEvidence {
   };
   billing: "unknown";
   observedUpdateTypes: string[];
+  /** Set when the agent died on this send: how many in a row did no work, and their notice. */
+  agentExit?: { count: number; notice?: MessageRef };
   observedUpdateCorrelation: "active_session_window";
   /** These are session-window observations, NOT submission-correlated acks.
    * Retain count + last identity rather than unbounded raw stream history. */

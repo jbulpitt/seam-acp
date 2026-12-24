@@ -271,7 +271,8 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
         const cause = loss === "connection result" ? "recovery input unavailable: write EPIPE"
           : "the agent process exited before the turn finished";
         // Not a proven-unsent prompt, and the dead child is not kept.
-        expect(lost).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: attempt.id }), cause, false, false);
+        expect(lost).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: attempt.id }), cause, false, false,
+          { ms: 0, early: false });
         expect(adopted.kill).toHaveBeenCalledOnce();
         const notices = h.adapter.sendMessage.mock.calls.map(([, text]) => text)
           .filter(text => text.includes(cause));

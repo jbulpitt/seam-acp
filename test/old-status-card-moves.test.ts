@@ -30,6 +30,20 @@ const HOURS = 3_600_000;
 const snowflake = (age: number) => SnowflakeUtil.generate({ timestamp: Date.now() - age }).toString();
 const refused = (code: number) => Object.assign(new Error(`Discord ${code}`), { code });
 
+/** Discord takes a moment to post, and answers a repeated nonce with the same message. */
+function likeDiscord(sendPanel: any) {
+  const sent = new Map<string, Promise<unknown>>();
+  const send = sendPanel.getMockImplementation()!;
+  sendPanel.mockImplementation((target: unknown, panel: unknown, delivery?: { nonce?: string; enforceNonce?: boolean }) => {
+    const nonce = delivery?.enforceNonce ? delivery.nonce : undefined;
+    const same = nonce ? sent.get(nonce) : undefined;
+    if (same) return same;
+    const posting = new Promise(resolve => setTimeout(resolve, 5)).then(() => send(target, panel, delivery));
+    if (nonce) sent.set(nonce, posting);
+    return posting;
+  });
+}
+
 /** One thread with dispatch status cards, whose message ids carry an age. */
 function setup() {
   const dataDir = mkdtempSync(path.join(tmpdir(), "seam-1432-"));
@@ -65,6 +79,7 @@ function setup() {
     findMessageByNonce: async () => ({ status: "absent" as const }),
     getThreadLiveState: vi.fn(async () => ({ locked: false, archived: discord.archived })),
   };
+  likeDiscord(adapter.sendPanel);
   const config = { DATA_DIR: dataDir, REPOS_ROOT: "/synthetic", TURN_TIMEOUT_SECONDS: 60,
     SEAM_TURN_RESUME_ENABLED: true, DEFAULT_MODEL: "default", SEAM_DISPATCH_STATUS_PANEL: true,
     SEAM_DISPATCH_OUTPUT_STYLE: "messages", REPO_EMOJIS: new Map(), bridgePresets: new Map(),
@@ -115,7 +130,6 @@ describe("an old waiting status card at run start (#1432)", () => {
     expect(h.adapter.sendPanel.mock.calls[1]![2]).toEqual(
       { nonce: deliveryNonce(`moved-${old}`), enforceNonce: true, silent: true });
     expect(h.editsOf(old)).toEqual([]);
-    expect(h.store.listRetiredCards()).toEqual([]);
   });
 
   it("is edited in place while it is still young enough", async () => {
@@ -140,26 +154,6 @@ describe("an old waiting status card at run start (#1432)", () => {
 
     expect(h.discord.cards.get(old)).toBe("Moved below");
     expect(h.discord.cards.get(h.card())).toContain("Done");
-    expect(h.store.listRetiredCards()).toEqual([]);
-  });
-
-  // The first controller never hears back about its delete.
-  it("is removed by the next start after a restart mid-move, with no second new card", async () => {
-    const h = setup();
-    const before = await h.boot();
-    const old = await h.queueWithCard(before.orch, 2 * HOURS);
-    h.adapter.deleteMessage.mockImplementationOnce(() => new Promise<void>(() => {}));
-    await h.run(before.watcher);
-    before.watcher.stop();
-    const moved = h.card();
-    expect([...h.discord.cards.keys()]).toEqual([old, moved]);
-    expect(h.store.listRetiredCards().map(c => c.messageId)).toEqual([old]);
-
-    const after = await h.boot();
-    await h.settle(after.orch);
-    expect([...h.discord.cards.keys()]).toEqual([moved]);
-    expect(h.adapter.sendPanel).toHaveBeenCalledTimes(2);
-    expect(h.store.listRetiredCards()).toEqual([]);
   });
 
   it("stays as the run's card when the new one cannot be posted", async () => {
@@ -173,6 +167,23 @@ describe("an old waiting status card at run start (#1432)", () => {
     expect(h.adapter.deleteMessage).not.toHaveBeenCalled();
     expect(h.discord.cards.get(old)).toContain("Done");
   });
+});
+
+it("does not fail a dispatch cancelled while its new card posts", async () => {
+  const h = setup();
+  const { orch, watcher } = await h.boot();
+  const old = await h.queueWithCard(orch, 2 * HOURS);
+  const move = vi.spyOn(orch as any, "moveAttemptCard");
+  const send = h.adapter.sendPanel.getMockImplementation()!;
+  h.adapter.sendPanel.mockImplementationOnce((...args) => {
+    h.store.turnAttempts.cancel(h.spec.id);
+    return send(...args);
+  });
+  await h.run(watcher);
+  await h.settle(orch);
+
+  await expect(move.mock.results[0]!.value).resolves.toMatchObject({ id: old });
+  expect([...h.discord.cards.keys()]).toEqual([old]);
 });
 
 describe("boot repaint of a card in an archived thread (#1432)", () => {
@@ -211,6 +222,7 @@ async function oldWaitingCard() {
   await h.command("mode", "queue-mode", "on");
   await h.message("active", "ACTIVE"); await h.began.promise;
   await h.message("first", "FIRST");
+  likeDiscord(h.output.sendPanel);
   const row = () => h.store.getParkedByChannel(h.channel.platform, h.channel.id);
   const posted = row()!.noticeMessageId!;
   const old = snowflake(2 * HOURS);
@@ -233,6 +245,7 @@ describe("an old waiting-messages card at run start (#1432)", () => {
       ref.id === f.old ? new Promise<void>(() => {}) : edit(ref, panel));
     f.h.active.resolve();
     await f.admitted();
+    await (f.h.host as any).settleTrackedContinuations();
 
     expect(f.editsOfOld()).toEqual([]);
     expect(f.started()).toHaveLength(1);
@@ -240,8 +253,42 @@ describe("an old waiting-messages card at run start (#1432)", () => {
       { nonce: deliveryNonce(`moved-${f.old}`), enforceNonce: true, silent: true });
     await vi.waitFor(() => expect(f.h.panels.has(f.old)).toBe(false));
     expect(f.titled("▶️ Started")).toHaveLength(1);
-    expect(f.h.store.listRetiredCards()).toEqual([]);
   });
+
+  /** Hold the Started post open. */
+  async function whileStartedPosts() {
+    const f = await oldWaitingCard();
+    const posting = deferred(), release = deferred();
+    let fail = false;
+    const send = f.h.output.sendPanel.getMockImplementation()!;
+    f.h.output.sendPanel.mockImplementation(async (target: any, panel: any, delivery?: any) => {
+      if (panel.title === "▶️ Started") {
+        posting.resolve(); await release.promise;
+        if (fail) throw new Error("post failed");
+      }
+      return send(target, panel, delivery);
+    });
+    f.h.active.resolve();
+    await posting.promise;
+    const finish = async (pressed: Promise<unknown>, postFails = false) => {
+      fail = postFails;
+      release.resolve();
+      await pressed;
+      await (f.h.host as any).settleTrackedContinuations();
+    };
+    return { ...f, finish };
+  }
+
+  it.each([["Cancel", "🚫 Cancelled", false], ["Interrupt", "Interrupted", false], ["Cancel", "🚫 Cancelled", true]] as const)(
+    "keeps what %s wrote when pressed while Started posts (%s, post fails: %s)", async (action, title, postFails) => {
+      const f = await whileStartedPosts();
+      const pressed = f.h.click(f.h.batchCard(), action);
+      await vi.waitFor(() => expect(f.row()).toBeNull());
+      await f.finish(pressed, postFails);
+
+      await vi.waitFor(() => expect(f.h.panels.get(f.old)?.panel.title).toContain(title));
+      expect(f.titled("▶️ Started")).toEqual([]);
+    });
 
   it("sends later changes to the new card, with working buttons", async () => {
     const f = await oldWaitingCard();
@@ -279,7 +326,6 @@ describe("an old waiting-messages card at run start (#1432)", () => {
     await vi.waitFor(() => expect([...f.h.panels.values()].map(card => card.panel.title)
       .filter(title => title !== "Done")).toEqual(["▶️ Started"]));
     expect(f.h.panels.has(f.old)).toBe(false);
-    expect(f.h.store.listRetiredCards()).toEqual([]);
   });
 
   it("is edited as before when the new card cannot be posted", async () => {

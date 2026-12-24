@@ -884,7 +884,7 @@ export function makeMux(opts: {
         stdinPT.destroy();
         stdoutPT.push(null);
       },
-      detach() {
+      detach(opts?: { holdAck?: boolean }) {
         if (killed) return;
         killed = true;
         const entry = slots.get(slot);
@@ -894,6 +894,12 @@ export function makeMux(opts: {
         }
         stdinPT.destroy();
         stdoutPT.push(null);
+        if (!opts?.holdAck) return;
+        // The caller says when what was read may be acked, so the timer must not.
+        clearTimeout(ackTimers.get(slot));
+        ackTimers.delete(slot);
+        const through = outputCursor.get(slot);
+        return () => { if (through) void sendCmd("ackOutput", { slot, throughSeq: through }).catch(() => {}); };
       },
     }) as FakeProcess & { slot: number };
     // A getter inside Object.assign is copied as its value at this moment,

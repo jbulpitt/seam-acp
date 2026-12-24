@@ -75,7 +75,7 @@ import type {
   MessageAttachment,
   SessionRecord,
 } from "../chat-adapter.js";
-import { AgentRuntime, slashCommandName, type AgentEventHandler, type LateOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
+import { AgentRuntime, slashCommandName, type AgentEventHandler, type BetweenTurnsOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
 import {
   isRemoteRecoverySnapshot,
   type BridgeSlotHealth,
@@ -127,7 +127,7 @@ import type { ParkedKind, ParkedPart, ParkedPrompt } from "../../core/parked-pro
 import { splitAtCommand } from "../../core/parked-prompts/split.js";
 import {
   cancelledNotice, goneNotice, interruptedNotice, MOVED_NOTICE, plainNotice, startedNotice, STARTING_NEXT,
-  theWaiting, waitingCount, WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
+  theWaiting, waitingCount, waitingExcerpt, WAITING_FOR_REPLY, waitingForHost, waitingForYou, type ParkedNotice,
 } from "../../core/parked-prompts/notice.js";
 import {
   PARKED_ATTACH_MAX_BYTES,
@@ -547,6 +547,7 @@ import {
 } from "../../core/vision/ollama-image-inspector.js";
 import { splitForFlush } from "../../core/stream-flush.js";
 import { FenceStream, type CompletedFence } from "../../core/fence-stream.js";
+import { RunawayOutputGuard } from "../../core/runaway-output.js";
 import { SerialQueue } from "../../core/serial-queue.js";
 import { CardResultVault, type ClaimedCardResult } from "../../core/card-result-vault.js";
 import { StreamingPanel } from "../../core/streaming-panel.js";
@@ -588,6 +589,7 @@ import {
 
 const STATUS_EDIT_DEBOUNCE_MS = 2500;
 const STATUS_HEARTBEAT_MS = 5000;
+const BETWEEN_TURNS_QUIET_MS = 60_000;
 export const DISPATCH_SETTLEMENT_WARN_MS = 5_000;
 const PLATFORM = "discord";
 /** Delay before each restart of an agent that keeps dying without doing work; one more death ends the turn. */
@@ -1157,6 +1159,7 @@ export class Orchestrator {
         return result.state === "gone" && result.pid > 0 && result.detail === undefined ? undefined : result;
       },
     });
+    this.router.setBetweenTurnsOutput?.(record => this.betweenTurnsOutput(record));
     this.router.setElicitationHandlers({
       create: (record, request, context) => this.elicitations.create(record, request, context),
       complete: async (record, notification) => {
@@ -1330,6 +1333,13 @@ export class Orchestrator {
       // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
       const gone = this.store.turnAttempts.get(id);
       if (gone?.state === "cancelled" && gone.source === "inbound") this.finishCancelledInbound(gone);
+      // A parked batch turn holds no queue link, so cancelling it must start what waited behind it.
+      else if (gone?.state === "cancelled" && gone.spec.kind === "parked"
+        && gone.outcome?.error !== OPERATOR_SESSION_REPLACED_REASON) {
+        this.trackContinuation(new Promise<void>(resolve => setImmediate(resolve))
+          .then(() => this.tryFireParked(gone.spec.target, this.platformForAttempt(gone)))
+          .catch(err => this.logger.warn({ err, attemptId: id }, "waiting batch after a cancelled turn failed")));
+      }
       // Normally the queue link starts the next batch. After the watchdog dropped the link, only this does.
       if (gone?.state === "completed" && gone.source === "inbound") {
         this.trackContinuation(Promise.resolve()
@@ -2156,11 +2166,12 @@ export class Orchestrator {
     const id = typeof channel === "string" ? channel : channel.id;
     const platform = typeof channel === "string" ? this.platformForChannel(channel) : channel.platform;
     if (this.channelQueues.has(this.queueChannelRef(id, platform)) || this.store.hasUnstartedUserBatch(platform, id)) return true;
-    return this.hasUnfinishedInbound(platform, id);
+    return this.hasUnfinishedTurn(platform, id);
   }
 
-  /** A message's turn that has not ended, including one waiting for a person. */
-  private hasUnfinishedInbound(platform: string, id: string): boolean {
+  /** A message's turn that has not ended, or any turn of a person's messages that waits for them. */
+  private hasUnfinishedTurn(platform: string, id: string): boolean {
+    if (this.batchTurnsWaitingForPerson(platform, id).length > 0) return true;
     return this.store.listInboundNonterminal(id).some(row => {
       if (row.platform !== platform || row.commandResult) return false;
       const attempt = this.store.turnAttempts.get(inboundAttemptId(row.messageId));
@@ -2224,13 +2235,16 @@ export class Orchestrator {
     })().catch(err => this.logger.warn({ err, attemptId: attempt.id }, "cancelled turn follow-up failed")));
   }
 
-  /** A batch turn has no inbound row, so a newer message cancels it here, and only while it waits for a person. */
+  /** A batch turn has no inbound row, so it is found by its attempt. */
+  private batchTurnsWaitingForPerson(platform: string, id: string): TurnAttempt[] {
+    return this.store.turnAttempts.list("suspended").filter(attempt => attempt.source !== "inbound"
+      && attempt.spec.kind === "parked" && attempt.spec.target === id
+      && (attempt.spec.targetPlatform ?? PLATFORM) === platform && !this.attemptFinishesUnaided(attempt));
+  }
+
   private cancelWaitingBatchTurns(channel: ChannelRef): void {
-    for (const attempt of this.store.turnAttempts.list("suspended")) {
-      if (attempt.source !== "inbound" && attempt.spec.kind === "parked" && attempt.spec.target === channel.id
-        && (attempt.spec.targetPlatform ?? PLATFORM) === channel.platform && !this.attemptFinishesUnaided(attempt)) {
-        this.store.turnAttempts.cancel(attempt.id, REPLACED_BY_NEWER_MESSAGE_REASON);
-      }
+    for (const attempt of this.batchTurnsWaitingForPerson(channel.platform, channel.id)) {
+      this.store.turnAttempts.cancel(attempt.id, REPLACED_BY_NEWER_MESSAGE_REASON);
     }
   }
 
@@ -2804,7 +2818,8 @@ export class Orchestrator {
         // The Interrupt button runs the waiting messages; /interrupt replaces them.
         if (batch?.rest) await this.editParkedNotice(batch.rest, this.queuedNotice(msg.channel, this.parkedHost(batch.rest)));
         else await this.editParkedNotice(accepted.parked, batch
-          ? interruptedNotice("⏭️ Interrupted — your waiting messages were moved to the front.")
+          ? interruptedNotice(`⏭️ Interrupted — ${waitingCount(accepted.parked) === 1
+            ? "your waiting message was" : "your waiting messages were"} moved to the front.`)
           : cancelledNotice("🚫 Cancelled — an Interrupt message replaced what was waiting, so it will not run."));
         await this.cleanupParkedAttachments(accepted.parked).catch((err) =>
           this.logger.warn({ err, batch: accepted.parked!.id }, "interrupted batch file cleanup failed"));
@@ -4338,16 +4353,7 @@ export class Orchestrator {
     const RETRY_MARKER = "— 🔁 retried — output above may repeat —";
     const RETRY_REGEX = /response was interrupted.*retrying/i;
     let postedRetryNotice = false;
-    // Repeated long chunks are a stronger loop signal than short tokens.
-    const LOOP_THRESHOLD_SHORT = 12; // for chunks <= 40 chars
-    const LOOP_THRESHOLD_LONG = 4; // for longer chunks
-    const LOOP_SHORT_MAX = 40;
-    let loopChunk: string | null = null;
-    let loopCount = 0;
-    let loopAborted = false;
-    // Blank chunks bypass the trimmed-text repeat counter; track them separately.
-    const WHITESPACE_RUN_THRESHOLD = 30;
-    let whitespaceRun = 0;
+    const runaway = new RunawayOutputGuard();
     const noteRetry = async () => {
       this.assertQueueFence(queueFence);
       if (postedRetryNotice) return;
@@ -4392,6 +4398,26 @@ export class Orchestrator {
     this.resetTurnAuthors(record.channelRef);
     const turnAuthors = msg.authors ?? (msg.authorId ? [{ id: msg.authorId, name: msg.authorName ?? null }] : undefined);
     const authorsEntry = turnAuthors ? this.setTurnAuthors(record.channelRef, turnAuthors) : undefined;
+    // Who this turn runs for, kept for what its agent writes after it.
+    const turnOrigin: DispatchSpec = humanAttempt?.spec ?? { id: liveMarkerId, target: channel.id, prompt: "",
+      session: "live", kind: "parked", createdUtc: new Date().toISOString(),
+      ...(turnAuthors ? { authors: turnAuthors } : {}) };
+    /** Output after the turn ended puts its card back to Working, then Done once quiet. */
+    const noteResumedActivity = (): void => {
+      if (!turnFinalized || statusCardSettled) return;
+      if (status.state !== "Working") {
+        status.setState("Working");
+        status.setAction("Resumed — background activity");
+        void refresh();
+      }
+      if (bgSettleTimer) clearTimeout(bgSettleTimer);
+      bgSettleTimer = setTimeout(() => {
+        bgSettleTimer = undefined;
+        status.setState("Done");
+        status.setAction("Resumed — output complete");
+        void refresh(true);
+      }, BG_SETTLE_MS);
+    };
     const waitForHost = async (): Promise<void> => {
       const action = status.action;
       await this.waitForTurnHost(liveMarkerId, described.location.value, undefined, async () => {
@@ -4471,24 +4497,8 @@ export class Orchestrator {
         // output that actually resumed. Flip the card back to Working and,
         // after it goes quiet, back to Done. Display-only — no session state
         // touched. A tool title is not evidence of pending work.
-        if (
-          turnFinalized && !statusCardSettled &&
-          (event.kind === "agent-text" ||
-            event.kind === "agent-thought" ||
-            event.kind === "tool-start")
-        ) {
-          if (status.state !== "Working") {
-            status.setState("Working");
-            status.setAction("Resumed — background activity");
-            void refresh();
-          }
-          if (bgSettleTimer) clearTimeout(bgSettleTimer);
-          bgSettleTimer = setTimeout(() => {
-            bgSettleTimer = undefined;
-            status.setState("Done");
-            status.setAction("Resumed — output complete");
-            void refresh(true);
-          }, BG_SETTLE_MS);
+        if (event.kind === "agent-text" || event.kind === "agent-thought" || event.kind === "tool-start") {
+          noteResumedActivity();
         }
         switch (event.kind) {
           case "notice":
@@ -4517,67 +4527,23 @@ export class Orchestrator {
               postedRetryNotice = false; // allow future retries to notify again
             }
             // Runaway-loop check (cheap; runs before buffering).
-            if (!loopAborted) {
-              const trimmed = event.text.trim();
-              if (trimmed) {
-                whitespaceRun = 0;
-                if (trimmed === loopChunk) {
-                  loopCount += 1;
-                } else {
-                  loopChunk = trimmed;
-                  loopCount = 1;
-                }
-              } else {
-                // pure-whitespace chunk: track separately so a runaway
-                // newline loop still trips the canary.
-                whitespaceRun += 1;
+            const stuck = runaway.feed(event.text);
+            if (stuck) {
+              this.logger.warn({ session: record.id, ...stuck.detail },
+                "runaway agent output detected; cancelling turn");
+              try {
+                await activeRuntime.cancel();
+              } catch (err) {
+                this.logger.warn({ err }, "cancel after loop failed");
               }
-              const repeatThreshold =
-                loopChunk && loopChunk.length <= LOOP_SHORT_MAX
-                  ? LOOP_THRESHOLD_SHORT
-                  : LOOP_THRESHOLD_LONG;
-              const repeatTripped =
-                loopChunk !== null && loopCount >= repeatThreshold;
-              const whitespaceTripped =
-                whitespaceRun >= WHITESPACE_RUN_THRESHOLD;
-              if (repeatTripped || whitespaceTripped) {
-                loopAborted = true;
-                const reason = whitespaceTripped
-                  ? "whitespace"
-                  : "repeated chunk";
-                this.logger.warn(
-                  {
-                    session: record.id,
-                    reason,
-                    chunkLen: loopChunk?.length ?? 0,
-                    chunkPreview: loopChunk?.slice(0, 80),
-                    repeats: loopCount,
-                    whitespaceRun,
-                  },
-                  "runaway agent output detected; cancelling turn"
-                );
-                try {
-                  await activeRuntime.cancel();
-                } catch (err) {
-                  this.logger.warn({ err }, "cancel after loop failed");
-                }
-                try {
-                  await flushChunks();
-                  const notice = whitespaceTripped
-                    ? "⚠️ Agent got stuck emitting blank output — turn cancelled. Try rephrasing."
-                    : (() => {
-                        const c = loopChunk ?? "";
-                        const preview =
-                          c.length > 80 ? `${c.slice(0, 77)}...` : c;
-                        return `⚠️ Agent got stuck repeating the same output (\`${preview}\`) — turn cancelled. Try rephrasing.`;
-                      })();
-                  await this.adapter.sendMessage(channel, notice);
-                  textSent = true;
-                } catch (err) {
-                  this.logger.warn({ err }, "loop notice send failed");
-                }
-                return;
+              try {
+                await flushChunks();
+                await this.adapter.sendMessage(channel, stuck.notice);
+                textSent = true;
+              } catch (err) {
+                this.logger.warn({ err }, "loop notice send failed");
               }
+              return;
             }
             totalAgentChars += event.text.length;
             if (voiceConsoleSpeech) {
@@ -4732,12 +4698,7 @@ export class Orchestrator {
             return;
         }
       };
-      const lateOutput = this.lateOutputPoster(channel, { preferredRoot: effectiveCwd });
-      const listen = (runtime: AgentRuntime): void => {
-        runtime.onEvent(eventHandler);
-        runtime.postEarlierOutputTo?.(lateOutput);
-      };
-      listen(activeRuntime);
+      activeRuntime.onEvent(eventHandler, noteResumedActivity);
 
       // Voice notes are transcribed before the first card post so the Heard:
       // line lands above the status card, in the order the user reads them.
@@ -4918,6 +4879,7 @@ export class Orchestrator {
           binding: { agentId: described.agent.value, location: described.location.value, account: described.agent.value, sessionId: record.id } });
         result = await raceWithTimeout(
           activeRuntime.prompt(promptText, promptAttachments, {
+            origin: turnOrigin,
             submissionEvidence,
             ...(humanAttempt ? {
               onRemoteRecovery: (binding: import("../../agents/agent-runtime.js").RemoteRecoveryDelegation) => {
@@ -4962,9 +4924,9 @@ export class Orchestrator {
           contextIdentity = this.contextBudgetIdentity(record, activeRuntime.getSessionInfo()?.sessionId);
           observedContextBudget = undefined;
           acpUsageReceived = false;
-          listen(activeRuntime);
+          activeRuntime.onEvent(eventHandler, noteResumedActivity);
           result = await raceWithTimeout(
-          activeRuntime.prompt(promptText, promptAttachments),
+          activeRuntime.prompt(promptText, promptAttachments, { origin: turnOrigin }),
           timeoutMs,
           () => activeRuntime.lastActivityAtMs,
         );
@@ -4976,9 +4938,9 @@ export class Orchestrator {
           contextIdentity = this.contextBudgetIdentity(record, activeRuntime.getSessionInfo()?.sessionId);
           observedContextBudget = undefined;
           acpUsageReceived = false;
-          listen(activeRuntime);
+          activeRuntime.onEvent(eventHandler, noteResumedActivity);
           result = await raceWithTimeout(
-          activeRuntime.prompt(promptText, promptAttachments),
+          activeRuntime.prompt(promptText, promptAttachments, { origin: turnOrigin }),
           timeoutMs,
           () => activeRuntime.lastActivityAtMs,
         );
@@ -5174,7 +5136,7 @@ export class Orchestrator {
           }
         }
         if (!sideChannelEmitted && described.agent.value.startsWith("copilot")) {
-          await wrapUpStep("copilot-context-probe", () => this.probeCopilotContext(activeRuntime, eventHandler, refresh));
+          await wrapUpStep("copilot-context-probe", () => this.probeCopilotContext(activeRuntime, eventHandler, refresh, noteResumedActivity));
         }
 
         // Observations are persisted on receipt, including interrupted turns.
@@ -5827,7 +5789,8 @@ export class Orchestrator {
   private async probeCopilotContext(
     runtime: AgentRuntime,
     realHandler: AgentEventHandler,
-    refresh: () => void
+    refresh: () => void,
+    onResumedOutput: () => void
   ): Promise<void> {
     let captured = "";
     runtime.onEvent(async (event) => {
@@ -5859,7 +5822,7 @@ export class Orchestrator {
     } catch (err) {
       this.logger.warn({ err }, "copilot /context probe failed");
     } finally {
-      runtime.onEvent(realHandler);
+      runtime.onEvent(realHandler, onResumedOutput);
     }
   }
 
@@ -6163,6 +6126,7 @@ export class Orchestrator {
       // Provider-generated ACP ids do not encode isolation; retain its scope
       // in the recovery directive. Rung 1 continues the same live session.
       const promptOptions = { ...(opts.jsonSchema ? { jsonSchema: opts.jsonSchema } : {}),
+        ...(opts.origin ? { origin: opts.origin } : {}),
         ...(submissionEvidence ? { submissionEvidence } : {}),
         ...(opts.lifecycle?.onRemoteRecovery
           ? {
@@ -6422,7 +6386,6 @@ export class Orchestrator {
         }
       }
       rt.onEvent(handler);
-      if (opts.lateOutput) rt.postEarlierOutputTo?.(opts.lateOutput);
       if (opts.stageFiles) {
         const host = this.router.runtimeLocation(record.id) ?? liveConfig.location.value;
         await waitForHost(host);
@@ -6431,6 +6394,8 @@ export class Orchestrator {
       if (opts.agentCommand && rt.advertisesCommand(opts.agentCommand)) prompt = opts.agentCommand;
       const outcome = await runPrompt(rt);
       if (outcome === "timeout") {
+        // The thread's agent keeps working; its answer is posted apart, as late.
+        rt.abandonTurn?.();
         return settle({
           text,
           timedOut: true,
@@ -8374,13 +8339,13 @@ export class Orchestrator {
   private async recordParkedNotice(batch: ParkedPrompt, ref: MessageRef): Promise<void> {
     this.store.setParkedNotice(batch.id, ref.id);
     if (!this.store.getParked(batch.id)) await this.editParkedNotice({ ...batch, noticeMessageId: ref.id },
-      goneNotice("ℹ️ These messages are no longer waiting."));
+      goneNotice(`ℹ️ ${waitingCount(batch) === 1 ? "This message is" : "These messages are"} no longer waiting.`));
   }
 
   private async finishBatchCancellation(row: InboundAdmission): Promise<void> {
     const batch = row.commandResult?.batchCancellation;
     if (!batch) return;
-    await this.editParkedNotice(batch, cancelledNotice("🚫 Cancelled — these waiting messages will not run."));
+    await this.editParkedNotice(batch, cancelledNotice(`🚫 Cancelled — ${theWaiting(batch)} will not run.`));
     await this.cleanupParkedAttachments(batch);
     this.store.finishBatchCancellation(row.messageId);
   }
@@ -8466,7 +8431,7 @@ export class Orchestrator {
       { id: batch.id, revision: batch.revision,
         // A new id: the old card's buttons and the released turn's job must not apply to it.
         ...(rest ? { rest: { ...rest, id: randomUUID(), revision: 1 } } : {}) });
-    await evt.replyEphemeral("Interrupt accepted — your waiting messages go next.");
+    await evt.replyEphemeral(`Interrupt accepted — your waiting ${waitingCount(head) === 1 ? "message goes" : "messages go"} next.`);
   }
 
   private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {
@@ -8609,8 +8574,8 @@ export class Orchestrator {
 
   /** The waiting messages' card: any line the person needs, then the message text
    *  itself, so it says which messages it is about. */
-  private parkedPanel(notice: ParkedNotice, prompt: string): StructuredPanel {
-    const description = [notice.text, promptExcerpt(prompt)].filter(Boolean).join("\n\n");
+  private parkedPanel(notice: ParkedNotice, batch: Pick<ParkedPrompt, "prompt" | "parts" | "revision">): StructuredPanel {
+    const description = [notice.text, waitingExcerpt(batch)].filter(Boolean).join("\n\n");
     return { color: PARKED_COLOR, title: notice.title, ...(description ? { description } : {}), fields: [] };
   }
 
@@ -8622,11 +8587,11 @@ export class Orchestrator {
   ): Promise<MessageRef | undefined> {
     try {
       const p: StructuredPanel = {
-        ...this.parkedPanel(notice, prompt),
+        ...this.parkedPanel(notice, parked ?? { prompt }),
         ...(parked ? { actions: queuedBatchActions(parked) } : {}),
       };
       if (this.adapter.sendPanel) return await this.adapter.sendPanel(channel, p);
-      const excerpt = promptExcerpt(prompt);
+      const excerpt = waitingExcerpt(parked ?? { prompt }).replaceAll("\n", "\n> ");
       return await this.adapter.sendMessage(
         channel,
         excerpt ? `${plainNotice(notice)}\n> ${excerpt}` : plainNotice(notice)
@@ -8719,7 +8684,7 @@ export class Orchestrator {
     const ref = this.parkedNoticeRef(parked, id);
     try {
       const p: StructuredPanel = {
-        ...this.parkedPanel(notice, parked.prompt),
+        ...this.parkedPanel(notice, parked),
         actions: notice.waiting ? queuedBatchActions(parked) : [],
       };
       if (this.adapter.editPanel) await this.adapter.editPanel(ref, p);
@@ -8839,7 +8804,7 @@ export class Orchestrator {
       if (!rest) await this.editParkedNotice(parked, started);
     } else {
       try {
-        const card = this.parkedPanel(started, head.prompt);
+        const card = this.parkedPanel(started, head);
         await this.sendResultCard(target, started.title, card.description ?? "", PARKED_COLOR);
       } catch (err) {
         this.logger.warn({ id: parked.id, err }, "parked: running-notice card failed");
@@ -9022,7 +8987,7 @@ export class Orchestrator {
   private async admitWaitingMessage(channel: ChannelRef): Promise<void> {
     const parked = this.store.getParkedByChannel(channel.platform, channel.id);
     // It stays held behind an unfinished turn, such as one waiting on a sign-in or Resume/Cancel.
-    if (!parked || this.intakeStopped || this.hasUnfinishedInbound(channel.platform, channel.id)
+    if (!parked || this.intakeStopped || this.hasUnfinishedTurn(channel.platform, channel.id)
       || !this.bridgeHub?.isBridgeReady(this.parkedHost(parked))) return;
     try {
       await this.fireParked(parked, undefined, true);
@@ -11145,9 +11110,9 @@ export class Orchestrator {
       try {
         result = await this.injectTurn(record, promptForExecution, {
           session: effectiveSession,
+          origin: spec,
           // A started turn resumes with its own words.
           ...(spec.agentCommand && !isResume ? { agentCommand: spec.prompt } : {}),
-          lateOutput: this.lateOutputPoster(target, { turnOrigin: spec, preferredRoot: isolatedWorkerCwd }),
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
           ...(effectiveSession === "isolated" ? { cwd: isolatedWorkerCwd! } : {}),
           ...(workerProfile ? { profile: workerProfile } : {}),
@@ -16576,6 +16541,8 @@ export class Orchestrator {
         // The result frame can arrive before the ACP reader queues preceding stdout.
         await new Promise<void>((resolve) => setImmediate(resolve));
         await recoveryRuntime.idle();
+        // The reply is in hand; anything after it is not part of it.
+        recoveryRuntime.endTurn?.();
       }
       if (adoptedRenderer) {
         await adoptedRenderer.whenIdle();
@@ -20622,27 +20589,92 @@ export class Orchestrator {
     if (attemptId) this.store.turnAttempts.recordPostedFence(attemptId, fenceKey(fence));
   }
 
-  /** An earlier turn's late output: its own reply, through the normal renderer. */
-  private lateOutputPoster(channel: ChannelRef,
-    fenceOptions: { preferredRoot?: string | null; turnOrigin?: DispatchSpec }): LateOutput {
+  /** Posts what a thread's agent writes while no turn is running, as its own messages in order. */
+  private betweenTurnsOutput(record: SessionRecord): BetweenTurnsOutput {
+    const channel: ChannelRef = { platform: record.platform, id: record.channelRef,
+      ...(record.parentRef ? { parentId: record.parentRef } : {}) };
+    const logger = this.logger.child({ thread: record.channelRef });
+    let unposted = 0;
+    // A send left to throw inside the renderer is an unhandled rejection.
+    const failed = (err: unknown) => {
+      unposted += 1;
+      logger.warn({ err }, "between-turns output was not posted");
+    };
+    let sessionId = record.acpSessionId;
     let renderer: StreamingMessageRenderer | undefined;
+    let earlier: Promise<void> = Promise.resolve();
+    let quiet: NodeJS.Timeout | undefined;
     let fences = 0;
+    let runaway = new RunawayOutputGuard();
+    let stuck = false;
+    const close = (): Promise<void> => {
+      if (renderer) earlier = renderer.finalize().catch(failed);
+      renderer = undefined;
+      return earlier;
+    };
+    const open = (): StreamingMessageRenderer => {
+      const before = earlier;
+      // Read now: these words answer this turn, whatever has started by the time they post.
+      // Unknown means restricted.
+      const turnOrigin = this.store.turnOrigin(sessionId) ?? { id: "unknown-turn", target: channel.id,
+        prompt: "", session: "live", kind: "parked", createdUtc: new Date().toISOString(), restricted: true };
+      return new StreamingMessageRenderer(
+        async text => { await before; await this.adapter.sendMessage(channel, text).catch(failed); },
+        { logger, handleFence: async (fence, notice) => {
+          await before;
+          const cwd = this.router.describeConfig(this.store.get(record.id) ?? record).cwd.value;
+          await this.emitClosedFence(channel, fence, ++fences, { preferredRoot: cwd, notice, turnOrigin }).catch(failed);
+          return true;
+        } });
+    };
+    const quietened = (): void => {
+      void close();
+      stuck = false;
+      runaway = new RunawayOutputGuard();
+    };
+    /** Nothing marks the end of this text, so a quiet minute does. */
+    const waitForQuiet = (): void => {
+      clearTimeout(quiet);
+      quiet = setTimeout(quietened, BETWEEN_TURNS_QUIET_MS);
+      quiet.unref?.();
+    };
     return {
-      feed: (text) => {
-        if (!renderer) {
-          if (!text.trim()) return;
-          renderer = new StreamingMessageRenderer(
-            async message => { await this.adapter.sendMessage(channel, message); },
-            { logger: this.logger.child({ thread: channel.id }),
-              handleFence: async (fence, notice) => {
-                await this.emitClosedFence(channel, fence, ++fences, { ...fenceOptions, notice });
-                return true;
-              } });
-          renderer.feed("Late output from an earlier turn:\n\n");
-        }
-        renderer.feed(text);
+      turnStarted: (session, origin) => {
+        clearTimeout(quiet);
+        quietened();
+        sessionId = session;
+        if (origin) this.store.saveTurnOrigin(session, origin);
       },
-      end: async () => { await renderer?.finalize(); },
+      end: () => {
+        clearTimeout(quiet);
+        const before = unposted;
+        return close().then(() => unposted === before);
+      },
+      feed: (event, late) => {
+        if (event.kind === "tool-start") void renderer?.flush();
+        if (event.kind === "agent-file") {
+          void close();
+          earlier = earlier.then(() => this.sendAgentFile(channel, event)).catch(failed);
+        }
+        if (event.kind !== "agent-text") return;
+        waitForQuiet();
+        // Cancelled as stuck: the rest of the same burst is the same loop.
+        if (stuck) return;
+        const loop = runaway.feed(event.text);
+        if (loop) {
+          stuck = true;
+          logger.warn(loop.detail, "runaway agent output detected between turns; cancelling");
+          void close();
+          earlier = earlier.then(async () => { await this.adapter.sendMessage(channel, loop.notice); }).catch(failed);
+          return true;
+        }
+        if (!renderer) {
+          if (!event.text.trim()) return;
+          renderer = open();
+          if (late) renderer.feed("Late output from an earlier turn:\n\n");
+        }
+        renderer.feed(event.text);
+      },
     };
   }
 
@@ -21170,7 +21202,9 @@ export class Orchestrator {
         this.config.SEAM_CONFIG_ADMIN_USER_IDS
       )
     ) {
-      return { ok: false, error: "Restricted participants cannot publish choice cards." };
+      return { ok: false, error: origin?.id === "unknown-turn"
+        ? "This thread needs a new message before it can publish a choice card."
+        : "Restricted participants cannot publish choice cards." };
     }
     const parsed = parseChoiceSpec(specInput);
     if (!parsed.ok) return parsed;

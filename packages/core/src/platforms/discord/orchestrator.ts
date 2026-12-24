@@ -1028,7 +1028,8 @@ export class Orchestrator {
   /** Attempts whose child never got the prompt: it is healthy, so it stays. */
   private readonly unreceivedPrompts = new Set<string>();
   /** The delay owed before the next restart of a turn whose agent just died. */
-  private readonly restartDelays = new Map<string, { ms: number; early: boolean }>();
+  /** A restart being held back, by attempt. */
+  private readonly restartHolds = new Map<string, Promise<boolean>>();
   /** What is left of a wait a queued message cut short. */
   private readonly restartOwed = new Map<string, number>();
   /** Ends a restart delay early, by queue channel. */
@@ -16519,8 +16520,7 @@ export class Orchestrator {
         const early = owed !== undefined && exit.count > 1;
         const delayMs = early ? owed : AGENT_RESTART_DELAYS_MS[exit.count - 1];
         if (delayMs !== undefined) {
-          this.restartDelays.set(current.id, { ms: delayMs, early });
-          if (this.continueLostRemoteTurn(current, cause, unsent, false)) {
+          if (this.continueLostRemoteTurn(current, cause, unsent, false, { ms: delayMs, early })) {
             // With an earlier send that arrived, the turn stays started and "continue" is what goes out.
             const resending = unsent && !this.store.turnAttempts.get(current.id)?.promptStarted;
             const next = resending ? "Sending the message again" : "Continuing the interrupted turn";
@@ -16530,7 +16530,7 @@ export class Orchestrator {
               ? `⚠️ ${cause}\nThe agent stopped ${exit.count} times in a row without doing any work. ${next} in ${
                 delayMs < 60_000 ? `${delayMs / 1_000} seconds` : `${delayMs / 60_000} minutes`}.`
               : `⚠️ ${cause}\n${next} in its recorded session.`, target);
-          } else this.restartDelays.delete(current.id);
+          }
           return;
         }
         const stopped = `Stopped after the agent stopped ${exit.count} times in a row without doing any work.`;
@@ -16934,12 +16934,14 @@ export class Orchestrator {
 
   /** Continue the recorded ACP session when its bridge owner cannot return a result. */
   private continueLostRemoteTurn(attempt: TurnAttempt, cause: string, neverReceived = false,
-    keepChild = neverReceived): boolean {
+    keepChild = neverReceived, delay?: { ms: number; early: boolean }): boolean {
     const binding = attempt.remoteRecovery;
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The SQL release is the single gate: exactly one caller gets past it.
     if (!binding || !this.store.turnAttempts.releaseLostRemoteRecovery(attempt, binding, neverReceived)) return false;
     if (keepChild) this.unreceivedPrompts.add(attempt.id);
+    // Registered before the handover, so a Cancel or a message during it ends the wait.
+    if (delay?.ms) this.restartHolds.set(attempt.id, this.waitToRestartAgent(attempt, delay.ms, delay.early));
     this.remoteAdoptionFinishers.get(attempt.id)?.(keepChild);
     this.remoteAdoptionWaiters.get(attempt.id)?.();
     this.logger.warn({ attempt: attempt.id, location: binding.location, slot: binding.slot, cause },
@@ -16955,11 +16957,11 @@ export class Orchestrator {
     const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
     const warm = this.unreceivedPrompts.delete(attempt.id) && !!record
       && this.router.getRuntime(record.id)?.getSlot() === binding.slot;
-    const delay = this.restartDelays.get(attempt.id);
-    this.restartDelays.delete(attempt.id);
+    const hold = this.restartHolds.get(attempt.id);
+    this.restartHolds.delete(attempt.id);
     // Never run two processes on one session: the old slot goes first, unless it is the session's warm child.
     if (!warm) await this.stopLingeringSlot(binding.location, binding.slot);
-    if (delay?.ms && !await this.waitToRestartAgent(attempt, delay.ms, delay.early)) return;
+    if (hold && !await hold) return;
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
     const message = await this.resumeTurnManually(attempt.id, queueFence);

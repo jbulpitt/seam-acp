@@ -123,7 +123,15 @@ describe("an agent that dies on every prompt", () => {
 
   it.each(["queue", "interrupt"] as const)("does not hold a new message back (%s mode)", async mode => {
     const t = await host("held");
-    const { controller, id } = await delayed(t);
+    const controller = await t.boot();
+    // The message arrives while the dead slot is still being stopped.
+    const stop = (controller.orch as any).stopLingeringSlot.bind(controller.orch);
+    vi.spyOn(controller.orch as any, "stopLingeringSlot").mockImplementation(async (...args: unknown[]) => {
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      return stop(...args);
+    });
+    const { id } = t.typed(controller);
+    await t.sentNotice("in 10 seconds");
     // A queued message runs as a dispatch.
     controller.watcher.start();
     vi.spyOn(controller.orch as any, "messagesWhileBusy").mockReturnValue(mode);

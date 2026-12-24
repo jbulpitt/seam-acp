@@ -8363,7 +8363,7 @@ export class Orchestrator {
   private async recordParkedNotice(batch: ParkedPrompt, ref: MessageRef): Promise<void> {
     this.store.setParkedNotice(batch.id, ref.id);
     if (!this.store.getParked(batch.id)) await this.editParkedNotice({ ...batch, noticeMessageId: ref.id },
-      goneNotice("ℹ️ These messages are no longer waiting."));
+      goneNotice(`ℹ️ ${waitingCount(batch) === 1 ? "This message is" : "These messages are"} no longer waiting.`));
   }
 
   private async finishBatchCancellation(row: InboundAdmission): Promise<void> {
@@ -8455,7 +8455,7 @@ export class Orchestrator {
       { id: batch.id, revision: batch.revision,
         // A new id: the old card's buttons and the released turn's job must not apply to it.
         ...(rest ? { rest: { ...rest, id: randomUUID(), revision: 1 } } : {}) });
-    await evt.replyEphemeral("Interrupt accepted — your waiting messages go next.");
+    await evt.replyEphemeral(`Interrupt accepted — your waiting ${waitingCount(head) === 1 ? "message goes" : "messages go"} next.`);
   }
 
   private async cleanupParkedAttachments(parked: ParkedPrompt): Promise<void> {

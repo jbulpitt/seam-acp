@@ -20,7 +20,7 @@ describe.each(["discord", "google-chat"])("%s exact queued batch controls", plat
     expect(h.batchCard().panel).toMatchObject({ description: "NEXT", fields: [] });
     const card = h.batchCard();
     const replies = await h.click(card, "Interrupt");
-    expect(replies.join(" ")).toContain("your waiting messages go next");
+    expect(replies.join(" ")).toContain("your waiting message goes next");
     expect(h.panels.get(card.messageId)?.panel).toMatchObject({ title: "⏭️ Interrupted",
       description: "⏭️ Interrupted — your waiting message was moved to the front.\n\nNEXT" });
     await wait(() => expect([...h.panels.values()].some(({ panel }) =>

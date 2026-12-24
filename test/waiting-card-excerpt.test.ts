@@ -30,6 +30,11 @@ describe("waiting card excerpt", () => {
     expect(excerpt("a ".repeat(100).trim(), "next").split("\n\n")[1]).toBe("and 1 more");
   });
 
+  it("counts a message with room for only a word or so", () => {
+    expect(excerpt("a ".repeat(99).trim(), "please look at this one for me").split("\n\n")[1]).toBe("and 1 more");
+    expect(excerpt("a ".repeat(99).trim(), "ok").split("\n\n")[1]).toBe("ok");
+  });
+
   it("separates a row parked for an offline host by its appends", () => {
     expect(waitingExcerpt({ prompt: "LATER\n\n---\n\nMORE", revision: 1 })).toBe("LATER\n\nMORE");
   });
@@ -45,6 +50,10 @@ describe("waiting card excerpt", () => {
     ["a snippet the excerpt cuts", "```\nconst kept = 1;\n" + "x = 2;\n".repeat(200) + "```"],
     ["a tilde fence", "~~~\nconst kept = 1;\n~~~"],
     ["a one-line fence cut short", "```const kept = 1; " + long(700)],
+    ["a tilde fence with a spaced language", "~~~ python\nconst kept = 1;\n~~~"],
+    ["a tilde fence with a title", "~~~python title\nconst kept = 1;\n~~~"],
+    ["tildes followed by words", "~~~ please fix const kept = 1;"],
+    ["tildes under a heading mark", "# ~~~ const kept = 1;"],
   ])("keeps the text of %s on a Google Chat card", (_name, message) => {
     expect(chatText(excerpt(message))).toMatch(/<code>[^<]*const kept = 1;/);
   });

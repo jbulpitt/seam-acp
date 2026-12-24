@@ -161,7 +161,7 @@ describe("a queued slash command (#1389)", () => {
   }, 20_000);
 
   const STARTING = "The earlier message is just starting. This one runs next.";
-  const ACCEPTED = "Interrupt accepted — your waiting messages go next.";
+  const ACCEPTED = "Interrupt accepted — your waiting message goes next.";
   /** Holds the next turn while its agent is starting. */
   function holdStart(h: Fixture) {
     const start = deferred(), starting = deferred();

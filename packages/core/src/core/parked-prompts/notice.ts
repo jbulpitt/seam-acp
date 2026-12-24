@@ -34,7 +34,7 @@ export const theWaiting = (batch: Pick<ParkedPrompt, "parts" | "revision">): str
 type Batch = Pick<ParkedPrompt, "prompt" | "parts" | "revision">;
 
 /** A later message is cut short only if at least this much of it can show. */
-const MIN_CUT_CHARS = 40;
+const MIN_CUT_CHARS = 40, MIN_CUT_WORDS = 5;
 
 /** A row first parked for an offline host keeps no parts; its revision counts the appends. */
 function waitingTexts(batch: Batch): string[] {
@@ -49,7 +49,9 @@ function cardLine(text: string): string {
   return text
     .replace(/^ {0,3}(?:(`{3,})|~{3,})[\w+#.-]*[ \t\r]*$/gm, (_, ticks?: string) => ticks ?? "```")
     .replace(/\s+/g, " ").trim()
-    .replace(/^(?:#{1,6} )+/, "");
+    .replace(/^(?:#{1,6} )+/, "")
+    // Google Chat reads a line that starts with "~~~" as a fence whatever follows it.
+    .replace(/^~{3,}/, "```");
 }
 
 function closeCode(line: string): string {
@@ -66,7 +68,7 @@ export function waitingExcerpt(batch: Batch): string {
   for (const message of messages) {
     const length = graphemeLength(message), count = message.split(" ").length;
     const whole = length <= chars && count <= words;
-    if (!whole && shown.length && chars < MIN_CUT_CHARS) break;
+    if (!whole && shown.length && (chars < MIN_CUT_CHARS || words < MIN_CUT_WORDS)) break;
     shown.push(closeCode(promptExcerpt(message, { chars, words })));
     if (!whole) break;
     chars -= length;

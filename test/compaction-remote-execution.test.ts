@@ -39,7 +39,7 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
   } }));
   const store = new SessionStore(path.join(cwd, "test.db"));
   cleanups.push(() => store.close());
-  const calls = { prompts: [] as any[], children: [] as any[], newSessions: [] as any[],
+  const calls = { modes: [] as string[], prompts: [] as any[], children: [] as any[], newSessions: [] as any[],
     configChanges: [] as any[], servedEfforts: [] as string[] };
   function spawn() {
     const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
@@ -79,6 +79,7 @@ function setup(location = REMOTE, options: { agentId?: string; failPrompt?: bool
         return { stopReason: "end_turn" };
       })
       .onNotification(methods.agent.session.cancel, () => {})
+      .onRequest(methods.agent.session.setMode, ({ params }) => { calls.modes.push(params.modeId); return {}; })
       .connect(ndJsonStream(Writable.toWeb(stdout) as WritableStream<Uint8Array>, Readable.toWeb(stdin) as ReadableStream<Uint8Array>));
     return child as any;
   }
@@ -165,6 +166,16 @@ describe("#480 compaction execution boundary", () => {
       location: REMOTE, sessionId: h.record.id, model: MODEL, summary: "compaction seed" });
     expect(h.calls.configChanges).toEqual([]);
     expect(h.calls.servedEfforts).toEqual(["high"]);
+  });
+
+  it("gives a Claude seed session the thread's picked mode", async () => {
+    const h = setup(REMOTE, { agentId: "claude", effort: { mechanism: "meta", levels: ["low", "high"] } });
+    Object.assign(h.profile, { harness: "claude" });
+    Object.assign(h.router, { permissionOptions: () => ({ permissionMode: () => "always" }) });
+    h.store.upsert({ ...h.record, configJson: JSON.stringify({ mode: "bypassPermissions" }) });
+    await (h.make() as any).seedNewSession({ profile: h.profile, restrictionChannelId: "parent", cwd: h.cwd,
+      location: REMOTE, sessionId: h.record.id, model: MODEL, summary: "rebuild seed", leadIn: null });
+    expect(h.calls.modes).toEqual(["bypassPermissions"]);
   });
 
   it("preserves Claude's pinned effort metadata for the seed", async () => {

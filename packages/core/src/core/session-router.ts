@@ -1981,6 +1981,7 @@ export class SessionRouter {
           observedAt: observation?.observedAt, runtimeVersion: observation?.runtimeVersion } : undefined;
       },
       ...this.clientOptions(record),
+      chosenMode: () => this.store.readConfig(this.store.get(record.id) ?? record).mode,
       onSessionModes: info => {
         if (profile.id !== "codex") return;
         const live = this.store.get(record.id) ?? record;

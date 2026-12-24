@@ -348,6 +348,52 @@ describe("adoption preserves recorded stream delivery", () => {
     });
   });
 
+  describe("blocks in a re-attached turn's result (#1371)", () => {
+    const block = "```bash\nls\n```";
+    const adopted = async (source: "inbound" | "dispatch" | "schedule" = "dispatch") => {
+      const h = await setup(source, "full", { stream: { texts: ["before restart"], delivered: 1 } });
+      vi.spyOn(h.orch as any, "emitAttachFence").mockImplementation(async (_channel: any, fence: any) => {
+        h.visible.push(`file ${fence.content.trim()}`);
+      });
+      vi.spyOn(h.orch as any, "emitChoiceFence").mockImplementation(async () => { h.visible.push("choice card"); });
+      await drain();
+      return h;
+    };
+    const posted = (h: Awaited<ReturnType<typeof adopted>>) => h.visible.map(text => text.trim());
+
+    it.each(["inbound", "schedule", "dispatch"] as const)(
+      "posts a %s reply's blocks, files and cards after the text before them, once", async source => {
+        const h = await adopted(source);
+        h.complete(`before restart\n\nHere is the command:\n\n${block}\n\nThe log:\n\n` +
+          "```seam-attach\nreport.pdf\n```\n\nPick one:\n\n```seam-choice\n{}\n```\n\nend");
+        await h.run;
+        expect(posted(h)).toEqual(["before restart", "Here is the command:", block, "The log:",
+          "file report.pdf", "Pick one:", "choice card", "end"]);
+        expect(h.store.turnAttempts.get("inbound-1")?.deliveryDone).toBe(true);
+      });
+
+    it("posts replayed text still waiting to be sent before a block that follows it", async () => {
+      const h = await adopted();
+      h.text("Here is the command:\n\n");
+      await drain();
+      h.complete(`before restart\n\nHere is the command:\n\n${block}`);
+      await h.run;
+      expect(posted(h)).toEqual(["before restart", "Here is the command:", block]);
+    });
+
+    // The recorded block is lowercased, so it no longer matches this result word for word.
+    it("posts a recorded block once when the controller stops before recording the completion", async () => {
+      const h = await adopted();
+      const adopt = vi.spyOn(h.store.turnAttempts, "adoptRemoteResult").mockReturnValueOnce(false);
+      h.complete("before restart\n\n```Bash\nls\n```");
+      await h.run;
+      expect(posted(h)).toEqual(["before restart"]);
+      await (h.orch as any).adoptRemoteRecoveryOwned(h.store.turnAttempts.get("inbound-1"));
+      expect(adopt).toHaveBeenCalledTimes(2);
+      expect(posted(h)).toEqual(["before restart", block]);
+    });
+  });
+
   describe("when the previous controller read text it never recorded (#1326)", () => {
     const read = ["tool_call", "agent_message_chunk"];
 

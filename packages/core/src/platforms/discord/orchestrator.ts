@@ -16371,15 +16371,16 @@ export class Orchestrator {
               if (fence.lang === ATTACH_FENCE_LANG) attachedFiles.add(fence.content.trim());
               return true;
             }
-            // Recorded among the text around it, so the whole reply goes out in order.
-            if (openingHeld && collectOnly) {
-              await deliver(`\`\`\`${fence.lang}\n${fence.content}\n\`\`\`${notice ? `\n${notice}` : ""}`);
-              return true;
-            }
             if (fence.lang === ATTACH_FENCE_LANG) {
               // Text may repeat when its place in the result is unknown; a file must not.
               if (catchingUp && attachedFiles.has(fence.content.trim())) return true;
               attachedFiles.add(fence.content.trim());
+            }
+            // Text is now recorded to send afterwards. A block is recorded among it, so the reply stays in order.
+            if (collectOnly) {
+              await deliver(`\`\`\`${fence.lang}\n${fence.content}\n\`\`\`${notice ? `\n${notice}` : ""}`);
+              this.notePostedFence(attempt.id, fence);
+              return true;
             }
             fenceCounter += 1;
             await this.emitClosedFence(target, fence, fenceCounter, {

@@ -25,7 +25,7 @@ const KINDS = ["typed", "dispatch", "isolated"] as const;
 
 /** `dies` says which arms, counted from 1, find their agent dead. `hold` keeps restart delays waiting. */
 async function host(dies: (arm: number) => boolean,
-  options: { away?: boolean; hold?: boolean; unsaved?: "codex" | "claude"; beforeDeath?: () => void } = {}) {
+  options: { away?: boolean; hold?: boolean; unsaved?: "codex" | "claude" | "copilot"; beforeDeath?: () => void } = {}) {
   let slept = 0;
   const h = await savedSessionHost({ ...executables, promptGate: true, forgetsUnprompted: options.unsaved,
     models: ["fast"], recoverySleep: ms => {
@@ -133,7 +133,7 @@ describe.each(KINDS)("a %s turn whose agent dies before the arm", kind => {
     expect(t.notices().join("\n")).toContain("Sending the message again");
   }, 60_000);
 
-  it.each(["codex", "claude"] as const)("sends it to a new session when %s never saved the first", async agent => {
+  it.each(["codex", "claude", "copilot"] as const)("sends it to a new session when %s never saved the first", async agent => {
     const t = await host(arm => arm === 1, { unsaved: agent });
     await t.h.releasePrompt();
     const id = await t.start(kind);

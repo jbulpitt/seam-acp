@@ -17302,7 +17302,8 @@ export class Orchestrator {
     const line = delayMs === undefined ? stopped : delayMs
       ? `The agent stopped ${exit.count} times in a row without doing any work. ${next} in ${
         delayMs < 60_000 ? `${delayMs / 1_000} seconds` : `${delayMs / 60_000} minutes`}.`
-      : `${next} in its recorded session.`;
+      // A message that never arrived may go to a new session.
+      : next === "Sending the message again" ? `${next}.` : `${next} in its recorded session.`;
     await this.postExitNotice(attempt, submissionId, { ...exit, cause }, `⚠️ ${cause}\n${line}`, channel);
     return stopped;
   }

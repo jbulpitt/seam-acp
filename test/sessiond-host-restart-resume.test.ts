@@ -178,12 +178,68 @@ describe("#777 the retained adapter child decides reconciliation", () => {
 });
 
 describe("#631 host restart mid-turn", () => {
+  it("does not continue a turn cancelled while the session reloads", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-cancel-"));
+    roots.push(root);
+    await fs.chmod(root, 0o700);
+    const requests = path.join(root, "requests.jsonl");
+    const loadGate = path.join(root, "load.ready");
+    const first = await host(root, undefined, { loadGate, env: { FAKE_AGENT_REQUESTS: requests } });
+    first.slots.configure(5, { agentId: "copilot", cwd: root, rung1Recovery: DEFAULT_REMOTE_RUNG1_POLICY });
+    await first.slots.writeInput(5, line({ id: 1, method: "initialize", params: { protocolVersion: 1 } }));
+    await first.slots.writeInput(5, line({ id: 2, method: "session/new", params: { cwd: root, mcpServers: [] } }));
+    await until(() => first.frames.find((f) => f.data?.includes("\"sessionId\":\"s1\"")), "session/new");
+    await first.slots.armRecovery(5, { submissionId: "sub-5", acpSessionId: "s1", continuation: "continue" });
+    await first.slots.writeInput(5, line({ id: 7, method: "session/prompt",
+      params: { sessionId: "s1", prompt: [{ type: "text", text: "long job" }] } }));
+    await until(() => first.frames.find((f) => f.data?.includes("working on it")), "the turn to start");
+    await until(() => existsSync(path.join(root, "resume", "5.json")) ? true : undefined, "the resume record");
+
+    await first.server.close();
+    servers.splice(servers.indexOf(first.server), 1);
+    first.client.close();
+    const state = JSON.parse(await fs.readFile(path.join(root, "slots.json"), "utf8")) as { slots: Array<{ identity: { pid: number; pgid: number } }> };
+    for (const slot of state.slots) try { process.kill(-slot.identity.pgid, "SIGKILL"); } catch { /* gone */ }
+    const agentPids = (await fs.readFile(path.join(root, "agent.pids"), "utf8")).trim().split("\n").map(Number);
+    for (const pid of agentPids) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    await until(() => [...state.slots.map(slot => slot.identity.pid), ...agentPids]
+      .every(pid => !readSessiondProcessIdentity(pid)) ? true : undefined, "shutdown to finish");
+    await fs.writeFile(requests, "");
+    const sent = async () => (await fs.readFile(requests, "utf8")).split("\n").filter(Boolean)
+      .map((text) => JSON.parse(text) as { method: string; params: { prompt?: Array<{ text: string }> } });
+
+    const second = await host(root);
+    await second.slots.rebind();
+    const replay = await second.slots.replay(5, 0);
+    replay.activate();
+    const seen = () => [...replay.result.frames, ...second.frames];
+    await until(async () => (await sent()).find((r) => r.method === "session/load"), "the session to start loading");
+    await second.slots.writeInput(5, line({ method: "session/cancel", params: { sessionId: "s1" } }));
+    const result = await until(() => seen().find((f) => f.type === "recovery_result"), "the cancelled result");
+    expect(result.recoveryResult).toMatchObject({ submissionId: "sub-5", errorKind: "cancelled" });
+    await until(() => seen().find((f) => f.data?.includes('"id":7') && f.data.includes('"cancelled"')), "the prompt's answer");
+
+    // The next prompt arrives before the load finishes, and waits for it.
+    await second.slots.armRecovery(5, { submissionId: "sub-6", acpSessionId: "s1", continuation: "continue" });
+    await second.slots.writeInput(5, line({ id: 8, method: "session/prompt",
+      params: { sessionId: "s1", prompt: [{ type: "text", text: "next: continue" }] } }));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect((await sent()).map((r) => r.method)).not.toContain("session/prompt");
+    await fs.writeFile(loadGate, "ready");
+    const next = await until(() => seen().find((f) => f.recoveryResult?.submissionId === "sub-6"), "the next turn");
+    expect(next.recoveryResult).toMatchObject({ status: "completed", text: "resumed ok" });
+    expect((await sent()).filter((r) => r.method === "session/prompt").map((r) => r.params.prompt![0]!.text))
+      .toEqual(["next: continue"]);
+  }, 60_000);
+
   it("restores the session's _meta and config options before continuing", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-settings-"));
     roots.push(root);
     await fs.chmod(root, 0o700);
     const requests = path.join(root, "requests.jsonl");
-    const env = { FAKE_AGENT_REQUESTS: requests };
+    const reject = path.join(root, "reject-option");
+    // sessiond relaunches with this host's environment, so both go in now.
+    const env = { FAKE_AGENT_REQUESTS: requests, FAKE_AGENT_REJECT_CONFIG: reject };
     const first = await host(root, undefined, { env });
     const meta = { claudeCode: { options: { effort: "low" } } };
     first.slots.configure(5, { agentId: "copilot", cwd: root, rung1Recovery: DEFAULT_REMOTE_RUNG1_POLICY });
@@ -212,8 +268,9 @@ describe("#631 host restart mid-turn", () => {
     await until(() => [...state.slots.map(slot => slot.identity.pid), ...agentPids]
       .every(pid => !readSessiondProcessIdentity(pid)) ? true : undefined, "shutdown to finish");
     await fs.writeFile(requests, "");
+    await fs.writeFile(reject, "fast-mode");
 
-    const second = await host(root, undefined, { env: { ...env, FAKE_AGENT_REJECT_CONFIG: "fast-mode" } });
+    const second = await host(root);
     await second.slots.rebind();
     const replay = await second.slots.replay(5, 0);
     replay.activate();
@@ -225,6 +282,7 @@ describe("#631 host restart mid-turn", () => {
     expect(sent.map(({ method, params }) => params.configId ? `${params.configId}=${params.value}` : method))
       .toEqual(["initialize", "session/load", "reasoning_effort=low", "fast-mode=on", "model=b", "session/prompt"]);
     expect(sent[1]!.params._meta).toEqual(meta);
+    expect(existsSync(`${reject}.hit`)).toBe(true);
   }, 60_000);
 
   it("does not call a resumed turn unsent when the new agent dies while loading", async () => {

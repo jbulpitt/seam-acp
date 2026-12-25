@@ -17,6 +17,9 @@ import type { Logger } from "../packages/core/src/lib/logger.js";
 import type { SessionConfigState, SessionRecord } from "../packages/core/src/core/types.js";
 import type { ChannelRef } from "../packages/core/src/platforms/chat-adapter.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
+import { catalogScopeFingerprint } from "@seam/adapters";
+import { ModelCatalogService } from "../packages/core/src/core/model-catalog/service.js";
+import { ModelCatalogStore } from "../packages/core/src/core/model-catalog/store.js";
 import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
 import { acknowledgedHandler } from "./acknowledged-handler-fixture.js";
 
@@ -96,7 +99,7 @@ function interaction(
   return { i, replies, edits, order };
 }
 
-function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: string }; inbox?: boolean; withoutPresets?: boolean }) {
+function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: string }; inbox?: boolean; withoutPresets?: boolean; catalog?: ModelCatalogService }) {
   const harnessDir = path.join(dir, `harness-${++harnessSequence}`);
   fs.mkdirSync(harnessDir, { recursive: true });
   const presetsFile = path.join(harnessDir, "channel-presets.json");
@@ -116,7 +119,7 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
     logger: silent,
     store,
     profiles,
-    modelCatalog: fixtureModelCatalog(profiles),
+    modelCatalog: opts?.catalog ?? fixtureModelCatalog(profiles),
     defaultAgentId: "claude",
     defaultModel: "claude-opus-5",
     defaultPermissionMode: "ask",
@@ -153,7 +156,7 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
       },
       sendMessage: vi.fn(async () => ({ id: "message" })),
     } as any,
-    modelCatalog: fixtureModelCatalog(profiles),
+    modelCatalog: opts?.catalog ?? fixtureModelCatalog(profiles),
     router,
     store,
     renderer: { codeBlock: (value: string) => value } as any,
@@ -202,6 +205,21 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
 function read(store: SessionStore) {
   const record = store.get(`discord:${THREAD}`)!;
   return { record, cfg: store.readConfig(record) };
+}
+
+/** Real catalog service: `claude-opus-5` lacks `max`, `gpt-5.4` has it. */
+async function maxEffortCatalog() {
+  const binding = { agentId: "claude", location: "local" };
+  const models = fixtureModelCatalog([{ ...profiles[0], effort: { mechanism: "meta", levels: ["low", "high", "max"] } } as AgentAdapter])
+    .models(binding).map(model => model.id !== "claude-opus-5" ? model : { ...model,
+      effort: { ...model.effort, choices: model.effort.choices.filter(choice => choice.id !== "max") },
+      bindings: model.bindings.filter(entry => entry.effort !== "max") });
+  const catalog = new ModelCatalogService({ store: new ModelCatalogStore(":memory:"), logger: silent,
+    bindings: () => [binding], fetch: async () => ({ schemaVersion: 1,
+      scope: { fingerprint: catalogScopeFingerprint({ provider: "fixture-1456" }), provider: "fixture-1456" },
+      models, source: "fixture", sourceVersion: "1", adapterVersion: 1, fetchedAt: "2026-09-12T12:00:00.000Z" }) });
+  await catalog.refresh(binding);
+  return catalog;
 }
 
 async function holdIncoming(h: ReturnType<typeof makeHarness>, threadId = THREAD) {
@@ -1125,5 +1143,90 @@ describe("configured /seam new (#294)", () => {
     expect(created).toEqual([]);
     expect(store.get(`discord:${NEW_THREAD}`)).toBeNull();
     store.close();
+  });
+});
+
+describe("a saved effort the model in use cannot run (#1456)", () => {
+  const set = async (h: ReturnType<typeof makeHarness>, values: Record<string, string>, method = "cmdConfigSet") => {
+    const call = interaction(values);
+    await acknowledgedHandler(call.i, () => (h.orch as any)[method](call.i));
+    return call.replies.at(-1) ?? "";
+  };
+  const maxOnGpt = { json: JSON.stringify({ model: "gpt-5.4", reasoningEffort: "max" }) };
+  const refusal = (source: string) => "Effort `max` is not supported by `claude/claude-opus-5`. " +
+    "Choose `default`, `low`, `high`. `claude-opus-5` is the model that would be in use, " +
+    `from the ${source}. Nothing was saved.`;
+  const saved = (h: ReturnType<typeof makeHarness>) =>
+    ({ record: read(h.store).record, thread: h.threadPresets.get(THREAD), file: fs.readFileSync(h.presetsFile, "utf8") });
+  const starts = (h: ReturnType<typeof makeHarness>) => h.router.planRuntimeSpawn(read(h.store).record);
+
+  it.each(["thread pin", "thread preset", "channel preset"] as const)(
+    "refuses JSON when the %s keeps a model without that effort", async kind => {
+      const h = makeHarness({ catalog: await maxEffortCatalog(),
+        ...(kind === "channel preset" ? { channelPreset: { model: { value: "claude-opus-5" } } } : {}) });
+      if (kind === "thread pin") await set(h, { model: "claude-opus-5" });
+      if (kind === "thread preset") h.threadPresets.set(THREAD, { model: { value: "claude-opus-5" } });
+      const before = saved(h);
+      expect(await set(h, maxOnGpt)).toBe(refusal(kind === "channel preset" ? "channel preset" : "thread preset"));
+      expect(saved(h)).toEqual(before);
+      expect(() => starts(h)).not.toThrow();
+      h.store.close();
+    });
+
+  it("refuses /seam new JSON before creating the thread", async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog(), channelPreset: { model: { value: "claude-opus-5" } } });
+    expect(await set(h, maxOnGpt, "cmdNew")).toBe(refusal("channel preset"));
+    expect(h.created).toHaveLength(0);
+    h.store.close();
+  });
+
+  it("saves JSON when a preset effort the model can run is the one in use", async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog() });
+    h.threadPresets.set(THREAD, { model: { value: "claude-opus-5" }, effort: { value: "high" } });
+    expect(await set(h, maxOnGpt)).toContain("Config replaced");
+    expect(read(h.store).cfg.reasoningEffort).toBe("max");
+    expect(starts(h).model).toBe("claude-opus-5");
+    h.store.close();
+  });
+
+  it("lets through a pinned model the catalog does not know", async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog() });
+    h.threadPresets.set(THREAD, { model: { value: "claude-unlisted" } });
+    expect(await set(h, maxOnGpt)).toContain("Config replaced");
+    expect(starts(h).model).toBe("claude-unlisted");
+    h.store.close();
+  });
+
+  it.each([
+    [{ model: "inherit" }], [{ model: "inherit", effort: "max" }],
+  ])("refuses %j, keeping the pin and effort", async values => {
+    const h = makeHarness({ catalog: await maxEffortCatalog() });
+    await set(h, { model: "gpt-5.4", effort: "max" });
+    const before = saved(h);
+    expect(await set(h, values)).toBe(`Could not update config: ${refusal("default")}`);
+    expect(saved(h)).toEqual(before);
+    expect(starts(h).model).toBe("gpt-5.4");
+    h.store.close();
+  });
+
+  it.each([
+    ["inherit", undefined], ["auto", "auto"], ["High", "high"],
+  ])("accepts model:inherit with effort:%s over a saved max", async (effort, stored) => {
+    const h = makeHarness({ catalog: await maxEffortCatalog() });
+    await set(h, { model: "gpt-5.4", effort: "max" });
+    expect(await set(h, { model: "inherit", effort })).toContain("Updated");
+    expect(h.threadPresets.get(THREAD)?.effort?.value).toBe(stored);
+    expect(() => starts(h)).not.toThrow();
+    h.store.close();
+  });
+
+  it("does not block other settings on a thread that already cannot start", async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog() });
+    const { record, cfg } = read(h.store);
+    h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...cfg, reasoningEffort: "max" }) });
+    expect(await set(h, { "queue-mode": "on" })).toContain("Updated");
+    expect(await set(h, { effort: "inherit" })).toContain("Updated");
+    expect(() => starts(h)).not.toThrow();
+    h.store.close();
   });
 });

@@ -723,8 +723,6 @@ describe("slash autocomplete responders", () => {
       role: null,
       disableThreadPrefix: null,
       permission: null,
-      toolsAllow: null,
-      toolsExclude: null,
       instructions: null,
       statusCardStyle: null,
       createdBy: "admin",

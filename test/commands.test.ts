@@ -170,7 +170,7 @@ describe("/seam — everyday surface", () => {
     expect(created?.options?.find((o) => o.name === "rebuild")?.type).toBe(BOOLEAN);
   });
 
-  it("config group has 18 leaves — rename and namer moved to /seamadmin naming", () => {
+  it("config group has 17 leaves — rename and namer moved to /seamadmin naming", () => {
     const json = seam();
     const config = slot(json, "config");
     expect(config?.type).toBe(SUB_COMMAND_GROUP);
@@ -182,7 +182,6 @@ describe("/seam — everyday surface", () => {
       "role",
       "mode",
       "repo",
-      "tools",
       "approve",
       "reset",
       "init",
@@ -195,7 +194,7 @@ describe("/seam — everyday surface", () => {
       "card",
       "gif",
     ]);
-    expect(names).toHaveLength(18);
+    expect(names).toHaveLength(17);
     expect(names).not.toContain("rename");
     expect(names).not.toContain("namer");
 

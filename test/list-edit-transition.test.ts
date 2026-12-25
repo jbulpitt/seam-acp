@@ -131,8 +131,6 @@ const presetRow = {
   effort: null,
   repoPath: null,
   permission: null,
-  toolsAllow: null,
-  toolsExclude: null,
   instructions: null,
   statusCardStyle: null,
   role: null,

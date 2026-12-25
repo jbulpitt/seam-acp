@@ -193,7 +193,6 @@ All commands are restricted to users listed in `DISCORD_ALLOWED_USER_IDS` and (w
 | `/seam config model [id]` | Uses the host-scoped cached operational catalog; with no id, posts a picker without starting an agent. A model change atomically pins that model's catalog default effort and applies via the adapter's live/reload/fresh-session mode. |
 | `/seam config mode <id>` | Set the agent operational mode (e.g. plan / agent / autopilot) |
 | `/seam config effort <low\|medium\|high>` | Set reasoning effort (model-dependent) |
-| `/seam config tools <allow\|exclude> [csv]` | Tool allow / exclude list (empty list = clear) |
 | `/seam config approve <always\|ask\|deny>` | Permission policy for this thread. `always` auto-approves every request; `ask` posts a Discord prompt with buttons (auto-denies after 5 min); `deny` auto-denies. |
 | `/seam config reset` | End the current ACP session for this thread; next message starts a fresh one |
 | `/seam config edit` | Draft-then-save config card: agent (`agentId@host`), model, effort, repo, role, rider, approve, card/GIF. One **Agent** control sets the host — there is no separate host selector. |

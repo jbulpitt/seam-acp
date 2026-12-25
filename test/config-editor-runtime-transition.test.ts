@@ -755,7 +755,7 @@ describe("saved settings during an active reply", () => {
       if (entry === "fields") expect((await applySet(h, setRequest({ agent, repo }))).ok).toBe(true);
       else await h.plan.applyPresetToSession({ platform: "discord", id: threadId, parentId: parentRef }, store.get(h.record.id)!, {
         id: "agy-preset", name: "AGY", description: null, agentId: agent, model: "old", effort: "low", repoPath: repo,
-        role: null, disableThreadPrefix: null, permission: null, toolsAllow: null, toolsExclude: null, instructions: null,
+        role: null, disableThreadPrefix: null, permission: null, instructions: null,
         statusCardStyle: null, createdBy: actor.id, createdUtc: new Date().toISOString(), updatedUtc: new Date().toISOString(),
       });
       expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
@@ -803,7 +803,7 @@ describe("saved settings during an active reply", () => {
         if (entry === "preset") await h.plan.applyPresetToSession(
           { platform: "discord", id: threadId, parentId: parentRef }, store.get(h.record.id)!, {
             id: "fixture-preset", name: "Fixture", description: null, agentId: "codex", model: "new", effort: "high",
-            repoPath: null, role: null, disableThreadPrefix: null, permission: null, toolsAllow: null, toolsExclude: null,
+            repoPath: null, role: null, disableThreadPrefix: null, permission: null,
             instructions: null, statusCardStyle: null, createdBy: actor.id,
             createdUtc: new Date().toISOString(), updatedUtc: new Date().toISOString(),
           });

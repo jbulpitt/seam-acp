@@ -543,11 +543,9 @@ export class ConfigApplyPlan {
   }
 
   /** Names the preset overriding a model or effort just saved through JSON. */
-  private hiddenJsonSettingsNote(json: string, saved: SessionConfigState, record: SessionRecord,
+  private hiddenJsonSettingsNote(json: string, saved: SessionConfigState,
     effective: ReturnType<SessionRouter["describeConfig"]>): string {
     const typed = JSON.parse(json) as SessionConfigState;
-    // The same resolution without this thread's preset.
-    const below = this.router.describeConfig({ ...record, channelRef: "" }, { location: effective.location.value });
     const binding = { agentId: effective.agent.value, location: effective.location.value };
     const modelId = (model: string) => this.modelCatalog.model(binding, model)?.id ?? model;
     return ([
@@ -557,14 +555,13 @@ export class ConfigApplyPlan {
       const winner = effective[field];
       if (!supplied || !value || (winner.source !== "thread preset" && winner.source !== "channel preset")) return [];
       // A null preset effort is `auto`, which already means the backend default.
-      const differs = (other: string | null) => other === null ? value !== "default" : canonical(other) !== value;
-      if (!differs(winner.value)) return [];
-      const next = below[field];
-      const both = winner.source === "thread preset" && next.source === "channel preset" && differs(next.value);
+      if (winner.value === null ? value === "default" : canonical(winner.value) === value) return [];
+      // Clearing a thread pin also deletes the session value; removing a channel pin does not.
+      const next = winner.source === "channel preset"
+        ? "It would take effect if that preset setting were removed."
+        : `Clearing the thread setting with \`inherit\` also discards the saved value; to use it, run \`/seam config set ${field}:${value}\`.`;
       return [`⚠️ The saved ${field} \`${value}\` has no effect right now. The ${winner.source} sets ${field} ` +
-        `\`${winner.value ?? "auto"}\`, which overrides it` + (both
-        ? `, and the channel preset sets \`${next.value ?? "auto"}\`. It would take effect only if both preset settings were removed.`
-        : `. It would take effect if that preset setting were removed.`)];
+        `\`${winner.value ?? "auto"}\`, which overrides it. ${next}`];
     }).join("\n");
   }
 
@@ -930,7 +927,7 @@ export class ConfigApplyPlan {
       mutationStarted = false;
       if (opts.applyName) await this.identityEffects.flush(committed.id);
       const hiddenNote = prepared.kind === "json"
-        ? this.hiddenJsonSettingsNote(request.json!, prepared.cfg, committed, effective) : "";
+        ? this.hiddenJsonSettingsNote(request.json!, prepared.cfg, effective) : "";
       return { ok: true, record: committed, effective, restartRequested,
         pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id),
         ...(hiddenNote ? { hiddenNote } : {}) };

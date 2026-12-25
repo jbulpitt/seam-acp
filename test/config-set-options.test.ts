@@ -693,9 +693,11 @@ describe("/seam config set named parameters", () => {
     expect(await saveJson(h, { model: "gpt-5.4", reasoningEffort: "low" })).toBe(
       `${replaced}\n` +
         "⚠️ The saved model `gpt-5.4` has no effect right now. The thread preset sets model `claude-opus-5`, " +
-        "which overrides it. It would take effect if that preset setting were removed.\n" +
+        "which overrides it. Clearing the thread setting with `inherit` also discards the saved value; " +
+        "to use it, run `/seam config set model:gpt-5.4`.\n" +
         "⚠️ The saved effort `low` has no effect right now. The thread preset sets effort `high`, " +
-        "which overrides it. It would take effect if that preset setting were removed."
+        "which overrides it. Clearing the thread setting with `inherit` also discards the saved value; " +
+        "to use it, run `/seam config set effort:low`."
     );
     // The wording changes nothing: the JSON is stored and the preset still wins.
     expect(read(h.store).cfg).toMatchObject({ model: "gpt-5.4", reasoningEffort: "low" });
@@ -705,21 +707,38 @@ describe("/seam config set named parameters", () => {
     h.store.close();
   });
 
-  it("names the channel preset, and both presets when each hides the saved model (#1285)", async () => {
+  const clearModel = async (h: ReturnType<typeof makeHarness>, scope?: "channel") => {
+    const call = interaction({ model: "inherit", ...(scope ? { scope } : {}) });
+    await (h.orch as any).configUi.ready;
+    await acknowledgedHandler(call.i, () => (h.orch as any).tryScopedConfigField(call.i, "model", "model"));
+  };
+
+  it("keeps the saved model for when a channel preset is removed, as the note says (#1285)", async () => {
     const h = makeHarness({ channelPreset: { model: { value: "claude-opus-5" } } });
     expect(await saveJson(h, { model: "gpt-5.4" })).toBe(
       `${replaced}\n` +
         "⚠️ The saved model `gpt-5.4` has no effect right now. The channel preset sets model `claude-opus-5`, " +
         "which overrides it. It would take effect if that preset setting were removed."
     );
+    await clearModel(h, "channel");
+    expect(h.router.describeConfig(read(h.store).record).model).toEqual({ value: "gpt-5.4", source: "session config" });
+    h.store.close();
+  });
 
-    h.threadPresets.set(THREAD, { model: { value: "claude-opus-5" } });
-    expect(await saveJson(h, { model: "gpt-5.4" })).toBe(
-      `${replaced}\n` +
-        "⚠️ The saved model `gpt-5.4` has no effect right now. The thread preset sets model `claude-opus-5`, " +
-        "which overrides it, and the channel preset sets `claude-opus-5`. " +
-        "It would take effect only if both preset settings were removed."
-    );
+  it("discards the saved value when a thread pin is cleared, and the named command applies it (#1285)", async () => {
+    const h = makeHarness();
+    const pin = interaction({ model: "claude-opus-5" });
+    await acknowledgedHandler(pin.i, () => (h.orch as any).cmdConfigSet(pin.i));
+
+    expect(await saveJson(h, { model: "gpt-5.4" })).toContain("run `/seam config set model:gpt-5.4`");
+    await clearModel(h);
+    expect(read(h.store).cfg.model).toBeUndefined();
+
+    await acknowledgedHandler(pin.i, () => (h.orch as any).cmdConfigSet(pin.i));
+    await saveJson(h, { model: "gpt-5.4" });
+    const named = interaction({ model: "gpt-5.4" });
+    await acknowledgedHandler(named.i, () => (h.orch as any).cmdConfigSet(named.i));
+    expect(h.router.describeConfig(read(h.store).record).model.value).toBe("gpt-5.4");
     h.store.close();
   });
 

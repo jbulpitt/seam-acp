@@ -31,7 +31,7 @@ import {
 } from "../../core/dispatch/attempt-store.js";
 import { BootAcquisitionExhaustedError, DispatchAcquisitionPhase, isRetryableBootAcquisitionError, bootRecoveryBackoff, bootErrorClassification } from "../../core/dispatch/acquisition-phase.js";
 import { BridgeUnreachableError, PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
-import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
+import { compareExecutionIdentity, executionIdentity, onlySelectionChanged, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
 import { projectAttemptCard } from "../../core/attempt-card-projection.js";
 import { MessageFlags, EmbedBuilder, ButtonBuilder, ActionRowBuilder, ButtonStyle, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, AttachmentBuilder, type ChatInputCommandInteraction, type AutocompleteInteraction, type MessageComponentInteraction, type ModalSubmitInteraction, type Message, type InteractionEditReplyOptions } from "discord.js";
 import type { Logger } from "../../lib/logger.js";
@@ -13682,7 +13682,9 @@ export class Orchestrator {
       promptStarted: prior.promptStarted,
       acpSessionId: prior.acpSessionId,
     } : undefined);
-    if (!manualResume && !drift.match && !(prior && signInClickAccepts(prior, drift))) {
+    // A run that lost its agent or bridge carries on with a newly chosen model or effort.
+    const newSelection = continuing && !!prior && onlySelectionChanged(prior.identity, execution.fingerprint);
+    if (!manualResume && !drift.match && !newSelection && !(prior && signInClickAccepts(prior, drift))) {
       if (prior) this.store.turnAttempts.markStalled(prior.id, drift.reason);
       this.patchScheduledStatus(row.id, `retained: ${drift.reason}`);
       const parked = prior ? this.store.turnAttempts.get(prior.id) : null;
@@ -13702,7 +13704,7 @@ export class Orchestrator {
         prompt: row.promptText, session: row.sessionMode, kind: "scheduled", createdUtc: new Date().toISOString(),
         agentId: execution.agentId, location: execution.location, model: execution.model,
         cwd: execution.cwd, ...(execution.effort ? { effort: execution.effort } : {}),
-      }, execution.fingerprint, this.attemptBoot, "schedule", manualResume);
+      }, execution.fingerprint, this.attemptBoot, "schedule", manualResume, continuing);
       if (attempt.resumeLookupFailure?.waiting) this.indexResumeLookupFailure(attempt);
       try {
         const execute = () => this.runScheduledPromptInner(executionRow, {
@@ -13942,7 +13944,8 @@ export class Orchestrator {
         state = await this.adapter.getThreadLiveState(target);
       } catch (err) {
         if (lookupExpired()) return;
-        if (owned?.attempt.promptStarted && !owned.operatorResume) {
+        // A run already claimed twice is a restart: retry it rather than close it.
+        if (owned && (owned.attempt.promptStarted || owned.attempt.generation > 1) && !owned.operatorResume) {
           const cause = this.resumeLookupFailure(err);
           this.store.turnAttempts.markStalled(owned.attempt.id, cause);
           const parked = this.store.turnAttempts.get(owned.attempt.id)!;
@@ -14033,6 +14036,8 @@ export class Orchestrator {
               this.patchScheduledStatus(id, reauthWaitingStatus(done, row.timezone));
               return;
             }
+            // Its agent died mid-turn and the bridge recovery now owns it.
+            if (done.remoteRecovery) return;
             throw DispatchSuspendedError.defect(done.id,
               "the scheduled turn returned without settling its attempt");
           }
@@ -16420,13 +16425,13 @@ export class Orchestrator {
     awaitFinalCard: boolean, error: unknown): Promise<DispatchInjectTurnResult> {
     const hold = this.restartHolds.get(spec.id);
     if (!hold) throw error;
-    this.restartHolds.delete(spec.id);
     const queueRef = this.queueChannelRef(spec.target, spec.targetPlatform);
     // No turn is running meanwhile; this is how an interrupting message finds a live one.
     if (fence) this.adoptedTurns.set(queueRef, spec.id);
     try {
       if (!await hold || this.restartCutoff) throw error;
     } finally {
+      this.restartHolds.delete(spec.id);
       if (this.adoptedTurns.get(queueRef) === spec.id) this.adoptedTurns.delete(queueRef);
     }
     this.assertQueueFence(fence);
@@ -18402,6 +18407,7 @@ export class Orchestrator {
     if (ledger && (ledger.status === "interrupted" || ledger.status === "abandoned")) {
       return `Cannot resume \`${id}\` — this legacy turn has no recorded execution, so Seam can't tell whether its prompt was sent.`;
     }
+    if (this.restartHolds.has(id)) return `\`${id}\` is waiting to restart its agent and will run on its own.`;
     return `No interrupted/cancelled turn \`${id}\`.`;
   }
 

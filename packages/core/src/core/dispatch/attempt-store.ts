@@ -3,7 +3,7 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import { reportBatchPrompt, type DispatchResult, type DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity, type IdentityComparison } from "./execution-identity.js";
+import { compareExecutionIdentity, executionIdentity, onlySelectionChanged, parseExecutionIdentity, type IdentityComparison } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
 import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_COMPLETED_TEXT, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
@@ -468,7 +468,8 @@ export class TurnAttemptStore {
     };
   }
 
-  claim(spec: DispatchSpec, identity: string, ownerBoot: string, source: TurnAttempt["source"] = "dispatch", operatorResume = false): TurnAttempt {
+  claim(spec: DispatchSpec, identity: string, ownerBoot: string, source: TurnAttempt["source"] = "dispatch", operatorResume = false,
+    selectionMayChange = false): TurnAttempt {
     const claimed = this.db.transaction(() => {
       const old = this.get(spec.id);
       if (old?.state === "suspended" && isAwaitingReauth(old.stalledReason)) {
@@ -498,11 +499,13 @@ export class TurnAttemptStore {
         // the field. The previous opaque digest also folded in rotating
         // credentials and provider env values, so an unrelated token refresh
         // stranded the attempt permanently (#302).
-        const drift = compareExecutionIdentity(runningIdentity(old, parseExecutionIdentity(identity)?.effort), identity, {
+        const recorded = runningIdentity(old, parseExecutionIdentity(identity)?.effort);
+        const drift = compareExecutionIdentity(recorded, identity, {
           promptStarted: old.promptStarted,
           acpSessionId: old.acpSessionId,
         });
-        if (!operatorResume && !drift.match && !signInClickAccepts(old, drift)) {
+        if (!operatorResume && !drift.match && !signInClickAccepts(old, drift)
+          && !(selectionMayChange && onlySelectionChanged(recorded, identity))) {
           throw DispatchSuspendedError.defect(spec.id, drift.reason);
         }
         // `startPrompt` only sets prompt_started when a session id is already

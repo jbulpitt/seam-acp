@@ -2520,9 +2520,16 @@ export class AgentRuntime {
       } catch {
         /* ignore */
       }
-      const exitPromise = new Promise((resolve) => {
-        child.once("exit", resolve);
-        child.once("error", resolve);
+      const exited = child.exitCode != null || child.signalCode != null;
+      // A bridge slot reports a stop asked for here as "killed", not as an exit,
+      // so nothing that watches for a crash hears it.
+      let killed = false;
+      let unwatch: (() => void) | undefined;
+      const exitPromise = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        child.once("error", () => resolve());
+        unwatch = (child as { onKilled?: (done: () => void) => () => void })
+          .onKilled?.(() => { killed = true; resolve(); });
       });
 
       // Production children are bridge slots; the bridge's sessiond owns the
@@ -2535,18 +2542,23 @@ export class AgentRuntime {
       }
 
       // Wait up to 3 seconds for graceful exit
-      await Promise.race([
-        exitPromise,
-        new Promise((resolve) => setTimeout(resolve, 3000))
-      ]);
+      let limit: ReturnType<typeof setTimeout> | undefined;
+      if (!exited) {
+        await Promise.race([
+          exitPromise,
+          new Promise((resolve) => { limit = setTimeout(resolve, 3000); })
+        ]);
+      }
+      clearTimeout(limit);
+      unwatch?.();
 
       // Force kill if still alive
-      if (child.exitCode === null && child.signalCode === null) {
+      if (!killed && child.exitCode === null && child.signalCode === null) {
         try {
           child.kill("SIGKILL");
           outcome = "sigkill";
         } catch { /* ignore */ }
-      } else if (child.signalCode === null) {
+      } else if (child.exitCode !== null && child.signalCode === null) {
         outcome = "clean";
       }
     }

@@ -137,11 +137,12 @@ export class BridgeUnreachableError extends Error {
 // Multiplexed message protocol
 // ---------------------------------------------------------------------------
 // Every WS message in both directions is a JSON object:
-//   { slot: number, type: "data" | "kill" | "exit", data?: string, code?: number }
+//   { slot: number, type: "data" | "kill" | "exit" | "killed", data?: string, code?: number }
 //
 //   "data"  — ACP payload (UTF-8 text)
 //   "kill"  — seam-acp → bridge: terminate the agent for this slot
 //   "exit"  — bridge → seam-acp: agent exited (with exit code)
+//   "killed" — bridge → seam-acp: the agent a "kill" named is gone
 //
 // This lets a single WS connection serve multiple concurrent sessions.
 
@@ -154,6 +155,7 @@ interface MuxMsg {
     | "stderr"
     | "kill"
     | "exit"
+    | "killed"
     | "cmd"
     | "cmd_reply"
     | "hello"
@@ -263,6 +265,8 @@ type FakeProcess = EventEmitter & {
   remoteExit?: RemoteExitEvidence;
   kill(): void;
   detach(): void;
+  /** Hear that the bridge stopped a killed child. Returns a cancel. */
+  onKilled(done: () => void): () => void;
 };
 
 function remoteHostOom(value: unknown): RemoteHostOomEvidence | undefined {
@@ -399,8 +403,16 @@ export function makeMux(opts: {
     return through;
   }
 
+  /** Who is waiting to hear that a killed slot's child is gone. */
+  const killWaiters = new Map<number, () => void>();
+
   function applySlotFrame(msg: MuxMsg): void {
     if (msg.slot === undefined) return;
+    // The slot is no longer bound, and no "exit" is raised: this controller asked for it.
+    if (msg.type === "killed") {
+      killWaiters.get(msg.slot)?.();
+      return;
+    }
     if (typeof msg.seq === "number" && heldSlots.has(msg.slot)) return;
     const entry = slots.get(msg.slot);
     if (!entry || entry.killed) return;
@@ -884,6 +896,10 @@ export function makeMux(opts: {
         }
         stdinPT.destroy();
         stdoutPT.push(null);
+      },
+      onKilled(done: () => void) {
+        killWaiters.set(slot, done);
+        return () => { if (killWaiters.get(slot) === done) killWaiters.delete(slot); };
       },
       detach(opts?: { holdAck?: boolean }) {
         if (killed) return;

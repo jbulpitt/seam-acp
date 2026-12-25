@@ -3108,6 +3108,7 @@ export class Orchestrator {
           // exists, the clock is this task's start so a hung boot still ends.
           lastActivityAt: () => {
             if (recovery) return recovery.lastActivityAt();
+            if (this.restartWaits.has(channelId)) return startedAt = Date.now();
             // An offline host is a reconnect wait, not a silent provider.
             for (const phase of this.dispatchAcquisitions) {
               const attempt = this.store.turnAttempts.get(phase.dispatchId);
@@ -3842,6 +3843,11 @@ export class Orchestrator {
   ): Promise<void> {
     try {
       await this.executeIncomingMessage(msg, queueFence, scheduledAttempt, operatorResume);
+      // Its agent exited before the send: restart now, ahead of anything queued behind this turn.
+      const id = scheduledAttempt?.id ?? (msg.messageId ? inboundAttemptId(msg.messageId) : undefined);
+      if (id && this.restartHolds.has(id)) {
+        await this.requestLostRemoteContinuation(this.store.turnAttempts.get(id)!, queueFence);
+      }
     } catch (err) {
       let a = scheduledAttempt ? this.store.turnAttempts.get(scheduledAttempt.id)
         : msg.messageId ? this.store.turnAttempts.get(inboundAttemptId(msg.messageId)) : null;
@@ -4927,8 +4933,8 @@ export class Orchestrator {
         if (humanAttempt) {
           const beforePromptRefusal = humanRefusal();
           if (beforePromptRefusal) throw beforePromptRefusal;
-          this.store.turnAttempts.startPrompt(humanAttempt);
-          submissionEvidence = this.beginSubmissionEvidence(humanAttempt);
+          const original = this.store.turnAttempts.startPrompt(humanAttempt);
+          submissionEvidence = this.beginSubmissionEvidence(humanAttempt, original);
           if (scheduledAttempt) this.scheduledActivity?.phase(scheduledAttempt.id, "provider");
           humanPromptSubmitted = true;
           // SQL owns this phase. The file is a recoverable inventory projection.
@@ -6096,8 +6102,9 @@ export class Orchestrator {
     }
   }
 
-  private beginSubmissionEvidence(attempt: TurnAttempt): SubmissionEvidence {
+  private beginSubmissionEvidence(attempt: TurnAttempt, original: boolean): SubmissionEvidence {
     const evidence = newSubmissionEvidence(attempt.acpSessionId);
+    if (original) evidence.original = true;
     this.recordSubmissionEvidence(attempt, evidence);
     return evidence;
   }
@@ -10698,8 +10705,8 @@ export class Orchestrator {
             assertBeforeCutoff();
           }
         };
-        // A resumed turn or a waiting message lets only an interrupting message go first.
-        if (isResume || spec.kind === "parked") await runInterrupting();
+        // A turn that already ran or a waiting message lets only an interrupting message go first.
+        if (isResume || spec.kind === "parked" || previousAttempt?.submissions?.length) await runInterrupting();
         else await this.dispatchWatcher?.runNextPending(this.queueChannelRef(spec.target, spec.targetPlatform),
           (next, resume) => this.dispatchInjectTurn(next, resume, borrowed), assertBeforeCutoff, {
             refill: async () => {
@@ -10983,9 +10990,9 @@ export class Orchestrator {
               throw DispatchSuspendedError.shutdown(spec.id, "restart cutoff reached before prompt submission");
             }
             this.assertQueueFence(queueFence);
-            this.store.turnAttempts.startPrompt(attempt);
+            const original = this.store.turnAttempts.startPrompt(attempt);
             submittedThisAttempt = true;
-            return this.beginSubmissionEvidence(attempt);
+            return this.beginSubmissionEvidence(attempt, original);
           } catch (promptErr) { throw DispatchSuspendedError.from(promptErr, spec.id, "recording prompt submission failed"); }
         },
         onOutcome: (outcome) => {
@@ -11343,7 +11350,8 @@ export class Orchestrator {
           ...(isolatedConfig ? { model: isolatedConfig.model.value, effort: isolatedConfig.effort.value ?? undefined } : {}),
           ...(effectiveSession === "isolated" ? { cwd: isolatedWorkerCwd! } : {}),
           ...(workerProfile ? { profile: workerProfile } : {}),
-          ...((isResume || previousAttempt?.acpSessionId) && resumeSessionId
+          // An isolated session that never had a prompt cannot be loaded again.
+          ...((isResume || (effectiveSession === "live" && previousAttempt?.acpSessionId)) && resumeSessionId
             ? { resumeSessionId }
             : {}),
           ...(lifecycle ? { lifecycle } : {}),
@@ -11626,9 +11634,13 @@ export class Orchestrator {
     try {
       if (effectiveSession === "live") {
         // Share the thread's persistent session ⇒ must not overlap a user turn.
+        const inPosition = async (fence?: ChannelQueueFence) => {
+          try { return await gatedRun(fence); }
+          catch (err) { return this.restartDispatchInPlace(spec, fence, awaitFinalCard, err); }
+        };
         return await (inheritedFence
-          ? prepareRun(inheritedFence).then(() => gatedRun(inheritedFence))
-          : this.queueOnChannel(this.queueChannelRef(spec.target, spec.targetPlatform), gatedRun, undefined, prepareRun));
+          ? prepareRun(inheritedFence).then(() => inPosition(inheritedFence))
+          : this.queueOnChannel(this.queueChannelRef(spec.target, spec.targetPlatform), inPosition, undefined, prepareRun));
       }
       // Isolated: own throwaway runtime, so it cannot collide with the thread's
       // live session and needn't queue. It therefore appears in NO channel queue
@@ -11649,7 +11661,8 @@ export class Orchestrator {
             "isolated dispatch watchdog expired; releasing the turn"
           );
         }
-        throw err;
+        // Outside the watchdog, so a restart delay does not count against the run.
+        return await this.restartDispatchInPlace(spec, undefined, awaitFinalCard, err);
       } finally {
         endTurn();
       }
@@ -12006,9 +12019,9 @@ export class Orchestrator {
             if (!attempt) {
               throw DispatchSuspendedError.defect(spec.id, "no attempt was claimed for this ingest turn");
             }
-            attemptStore.startPrompt(attempt);
+            const original = attemptStore.startPrompt(attempt);
             submittedThisAttempt = true;
-            return this.beginSubmissionEvidence(attempt);
+            return this.beginSubmissionEvidence(attempt, original);
           } catch (promptErr) {
             throw DispatchSuspendedError.from(promptErr, spec.id, "recording prompt submission failed");
           }
@@ -12079,7 +12092,7 @@ export class Orchestrator {
         cwd,
         ...isolatedSpawn,
         strictModel: true,
-        ...(resumeSessionId ? { resumeSessionId } : {}),
+        ...(isResume && resumeSessionId ? { resumeSessionId } : {}),
         lifecycle,
         ...(outputTo ? { outputTo } : {}),
         ...(spec.correlationId ? { correlationId: spec.correlationId } : {}),
@@ -14202,7 +14215,7 @@ export class Orchestrator {
       location,
       ...(owned ? {
         strictModel: true,
-        ...(attempt?.acpSessionId ? { resumeSessionId: attempt.acpSessionId } : {}),
+        ...(resume && attempt?.acpSessionId ? { resumeSessionId: attempt.acpSessionId } : {}),
         onSession: (sessionId: string) => this.store.turnAttempts.bind(attempt!, sessionId),
         lifecycle: {
           isCurrent: () => !this.restartCutoff && this.store.turnAttempts.isCurrent(attempt!),
@@ -14237,9 +14250,9 @@ export class Orchestrator {
               throw DispatchSuspendedError.shutdown(attempt!.id,
                 "restart cutoff reached before prompt submission");
             }
-            this.store.turnAttempts.startPrompt(attempt!); submitted = true;
+            const original = this.store.turnAttempts.startPrompt(attempt!); submitted = true;
             this.scheduledActivity?.phase(attempt!.id, "provider");
-            return this.beginSubmissionEvidence(attempt!);
+            return this.beginSubmissionEvidence(attempt!, original);
           },
           onOutcome: (outcome: InjectTurnResult) => {
             if (this.restartCutoff) {
@@ -16388,19 +16401,40 @@ export class Orchestrator {
       suspended.promptStarted ? "Continuing the interrupted turn" : "Sending the message again", target);
     this.logger.warn({ err: error, attempt: attempt.id },
       "the agent exited before this message was sent; running the turn again");
-    void (suspended.spec.session === "live"
-      ? this.adoptRemoteRecovery(suspended) : this.requestLostRemoteContinuation(suspended))
-      .catch(err => this.logger.error({ err, attempt: attempt.id }, "unsent turn restart failed"));
+    // A message or dispatch restarts itself once it has unwound, in the place it holds.
+    // An isolated schedule has no such wrapper.
+    if (suspended.source === "schedule" && suspended.spec.session !== "live") {
+      void this.requestLostRemoteContinuation(suspended)
+        .catch(err => this.logger.error({ err, attempt: attempt.id }, "unsent turn restart failed"));
+    }
     return true;
   }
 
+  /** The dispatch form of that: the restart keeps the queue position and the watcher's claim. */
+  private async restartDispatchInPlace(spec: DispatchSpec, fence: ChannelQueueFence | undefined,
+    awaitFinalCard: boolean, error: unknown): Promise<DispatchInjectTurnResult> {
+    const hold = this.restartHolds.get(spec.id);
+    if (!hold) throw error;
+    this.restartHolds.delete(spec.id);
+    const queueRef = this.queueChannelRef(spec.target, spec.targetPlatform);
+    // No turn is running meanwhile; this is how an interrupting message finds a live one.
+    if (fence) this.adoptedTurns.set(queueRef, spec.id);
+    try {
+      if (!await hold || this.restartCutoff) throw error;
+    } finally {
+      if (this.adoptedTurns.get(queueRef) === spec.id) this.adoptedTurns.delete(queueRef);
+    }
+    this.assertQueueFence(fence);
+    const resume = this.store.turnAttempts.get(spec.id)!.promptStarted;
+    // Live follows the thread's settings, as any continuation does. Isolated keeps its preset.
+    return this.dispatchInjectTurnWithEvidence({ ...spec, resume }, !!fence, fence, awaitFinalCard);
+  }
+
   private async adoptRemoteRecovery(attempt: TurnAttempt): Promise<boolean> {
-    // An unsent turn has no bridge binding; a pending restart takes its place.
-    if (!attempt.remoteRecovery && !this.restartHolds.has(attempt.id)) return false;
+    if (!attempt.remoteRecovery) return false;
     if (await this.handBackReauthRecovery(attempt)) return true;
     if (this.adoptingRemoteResults.has(attempt.id)) return true;
-    if (attempt.spec.session !== "live" && attempt.remoteRecovery
-      && !this.bridgeHub?.muxFor(attempt.remoteRecovery.location)) {
+    if (attempt.spec.session !== "live" && !this.bridgeHub?.muxFor(attempt.remoteRecovery.location)) {
       return this.adoptRemoteRecoveryOwned(attempt);
     }
 
@@ -16417,9 +16451,9 @@ export class Orchestrator {
             if (current.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX)
               || isAwaitingReauth(current.stalledReason)) return;
             // Continue at the admission already held, ahead of queued successors.
-            await this.requestLostRemoteContinuation(current, fence, attempt.remoteRecovery);
+            await this.requestLostRemoteContinuation(current, fence, attempt.remoteRecovery!);
             const next = this.store.turnAttempts.get(attempt.id);
-            if (next?.state !== "suspended" || (!next.remoteRecovery && !this.restartHolds.has(next.id))) return;
+            if (next?.state !== "suspended" || !next.remoteRecovery) return;
             attempt = next;
             continue;
           }
@@ -16433,22 +16467,20 @@ export class Orchestrator {
         lastActivityAt: () => {
           const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
           const runtime = record && this.router.getRuntime(record.id);
-          const binding = attempt.remoteRecovery;
-          const observed = binding && this.bridgeHub?.slotHealthFor?.(binding.location)
-            ?.find(row => row.slot === binding.slot)?.recovery;
+          const observed = this.bridgeHub?.slotHealthFor?.(attempt.remoteRecovery!.location)
+            ?.find(row => row.slot === attempt.remoteRecovery!.slot)?.recovery;
           return Math.max(...[
-            Date.parse(binding?.delegatedUtc ?? attempt.updatedUtc),
+            Date.parse(attempt.remoteRecovery!.delegatedUtc),
             record ? Date.parse(record.updatedUtc) : NaN,
             runtime?.lastActivityAtMs ?? NaN,
-            isRemoteRecoverySnapshot(observed) && observed.submissionId === binding?.submissionId
+            isRemoteRecoverySnapshot(observed) && observed.submissionId === attempt.remoteRecovery!.submissionId
               ? Date.parse(observed.updatedUtc) : NaN,
           ].filter(Number.isFinite));
         },
         onWatchdog: async error => {
           let cause = `${error.message}; the bridge owner has not reported a terminal result. `
             + "The outcome is unknown; the session and its owner are retained.";
-          const binding = attempt.remoteRecovery;
-          if (!binding) return;
+          const binding = attempt.remoteRecovery!;
           const mux = this.bridgeHub?.muxFor(binding.location);
           try {
             if (mux) await mux.sendCmd("reconcileRung1Recovery", {
@@ -17230,13 +17262,8 @@ export class Orchestrator {
     this.restartHolds.delete(attempt.id);
     // Never run two processes on one session: the old slot goes first, unless it is the session's warm child.
     if (binding && !warm) await this.stopLingeringSlot(binding.location, binding.slot);
-    if (hold && !await hold) return;
-    // A dispatch can only be resumed once the watcher has let go of the run that failed.
-    const queueRef = this.queueChannelRef(attempt.spec.target, this.platformForAttempt(attempt));
-    while (!this.restartCutoff && this.dispatchWatcher?.inFlightIdsForTarget(queueRef).includes(attempt.id)) {
-      // A real timer: the watcher needs the event loop to finish.
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
+    // Asked again: the turn can be cancelled while it unwinds, after a wait of no length.
+    if (hold && !(await hold && this.store.turnAttempts.get(attempt.id)?.state === "suspended")) return;
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
     const message = await this.resumeTurnManually(attempt.id, queueFence);

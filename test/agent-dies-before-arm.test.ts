@@ -18,15 +18,21 @@ afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 
+type Kind = "typed" | "dispatch" | "isolated";
+const KINDS = ["typed", "dispatch", "isolated"] as const;
+
 /** `dies` says which arms, counted from 1, find their agent dead. `hold` keeps restart delays waiting. */
-async function host(dies: (arm: number) => boolean, options: { away?: boolean; hold?: boolean } = {}) {
+async function host(dies: (arm: number) => boolean,
+  options: { away?: boolean; hold?: boolean; unsaved?: boolean; beforeDeath?: () => void } = {}) {
   let slept = 0;
-  const h = await savedSessionHost({ ...executables, promptGate: true, recoverySleep: ms => {
+  const h = await savedSessionHost({ ...executables, promptGate: true, forgetsUnprompted: options.unsaved, recoverySleep: ms => {
     slept += ms;
     return options.hold ? new Promise<void>(() => {}) : new Promise<void>(resolve => setTimeout(resolve, 0));
   } });
   cleanups.push(() => h.close());
   simulateRetiredOwnerProcess();
+  // The thread's first message: its session does not exist yet.
+  if (options.unsaved) h.store.upsert({ ...h.record, acpSessionId: null });
 
   const killAgent = async () => {
     const pid = Number((await fs.readFile(`${h.root}/agent.pids`, "utf8")).trim().split("\n").at(-1));
@@ -40,6 +46,7 @@ async function host(dies: (arm: number) => boolean, options: { away?: boolean; h
   let arms = 0;
   slots.armRecovery = async (...args: unknown[]) => {
     if (dies(++arms)) {
+      options.beforeDeath?.();
       if (options.away) h.disconnectBridge();
       await killAgent();
       if (options.away) setTimeout(() => h.reconnectController(), 2_000);
@@ -64,14 +71,15 @@ async function host(dies: (arm: number) => boolean, options: { away?: boolean; h
   cleanups.push(() => { watcher.stop(); orch.suspendForRestart(); });
 
   const channel = { platform: "discord", id: h.record.channelRef };
-  async function start(kind: "typed" | "dispatch") {
+  async function start(kind: Kind) {
     if (kind === "typed") {
       void (orch.handleIncomingMessage({ messageId: "1480-typed", channel, authorId: "fixture-user",
         authorName: "Fixture", authorIsBot: false, text: "ORIGINAL-WORK" } as any) as Promise<void>).catch(() => {});
       return "inbound-1480-typed";
     }
     await enqueueDispatchSpec(h.root, { id: "1480-dispatch", target: h.record.channelRef, prompt: "ORIGINAL-WORK",
-      session: "live", kind: "handoff", stream: false, createdUtc: new Date().toISOString() }, h.store.turnAttempts);
+      session: kind === "isolated" ? "isolated" : "live", kind: "handoff", stream: false,
+      createdUtc: new Date().toISOString() }, h.store.turnAttempts);
     await watcher.start({ waitForInitialDispatches: false });
     return "1480-dispatch";
   }
@@ -85,7 +93,7 @@ async function host(dies: (arm: number) => boolean, options: { away?: boolean; h
     arms: () => arms, slept: () => slept };
 }
 
-describe.each(["typed", "dispatch"] as const)("a %s turn whose agent dies before the arm", kind => {
+describe.each(KINDS)("a %s turn whose agent dies before the arm", kind => {
   it.each(["connected", "away"] as const)("sends the original once (bridge %s)", async bridge => {
     const t = await host(arm => arm === 1, { away: bridge === "away" });
     await t.h.releasePrompt();
@@ -95,7 +103,52 @@ describe.each(["typed", "dispatch"] as const)("a %s turn whose agent dies before
     expect((await t.prompts())[0]).not.toMatch(/^continue\b/);
     expect(t.notices().join("\n")).toContain("Sending the message again");
   }, 60_000);
+
+  it("sends it to a new session when the first one was never saved", async () => {
+    const t = await host(arm => arm === 1, { unsaved: true });
+    await t.h.releasePrompt();
+    const id = await t.start(kind);
+    await t.completed(id);
+    const requests = await t.h.requests();
+    const sent = requests.filter(row => row.method === "session/prompt");
+    expect(sent.map(row => row.params.prompt[0].text)).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+    expect(t.attempt(id)?.acpSessionId).toBe(sent[0].params.sessionId);
+    expect(requests.filter(row => row.method === "session/new")).toHaveLength(2);
+    // An isolated session with no prompt is not worth a load.
+    if (kind === "isolated") expect(requests.filter(row => row.method === "session/load")).toEqual([]);
+  }, 60_000);
+
+  it("sends the original after a restart that came before the first send", async () => {
+    const t = await host(arm => arm === 1);
+    const turns = t.h.store.turnAttempts;
+    const claim = turns.claim.bind(turns);
+    vi.spyOn(turns, "claim").mockImplementationOnce((...args) => {
+      // As the next boot finds it: a second generation, with no send on record.
+      turns.suspend(claim(...args).id, args[2]);
+      return claim(...args);
+    });
+    await t.h.releasePrompt();
+    const id = await t.start(kind);
+    await t.completed(id);
+    expect(t.attempt(id)?.generation).toBeGreaterThan(2);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+    expect((await t.prompts())[0]).not.toMatch(/^continue\b/);
+  }, 60_000);
 });
+
+it.each(["typed", "dispatch"] as const)("runs the restarted %s turn before what was waiting behind it", async kind => {
+  let second: Promise<unknown> | undefined;
+  const t = await host(arm => arm === 1, { beforeDeath: () => {
+    second = t.orch.dispatchInjectTurn({ id: "1480-second", target: t.h.record.channelRef, prompt: "SECOND-WORK",
+      session: "live", kind: "handoff", stream: false, createdUtc: new Date().toISOString() });
+  } });
+  await t.h.releasePrompt();
+  const id = await t.start(kind);
+  await t.completed(id);
+  await second;
+  expect(await t.prompts()).toEqual([
+    expect.stringContaining("ORIGINAL-WORK"), expect.stringContaining("SECOND-WORK")]);
+}, 60_000);
 
 describe("an arm that keeps finding its agent dead", () => {
   it("waits longer each time, and then the turn ends with the cause", async () => {

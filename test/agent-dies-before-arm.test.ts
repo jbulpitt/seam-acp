@@ -332,3 +332,30 @@ it("retries a restarted schedule whose thread lookup failed for a moment", async
   await t.completed(id);
   expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
 }, 60_000);
+
+describe("an isolated dispatch that loses its agent after the thread's model changed", () => {
+  it.each([undefined, "fast"])("is continued (own model %s)", async model => {
+    const t = await host(() => false);
+    const parked = vi.spyOn(t.orch as any, "notifyParkedTurn");
+    const id = await t.start("isolated", model ? { model } : {});
+    await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
+    t.changeModel("slow");
+    await t.killAgent();
+    await t.h.releasePrompt();
+    await t.completed(id);
+    expect((await t.prompts())[1]).toMatch(/^continue\b/);
+    expect((await t.models()).at(-1)).toBe(model ?? "slow");
+    expect(parked).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it.each([undefined, "fast"])("is sent if the agent died first (own model %s)", async model => {
+    const t = await host(arm => arm === 1, { beforeDeath: () => t.changeModel("slow") });
+    const parked = vi.spyOn(t.orch as any, "notifyParkedTurn");
+    await t.h.releasePrompt();
+    const id = await t.start("isolated", model ? { model } : {});
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+    expect((await t.models()).at(-1)).toBe(model ?? "slow");
+    expect(parked).not.toHaveBeenCalled();
+  }, 60_000);
+});

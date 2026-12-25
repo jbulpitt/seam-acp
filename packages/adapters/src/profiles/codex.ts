@@ -155,7 +155,9 @@ function codexRuntimeCommand(
   executable: string,
   extraEnv?: Record<string, string>,
 ): CodexRuntimeCommand {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  // codex-acp otherwise makes a second model call after every turn to suggest the user's next
+  // prompt, which Seam never shows. A value set on the host or the profile wins.
+  const env: NodeJS.ProcessEnv = { CODEX_ACP_PROMPT_SUGGESTIONS: "false", ...process.env };
   if (extraEnv) {
     for (const [key, value] of Object.entries(extraEnv)) env[key] = value;
   }

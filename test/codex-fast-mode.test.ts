@@ -15,18 +15,20 @@ import type { SessionRecord } from "../packages/core/src/core/types.js";
 const spec = { configId: "fast-mode", onValue: "on", offValue: "off", applicationMode: "live" } as const;
 afterEach(() => { vi.unstubAllEnvs(); });
 
-function runtime(optionType: "select" | "boolean" | "missing" = "select") {
-  let enabled = false;
-  const options = () => optionType === "missing" ? [] : [{
+function runtime(optionType: "select" | "boolean" | "missing" = "select", values = ["off", "on"], initial = "off") {
+  let current = initial;
+  const model = { id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-fast",
+    options: [{ value: "gpt-fast", name: "gpt-fast" }] };
+  const options = () => optionType === "missing" ? [model] : [model, {
     id: "fast-mode", name: "Fast mode", category: "model_config", type: optionType,
-    currentValue: optionType === "boolean" ? enabled : enabled ? "on" : "off",
-    ...(optionType === "select" ? { options: [{ value: "off", name: "Off" }, { value: "on", name: "On" }] } : {}),
+    currentValue: optionType === "boolean" ? current !== "off" : current,
+    ...(optionType === "select" ? { options: values.map(value => ({ value, name: value })) } : {}),
   }];
   const connection = {
     newSession: vi.fn(async () => ({ sessionId: "codex-existing", configOptions: options(), models: { currentModelId: "gpt-fast", availableModels: [] } })),
     loadSession: vi.fn(async () => ({ sessionId: "codex-existing", configOptions: options(), models: { currentModelId: "gpt-fast", availableModels: [] } })),
     setSessionConfigOption: vi.fn(async (input: { configId: string; value: string | boolean }) => {
-      enabled = input.value === "on" || input.value === true;
+      current = input.value === true ? "on" : input.value === false ? "off" : input.value;
       return { configOptions: options() };
     }),
   };
@@ -126,6 +128,90 @@ describe("Codex Fast wire capability", () => {
       fastMode: describeFastModeOutcome(rt.getFastModeOutcome()) };
     expect(discordRenderer.statusPanel(panel).footer).toContain("⚡ fast on");
     expect(googleChatStatusPanel(panel).footer).toContain("⚡ fast on");
+  });
+});
+
+// codex-acp 2.7.0 offers off/on; 2.17.0 off/fast, and ultrafast on some models.
+describe.each([
+  [["off", "on"], "on"],
+  [["off", "fast"], "fast"],
+  [["off", "fast", "ultrafast"], "fast"],
+])("Codex Fast offered as %j", (values, on) => {
+  it("turns on and off with the advertised value", async () => {
+    const { rt, connection } = runtime("select", values);
+    await rt.newSession({ cwd: "/repo" });
+    expect((rt as any).getFastModeAvailability()).toEqual({ available: true });
+    await (rt as any).setFastMode(true);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: true, applied: true });
+    expect(describeFastModeOutcome(rt.getFastModeOutcome())).toBe("on");
+    await (rt as any).setFastMode(false);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: false, applied: false });
+    expect(connection.setSessionConfigOption.mock.calls.map(([input]) => input.value)).toEqual([on, "off"]);
+  });
+
+  it("reads a resumed session that is already on", async () => {
+    const kept = runtime("select", values, on);
+    await kept.rt.loadSession({ cwd: "/repo", sessionId: "codex-existing", fastMode: true });
+    expect(kept.rt.getFastModeOutcome()).toEqual({ requested: true, applied: true });
+    expect(kept.connection.setSessionConfigOption).not.toHaveBeenCalled();
+    const unasked = runtime("select", values, on);
+    await unasked.rt.loadSession({ cwd: "/repo", sessionId: "codex-existing" });
+    expect(unasked.connection.setSessionConfigOption.mock.calls.map(([input]) => input.value)).toEqual(["off"]);
+  });
+});
+
+describe("a Fast option Seam can't map", () => {
+  it.each([[["off", "ultrafast"]], [["off", "turbo", "warp"]]])("says what was offered: %j", async values => {
+    const { rt, connection } = runtime("select", values);
+    await rt.newSession({ cwd: "/repo" });
+    await expect((rt as any).setFastMode(true)).rejects.toThrow(`offers ${values.join(", ")} for "fast-mode"`);
+    expect(connection.setSessionConfigOption).not.toHaveBeenCalled();
+  });
+});
+
+// A controller restart attaches the running agent without a session/new or load.
+describe("Codex Fast after a re-attach", () => {
+  const attached = (...args: Parameters<typeof runtime>) => {
+    const made = runtime(...args);
+    Object.assign(made.rt, { sessionId: "codex-existing" });
+    return made;
+  };
+  const writes = (connection: ReturnType<typeof runtime>["connection"]) =>
+    connection.setSessionConfigOption.mock.calls.map(([input]) => input.value);
+
+  it.each([[["off", "on"], "on"], [["off", "fast"], "fast"]])("writes off and confirms it: %j", async (values, on) => {
+    const { rt, connection } = attached("select", values, on);
+    await rt.setFastMode(false);
+    expect(writes(connection)).toEqual(["off"]);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: false, applied: false });
+    expect(rt.getConfigCurrentValue("fast-mode")).toBe("off");
+  });
+
+  it.each([[["off", "on"], "on"], [["off", "fast"], "fast"]])("turns on: %j", async (values, on) => {
+    const { rt, connection } = attached("select", values);
+    expect(rt.getFastModeAvailability()).toEqual({ available: true });
+    await rt.setFastMode(true);
+    expect(writes(connection)).toEqual(["off", on]);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: true, applied: true });
+  });
+
+  it("turns off on a model without the option", async () => {
+    const { rt, connection } = attached("missing");
+    await rt.setFastMode(false);
+    await rt.setFastMode(false);
+    expect(writes(connection)).toEqual(["off", "off"]);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: false, applied: false });
+    await expect(rt.setFastMode(true)).rejects.toThrow(/fast-mode/);
+  });
+
+  it.each([
+    ["the write fails", () => Promise.reject(new Error("Codex is gone")), "Codex is gone"],
+    ["the reply reports nothing", async () => ({}), "not confirmed off"],
+  ])("does not record off when %s", async (_name, reply, message) => {
+    const { rt, connection } = attached();
+    connection.setSessionConfigOption.mockImplementationOnce(reply as never);
+    await expect(rt.setFastMode(false)).rejects.toThrow(message);
+    expect(rt.getFastModeOutcome()).toMatchObject({ requested: false, applied: null });
   });
 });
 

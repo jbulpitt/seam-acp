@@ -59,7 +59,9 @@ import {
   resolveError,
   unclassified,
   isRemoteRecoverySnapshot,
+  fastModeOnValue,
   type AgentAdapter,
+  type FastModeDescriptor,
   type AdapterErrorClassification,
   type BridgeSlotHealth,
   type CatalogEffort,
@@ -2167,7 +2169,7 @@ export class AgentRuntime {
       };
       return;
     }
-    const on = current === spec.onValue;
+    const on = current !== spec.offValue;
     this.fastModeOutcome = {
       requested,
       applied: on,
@@ -2301,13 +2303,23 @@ export class AgentRuntime {
     const spec = this.profile.fastMode;
     const eligibility = checkFastModeEligibility({ requested: true, agentId: this.profile.id, descriptor: spec });
     if (!eligibility.ok) return { available: false, reason: eligibility.error };
+    // A re-attached session has advertised nothing yet; `setFastMode` asks it.
+    if (spec!.applicationMode === "live" && !this.sessionConfigOptions.length) return { available: true };
     const values = this.getConfigSelectValues(spec!.configId);
-    return values.includes(spec!.onValue) ? { available: true } : { available: false,
+    return fastModeOnValue(values) ? { available: true } : { available: false,
       reason: fastModeUnsupportedRefusal(this.profile.id, this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel, values, spec!.configId) };
   }
 
   /** Live-capable profiles keep their ACP; setters must echo the applied state. */
   async setFastMode(requested: boolean): Promise<void> {
+    const spec = this.profile.fastMode;
+    // A re-attached session has advertised nothing, and a model without Fast omits the option
+    // while codex-acp keeps the tier it had. Neither means off: write off and read the reply.
+    if (spec?.applicationMode === "live" && (requested
+      ? !this.sessionConfigOptions.length
+      : !this.getConfigSelectValues(spec.configId).length)) {
+      await this.writeFastOff(spec, requested);
+    }
     if (requested) {
       const available = this.getFastModeAvailability();
       if (!available.available) throw new Error(available.reason);
@@ -2315,6 +2327,20 @@ export class AgentRuntime {
     await this.applyFastMode(requested);
     if (this.fastModeOutcome?.applied !== requested || this.fastModeOutcome?.error) {
       throw new Error(this.fastModeOutcome?.error ?? "The live session did not report its applied Fast state.");
+    }
+  }
+
+  private async writeFastOff(spec: FastModeDescriptor, requested: boolean): Promise<void> {
+    try {
+      await this.setConfigOption(spec.configId, spec.offValue);
+      if (!this.lastConfigOptionRefreshed) {
+        throw new Error(`The session did not report its options after "${spec.configId}" was set to ` +
+          `"${spec.offValue}", so Fast mode is not confirmed off.`);
+      }
+    } catch (error) {
+      this.fastModeOutcome = { requested, applied: null,
+        error: error instanceof Error ? error.message : String(error) };
+      throw error;
     }
   }
 
@@ -2336,8 +2362,8 @@ export class AgentRuntime {
     }
 
     const advertised = this.getConfigSelectValues(spec.configId);
-    const wanted = want ? spec.onValue : spec.offValue;
-    if (!advertised.includes(wanted)) {
+    const wanted = want ? fastModeOnValue(advertised) : spec.offValue;
+    if (!wanted || !advertised.includes(wanted)) {
       // The environment kill switch and unsupported models both land here: the
       // wrapper simply omits the option. Off is the backend default, so a
       // not-requested Fast on a session without the option is plain `off`.
@@ -2372,7 +2398,7 @@ export class AgentRuntime {
     // Default/off must be SILENT on the wire: a thread that never asked for Fast
     // issues no `set_config_option` at all. `off` is the backend default, so the
     // only case that needs an explicit write is a session that came up `on`.
-    if (!want && current !== spec.onValue && !unconfirmed) {
+    if (!want && (current === undefined || current === spec.offValue) && !unconfirmed) {
       this.fastModeOutcome = { requested: false, applied: false };
       return;
     }
@@ -2407,7 +2433,7 @@ export class AgentRuntime {
             : {}),
         };
       } else {
-        const actual = echoed === spec.onValue;
+        const actual = echoed !== spec.offValue;
         this.fastModeOutcome = {
           requested: want,
           applied: actual,
@@ -2456,7 +2482,7 @@ export class AgentRuntime {
       this.fastModeOutcome = requested ? { requested: true, applied: null } : undefined;
       return;
     }
-    const on = current === spec.onValue;
+    const on = current !== spec.offValue;
     this.fastModeOutcome = {
       requested: requested || on,
       applied: on,

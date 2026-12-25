@@ -17903,8 +17903,9 @@ export class Orchestrator {
     let file: MessageRef | undefined;
     // Discord parts can look alike, so each message counts for one of them.
     const forms = parts.map(part => this.postedForm(part.payload, attempt.spec));
-    const keys = forms.map(form => JSON.stringify([form.text?.trim(), form.file?.size, String(form.file?.name),
-      form.panel?.title, form.panel?.description]));
+    // Emoji by name only: an unusable one is stored that way, so its twin has to claim too.
+    const keys = forms.map(form => JSON.stringify([form.text?.trim().replace(/<a?:(\w+):\d+>/g, ":$1:"),
+      form.file?.size, String(form.file?.name), form.panel?.title, form.panel?.description]));
     const claimed = new Set<string>();
     const unposted = new Set<string>();
     for (const [index, part] of parts.entries()) {

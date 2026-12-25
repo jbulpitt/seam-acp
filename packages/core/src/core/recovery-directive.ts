@@ -49,6 +49,8 @@ export function buildRecoveryDirective(
 export async function runBoundedRecovery<T>(opts: {
   run: () => Promise<T>;
   delays: (error: unknown) => readonly number[];
+  /** Which schedule position an error advances; its classified kind by default. */
+  kind?: (error: unknown) => string;
   onRetry?: (error: unknown, retry: number, delayMs: number) => void | Promise<void>;
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -74,7 +76,7 @@ export async function runBoundedRecovery<T>(opts: {
       catch (error) {
         continuing = false;
         const delays = opts.delays(error);
-        const kind = readErrorClassification(error)?.errorKind ?? "unclassified";
+        const kind = opts.kind?.(error) ?? readErrorClassification(error)?.errorKind ?? "unclassified";
         const kindRetry = kindRetries.get(kind) ?? 0;
         const windowMs = opts.windowMs?.(error);
         if (windowMs !== undefined) started ??= now();

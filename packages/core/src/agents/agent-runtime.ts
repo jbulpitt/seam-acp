@@ -1382,6 +1382,8 @@ export class AgentRuntime {
         signal,
         windowMs: error => error instanceof BridgeUnreachableError
           ? BRIDGE_RECONNECT_WAIT_MS : providerRetryWindow("unclassified"),
+        // Polls for the bridge do not use up the refusal schedule.
+        kind: error => error instanceof BridgeUnreachableError ? "bridge_lost" : "refused",
         delays: error => {
           if (error instanceof BridgeUnreachableError) {
             bridgeLost ??= error;

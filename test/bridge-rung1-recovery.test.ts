@@ -648,6 +648,14 @@ describe("a resumed turn's text after session/load", () => {
     expect(resumed(replay).text).toBe("Two. Done.");
   });
 
+  it("keeps the turn's text from before a compaction in the middle of it", () => {
+    const summary = user("This session is being continued from a previous conversation that ran out of context.");
+    expect(resumed([user("first"), agent("Old."), user("job"), agent("Before."), toolCall, summary, agent("After.")]).text)
+      .toBe("Before.\n\nAfter.Done.");
+    // A replay that starts at the summary still keeps what followed it.
+    expect(resumed([summary, agent("After. ")]).text).toBe("After. Done.");
+  });
+
   it("marks the resume record of a turn that was already continued", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "seam-continued-"));
     try {

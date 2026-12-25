@@ -19,6 +19,8 @@ import {
 } from "@seam/adapters";
 
 const MAX_RESULT_CHARS = 2 * 1024 * 1024;
+/** How Claude Code opens the summary it leaves in the transcript when it compacts. */
+const CLAUDE_COMPACT_SUMMARY = "This session is being continued from a previous conversation";
 
 interface JsonRpcRecord extends Record<string, unknown> {
   id?: string | number | null;
@@ -499,8 +501,14 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       if (message.method !== "session/update" || params?.sessionId !== state.acpSessionId) return;
       const update = record(params.update);
       if (update?.sessionUpdate === "user_message_chunk") {
+        const prompt = record(update.content)?.text;
         // That earlier continuation is a prompt inside this turn, not the start of another.
-        if (continued && record(update.content)?.text === state.continuation) return;
+        if (continued && prompt === state.continuation) return;
+        // A compaction summary replays as a user message; the turn around it goes on.
+        if (typeof prompt === "string" && prompt.startsWith(CLAUDE_COMPACT_SUMMARY)) {
+          state.replayedPrompt = true;
+          return;
+        }
         state.text = "";
         state.toolCalled = false;
         state.resultLimitExceeded = false;

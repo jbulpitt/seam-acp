@@ -167,6 +167,9 @@ describe("a saved effort the model in use lacks", () => {
     sql.prepare("UPDATE turn_attempts SET runtime_json=json_remove(runtime_json, '$.remoteRecovery') WHERE id=?").run(id);
     sql.close();
     for (const pid of await t.pids()) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    // Until sessiond has seen the exit, the next controller would attach to the dying process.
+    await expect.poll(async () => (await t.h.slots.listSlots()).health.some(slot => slot.alive),
+      { timeout: 10_000 }).toBe(false);
     if (change === "returns") levels.push("max"); else levels.pop();
     await t.h.releasePrompt();
     t.h.reconnectController(true);
@@ -174,6 +177,7 @@ describe("a saved effort the model in use lacks", () => {
     await second.orch.recoverInterruptedTurns();
     await expect.poll(() => t.h.store.turnAttempts.get(id)?.state, { timeout: 30_000 }).toBe("completed");
 
+    expect(t.h.store.turnAttempts.get(id)!.outcome).toMatchObject({ status: "completed" });
     expect((await t.prompts()).at(-1)).toMatch(/\bcontinue\b/i);
     // A second claim of the same turn, which is where its recorded effort is compared.
     expect(t.h.store.turnAttempts.get(id)!.generation).toBeGreaterThan(1);

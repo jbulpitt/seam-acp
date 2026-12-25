@@ -543,26 +543,41 @@ export class ConfigApplyPlan {
   }
 
   /** Names the preset overriding a model or effort just saved through JSON. */
-  private hiddenJsonSettingsNote(json: string, saved: SessionConfigState,
+  private hiddenJsonSettingsNote(json: string, saved: SessionConfigState, record: SessionRecord,
     effective: ReturnType<SessionRouter["describeConfig"]>): string {
     const typed = JSON.parse(json) as SessionConfigState;
-    const binding = { agentId: effective.agent.value, location: effective.location.value };
+    const agent = effective.agent.value;
+    const binding = { agentId: agent, location: effective.location.value };
     const modelId = (model: string) => this.modelCatalog.model(binding, model)?.id ?? model;
-    return ([
+    // A session left on another agent never uses the saved values.
+    const sameAgent = record.agentId === agent;
+    // The same resolution without this thread's preset.
+    const below = this.router.describeConfig({ ...record, channelRef: "" }, { location: binding.location });
+    const hidden = ([
       ["model", typed.model, saved.model, modelId],
       ["effort", typed.reasoningEffort, saved.reasoningEffort, (effort: string) => effort],
     ] as const).flatMap(([field, supplied, value, canonical]) => {
       const winner = effective[field];
       if (!supplied || !value || (winner.source !== "thread preset" && winner.source !== "channel preset")) return [];
       // A null preset effort is `auto`, which already means the backend default.
-      if (winner.value === null ? value === "default" : canonical(winner.value) === value) return [];
-      // Clearing a thread pin also deletes the session value; removing a channel pin does not.
-      const next = winner.source === "channel preset"
-        ? "It would take effect if that preset setting were removed."
-        : `Clearing the thread setting with \`inherit\` also discards the saved value; to use it, run \`/seam config set ${field}:${value}\`.`;
-      return [`⚠️ The saved ${field} \`${value}\` has no effect right now. The ${winner.source} sets ${field} ` +
-        `\`${winner.value ?? "auto"}\`, which overrides it. ${next}`];
-    }).join("\n");
+      const differs = (other: string | null) => other === null ? value !== "default" : canonical(other) !== value;
+      if (!differs(winner.value)) return [];
+      const thread = winner.source === "thread preset";
+      const channelStillWins = below.agent.value === agent && below[field].source === "channel preset" && differs(below[field].value);
+      let text = `⚠️ The saved ${field} \`${value}\` has no effect right now. The ${winner.source} sets ${field} ` +
+        `\`${winner.value ?? "auto"}\`, which overrides it.`;
+      if (!thread && sameAgent) text += " It would take effect if that preset setting were removed.";
+      return [{ text, thread, usable: sameAgent && !channelStillWins }];
+    });
+    const lines = hidden.map(line => line.text);
+    const fromThread = hidden.filter(line => line.thread);
+    // Clearing a thread setting also deletes the session value, hence the second save.
+    if (fromThread.length === 1 && fromThread[0]!.usable) {
+      lines[hidden.indexOf(fromThread[0]!)] += " To use it, clear the thread setting with `inherit`, then save this JSON again; clearing alone discards the saved value.";
+    } else if (fromThread.length > 1 && fromThread.every(line => line.usable)) {
+      lines.push("To use them, clear the thread settings with `inherit`, then save this JSON again; clearing alone discards the saved values.");
+    }
+    return lines.join("\n");
   }
 
   async prepareConfigSet(
@@ -927,7 +942,7 @@ export class ConfigApplyPlan {
       mutationStarted = false;
       if (opts.applyName) await this.identityEffects.flush(committed.id);
       const hiddenNote = prepared.kind === "json"
-        ? this.hiddenJsonSettingsNote(request.json!, prepared.cfg, effective) : "";
+        ? this.hiddenJsonSettingsNote(request.json!, prepared.cfg, committed, effective) : "";
       return { ok: true, record: committed, effective, restartRequested,
         pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id),
         ...(hiddenNote ? { hiddenNote } : {}) };

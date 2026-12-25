@@ -18,7 +18,7 @@ import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { pino } from "pino";
 import { SnowflakeUtil } from "discord.js";
-import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { acceptReauthWait, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
 import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
@@ -780,6 +780,275 @@ describe("#1298 migrate_self parked on sign-in", () => {
     expect(replace()).toEqual([]);
     await settleContinuations(h);
     expect(h.messages.filter(text => text.includes("Cancelled the parked turn"))).toHaveLength(1);
+    h.store.close();
+  });
+});
+
+describe("#1452 text written just before a sign-in stop", () => {
+  const PARTIAL = "BEFORE-STOP";
+  const say = (h: ReturnType<typeof harness>, text: string) =>
+    (h.runtime as unknown as { emit(event: AgentEvent): Promise<void> }).emit({ kind: "agent-text", text });
+  const stopAfterText = (h: ReturnType<typeof harness>) => h.prompt.mockImplementationOnce(async () => {
+    await say(h, PARTIAL);
+    throw new RequestError(-32603, OAUTH, { errorKind: "authentication_failed" });
+  });
+  const isText = (text: string) => text.includes(PARTIAL) || text.includes("RESUMED-ONCE");
+  const card = (text: string) => text.includes("device.example.com");
+  const adapterOf = (h: ReturnType<typeof harness>) => (h.orch as unknown as {
+    adapter: { sendMessage(channel: unknown, text: string): Promise<unknown> } }).adapter;
+
+  it("posts it once, before the card, and the resumed turn adds only its own", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    stopAfterText(h);
+    const id = await parkMessage(h);
+    expect(h.messages.filter(text => text === PARTIAL)).toHaveLength(1);
+    expect(h.messages.indexOf(PARTIAL)).toBeLessThan(h.messages.findIndex(card));
+    expect(h.store.turnAttempts.get(id)?.deliveryPayload)
+      .toMatchObject({ texts: [PARTIAL], stream: { delivered: 1 } });
+    resumeOutcome(h, false);
+    await clickReauth(h);
+    await settleContinuations(h);
+    expect(h.messages.filter(isText)).toEqual([PARTIAL, "RESUMED-ONCE"]);
+    const row = h.store.turnAttempts.get(id)!;
+    expect(row.state).toBe("completed");
+    expect(row.deliveryPayload).toMatchObject({ texts: [PARTIAL, "RESUMED-ONCE"], stream: { delivered: 2 } });
+    expect(h.store.turnAttempts.streamHandoff(id)?.from).toBe(1);
+    h.store.close();
+  });
+
+  it("waits for a send already running before the card", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const sending = new Promise<void>(resolve => { started = resolve; });
+    const adapter = adapterOf(h);
+    const send = adapter.sendMessage.bind(adapter);
+    adapter.sendMessage = async (channel, text) => {
+      if (text === PARTIAL) { started(); await held; }
+      return send(channel, text);
+    };
+    h.prompt.mockImplementationOnce(async () => {
+      await say(h, PARTIAL);
+      // A tool starting drains the buffer; its send is still out when sign-in fails.
+      void (h.runtime as unknown as { emit(event: unknown): Promise<void> })
+        .emit({ kind: "tool-start", toolCallId: "fixture-tool", title: "Fixture tool" });
+      await sending;
+      throw new RequestError(-32603, OAUTH, { errorKind: "authentication_failed" });
+    });
+    const parked = parkMessage(h);
+    await sending;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(h.messages.some(card)).toBe(false);
+    release();
+    await parked;
+    expect(h.messages.filter(text => text === PARTIAL)).toHaveLength(1);
+    expect(h.messages.indexOf(PARTIAL)).toBeLessThan(h.messages.findIndex(card));
+    h.store.close();
+  });
+
+  it("still parks when that send fails", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    stopAfterText(h);
+    const warn = vi.spyOn((h.orch as unknown as { logger: { warn(obj: unknown, msg?: string): void } }).logger, "warn");
+    const adapter = adapterOf(h);
+    const send = adapter.sendMessage.bind(adapter);
+    adapter.sendMessage = async (channel, text) => {
+      if (text === PARTIAL) throw new Error("fixture send failure");
+      return send(channel, text);
+    };
+    const id = await parkMessage(h);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("suspended");
+    expect(h.messages.some(card)).toBe(true);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.objectContaining({ message: "fixture send failure" }) }),
+      "text written before the sign-in stop was not sent");
+    h.store.close();
+  });
+
+  /** Sends of the line fail while `failing` says so; `arrives` posts it before failing. */
+  function unreliable(h: ReturnType<typeof harness>, arrives = false) {
+    const state = { failing: true };
+    const nonces = new Map<string, MessageRef>();
+    const adapter = adapterOf(h) as unknown as {
+      sendMessage(channel: unknown, text: string, options?: { nonce?: string }): Promise<MessageRef>;
+      findMessageByNonce(channel: unknown, nonce: string): Promise<unknown>;
+    };
+    const send = adapter.sendMessage.bind(adapter);
+    adapter.sendMessage = async (channel, text, options) => {
+      const fails = state.failing && text === PARTIAL;
+      if (fails && !arrives) throw new Error("fixture send failure");
+      const ref = await send(channel, text);
+      if (options?.nonce) nonces.set(options.nonce, ref);
+      if (fails) throw new Error("fixture send failure");
+      return ref;
+    };
+    adapter.findMessageByNonce = async (_channel, nonce) => nonces.has(nonce)
+      ? { status: "found", message: nonces.get(nonce) } : { status: "absent" };
+    return state;
+  }
+
+  /** A tool starting sends the line, the park flushes it again, then the turn is continued. */
+  async function parkAndContinue(h: ReturnType<typeof harness>, silent: boolean, atClick?: () => void) {
+    h.prompt.mockImplementationOnce(async () => {
+      await say(h, PARTIAL);
+      await (h.runtime as unknown as { emit(event: unknown): Promise<void> })
+        .emit({ kind: "tool-start", toolCallId: "fixture-tool", title: "Fixture tool" }).catch(() => {});
+      throw new RequestError(-32603, OAUTH, { errorKind: "authentication_failed" });
+    });
+    const id = await parkMessage(h);
+    if (silent) h.prompt.mockImplementationOnce(async () => ({ stopReason: "end_turn" }) as never);
+    else resumeOutcome(h, false);
+    atClick?.();
+    await clickReauth(h);
+    await settleContinuations(h);
+    return id;
+  }
+  const NOTICE = "_Agent completed with no further text._";
+  const outcome = (h: ReturnType<typeof harness>) =>
+    h.messages.filter(text => isText(text) || text.includes("Agent completed") || text.includes("turn failed"));
+
+  it.each([true, false])("posts a line that failed before the card once, after sign-in (silent: %s)", async (silent) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const sends = unreliable(h);
+    const id = await parkAndContinue(h, silent, () => { sends.failing = false; });
+    expect(outcome(h)).toEqual([PARTIAL, silent ? NOTICE : "RESUMED-ONCE"]);
+    expect(h.messages.indexOf(PARTIAL)).toBeGreaterThan(h.messages.findIndex(card));
+    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    expect(h.store.turnAttempts.isDeliveryProven(id)).toBe(true);
+    h.store.close();
+  });
+
+  const FAILED = "The turn failed before its response was delivered.";
+  const cardState = (h: ReturnType<typeof harness>, id: string) => h.store.turnAttempts.get(id)?.statusCardState?.status.input.state;
+
+  it.each([true, false])("keeps delivery open when the line keeps failing (silent: %s)", async (silent) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    unreliable(h);
+    const warn = vi.spyOn((h.orch as unknown as { logger: { warn(obj: unknown, msg?: string): void } }).logger, "warn");
+    const id = await parkAndContinue(h, silent);
+    // Under a reply the warning is the only trace; with no reply the thread is told.
+    expect(outcome(h)).toEqual([silent ? FAILED : "RESUMED-ONCE"]);
+    expect(cardState(h, id)).toBe(silent ? "Failed" : "Done");
+    expect(warn).toHaveBeenCalledWith({ attempt: id, resolution: "deferred" },
+      "an earlier line of this turn is still unsent");
+    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    expect(h.store.turnAttempts.isDeliveryDispositionTerminal(id)).toBe(false);
+    h.store.close();
+  });
+
+  it.each([true, false])("records the line as unconfirmed when history cannot be read (silent: %s)", async (silent) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    unreliable(h);
+    Object.assign(adapterOf(h), { findMessageByNonce: async () => ({ status: "indeterminate", reason: "no history access" }) });
+    const id = await parkAndContinue(h, silent);
+    expect(outcome(h)).toEqual([silent ? FAILED : "RESUMED-ONCE"]);
+    expect(cardState(h, id)).toBe(silent ? "Failed" : "Done");
+    expect(h.store.turnAttempts.get(id)?.deliveryUncertainReason).toBe("no history access");
+    expect(h.store.turnAttempts.isDeliveryProven(id)).toBe(false);
+    h.store.close();
+  });
+
+  it.each([true, false])("does not repeat a line that arrived although its send failed (silent: %s)", async (silent) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    unreliable(h, true);
+    const id = await parkAndContinue(h, silent);
+    // Both sends before the card arrived; nothing sends it again after the click.
+    expect(h.messages.slice(h.messages.findIndex(card)).filter(text => text === PARTIAL)).toEqual([]);
+    expect(h.store.turnAttempts.isDeliveryProven(id)).toBe(true);
+    h.store.close();
+  });
+
+  it.each([false, true])("does not report a failed turn when the resumed turn says nothing (sent by a tool: %s)", async (byTool) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    h.prompt.mockImplementationOnce(async () => {
+      await say(h, PARTIAL);
+      if (byTool) await (h.runtime as unknown as { emit(event: unknown): Promise<void> })
+        .emit({ kind: "tool-start", toolCallId: "fixture-tool", title: "Fixture tool" });
+      throw new RequestError(-32603, OAUTH, { errorKind: "authentication_failed" });
+    });
+    const id = await parkMessage(h);
+    h.prompt.mockImplementationOnce(async () => ({ stopReason: "end_turn" }) as never);
+    await clickReauth(h);
+    await settleContinuations(h);
+    expect(h.messages.filter(text => text.includes("failed"))).toEqual([]);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    h.store.close();
+  });
+
+  async function parkHandoff(h: ReturnType<typeof harness>, stream?: false) {
+    const reports: string[] = [];
+    vi.spyOn(h.orch as unknown as { claimAndEnqueueReportBack(c: string, spec: DispatchSpec): Promise<boolean> },
+      "claimAndEnqueueReportBack").mockImplementation(async (_correlation, spec) => { reports.push(spec.prompt); return true; });
+    const spec: DispatchSpec = { id: "stop-handoff", target: h.record.channelRef, prompt: "ORIGINAL-ONCE",
+      session: "live", kind: "handoff", returnTo: "caller-thread", createdUtc: h.record.createdUtc,
+      ...(stream === false ? { stream } : {}) };
+    const run = async () => {
+      await h.watcher.tick();
+      await h.watcher.drain();
+      await settleContinuations(h);
+    };
+    await h.watcher.start();
+    await enqueueDispatchSpec(h.dir, spec, h.store.turnAttempts);
+    await run();
+    return { id: spec.id, reports, resume: async () => { await clickReauth(h); await run(); } };
+  }
+
+  it("posts a handoff's text before the card, and reports the result back once", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    stopAfterText(h);
+    const { id, reports, resume } = await parkHandoff(h);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("suspended");
+    expect(h.messages.filter(text => text === PARTIAL)).toHaveLength(1);
+    expect(h.messages.indexOf(PARTIAL)).toBeLessThan(h.messages.findIndex(card));
+    expect(reports).toEqual([]);
+    resumeOutcome(h, false);
+    await resume();
+    expect(h.messages.filter(isText)).toEqual([PARTIAL, "RESUMED-ONCE"]);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.split("RESUMED-ONCE")).toHaveLength(2);
+    h.store.close();
+  });
+
+  it("still parks a handoff when that send fails", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    stopAfterText(h);
+    // The handoff's renderer logs through a child logger.
+    const warn = vi.fn();
+    const logger = (h.orch as unknown as { logger: { child(...args: unknown[]): object } }).logger;
+    const child = logger.child.bind(logger);
+    vi.spyOn(logger, "child").mockImplementation((...args) => Object.assign(child(...args), { warn }));
+    const adapter = adapterOf(h);
+    const send = adapter.sendMessage.bind(adapter);
+    adapter.sendMessage = async (channel, text) => {
+      if (text === PARTIAL) throw new Error("fixture send failure");
+      return send(channel, text);
+    };
+    const { id, reports, resume } = await parkHandoff(h);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("suspended");
+    expect(h.messages.some(card)).toBe(true);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.objectContaining({ message: "fixture send failure" }) }),
+      "assistant text send failed");
+    resumeOutcome(h, false);
+    await resume();
+    expect(h.messages.filter(isText)).toEqual(["RESUMED-ONCE"]);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    expect(reports).toHaveLength(1);
+    h.store.close();
+  });
+
+  it("posts nothing early for a quiet handoff", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    stopAfterText(h);
+    const { reports, resume } = await parkHandoff(h, false);
+    expect(h.messages.some(card)).toBe(true);
+    expect(h.messages.filter(isText)).toEqual([]);
+    resumeOutcome(h, false);
+    await resume();
+    expect(h.messages.filter(text => text.includes(PARTIAL))).toEqual([]);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.split("RESUMED-ONCE")).toHaveLength(2);
     h.store.close();
   });
 });

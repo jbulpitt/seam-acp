@@ -113,18 +113,19 @@ describe("inbound suspension logging", () => {
 });
 
 describe("recovered inbound suspension logging", () => {
-  it("logs only shutdown at info with its reason, leaving the attempt suspended", async () => {
-    const reason = "restart cutoff reached before this turn finished";
-    const logs = await receive(DispatchSuspendedError.shutdown("inbound-901", reason), true);
+  it.each([
+    ["shutdown", "info", 30, "restart cutoff reached before this turn finished"],
+    ["superseded", "warn", 40, "cancelled by operator"],
+  ] as const)("logs %s at %s with its reason, leaving the attempt suspended", async (kind, _name, level, reason) => {
+    const logs = await receive(DispatchSuspendedError[kind]("inbound-901", reason), true);
     expect(logs.filter(log => log.level >= 50)).toEqual([]);
-    expect(logs.find(log => log.suspension === "shutdown")).toMatchObject({
-      level: 30, channelRef: "worker", messageId: "901", reason,
-      err: { type: "DispatchSuspendedError", reason, suspension: "shutdown" },
+    expect(logs.find(log => log.suspension === kind)).toMatchObject({
+      level, channelRef: "worker", messageId: "901", reason,
+      err: { type: "DispatchSuspendedError", reason, suspension: kind },
     });
   });
 
   it.each([
-    ["superseded", "a newer attempt generation owns this turn"],
     ["retryable", "provider acquisition failed before the prompt"],
     ["defect", "recorded provider identity is corrupt"],
   ] as const)("keeps %s at error with its reason", async (kind, reason) => {

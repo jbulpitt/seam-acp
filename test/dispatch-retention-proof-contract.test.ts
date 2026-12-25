@@ -63,9 +63,10 @@ describe("#316 corrected deletion contract", () => {
     await direct("nonce");
     const receipt = store.turnAttempts.prepareDelivery("nonce", "synthetic-thread", { kind: "message", text: "private synthetic output" });
     const adapter = Object.create(DiscordAdapter.prototype) as DiscordAdapter;
-    const fetch = vi.fn(async () => new Collection([["message", { id: "message", author: { id: "seam-bot" }, nonce: receipt.nonce, createdTimestamp: Date.now() }]]));
+    const fetch = vi.fn(async () => new Collection([["message", { id: "message", author: { id: "seam-bot" }, nonce: null, content: "private synthetic output", createdTimestamp: Date.now() }]]));
     Object.assign(adapter, { client: { user: { id: "seam-bot" } }, fetchSendableChannel: async () => ({ messages: { fetch } }) });
-    const found = await adapter.findMessageByNonce({ platform: "discord", id: "synthetic-thread" }, receipt.nonce, Date.parse(receipt.startedUtc));
+    const found = await adapter.findMessageByNonce({ platform: "discord", id: "synthetic-thread" }, receipt.nonce, Date.parse(receipt.startedUtc),
+      { startedMs: Date.parse(receipt.startedUtc), text: "private synthetic output" });
     expect(found.status).toBe("found");
     if (found.status === "found") store.turnAttempts.markDeliveryDone("nonce");
     // Removing the receipt projection keeps confirmed modern output indefinitely; no provider/Discord send is used here.

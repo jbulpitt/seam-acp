@@ -102,26 +102,29 @@ describe("#305 Discord nonce delivery proof", () => {
     });
   });
 
-  it("finds only this bot's nonce and reports a complete absence at the time boundary", async () => {
+  it("finds only this bot's message and reports a complete absence at the time boundary", async () => {
     const page = new Collection<string, any>([
+      // History carries no nonce, so the content is what identifies the send.
       ["newer-human", { id: "newer-human", createdTimestamp: 2_000,
-        author: { id: "human" }, nonce: "nonce-305" }],
+        author: { id: "human" }, nonce: null, content: "result" }],
       ["older-bot", { id: "older-bot", createdTimestamp: 1_000,
-        author: { id: "seam-bot" }, nonce: "nonce-305" }],
+        author: { id: "seam-bot" }, nonce: null, content: "result" }],
     ]);
     const fetch = vi.fn(async () => page);
     const adapter = bareAdapter(vi.fn(), fetch);
     const channel = { platform: "discord", id: "thread" };
-    await expect(adapter.findMessageByNonce(channel, "nonce-305", 900)).resolves.toEqual({
+    const sent = { startedMs: 1_000, text: "result" };
+    await expect(adapter.findMessageByNonce(channel, "nonce-305", 900, sent)).resolves.toEqual({
       status: "found",
       message: { channel, id: "older-bot" },
+      by: "content",
     });
 
     page.delete("older-bot");
-    await expect(adapter.findMessageByNonce(channel, "nonce-305", 1_500)).resolves.toEqual({
+    await expect(adapter.findMessageByNonce(channel, "nonce-305", 1_500, sent)).resolves.toEqual({
       status: "absent",
     });
-    // Protects author binding during lookup; deleting it lets a user's nonce
+    // Protects author binding during lookup; deleting it lets a user's message
     // falsely prove that Seam delivered its terminal result.
     expect(fetch).toHaveBeenCalledTimes(2);
   });

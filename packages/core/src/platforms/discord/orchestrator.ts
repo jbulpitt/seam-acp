@@ -68,6 +68,7 @@ import type {
   ChannelRef,
   DeliveryNonceLookup,
   DeliveryNonceOptions,
+  PostedForm,
   ComponentEvent,
   ChoiceInteraction,
   IncomingMessage,
@@ -1355,10 +1356,7 @@ export class Orchestrator {
           .catch(err => this.logger.warn({ err, attemptId: id }, "waiting batch after a completed turn failed")));
       }
       if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
-        this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
-          `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
-          "Send the request again if you still want it.").then(() => undefined, err =>
-          this.logger.warn({ err, attemptId: id }, "replaced parked-turn notice failed")));
+        this.trackContinuation(this.noticeReplacedPark(gone));
       }
       if (gone?.state === "cancelled" && gone.source === "dispatch"
         && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
@@ -2210,6 +2208,9 @@ export class Orchestrator {
       });
   }
 
+  /** Accepted sign-ins whose host was away at the click. This process won't run them; the next boot does. */
+  private readonly signInsAwaitingHost = new Set<string>();
+
   /** Work that is running, or that Seam will finish by itself. Anything else unfinished waits for a person. */
   private hasWorkInProgress(channel: ChannelRef): boolean {
     if (this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform))
@@ -2231,9 +2232,17 @@ export class Orchestrator {
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The bridge still holds it, even while disconnected or silent.
     if (attempt.remoteRecovery) return true;
+    if (this.signInsAwaitingHost?.has(attempt.id)) return false;
     const lookup = attempt.resumeLookupFailure;
     if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < 15 * 60_000;
     return !reason || reason.startsWith(REAUTH_COMPLETED_PREFIX);
+  }
+
+  private noticeReplacedPark(attempt: TurnAttempt): Promise<void> {
+    return this.adapter.sendMessage({ platform: this.platformForAttempt(attempt), id: attempt.spec.target },
+      `🚫 Cancelled the parked turn \`${attempt.id}\`: this thread's session was replaced, for example by an agent or host change. ` +
+      "Send the request again if you still want it.").then(() => undefined, err =>
+      this.logger.warn({ err, attemptId: attempt.id }, "replaced parked-turn notice failed"));
   }
 
   /** A cancelled turn frees its thread: close its admission and start what was waiting. */
@@ -3330,8 +3339,9 @@ export class Orchestrator {
       }
     };
     return (queueFence ? run(queueFence) : this.queueOnChannel(this.queueChannelRef(row.channelRef, row.platform), run, undefined, undefined, row.messageId)).catch((err) => {
-      if (err instanceof DispatchSuspendedError && err.suspension === "shutdown") {
-        this.logger.info(
+      // Superseded is a person's cancel, or a refusal that leaves a turn parked: visible, but not a boot error.
+      if (err instanceof DispatchSuspendedError && (err.suspension === "shutdown" || err.suspension === "superseded")) {
+        this.logger[err.suspension === "shutdown" ? "info" : "warn"](
           { err, channelRef: row.channelRef, messageId: row.messageId, suspension: err.suspension, reason: err.reason },
           "recovered inbound turn suspended"
         );
@@ -3914,6 +3924,7 @@ export class Orchestrator {
     let humanAttempt: TurnAttempt | undefined = scheduledAttempt;
     let humanOutcomeOwned = false;
     let humanDelivered = false;
+    let unsentLine = false;
     let humanPromptSubmitted = false;
     let humanActivitySubmitted = false;
     let humanOutput = "";
@@ -4478,6 +4489,10 @@ export class Orchestrator {
     };
     try {
       await waitForHost();
+      // A send that failed before a sign-in stop goes out ahead of the resumed reply.
+      const held = humanAttempt?.deliveryPayload;
+      const owed = held?.kind === "messages" && !!held.stream && held.stream.delivered < held.texts.length;
+      if (owed) await this.recoverRecordedDelivery(humanAttempt!, channel);
       if (this.store.needsAgyIdentityRebuild(record.id)) {
         const binding = this.router.describeConfig(record);
         await rebuildMigratedAgySession(this.store, record,
@@ -5093,13 +5108,26 @@ export class Orchestrator {
         ));
       }
 
+      // Recorded is not delivered: a line still unsent keeps delivery from being marked done.
+      if (owed && humanOutcomeOwned && result !== "timeout") {
+        const resolution = await wrapUpStep("unsent-text", () => this.recoverRecordedDelivery(
+          this.store.turnAttempts.get(humanAttempt!.id)!, channel));
+        unsentLine = resolution !== "delivered";
+        if (unsentLine) this.logger.warn({ attempt: humanAttempt!.id, resolution },
+          "an earlier line of this turn is still unsent");
+      }
+      // With nothing visible from this run, say so. Under a reply, the log is enough.
+      const undelivered = unsentLine && !textSent;
+
       if (!textSent && result !== "timeout" && !(result as { cancelled?: boolean }).cancelled) {
         // Turn completed but the agent produced no visible text (e.g. tools ran
         // but emitted no assistant message). Make it visible so the user isn't
         // left wondering if their message was received.
-        const empty = "_Agent completed with no text response._";
+        const empty = undelivered ? "The turn failed before its response was delivered."
+          : `_Agent completed with no ${humanStreamIndex ? "further text" : "text response"}._`;
         await wrapUpStep("empty-response-notice", async () => {
-          if (humanAttempt && humanOutcomeOwned) {
+          // Text sent before a sign-in stop already holds this attempt's delivery receipt.
+          if (humanAttempt && humanOutcomeOwned && !humanStreamIndex) {
             await this.sendTerminalAttemptDelivery(humanAttempt.id, channel, {
               kind: "message",
               text: empty,
@@ -5126,6 +5154,9 @@ export class Orchestrator {
       } else if (result.cancelled) {
         status.setState("Failed");
         status.setAction("Cancelled");
+      } else if (undelivered) {
+        status.setState("Failed");
+        status.setAction("Response not delivered");
       } else {
         status.setState("Done");
         status.setAction(result.stopReason);
@@ -5218,6 +5249,10 @@ export class Orchestrator {
         const refusal = humanOutcomeOwned ? null : humanRefusal();
         if (refusal) throw refusal;
         if (err instanceof ReauthParked) {
+          // Parking ends the attempt's ownership, and with it the right to send what is buffered.
+          cancelFlushTimer();
+          await flushChunks().catch((sendErr) => this.logger.warn({ err: sendErr, session: record.id,
+            attempt: humanAttempt!.id }, "text written before the sign-in stop was not sent"));
           const parked = parkReauthAttempt(this.store.turnAttempts, humanAttempt.id, err.park, humanResume);
           if (parked) {
             status.setState("Waiting");
@@ -5374,7 +5409,9 @@ export class Orchestrator {
         }).catch((err) =>
           this.logger.warn({ err, id: liveMarkerId }, "live-turn marker finish failed")
         ));
-        if (humanAttempt && humanOutcomeOwned && humanDelivered) this.store.turnAttempts.markDeliveryDone(humanAttempt.id);
+        if (humanAttempt && humanOutcomeOwned && humanDelivered && !unsentLine) {
+          this.store.turnAttempts.markDeliveryDone(humanAttempt.id);
+        }
         if (this.liveTurnByChannel.get(channel.id) === liveMarkerId) {
           this.liveTurnByChannel.delete(channel.id);
         }
@@ -7504,10 +7541,28 @@ export class Orchestrator {
     for (let attempt = 1; ; attempt++) {
       assertCurrent();
       try {
-        const runtime = await (resumeSessionId
+        const acquire = () => resumeSessionId
           ? this.router.getOrStartRuntime(record, { resumeSessionId }, assertCurrent)
-          : this.router.getOrStartRuntime(record, undefined, assertCurrent));
+          : this.router.getOrStartRuntime(record, undefined, assertCurrent);
+        let runtime = await acquire();
         assertCurrent();
+        // Reattaching the process a sign-in park kept queues what was saved since, and a strict
+        // resume doesn't apply it. An ordinary acquisition does.
+        if (resumeSessionId && this.store.turnAttempts.keptItsProcess(attemptId)
+          && this.router.hasPendingRuntimeTransition(record.id)) {
+          try {
+            await this.router.getOrStartRuntime(record, undefined, assertCurrent);
+          } finally {
+            // The boot claim cleared the stalled reason, so the settle listener stays quiet.
+            const gone = this.store.turnAttempts.get(attemptId);
+            if (gone?.state === "cancelled" && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
+              await this.noticeReplacedPark(gone);
+            }
+          }
+          assertCurrent();
+          runtime = await acquire();
+          assertCurrent();
+        }
         return runtime;
       } catch (err) {
         assertCurrent();
@@ -11361,6 +11416,8 @@ export class Orchestrator {
         this.assertQueueFence(queueFence);
       } catch (err) {
         if (err instanceof ReauthParked && attempt && lifecycle && !outcomeOwned) {
+          // Buffered text goes above the card. flush() cancels the idle timer and only logs a failed send.
+          await msgRenderer?.flush();
           const parked = parkReauthAttempt(this.store.turnAttempts, spec.id, err.park, previousAttempt?.promptStarted === true);
           if (parked) {
             await this.postReauthCard(spec.target, spec.id, err.park, err.message);
@@ -15293,7 +15350,8 @@ export class Orchestrator {
         await this.identityEffects.flush(record.id);
         await replyToInteraction(i,
           `Created and configured thread <#${thread.id}>. Effective: ` +
-            `${this.configSetSummary(applied.effective)}.`
+            `${this.configSetSummary(applied.effective)}.` +
+            (applied.hiddenNote ? `\n${applied.hiddenNote}` : "")
         );
         return;
       }
@@ -17558,6 +17616,39 @@ export class Orchestrator {
     return [{ payload, nonce }];
   }
 
+  /** What one recorded part looks like once posted. */
+  private postedForm(
+    payload: Exclude<DurableDeliveryPayload, { kind: "messages" }>,
+    turnOrigin?: DispatchSpec
+  ): Pick<PostedForm, "text" | "file" | "panel"> {
+    if (payload.kind === "file") return { file: { name: payload.file.filename,
+      size: Buffer.from(payload.file.dataBase64, "base64").length } };
+    if (payload.kind === "panel") {
+      // Blocks leave a panel's description and post on their own.
+      const description = this.capturedAgentTextParts(agentChoiceOutput(payload.panel.description ?? "", turnOrigin))
+        .map(part => "text" in part && part.text.trim() ? part.text : "").join("");
+      return { panel: { ...payload.panel, description } };
+    }
+    const text = agentChoiceOutput(payload.text, turnOrigin);
+    const [first] = this.capturedAgentTextParts(text);
+    if (!first || !("fence" in first)) return { text };
+    const { lang, content, ext } = first.fence;
+    if (lang === ATTACH_FENCE_LANG) {
+      const requested = (content.split("\n").find(line => line.trim()) ?? "").trim();
+      return requested ? { file: { name: path.basename(requested) } } : {};
+    }
+    // Inline, or uploaded as a snippet when long.
+    return { text, file: { size: Buffer.byteLength(content),
+      name: ext === "Dockerfile" ? /^Dockerfile(\.\d+)?$/ : new RegExp(`^snippet-\\d+\\.${ext}$`) } };
+  }
+
+  /** Only Discord's history drops the nonce, so only its lookup is told what was posted. */
+  private lookUpDelivery(channel: ChannelRef, nonce: string, sinceMs: number, posted?: PostedForm) {
+    return channel.platform === "discord" && posted
+      ? this.adapter.findMessageByNonce!(channel, nonce, sinceMs, posted)
+      : this.adapter.findMessageByNonce!(channel, nonce, sinceMs);
+  }
+
   private async sendDeliveryPart(
     channel: ChannelRef,
     payload: Exclude<DurableDeliveryPayload, { kind: "messages" }>,
@@ -17723,18 +17814,23 @@ export class Orchestrator {
       if (!message && attempt.deliveryPayload && attempt.deliveryNonce && attempt.deliveryStartedUtc) {
         const parts = await this.deliveryParts(attempt.deliveryPayload, attempt.deliveryNonce);
         if (!parts.length || !this.adapter.findMessageByNonce) throw new Error("The final reply has no nonce-backed attachment destination.");
-        const sinceMs = Date.parse(attempt.deliveryStartedUtc) - 300_000;
+        const startedMs = Date.parse(attempt.deliveryStartedUtc);
+        const sinceMs = startedMs - 300_000;
         let found: DeliveryNonceLookup = { status: "absent" };
-        // Code blocks and files have no nonce, so use the last text message.
+        // Use the last text message, not a code block or an attached file.
         for (const part of parts.reverse()) {
-          found = await this.adapter.findMessageByNonce(channel, part.nonce, sinceMs);
+          const form = this.postedForm(part.payload, attempt.spec);
+          const block = part.payload.kind === "message" && !!form.file;
+          found = await this.adapter.findMessageByNonce(channel, part.nonce, sinceMs,
+            block ? undefined : { ...form, startedMs, newest: true });
           if (found.status !== "absent") break;
         }
         if (found.status === "absent") {
           // A reply of only blocks or files has no text message, so the audio gets its own.
           if (!this.adapter.sendFile) throw new Error("The final Discord reply was not found for its speech attachment.");
           const nonce = deliveryNonce(`reply-audio-${attemptId}`);
-          found = await this.adapter.findMessageByNonce(channel, nonce, sinceMs);
+          found = await this.adapter.findMessageByNonce(channel, nonce, sinceMs,
+            { file: { name: file.filename, size: file.data.length }, startedMs });
           if (found.status === "indeterminate") throw new Error(found.reason);
           const posted = found.status === "found" ? found.message
             : await this.adapter.sendFile(channel, { ...file, speech: true }, { nonce, enforceNonce: true });
@@ -17786,7 +17882,8 @@ export class Orchestrator {
       );
       return "abandoned";
     }
-    const sinceMs = Date.parse(attempt.deliveryStartedUtc) - 5 * 60_000;
+    const startedMs = Date.parse(attempt.deliveryStartedUtc);
+    const sinceMs = startedMs - 5 * 60_000;
     // The receipt timestamp anchors the history window for delivery evidence.
     if (!Number.isFinite(sinceMs)) {
       this.store.turnAttempts.abandonDelivery(attempt.id, "recorded delivery timestamp is invalid");
@@ -17804,11 +17901,20 @@ export class Orchestrator {
     }
 
     let file: MessageRef | undefined;
+    // Discord parts can look alike, so each message counts for one of them.
+    const forms = parts.map(part => this.postedForm(part.payload, attempt.spec));
+    const keys = forms.map(form => JSON.stringify([form.text?.trim(), form.file?.size, String(form.file?.name),
+      form.panel?.title, form.panel?.description]));
+    const claimed = new Set<string>();
+    const unposted = new Set<string>();
     for (const [index, part] of parts.entries()) {
-      if (index < delivered) continue;
+      // A delivered part is read again only to claim its message from a later twin.
+      if (index < delivered && !(channel.platform === "discord" && keys.indexOf(keys[index]!, delivered) >= 0)) continue;
       let observed;
       try {
-        observed = await this.adapter.findMessageByNonce!(channel, part.nonce, sinceMs);
+        // Once a twin was missing, anything that looks like it now is what we just posted.
+        observed = await this.lookUpDelivery(channel, part.nonce, sinceMs,
+          unposted.has(keys[index]!) ? undefined : { ...forms[index]!, startedMs, claimed });
       } catch (err) {
         if (propagateError) throw err;
         const permanent = permanentDiscordDeliveryCause(err);
@@ -17820,23 +17926,33 @@ export class Orchestrator {
         this.logger.warn({ err, id: attempt.id, platform: channel.platform }, "platform nonce lookup deferred");
         return "deferred";
       }
+      if (observed.status === "found") claimed.add(observed.message.id);
+      if (index < delivered) continue;
+      const trace = (outcome: "found" | "sent" | "indeterminate", matched?: "nonce" | "content") =>
+        this.logger.info({ id: attempt.id, part: index, outcome, matched }, "recorded delivery part looked up");
       if (observed.status === "found") {
+        trace("found", observed.by ?? "nonce");
         if (part.payload.kind === "file") file = observed.message;
         this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
         continue;
       }
       if (observed.status === "indeterminate") {
         // An incomplete history scan leaves delivery uncertain, not abandoned.
+        trace("indeterminate");
         this.store.turnAttempts.markDeliveryUncertain(attempt.id, observed.reason);
         return "uncertain";
       }
+      unposted.add(keys[index]!);
       try {
         // The same enforced nonce closes the lookup/send race at Discord: if a
         // concurrent create won, Discord returns it rather than creating another.
         let unsent = false;
         file = await this.sendDeliveryPart(channel, part.payload, part.nonce, attempt.spec, () => { unsent = true; });
         // A block or file has no nonce to find, so a retry must start after it. An unsent one stops the count here.
-        if (!unsent) this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
+        if (!unsent) {
+          this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
+          trace("sent");
+        }
       } catch (err) {
         if (propagateError) throw err;
         const permanent = permanentDiscordDeliveryCause(err);
@@ -19787,7 +19903,7 @@ export class Orchestrator {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean; hiddenNote?: string }
     | { ok: false; message: string; rollbackError: string }
   > {
     return this.getConfigApplyPlan().applyPreparedConfigSet(record, channel, request, prepared, actor, opts);
@@ -22157,6 +22273,7 @@ export class Orchestrator {
    * resumed turn keeps what its process has. An ordinary acquisition applies the change that
    * the reattach, here or in the boot sweep, queues. Returns why the turn can't go on. */
   private async replaceProcessWithOldSettings(attempt: TurnAttempt): Promise<string | null> {
+    this.signInsAwaitingHost?.delete(attempt.id);
     const record = attempt.acpSessionId ? this.store.findByAcpSessionId(attempt.acpSessionId)
       .find(candidate => candidate.channelRef === attempt.spec.target) : undefined;
     if (!record) return null;
@@ -22171,11 +22288,23 @@ export class Orchestrator {
     } catch (err) {
       this.logger.warn({ err, attemptId: attempt.id }, "saved settings could not be loaded for a parked turn");
       const reason = err instanceof Error ? err.message : String(err);
-      this.store.turnAttempts.markStalled(attempt.id, reason);
+      // An absent host says nothing against the turn, so its sign-in stays accepted.
+      const hostAway = this.bridgeHub?.isBridgeReady(saved.location.value) === false;
+      if (!hostAway) this.store.turnAttempts.markStalled(attempt.id, reason);
       // Not parked when the change cancelled it before the new process failed.
       if (this.store.turnAttempts.get(attempt.id)?.state === "suspended") {
-        return `${reason.replace(/\.$/, "")}. It is still parked; someone who can change this thread's settings ` +
-          `can run it with \`/seam workflows resume:${attempt.id}\``;
+        if (hostAway) this.signInsAwaitingHost?.add(attempt.id);
+        const resume = `\`/seam workflows resume:${attempt.id}\``;
+        // Boot leaves a started prompt for a person when auto-resume is off; a schedule tick still runs it.
+        const byItself = hostAway && (!attempt.promptStarted || attempt.source === "schedule"
+          || this.config.SEAM_TURN_RESUME_ENABLED === true);
+        // What supersedeWaitingTurns cancels; a newer message leaves a wake or schedule parked.
+        const unless = attempt.source === "inbound" || attempt.spec.kind === "parked"
+          ? ", unless a new message here replaces it first" : "";
+        return `${reason.replace(/\.$/, "")}. ` + (byItself
+          ? `Your sign-in is kept: the turn continues by itself after Seam's next restart${unless}. Once the host is back, ` +
+            `someone who can change this thread's settings can run it sooner with ${resume}`
+          : `It is still parked; someone who can change this thread's settings can run it with ${resume}`);
       }
     }
     const now = this.store.turnAttempts.get(attempt.id);

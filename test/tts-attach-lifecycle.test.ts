@@ -7,6 +7,7 @@ import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrato
 import { DiscordAdapter } from "../packages/core/src/platforms/discord/adapter.js";
 import { deliveryChunkNonce, deliveryNonce } from "../packages/core/src/core/dispatch/delivery-proof.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { discordHistory } from "./helpers/discord-history.js";
 
 const databases: Database.Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); vi.restoreAllMocks(); });
@@ -31,10 +32,12 @@ function fixture() {
 
 function delivery(f: ReturnType<typeof fixture>) {
   const messages: Array<{ id: string; text: string; nonce: string; files: string[] }> = [];
+  const history = discordHistory();
   const send = vi.fn(async (_channel, text: string, options: { nonce: string }) => {
     const prior = messages.find(row => row.nonce === options.nonce);
     if (prior) return { channel, id: prior.id };
-    const row = { id: `message-${messages.length}`, text, nonce: options.nonce, files: [] as string[] }; messages.push(row);
+    const id = history.post(_channel.id, { id: `message-${messages.length}`, content: text });
+    const row = { id, text, nonce: options.nonce, files: [] as string[] }; messages.push(row);
     return { channel, id: row.id };
   });
   const append = vi.fn(async (message, file) => {
@@ -43,9 +46,19 @@ function delivery(f: ReturnType<typeof fixture>) {
   });
   const adapter = {
     sendMessage: send,
-    sendFile: vi.fn(async (_channel, file, options) => { const ref = await send(channel, file.caption ?? "", options); messages.find(row => row.id === ref.id)!.files.push(file.filename); return ref; }),
+    sendFile: vi.fn(async (_channel, file, options) => {
+      const ref = await send(channel, file.caption ?? "", options);
+      messages.find(row => row.id === ref.id)!.files.push(file.filename);
+      history.messages.find(row => row.id === ref.id)!.attachments.set(file.filename, { name: file.filename, size: file.data.length });
+      return ref;
+    }),
     appendFile: append,
-    findMessageByNonce: vi.fn(async (_channel, nonce: string) => { const row = messages.find(row => row.nonce === nonce); return row ? { status: "found", message: { channel, id: row.id } } : { status: "absent" }; }),
+    // Discord is matched on what its history shows; Google Chat looks a message up by the nonce's ID.
+    findMessageByNonce: vi.fn(async (target, nonce: string, sinceMs: number, sent) => {
+      if (target.platform !== "google-chat") return history.find(target, nonce, sinceMs, sent);
+      const row = messages.find(row => row.nonce === nonce);
+      return row ? { status: "found", message: { channel, id: row.id } } : { status: "absent" };
+    }),
   };
   const makeHost = () => {
     const host = Object.create(Orchestrator.prototype) as any;

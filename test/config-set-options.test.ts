@@ -207,18 +207,24 @@ function read(store: SessionStore) {
   return { record, cfg: store.readConfig(record) };
 }
 
-/** Real catalog service: `claude-opus-5` lacks `max`, `gpt-5.4` has it. */
-async function maxEffortCatalog() {
+/** Real catalog service: `claude-opus-5` lacks `max` (except on `fullHost`), `gpt-5.4` has it. */
+async function maxEffortCatalog(opts?: { fullHost?: string; liveSwitch?: boolean }) {
   const binding = { agentId: "claude", location: "local" };
-  const models = fixtureModelCatalog([{ ...profiles[0], effort: { mechanism: "meta", levels: ["low", "high", "max"] } } as AgentAdapter])
-    .models(binding).map(model => model.id !== "claude-opus-5" ? model : { ...model,
-      effort: { ...model.effort, choices: model.effort.choices.filter(choice => choice.id !== "max") },
-      bindings: model.bindings.filter(entry => entry.effort !== "max") });
+  const all = fixtureModelCatalog([{ ...profiles[0], effort: { mechanism: "meta", levels: ["low", "high", "max"] } } as AgentAdapter])
+    .models(binding).map(model => !opts?.liveSwitch ? model : { ...model, applicationMode: "live" as const,
+      effort: { ...model.effort, mechanism: "configOption" as const, configId: "effort" } });
+  const limited = all.map(model => model.id !== "claude-opus-5" ? model : { ...model,
+    effort: { ...model.effort, choices: model.effort.choices.filter(choice => choice.id !== "max") },
+    bindings: model.bindings.filter(entry => entry.effort !== "max") });
+  const bindings = [binding, ...(opts?.fullHost ? [{ agentId: "claude", location: opts.fullHost }] : [])];
   const catalog = new ModelCatalogService({ store: new ModelCatalogStore(":memory:"), logger: silent,
-    bindings: () => [binding], fetch: async () => ({ schemaVersion: 1,
-      scope: { fingerprint: catalogScopeFingerprint({ provider: "fixture-1456" }), provider: "fixture-1456" },
-      models, source: "fixture", sourceVersion: "1", adapterVersion: 1, fetchedAt: "2026-09-12T12:00:00.000Z" }) });
-  await catalog.refresh(binding);
+    bindings: () => bindings, fetch: async target => {
+      const provider = `fixture-1456-${target.location}`;
+      return { schemaVersion: 1, scope: { fingerprint: catalogScopeFingerprint({ provider }), provider },
+        models: target.location === opts?.fullHost ? all : limited, source: "fixture", sourceVersion: "1",
+        adapterVersion: 1, fetchedAt: "2026-09-12T12:00:00.000Z" };
+    } });
+  for (const target of bindings) await catalog.refresh(target);
   return catalog;
 }
 
@@ -1239,6 +1245,8 @@ describe("a saved effort the model in use lacks, at start (#1465)", () => {
   };
   const record = (h: ReturnType<typeof makeHarness>) => read(h.store).record;
   const describe_ = (h: ReturnType<typeof makeHarness>) => h.router.describeConfig(record(h));
+  const saveEffort = (h: ReturnType<typeof makeHarness>, reasoningEffort: string) =>
+    h.store.upsert({ ...record(h), configJson: h.store.writeConfig({ ...read(h.store).cfg, reasoningEffort }) });
   /** A thread following its channel's `gpt-5.4`, with its own effort `max`. */
   const following = async () => {
     const h = makeHarness({ catalog: await maxEffortCatalog(), channelPreset: { model: { value: "gpt-5.4" } } });
@@ -1249,15 +1257,53 @@ describe("a saved effort the model in use lacks, at start (#1465)", () => {
   it("starts on the default after a channel model change and returns to the saved level", async () => {
     const h = await following();
     expect(await set(h, { scope: "channel", model: "claude-opus-5" })).toContain("Channel default updated");
-    expect(describe_(h)).toMatchObject({ effort: { value: "default", source: "default" }, effortUnavailable: "max",
-      effortIgnoredNote: "Effort `max` isn't available for `claude-opus-5`, so this thread is using `default`." });
-    expect(h.router.planRuntimeSpawn(record(h))).toMatchObject({ model: "claude-opus-5", effort: undefined });
+    expect(describe_(h).effort).toMatchObject({ value: "max", source: "session config" });
+    expect(h.router.planRuntimeSpawn(record(h))).toMatchObject({ model: "claude-opus-5", effort: undefined,
+      effortFallback: { model: "claude-opus-5", saved: "max", used: "default" } });
     expect(read(h.store).cfg.reasoningEffort).toBe("max");
 
     await set(h, { scope: "channel", model: "gpt-5.4" });
-    expect(describe_(h).effort.value).toBe("max");
-    expect(describe_(h).effortUnavailable).toBeUndefined();
+    expect(h.router.planRuntimeSpawn(record(h))).toMatchObject({ effort: "max" });
+    expect(h.router.planRuntimeSpawn(record(h)).effortFallback).toBeUndefined();
+    h.store.close();
+  });
+
+  it("counts choosing default over the unusable saved level as a change", async () => {
+    const h = await following();
+    await set(h, { scope: "channel", model: "claude-opus-5" });
+    const planned = await (h.orch as any).getRuntimeTransition().prepareSelection(record(h), { effort: "default" });
+    expect(planned.plannedChanges.effort.changed).toBe(true);
+    await set(h, { effort: "default" });
+    await set(h, { scope: "channel", model: "gpt-5.4" });
+    expect(describe_(h).effort.value).toBe("default");
+    h.store.close();
+  });
+
+  it("moves the same agent to a host that has the saved level", async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog({ fullHost: "macbook-air" }), remote: {} });
+    saveEffort(h, "max");
+    const channel = { platform: "discord", id: THREAD, parentId: PARENT };
+    const move = (id: string) => (h.orch as any).getRuntimeTransition()
+      .applyAgentChange(channel, record(h), id, { id: USER, name: "fixture" }, async () => {});
+
+    expect(await move("claude@macbook-air")).toMatchObject({ ok: true });
+    expect(describe_(h)).toMatchObject({ location: { value: "macbook-air" }, effort: { value: "max" } });
     expect(h.router.planRuntimeSpawn(record(h)).effort).toBe("max");
+    // Moving to a host without the level is refused, as before.
+    expect(await move("claude@local")).toMatchObject({ ok: false, error: expect.stringContaining('effort "max"') });
+    h.store.close();
+  });
+
+  it("restarts the agent for a live model switch to a model without the level", async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog({ liveSwitch: true }) });
+    await set(h, { model: "gpt-5.4" });
+    saveEffort(h, "max");
+    const before = describe_(h);
+    await set(h, { model: "claude-opus-5" });
+    saveEffort(h, "max");
+    const invalidate = vi.spyOn(h.router, "invalidate").mockResolvedValue(undefined as never);
+    await h.router.applySavedRuntimeSelection(record(h), before);
+    expect(invalidate).toHaveBeenCalledWith(record(h).id, { clearAcpSession: false });
     h.store.close();
   });
 
@@ -1266,14 +1312,6 @@ describe("a saved effort the model in use lacks, at start (#1465)", () => {
     const started = { version: 2 as const, agent: "claude", location: "local", session: "live",
       model: "claude-opus-5", effort: "max", cwd: reposRoot, config: "" };
     expect(h.router.planRuntimeSpawn(record(h), true, started).effort).toBeUndefined();
-    h.store.close();
-  });
-
-  it("judges a schedule's effort against the schedule's own model", async () => {
-    const h = await following();
-    const identity = (h.orch as any).resolveIsolatedScheduleIdentity(record(h), { model: "claude-opus-5" });
-    expect(identity).toMatchObject({ ok: true, model: "claude-opus-5", effort: "default" });
-    expect((h.orch as any).resolveIsolatedScheduleIdentity(record(h)).effort).toBe("max");
     h.store.close();
   });
 });

@@ -418,6 +418,7 @@ export class AgentRuntime {
   private observedContextUsed?: number;
   private lastModelFallbackNotice?: string;
   private readonly pendingModelNotices: string[] = [];
+  private startNotice?: { message: string; sent: () => void };
   private readonly betweenTurns?: BetweenTurnsOutput;
   /** The turn this runtime is running, for whoever is waiting on it. */
   private turn?: object;
@@ -1564,6 +1565,12 @@ export class AgentRuntime {
     for (const message of this.pendingModelNotices.splice(0)) {
       await this.emit({ kind: "recovery", message });
     }
+    if (this.startNotice) {
+      const { message, sent } = this.startNotice;
+      this.startNotice = undefined;
+      await this.emit({ kind: "recovery", message });
+      sent();
+    }
 
     const prompt: Array<import("@agentclientprotocol/sdk").ContentBlock> = [];
     if (text) prompt.push({ type: "text", text });
@@ -2051,6 +2058,11 @@ export class AgentRuntime {
   queueModelFallbackNotice(notice: string): void {
     this.lastModelFallbackNotice = notice;
     this.pendingModelNotices.push(notice);
+  }
+
+  /** Delivered with the next prompt; `sent` runs once it has been. */
+  queueStartNotice(message: string, sent: () => void): void {
+    this.startNotice = { message, sent };
   }
 
   private queueRejectedModelNotice(modelId: string, error: unknown): void {

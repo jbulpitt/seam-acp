@@ -50,6 +50,24 @@ export function assessModelSelection(
     verification: model ? "binding" : "unverified",
   };
 }
+
+/** False for a model the catalog does not know: the provider judges its level. */
+export function lacksEffort(
+  catalog: Pick<ModelCatalogService, "model">, binding: CatalogBinding, model: string, effort: string
+): boolean {
+  const known = catalog.model(binding, model);
+  return !!known && !known.effort.choices.some((choice) => choice.id === effort);
+}
+
+/** For starting a process: a model without the requested level starts on its default. */
+export function resolveForStart(
+  catalog: Pick<ModelCatalogService, "model" | "resolve">, binding: CatalogBinding,
+  selection: { model: string; effort?: string | null }
+): ResolvedCatalogSelection {
+  const lacking = !!selection.effort && lacksEffort(catalog, binding, selection.model, selection.effort);
+  return catalog.resolve(binding, lacking ? { model: selection.model } : selection);
+}
+
 export type CatalogRefreshReason = "startup" | "scheduled" | "manual" | "session";
 
 export interface CatalogRefreshOptions {

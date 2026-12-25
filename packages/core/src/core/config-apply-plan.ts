@@ -553,7 +553,7 @@ export class ConfigApplyPlan {
 
   /** Refuses a save whose effort the model left in use by presets cannot run. */
   private effortInUseError(effective: ReturnType<SessionRouter["describeConfig"]>,
-    effort = effective.effortUnavailable ?? effective.effort.value): string | undefined {
+    effort = effective.effort.value): string | undefined {
     const { agent, location, model } = effective;
     const inUse = this.modelCatalog.model({ agentId: agent.value, location: location.value }, model.value);
     const error = inUse && effort ? this.unsupportedEffort(agent.value, inUse, effort) : undefined;

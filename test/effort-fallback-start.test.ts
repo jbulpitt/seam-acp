@@ -5,6 +5,7 @@ import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+import { parseExecutionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 
 let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
 beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
@@ -21,15 +22,11 @@ async function host() {
   cleanups.push(() => h.close());
   simulateRetiredOwnerProcess();
   h.store.upsert({ ...h.record, configJson: JSON.stringify({ model: "big", reasoningEffort: "max" }) });
-  const cards: string[] = [];
 
   async function boot() {
     const router = h.makeRouter();
     const orch = h.makeOrchestrator(router, {
-      sendPanel: async (channel: unknown, panel: unknown) => {
-        cards.push(JSON.stringify(panel));
-        return { channel, id: "working-card" };
-      },
+      sendPanel: async (channel: unknown) => ({ channel, id: "working-card" }),
       findMessageByNonce: async () => ({ status: "absent" }),
       editMessage: async () => {},
     });
@@ -59,7 +56,13 @@ async function host() {
   const opened = async () => (await h.requests())
     .filter(row => row.method === "session/new" || row.method === "session/load")
     .map(row => row.params._meta?.claudeCode?.options?.effort);
-  return { h, boot, typed, handoff, notes, saved, opened, cards };
+  /** The level the turn was recorded with, which recovery compares. */
+  const recorded = (id: string) => parseExecutionIdentity(h.store.turnAttempts.get(id)!.identity)!.effort;
+  const save = (reasoningEffort: string) => {
+    const row = h.store.get(h.record.id)!;
+    h.store.upsert({ ...row, configJson: h.store.writeConfig({ ...saved(), reasoningEffort }) });
+  };
+  return { h, boot, typed, handoff, notes, saved, opened, recorded, save };
 }
 
 describe("a saved effort the model in use lacks", () => {
@@ -80,8 +83,9 @@ describe("a saved effort the model in use lacks", () => {
     const efforts = await t.opened();
     expect(efforts.length).toBeGreaterThanOrEqual(2);
     expect(efforts).not.toContain("max");
-    expect(t.cards[0]).toContain("default");
-    expect(t.cards.join()).not.toContain("max");
+    // Turns record the saved level, so availability changing cannot make one look reconfigured.
+    expect(t.recorded("inbound-one")).toBe("max");
+    expect(t.recorded("inbound-four")).toBe("max");
   }, 90_000);
 
   it("runs a handoff nobody is watching and notes it in the thread once", async () => {
@@ -106,43 +110,38 @@ describe("a saved effort the model in use lacks", () => {
       createdUtc: new Date().toISOString() })).resolves.toMatchObject({ output: expect.stringContaining("resumed ok") });
     expect(t.notes()).toEqual([]);
     expect(await t.opened()).not.toContain("max");
-  }, 90_000);
-
-  it("notes it again only after the saved level has been usable in between", async () => {
-    const t = await host();
-    const { orch, router } = await t.boot();
-    const save = (reasoningEffort: string) => {
-      const row = t.h.store.get(t.h.record.id)!;
-      t.h.store.upsert({ ...row, configJson: t.h.store.writeConfig({ ...t.saved(), reasoningEffort }) });
-    };
-    await t.typed(orch, "one");
-    await router.invalidate(t.h.record.id);
-    save("high");
-    await t.typed(orch, "two");
-    expect(t.saved().effortNoteSent).toBeUndefined();
-    await router.invalidate(t.h.record.id);
-    save("max");
-    await t.typed(orch, "three");
-    expect(t.notes()).toEqual([NOTE, NOTE]);
+    expect(t.recorded("isolated-handoff")).toBe("max");
+    // Ingest records its identity from these spawn options.
+    expect((orch as any).remoteDispatchSpawnOpts({ spec: { id: "ingest-probe" }, record: t.h.store.get(t.h.record.id)!,
+      effectiveSession: "isolated", workerLocation: "local", cwd: t.h.root, model: "big", effort: "max" }))
+      .toMatchObject({ model: "big", effort: "max" });
   }, 90_000);
 
   /** A channel save leaves the running agent as it was, so there is nothing to say yet. */
-  it("waits to say so until the running agent no longer has the level", async () => {
+  it("says nothing about a running agent until one is started without the level", async () => {
     const t = await host();
     const { orch, router } = await t.boot();
-    const save = (reasoningEffort: string) => {
-      const row = t.h.store.get(t.h.record.id)!;
-      t.h.store.upsert({ ...row, configJson: t.h.store.writeConfig({ ...t.saved(), reasoningEffort }) });
-    };
-    save("high");
+    t.save("high");
     await t.typed(orch, "one");
-    // Stands for a running agent that started with the level now unavailable.
-    router.getRuntime(t.h.record.id)!.effortOverride = "max";
-    save("max");
+    t.save("max");
     await t.typed(orch, "two");
     expect(t.notes()).toEqual([]);
     await router.invalidate(t.h.record.id);
     await t.typed(orch, "three");
     expect(t.notes()).toEqual([NOTE]);
+  }, 90_000);
+
+  it("restarts a re-attached agent before saying which level it runs", async () => {
+    const t = await host();
+    const first = await t.boot();
+    t.save("high");
+    await t.typed(first.orch, "one");
+    await first.router.disposeAll();
+    t.save("max");
+    const second = await t.boot();
+    await t.typed(second.orch, "two");
+    expect(t.notes()).toEqual([NOTE]);
+    // The process the note describes was opened without the old level.
+    expect((await t.opened()).at(-1)).toBeUndefined();
   }, 90_000);
 });

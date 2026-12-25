@@ -75,8 +75,7 @@ export class GoogleChatSessionMove {
       Object.assign(cfg, { model: desired.model.value, permissionPolicy: desired.permission.value,
         disableThreadPrefix: desired.disableThreadPrefix.value, statusCardStyle: desired.statusCardStyle.value,
         simpleCardGif: desired.simpleCardGif.value, sessionCwdExplicit: true });
-      const effort = desired.effortUnavailable ?? desired.effort.value;
-      if (effort === null) delete cfg.reasoningEffort; else cfg.reasoningEffort = effort;
+      if (desired.effort.value === null) delete cfg.reasoningEffort; else cfg.reasoningEffort = desired.effort.value;
       if (desired.role.value === null) delete cfg.role; else cfg.role = desired.role.value;
       for (const key of ["mode", "availableTools", "excludedTools", "mcpServers"] as const) {
         delete cfg[key]; if (destinationConfig[key] !== undefined) Object.assign(cfg, { [key]: destinationConfig[key] });

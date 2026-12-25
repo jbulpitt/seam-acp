@@ -21,7 +21,7 @@ import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
 import type { ChannelPreset, ThreadPreset } from "../config.js";
 import { retiredAgentMessage } from "./retired-agents.js";
 import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "./parked-agents.js";
-import type { ModelCatalogService } from "./model-catalog/service.js";
+import { lacksEffort, resolveForStart, type ModelCatalogService } from "./model-catalog/service.js";
 import { controllerMetadataAdapter } from "../agents/controller-metadata.js";
 import type { CatalogEffort } from "@seam/adapters";
 
@@ -96,6 +96,8 @@ export interface RuntimeSpawnPlan {
   /** Conservative capacity floor until this runtime observes its own usage. */
   fallbackContextTokens?: number | null;
   effort?: string;
+  /** Set when `model` lacks the saved level and starts on its default instead. */
+  effortFallback?: { model: string; saved: string; used: string };
   effortDescriptor?: CatalogEffort;
   /** Claude Fast mode (#37). Only ever true when the profile declares Fast —
    *  the live session's advertised options are still the final authority. */
@@ -275,8 +277,6 @@ export interface ConfigDescription {
    * keeps `config_describe` from reporting a personality the agent won't deliver.
    */
   effortIgnoredNote?: string;
-  /** The saved effort the model in use lacks; `effort` then holds its default. */
-  effortUnavailable?: string;
   /**
    * Status-card layout (#96 / channel inherit). Session overlay wins, then
    * thread preset, then channel preset, then `"full"`. Read at render time so
@@ -693,20 +693,6 @@ export class SessionRouter {
           `effective effort is ${effort.value ? `"${effort.value}"` : "none"}.`;
       }
     }
-    // A known model cannot start with a level it does not list, so it starts on
-    // its default. The saved level stays for when the model changes back.
-    let effortUnavailable: string | undefined;
-    const inUse = this.modelCatalog.model({ agentId: agent.value, location: locationValue }, model.value);
-    if (effort.source === "session config" && effort.value && inUse && !catalogEfforts.includes(effort.value)) {
-      const fallback = inUse.effort.selectionDefault;
-      // A saved `default` asks for no particular level, so there is nothing to report.
-      if (effort.value !== "default") {
-        effortUnavailable = effort.value;
-        effortIgnoredNote = `Effort \`${effort.value}\` isn't available for \`${inUse.id}\`, ` +
-          `so this thread is using \`${fallback}\`.`;
-      }
-      effort = { value: fallback, source: "default" };
-    }
 
     // cwd — explicit session overlay > thread preset > channel preset >
     // defaultCwd. See resolveSessionCwd (#207).
@@ -833,7 +819,6 @@ export class SessionRouter {
         ? { value: cfg.messagesWhileBusy, source: "session config" }
         : { value: defaultMessagesWhileBusy(this.midturnReplyMode), source: "default" },
       ...(effortIgnoredNote ? { effortIgnoredNote } : {}),
-      ...(effortUnavailable ? { effortUnavailable } : {}),
     };
   }
 
@@ -1123,9 +1108,11 @@ export class SessionRouter {
     }
 
     const mechanism = model?.effort.mechanism;
+    // The default for a level the model lacks is chosen at start, so reload.
+    const lacking = !!after.effort.value && lacksEffort(this.modelCatalog, binding, after.model.value, after.effort.value);
     if (
-      (modelChanged && (model?.applicationMode ?? "reload") === "reload") ||
-      (effortChanged && (!model || mechanism === "meta" || mechanism === "spawnArgs" || after.effort.value === null))
+      (modelChanged && ((model?.applicationMode ?? "reload") === "reload" || lacking)) ||
+      (effortChanged && (!model || mechanism === "meta" || mechanism === "spawnArgs" || after.effort.value === null || lacking))
     ) {
       await this.invalidate(record.id, { clearAcpSession: false });
       return;
@@ -1137,8 +1124,6 @@ export class SessionRouter {
         model: after.model.value,
         effort: after.effort.value ?? undefined,
       });
-      // A later respawn must not ask for the level this model lacks.
-      if (after.effortUnavailable) runtime.effortOverride = selection.raw.effort;
       if (modelChanged) await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
       if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
         await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
@@ -1680,15 +1665,11 @@ export class SessionRouter {
       );
     }
     const cfg = this.store.readConfig(record);
-    const binding = { agentId, location };
-    const runModel = started?.model ?? described.model.value;
-    // A retained process may run a level the catalog has since dropped.
-    const dropped = !!started?.effort && !!this.modelCatalog.model(binding, runModel) &&
-      !this.modelCatalog.effortChoices(binding, runModel).includes(started.effort);
-    const catalogSelection = this.modelCatalog.resolve(binding, {
-      model: runModel,
-      effort: dropped ? undefined : (started?.effort ?? described.effort.value) || undefined,
-    });
+    const wantedEffort = (started?.effort ?? described.effort.value) || undefined;
+    const catalogSelection = resolveForStart(this.modelCatalog,
+      { agentId, location },
+      { model: started?.model ?? described.model.value, effort: wantedEffort }
+    );
     const model = catalogSelection.raw.model;
     // Until this runtime observes usage, preserve capacity rather than guess
     // that a resumed history is empty. In particular an explicit switch to a
@@ -1702,6 +1683,10 @@ export class SessionRouter {
       ? budgetMatches && budget && validContextUsage(budget.used, budget.promptBudget) ? budget.promptBudget : null
       : catalogSelection.model?.context.effective ?? null;
     const effort = catalogSelection.raw.effort;
+    // A saved `default` asks for the model's default, so nothing is lacking.
+    const { normalized } = catalogSelection;
+    const effortFallback = wantedEffort && wantedEffort !== "default" && wantedEffort !== normalized.effort
+      ? { model: normalized.model, saved: wantedEffort, used: normalized.effort } : undefined;
     // Null when the binding has no catalog yet (#339 rule 15). The runtime
     // treats an absent descriptor as "this agent advertises no effort control",
     // which is the same thing we would say about an agent that has none.
@@ -1763,6 +1748,7 @@ export class SessionRouter {
       model,
       fallbackContextTokens,
       effort,
+      ...(effortFallback ? { effortFallback } : {}),
       ...(effortDescriptor ? { effortDescriptor } : {}),
       fastMode,
       cwd,
@@ -1945,6 +1931,7 @@ export class SessionRouter {
     // The selected cursor and ACP id are saved together above. A successful
     // original request has no cursor; keep its existing persistence behavior.
     const { runtime, sessionId } = acquired;
+    if (plan.effortFallback) this.noteEffortFallback(record, plan.agentId, plan.effortFallback, runtime);
     try {
       const cfg = this.store.readConfig(this.store.get(record.id) ?? record);
       const clearCursor = runtime.modelOverride === plan.model && cfg.modelAcquisition !== undefined;
@@ -1963,6 +1950,23 @@ export class SessionRouter {
       throw error;
     }
     return runtime;
+  }
+
+  /** Says once that this thread's saved level is not the one the agent started with. */
+  private noteEffortFallback(record: SessionRecord, agentId: string,
+    { model, saved, used }: NonNullable<RuntimeSpawnPlan["effortFallback"]>, runtime: AgentRuntime): void {
+    const key = `${agentId}/${model}:${saved}`;
+    if (this.store.readConfig(this.store.get(record.id) ?? record).effortNoteSent === key) return;
+    runtime.queueStartNotice(
+      `⚠️ Effort \`${saved}\` isn't available for \`${model}\`, so this thread is using \`${used}\`.`,
+      // Marked when it is sent, so a runtime that never prompts does not use it up.
+      () => {
+        const live = this.store.get(record.id);
+        if (!live) return;
+        const configJson = this.store.writeConfig({ ...this.store.readConfig(live), effortNoteSent: key });
+        this.store.upsert({ ...live, configJson });
+        record.configJson = configJson;
+      });
   }
 
   private makeRuntime(

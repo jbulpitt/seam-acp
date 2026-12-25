@@ -240,28 +240,16 @@ describe("SessionRouter.describeConfig — layer provenance (#58 P1)", () => {
 
   it("falls back to session-config effort when a preset effort is unusable", () => {
     const channelPresets = new Map<string, ChannelPreset>([
-      ["chan-1", { effort: { value: "max" }, locked: false }],
+      ["chan-1", { effort: { value: "high" }, locked: false }],
     ]);
     const router = makeRouter({ channelPresets });
     const d = router.describeConfig(
-      makeRecord({
-        agentId: "claude",
-        configJson: JSON.stringify({ reasoningEffort: "medium" }),
-      })
-    );
-    expect(d.effort).toEqual({ value: "medium", source: "session config" });
-  });
-
-  it("reports the default when the model in use lacks the saved effort", () => {
-    const d = makeRouter().describeConfig(
       makeRecord({
         agentId: "copilot",
         configJson: JSON.stringify({ model: "gpt-5.4", reasoningEffort: "medium" }),
       })
     );
-    expect(d.effort).toEqual({ value: "default", source: "default" });
-    expect(d.effortUnavailable).toBe("medium");
-    expect(d.effortIgnoredNote).toBe("Effort `medium` isn't available for `gpt-5.4`, so this thread is using `default`.");
+    expect(d.effort).toEqual({ value: "medium", source: "session config" });
   });
 
   it("reports the session permission policy over the default", () => {

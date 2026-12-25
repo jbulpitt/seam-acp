@@ -71,6 +71,13 @@ async function host(options: Parameters<typeof savedSessionHost>[0] = {}) {
   return { h, boot, typed, handoff, notes, saved, opened, recorded, save, prompts, pids };
 }
 
+/** What a run on its own process additionally asks of the bridge hub. */
+function spawningHub(orch: any, h: Awaited<ReturnType<typeof savedSessionHost>>) {
+  orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
+    markSessionBridge: () => {}, get: () => ({ mux: h.mux, host: { workspaceRoot: h.root } }),
+    mcpServersForBridgeSpawn: () => null, defaultCwdForLocation: () => h.root, rpc: async () => ({}) } as any);
+}
+
 describe("a saved effort the model in use lacks", () => {
   it("starts on the default, keeps the saved level and says so once across restarts", async () => {
     const t = await host();
@@ -104,13 +111,19 @@ describe("a saved effort the model in use lacks", () => {
     expect(await t.opened()).not.toContain("max");
   }, 90_000);
 
+  it("seeds a replacement session without the level", async () => {
+    const t = await host();
+    const { orch } = await t.boot();
+    spawningHub(orch, t.h);
+    await (orch as any).seedNewSession({ profile: t.h.makeRouter().getProfile("codex"), restrictionChannelId: t.h.record.channelRef,
+      cwd: t.h.root, location: "fixture", sessionId: t.h.record.id, model: "big", effort: "max", summary: "continue from the seed" });
+    expect(await t.opened()).toEqual([undefined]);
+  }, 90_000);
+
   it("runs an isolated handoff, without a note", async () => {
     const t = await host();
     const { orch } = await t.boot();
-    // What an isolated run additionally asks of the bridge hub.
-    orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => t.h.mux, onBridgeReady: () => () => {},
-      markSessionBridge: () => {}, get: () => ({ mux: t.h.mux, host: { workspaceRoot: t.h.root } }),
-      mcpServersForBridgeSpawn: () => null, defaultCwdForLocation: () => t.h.root, rpc: async () => ({}) } as any);
+    spawningHub(orch, t.h);
     await expect(orch.dispatchInjectTurn({ id: "isolated-handoff", target: t.h.record.channelRef,
       prompt: "continue isolated-handoff", session: "isolated", kind: "handoff", stream: false,
       createdUtc: new Date().toISOString() })).resolves.toMatchObject({ output: expect.stringContaining("resumed ok") });

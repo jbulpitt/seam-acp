@@ -1323,6 +1323,18 @@ describe("a saved effort the model in use lacks, at start (#1465)", () => {
     h.store.close();
   });
 
+  it("saves a live Fast toggle without resolving the level the model lacks", async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog() });
+    await set(h, { model: "claude-opus-5" });
+    saveEffort(h, "max");
+    vi.spyOn(h.router, "getProfile").mockReturnValue({ ...profiles[0], fastMode: { applicationMode: "live" } } as never);
+    vi.spyOn(h.router, "getRuntime").mockReturnValue({} as never);
+    const now = describe_(h);
+    const before = { ...now, fastMode: { ...now.fastMode, value: !now.fastMode.value } };
+    await expect(h.router.applySavedRuntimeSelection(record(h), before)).resolves.toBeUndefined();
+    h.store.close();
+  });
+
   it("re-attaches a process running a level the catalog no longer lists", async () => {
     const h = makeHarness({ catalog: await maxEffortCatalog() });
     const started = { version: 2 as const, agent: "claude", location: "local", session: "live",

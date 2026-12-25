@@ -59,6 +59,7 @@ import {
   resolveError,
   unclassified,
   isRemoteRecoverySnapshot,
+  fastModeOnValue,
   type AgentAdapter,
   type AdapterErrorClassification,
   type BridgeSlotHealth,
@@ -2167,7 +2168,7 @@ export class AgentRuntime {
       };
       return;
     }
-    const on = current === spec.onValue;
+    const on = current !== spec.offValue;
     this.fastModeOutcome = {
       requested,
       applied: on,
@@ -2302,7 +2303,7 @@ export class AgentRuntime {
     const eligibility = checkFastModeEligibility({ requested: true, agentId: this.profile.id, descriptor: spec });
     if (!eligibility.ok) return { available: false, reason: eligibility.error };
     const values = this.getConfigSelectValues(spec!.configId);
-    return values.includes(spec!.onValue) ? { available: true } : { available: false,
+    return fastModeOnValue(spec!, values) ? { available: true } : { available: false,
       reason: fastModeUnsupportedRefusal(this.profile.id, this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel, values, spec!.configId) };
   }
 
@@ -2336,8 +2337,8 @@ export class AgentRuntime {
     }
 
     const advertised = this.getConfigSelectValues(spec.configId);
-    const wanted = want ? spec.onValue : spec.offValue;
-    if (!advertised.includes(wanted)) {
+    const wanted = want ? fastModeOnValue(spec, advertised) : spec.offValue;
+    if (!wanted || !advertised.includes(wanted)) {
       // The environment kill switch and unsupported models both land here: the
       // wrapper simply omits the option. Off is the backend default, so a
       // not-requested Fast on a session without the option is plain `off`.
@@ -2372,7 +2373,7 @@ export class AgentRuntime {
     // Default/off must be SILENT on the wire: a thread that never asked for Fast
     // issues no `set_config_option` at all. `off` is the backend default, so the
     // only case that needs an explicit write is a session that came up `on`.
-    if (!want && current !== spec.onValue && !unconfirmed) {
+    if (!want && (current === undefined || current === spec.offValue) && !unconfirmed) {
       this.fastModeOutcome = { requested: false, applied: false };
       return;
     }
@@ -2407,7 +2408,7 @@ export class AgentRuntime {
             : {}),
         };
       } else {
-        const actual = echoed === spec.onValue;
+        const actual = echoed !== spec.offValue;
         this.fastModeOutcome = {
           requested: want,
           applied: actual,
@@ -2456,7 +2457,7 @@ export class AgentRuntime {
       this.fastModeOutcome = requested ? { requested: true, applied: null } : undefined;
       return;
     }
-    const on = current === spec.onValue;
+    const on = current !== spec.offValue;
     this.fastModeOutcome = {
       requested: requested || on,
       applied: on,

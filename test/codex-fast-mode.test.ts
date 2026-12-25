@@ -15,18 +15,18 @@ import type { SessionRecord } from "../packages/core/src/core/types.js";
 const spec = { configId: "fast-mode", onValue: "on", offValue: "off", applicationMode: "live" } as const;
 afterEach(() => { vi.unstubAllEnvs(); });
 
-function runtime(optionType: "select" | "boolean" | "missing" = "select") {
-  let enabled = false;
+function runtime(optionType: "select" | "boolean" | "missing" = "select", values = ["off", "on"], initial = "off") {
+  let current = initial;
   const options = () => optionType === "missing" ? [] : [{
     id: "fast-mode", name: "Fast mode", category: "model_config", type: optionType,
-    currentValue: optionType === "boolean" ? enabled : enabled ? "on" : "off",
-    ...(optionType === "select" ? { options: [{ value: "off", name: "Off" }, { value: "on", name: "On" }] } : {}),
+    currentValue: optionType === "boolean" ? current !== "off" : current,
+    ...(optionType === "select" ? { options: values.map(value => ({ value, name: value })) } : {}),
   }];
   const connection = {
     newSession: vi.fn(async () => ({ sessionId: "codex-existing", configOptions: options(), models: { currentModelId: "gpt-fast", availableModels: [] } })),
     loadSession: vi.fn(async () => ({ sessionId: "codex-existing", configOptions: options(), models: { currentModelId: "gpt-fast", availableModels: [] } })),
     setSessionConfigOption: vi.fn(async (input: { configId: string; value: string | boolean }) => {
-      enabled = input.value === "on" || input.value === true;
+      current = input.value === true ? "on" : input.value === false ? "off" : input.value;
       return { configOptions: options() };
     }),
   };
@@ -126,6 +126,44 @@ describe("Codex Fast wire capability", () => {
       fastMode: describeFastModeOutcome(rt.getFastModeOutcome()) };
     expect(discordRenderer.statusPanel(panel).footer).toContain("⚡ fast on");
     expect(googleChatStatusPanel(panel).footer).toContain("⚡ fast on");
+  });
+});
+
+// codex-acp 2.7.0 offers off/on; 2.17.0 off/fast, and ultrafast on some models.
+describe.each([
+  [["off", "on"], "on"],
+  [["off", "fast"], "fast"],
+  [["off", "fast", "ultrafast"], "fast"],
+])("Codex Fast offered as %j", (values, on) => {
+  it("turns on and off with the advertised value", async () => {
+    const { rt, connection } = runtime("select", values);
+    await rt.newSession({ cwd: "/repo" });
+    expect((rt as any).getFastModeAvailability()).toEqual({ available: true });
+    await (rt as any).setFastMode(true);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: true, applied: true });
+    expect(describeFastModeOutcome(rt.getFastModeOutcome())).toBe("on");
+    await (rt as any).setFastMode(false);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: false, applied: false });
+    expect(connection.setSessionConfigOption.mock.calls.map(([input]) => input.value)).toEqual([on, "off"]);
+  });
+
+  it("reads a resumed session that is already on", async () => {
+    const kept = runtime("select", values, on);
+    await kept.rt.loadSession({ cwd: "/repo", sessionId: "codex-existing", fastMode: true });
+    expect(kept.rt.getFastModeOutcome()).toEqual({ requested: true, applied: true });
+    expect(kept.connection.setSessionConfigOption).not.toHaveBeenCalled();
+    const unasked = runtime("select", values, on);
+    await unasked.rt.loadSession({ cwd: "/repo", sessionId: "codex-existing" });
+    expect(unasked.connection.setSessionConfigOption.mock.calls.map(([input]) => input.value)).toEqual(["off"]);
+  });
+});
+
+describe("a Fast option Seam can't map", () => {
+  it.each([[["off", "ultrafast"]], [["off", "turbo", "warp"]]])("says what was offered: %j", async values => {
+    const { rt, connection } = runtime("select", values);
+    await rt.newSession({ cwd: "/repo" });
+    await expect((rt as any).setFastMode(true)).rejects.toThrow(`offers ${values.join(", ")} for "fast-mode"`);
+    expect(connection.setSessionConfigOption).not.toHaveBeenCalled();
   });
 });
 

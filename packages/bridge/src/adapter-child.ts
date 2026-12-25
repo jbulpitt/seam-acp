@@ -164,10 +164,18 @@ function start(config: AdapterChildBootstrap): void {
   };
 
   // Resume under the original request id so the controller can settle its turn.
-  let resuming: { resume: AdapterChildResume; phase: "initialize" | "load" | "mode" } | undefined;
+  let resuming: {
+    resume: AdapterChildResume;
+    phase: "initialize" | "load" | "restore";
+    /** Mode and options still to reapply, and the one awaiting its reply. */
+    pending: Array<{ method: string; params: Record<string, unknown> }>;
+    sent?: { method: string; params: Record<string, unknown> };
+    /** Set by a cancel: the turn is not continued, and later input waits for the load. */
+    held?: string[];
+  } | undefined;
   const RESUME_INITIALIZE = "seam-resume-initialize";
   const RESUME_LOAD = "seam-resume-load";
-  const RESUME_MODE = "seam-resume-mode";
+  const RESUME_RESTORE = "seam-resume-restore";
   const resumeOutput = (line: string): boolean => {
     if (!resuming) return false;
     let message: { id?: unknown; method?: unknown; error?: { message?: unknown } };
@@ -188,19 +196,29 @@ function start(config: AdapterChildBootstrap): void {
       return true;
     }
     if ((resuming.phase === "load" && message.id === RESUME_LOAD)
-      || (resuming.phase === "mode" && message.id === RESUME_MODE)) {
+      || (resuming.phase === "restore" && message.id === RESUME_RESTORE)) {
       if (message.error) {
-        exitWithRefusal(`resume after restart: ${resuming.phase === "load" ? "session/load" : "session/set_mode"} failed (${String(message.error.message ?? "error")})`);
+        const cause = String(message.error.message ?? "error");
+        // A rejected option is reported and the turn still continues.
+        if (resuming.sent?.method === "session/set_config_option") {
+          process.stderr.write(`[adapter-child] resume after restart: ${String(resuming.sent.params.configId)} was not restored (${cause})\n`);
+        } else {
+          exitWithRefusal(`resume after restart: ${resuming.sent?.method ?? "session/load"} failed (${cause})`);
+          return true;
+        }
+      }
+      resuming.phase = "restore";
+      resuming.sent = resuming.pending.shift();
+      if (resuming.sent) {
+        writeAgent(`${JSON.stringify({ jsonrpc: "2.0", id: RESUME_RESTORE, ...resuming.sent })}\n`);
         return true;
       }
-      if (resuming.phase === "load" && resuming.resume.modeId) {
-        resuming.phase = "mode";
-        writeAgent(`${JSON.stringify({ jsonrpc: "2.0", id: RESUME_MODE, method: "session/set_mode",
-          params: { sessionId: resuming.resume.load.sessionId, modeId: resuming.resume.modeId } })}\n`);
-        return true;
-      }
-      const { recovery: turn } = resuming.resume;
+      const { resume: { recovery: turn }, held } = resuming;
       resuming = undefined;
+      if (held) {
+        for (const line of held) forwardInput(line);
+        return true;
+      }
       process.stderr.write(`[adapter-child] resumed session ${turn.acpSessionId} after a restart; continuing the turn\n`);
       deliverInput(Buffer.from(`${JSON.stringify({
         jsonrpc: "2.0",
@@ -321,13 +339,35 @@ function start(config: AdapterChildBootstrap): void {
         config.config.requestedCwd && config.config.cwd
           ? { from: config.config.requestedCwd, to: config.config.cwd } : undefined,
         config.config.absentMcpServers);
-      if (!permissions.observeInput(line)) continue;
-      recovery.observeInput(config.slot, line);
-      observeSession(line, true);
-      resumeRecord.observeInput(line);
-      resumeRecord.record(recovery.resumable(config.slot));
-      if (!writeAgent(line)) exitWithRefusal("agent stdin is closed; input could not be delivered");
+      if (!holdForResume(line)) forwardInput(line);
     }
+  }
+
+  function forwardInput(line: string): void {
+    if (!permissions.observeInput(line)) return;
+    recovery.observeInput(config.slot, line);
+    observeSession(line, true);
+    resumeRecord.observeInput(line);
+    resumeRecord.record(recovery.resumable(config.slot));
+    if (!writeAgent(line)) exitWithRefusal("agent stdin is closed; input could not be delivered");
+  }
+
+  function holdForResume(line: string): boolean {
+    if (!resuming) return false;
+    if (resuming.held) {
+      resuming.held.push(line);
+      return true;
+    }
+    let message: { method?: unknown; params?: { sessionId?: unknown } };
+    try { message = JSON.parse(line) as typeof message; } catch { return false; }
+    const { load, recovery: turn } = resuming.resume;
+    if (message.method !== "session/cancel" || message.params?.sessionId !== load.sessionId) return false;
+    resuming.held = [];
+    recovery.observeInput(config.slot, line);
+    // The agent never got this prompt, so nothing else will answer it.
+    publish({ v: ADAPTER_CHILD_PROTOCOL_VERSION, type: "data",
+      data: `${JSON.stringify({ jsonrpc: "2.0", id: turn.originalRequestId, result: { stopReason: "cancelled" } })}\n` });
+    return true;
   }
 
   consume = handle;
@@ -338,7 +378,11 @@ function start(config: AdapterChildBootstrap): void {
       acpSessionId: config.resume.recovery.acpSessionId,
       continuation: config.resume.recovery.continuation,
     }, true);
-    resuming = { resume: config.resume, phase: "initialize" };
+    const { sessionId } = config.resume.load;
+    resuming = { resume: config.resume, phase: "initialize", pending: [
+      ...(config.resume.modeId ? [{ method: "session/set_mode", params: { sessionId, modeId: config.resume.modeId } }] : []),
+      ...(config.resume.settings ?? []).map((params) => ({ method: "session/set_config_option", params })),
+    ] };
     writeAgent(`${JSON.stringify({ jsonrpc: "2.0", id: RESUME_INITIALIZE, method: "initialize", params: config.resume.initialize })}\n`);
   }
 }

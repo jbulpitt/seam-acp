@@ -119,7 +119,12 @@ process.stdin.on("data", (chunk) => {
       currentModeId = message.params.modeId;
       send({ id: message.id, result: {} });
     } else if (message.method === "session/set_config_option") {
-      send({ id: message.id, result: { configOptions: [] } });
+      // A file, so a test can turn this on for a relaunched agent: it names the option to reject.
+      const file = process.env.FAKE_AGENT_REJECT_CONFIG;
+      const rejected = file && fs.existsSync(file) && fs.readFileSync(file, "utf8") === message.params.configId;
+      if (rejected) fs.writeFileSync(`${file}.hit`, "rejected");
+      send(rejected ? { id: message.id, error: { code: -32602, message: "fixture rejected option" } }
+        : { id: message.id, result: { configOptions: [] } });
     } else if (message.method === "session/prompt") {
       const text = message.params.prompt.map((part) => part.text ?? "").join("");
       if (process.env.FAKE_AGENT_CONNECTION_FAILURE && fs.existsSync(process.env.FAKE_AGENT_CONNECTION_FAILURE)) {

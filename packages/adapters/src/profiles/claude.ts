@@ -637,6 +637,13 @@ export function makeClaudeProfile(opts: {
           // ignore
         }
 
+        // Repair backups hold the same conversation.
+        for (const name of await fsp.readdir(projectDir).catch(() => [] as string[])) {
+          if (name.startsWith(`${sessionId}.jsonl.`) && name.endsWith(".bak")) {
+            await fsp.rm(path.join(projectDir, name), { force: true });
+          }
+        }
+
         const subDir = path.join(projectDir, sessionId);
         try {
           await fsp.rm(subDir, { recursive: true, force: true });
@@ -860,6 +867,8 @@ export function makeClaudeProfile(opts: {
           }
         });
 
+        // The rewrite drops content for good, so keep what was there.
+        await fsp.copyFile(file, `${file}.${Date.now()}.bak`);
         await fsp.writeFile(file, sanitizedLines.join("\n"), "utf8");
       }
     },

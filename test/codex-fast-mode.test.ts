@@ -216,13 +216,14 @@ describe("Codex Fast after a re-attach", () => {
 });
 
 describe("Codex configure_thread Fast", () => {
-  it.each(["discord", "google-chat"])("changes only Fast in a warm %s session and keeps the ACP", async platform => {
+  async function thread(platform: string) {
     const { rt, connection } = runtime();
     await rt.newSession({ cwd: "/repo" });
     const target = { id: `${platform}:target`, platform, channelRef: "target", parentRef: platform === "discord" ? "channel" : null,
       agentId: "codex", acpSessionId: "codex-existing", repoPath: "/repo", configJson: JSON.stringify({ model: "gpt-fast" }),
       createdUtc: "2026-10-14T00:00:00Z", updatedUtc: "2026-10-14T00:00:00Z" } as SessionRecord;
-    let fast = false;
+    const saved = { fast: false };
+    const bridge = { offline: false };
     const store = testSessionStore({});
     store.upsert(target);
     const profile = { id: "codex", defaultModel: "gpt-fast", fastMode: spec, staticModels: [{ modelId: "gpt-fast", name: "Fast-capable" }],
@@ -232,14 +233,20 @@ describe("Codex configure_thread Fast", () => {
         agent: { value: "codex", source: "session config" }, model: { value: "gpt-fast", source: "session config" },
         location: { value: "local", source: "default" }, effort: { value: null, source: "default" },
         cwd: { value: "/repo", source: "session config" }, role: { value: null, source: "default" },
-        disableThreadPrefix: { value: false, source: "default" }, fastMode: { value: fast, source: "thread preset" },
+        disableThreadPrefix: { value: false, source: "default" }, fastMode: { value: saved.fast, source: "thread preset" },
         fastModeDescriptor: spec } as ConfigDescription),
-      getProfile: () => profile, getOrStartRuntime: async () => rt,
+      getProfile: () => profile,
+      getOrStartRuntime: async () => { if (bridge.offline) throw new Error("Remote bridge is offline"); return rt; },
       invalidate: vi.fn(async () => {}), assertAgentAllowedForRecord: () => {},
     });
     const transition = new RuntimeTransition({ store, router, modelCatalog: fixtureModelCatalog([profile]),
-      mutation: { applyThreadOverlay: ({ changes }: any) => { if (changes.fastMode !== undefined) fast = changes.fastMode; return { ok: true, message: "ok", auditId: "audit" }; },
+      mutation: { applyThreadOverlay: ({ changes }: any) => { if (changes.fastMode !== undefined) saved.fast = changes.fastMode; return { ok: true, message: "ok", auditId: "audit" }; },
         applySessionConfig: () => ({ ok: true, result: { ok: true, message: "ok", auditId: "audit", fields: [], warnings: [] } }) } as never });
+    return { rt, connection, target, store, router, transition, saved, bridge };
+  }
+
+  it.each(["discord", "google-chat"])("changes only Fast in a warm %s session and keeps the ACP", async platform => {
+    const { rt, connection, target, store, router, transition, saved } = await thread(platform);
     expect(await transition.configure(target, target, { fastMode: true })).toMatchObject({ ok: true, applied: { fastMode: true }, sessionReset: false, runtimeReloaded: false });
     expect(store.get(target.id)?.acpSessionId).toBe("codex-existing");
     expect(rt.getFastModeOutcome()).toEqual({ requested: true, applied: true });
@@ -254,9 +261,21 @@ describe("Codex configure_thread Fast", () => {
     connection.setSessionConfigOption.mockRejectedValueOnce(new Error("Codex fast tier unavailable (403)"));
     expect(await transition.configure(target, target, { fastMode: true }))
       .toEqual({ ok: false, error: "Codex fast tier unavailable (403)" });
-    expect(fast).toBe(false);
+    expect(saved.fast).toBe(false);
     expect(rt.getFastModeOutcome()).toEqual({ requested: false, applied: false });
     expect(router.invalidate).not.toHaveBeenCalled();
     expect(connection.newSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the saved value the agent is on when the session can't be reached", async () => {
+    const { target, transition, saved, bridge } = await thread("discord");
+    await transition.configure(target, target, { fastMode: true });
+    bridge.offline = true;
+    await expect(transition.configure(target, target, { fastMode: false })).rejects.toThrow("Remote bridge is offline");
+    expect(saved.fast).toBe(true);
+    // The config card saves first, then applies.
+    saved.fast = false;
+    await expect(transition.applyLiveFastMode(target, false, true, {} as never)).rejects.toThrow("Remote bridge is offline");
+    expect(saved.fast).toBe(true);
   });
 });

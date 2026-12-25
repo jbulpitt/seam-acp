@@ -249,18 +249,26 @@ export class RuntimeTransition {
   /** Revert a failed live Fast change without discarding the conversation. */
   async applyLiveFastMode(record: SessionRecord, requested: boolean, previous: boolean, actor: MutationActor,
     runtime?: SessionControlRuntime): Promise<void> {
-    const live = runtime ?? await this.deps.router.getOrStartRuntime(record);
+    let live = runtime;
     try {
+      live ??= await this.deps.router.getOrStartRuntime(record);
       await live.setFastMode!(requested);
     } catch (error) {
       let rollbackError: string | undefined;
-      try { await live.setFastMode!(previous); }
+      // A session that was never reached has nothing to put back.
+      try { await live?.setFastMode!(previous); }
       catch (cause) { rollbackError = cause instanceof Error ? cause.message : String(cause); }
-      const reverted = this.applyTargetIdentity(this.deps.store.get(record.id) ?? record, { fastMode: previous }, actor);
-      if (!reverted.ok) rollbackError = [rollbackError, reverted.error].filter(Boolean).join("; ");
+      const unsaved = this.restoreFastMode(record, previous, actor);
+      if (unsaved) rollbackError = [rollbackError, unsaved].filter(Boolean).join("; ");
       if (rollbackError) throw new Error(`${error instanceof Error ? error.message : String(error)}; Fast rollback failed: ${rollbackError}. Actual serving state could not be confirmed.`, { cause: error });
       throw error;
     }
+  }
+
+  /** A Fast change that never reached the agent must not stay saved. */
+  private restoreFastMode(record: SessionRecord, previous: boolean, actor: MutationActor): string | undefined {
+    const reverted = this.applyTargetIdentity(this.deps.store.get(record.id) ?? record, { fastMode: previous }, actor);
+    return reverted.ok ? undefined : reverted.error;
   }
 
   async publishIdentity(record: SessionRecord): Promise<void> { await this.deps.identityCommitted?.(record.id); }
@@ -846,42 +854,51 @@ export class RuntimeTransition {
     const lead = () => replacedMissing ? `${missingNotice} ` : "";
     const rethrow = (error: Error): never => { if (replacedMissing) error.message = lead() + error.message; throw error; };
 
-    if (reset.sessionReset) {
-      const forged = await this.forgeFreshSession(target.id, `configuration requires ${reset.resetReason}`);
-      runtime = forged.runtime;
-      newSessionId = runtime.getSessionInfo()?.sessionId;
-    } else if (
-      modelChanged && (catalogModel?.applicationMode ?? "reload") === "reload"
-    ) {
-      await this.retire(target.id, { clearAcpSession: false });
-      const current = this.deps.store.get(target.id);
-      if (!current) return { ok: false, error: "Target session disappeared while reloading model." };
-      ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
-      runtimeReloaded = true;
-    } else if (
-      plannedChanges.effort.changed &&
-      (!catalogModel || effortMechanism === "meta" ||
-        effortMechanism === "spawnArgs" ||
-        desiredEffort === undefined)
-    ) {
-      // Meta/spawn effort is consumed while creating or loading the runtime,
-      // not via set_config_option. `auto` likewise requires a reload to remove
-      // a previously-live config option. Preserve the ACP session and context.
-      await this.retire(target.id, { clearAcpSession: false });
-      const current = this.deps.store.get(target.id);
-      if (!current) return { ok: false, error: "Target session disappeared while reloading effort." };
-      ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
-      runtimeReloaded = true;
-    } else {
-      const current = this.deps.store.get(target.id) ?? target;
-      ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
-      if (modelChanged) {
-        const selection = this.deps.modelCatalog.resolve(
-          { agentId: nextAgentId, location },
-          { model: nextModel, effort: desiredEffort }
-        );
-        await runtime.setModel(selection.raw.model, { effort: selection.raw.effort }).catch(rethrow);
+    try {
+      if (reset.sessionReset) {
+        const forged = await this.forgeFreshSession(target.id, `configuration requires ${reset.resetReason}`);
+        runtime = forged.runtime;
+        newSessionId = runtime.getSessionInfo()?.sessionId;
+      } else if (
+        modelChanged && (catalogModel?.applicationMode ?? "reload") === "reload"
+      ) {
+        await this.retire(target.id, { clearAcpSession: false });
+        const current = this.deps.store.get(target.id);
+        if (!current) return { ok: false, error: "Target session disappeared while reloading model." };
+        ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
+        runtimeReloaded = true;
+      } else if (
+        plannedChanges.effort.changed &&
+        (!catalogModel || effortMechanism === "meta" ||
+          effortMechanism === "spawnArgs" ||
+          desiredEffort === undefined)
+      ) {
+        // Meta/spawn effort is consumed while creating or loading the runtime,
+        // not via set_config_option. `auto` likewise requires a reload to remove
+        // a previously-live config option. Preserve the ACP session and context.
+        await this.retire(target.id, { clearAcpSession: false });
+        const current = this.deps.store.get(target.id);
+        if (!current) return { ok: false, error: "Target session disappeared while reloading effort." };
+        ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
+        runtimeReloaded = true;
+      } else {
+        const current = this.deps.store.get(target.id) ?? target;
+        ({ runtime, replacedMissing } = await this.startOrReplaceMissing(current));
+        if (modelChanged) {
+          const selection = this.deps.modelCatalog.resolve(
+            { agentId: nextAgentId, location },
+            { model: nextModel, effort: desiredEffort }
+          );
+          await runtime.setModel(selection.raw.model, { effort: selection.raw.effort }).catch(rethrow);
+        }
       }
+    } catch (error) {
+      // The running agent keeps its speed, so the saved one must too. A reset session takes the saved one.
+      if (fastModeChanged && profile.fastMode?.applicationMode === "live" && !reset.sessionReset) {
+        const unsaved = this.restoreFastMode(target, before.fastMode.value, actor);
+        if (unsaved) throw new Error(`${error instanceof Error ? error.message : String(error)}; Fast rollback failed: ${unsaved}`, { cause: error });
+      }
+      throw error;
     }
 
     if (replacedMissing) warnings.push(missingNotice);

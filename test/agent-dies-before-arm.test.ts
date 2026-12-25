@@ -111,7 +111,7 @@ async function host(dies: (arm: number) => boolean,
     const record = h.store.get(h.record.id)!;
     h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record), model }) });
   }
-  async function start(kind: Kind) {
+  async function start(kind: Kind, own: { cwd?: string; model?: string } = {}) {
     if (kind === "typed") {
       void (orch.handleIncomingMessage({ messageId: "1480-typed", channel, authorId: "fixture-user",
         authorName: "Fixture", authorIsBot: false, text: "ORIGINAL-WORK" } as any) as Promise<void>).catch(() => {});
@@ -119,7 +119,7 @@ async function host(dies: (arm: number) => boolean,
     }
     await enqueueDispatchSpec(h.root, { id: "1480-dispatch", target: h.record.channelRef, prompt: "ORIGINAL-WORK",
       session: kind === "isolated" ? "isolated" : "live", kind: "handoff", stream: false,
-      createdUtc: new Date().toISOString() }, h.store.turnAttempts);
+      createdUtc: new Date().toISOString(), ...own }, h.store.turnAttempts);
     await watcher.start({ waitForInitialDispatches: false });
     return "1480-dispatch";
   }
@@ -287,6 +287,19 @@ describe("a schedule whose agent dies", () => {
   }, 60_000);
 });
 
+it("continues an isolated dispatch in its own folder and on its own model", async () => {
+  const t = await host(() => false);
+  const cwd = await t.ownFolder();
+  const id = await t.start("isolated", { cwd, model: "fast" });
+  await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
+  await t.killAgent();
+  await t.h.releasePrompt();
+  await t.completed(id);
+  expect((await t.prompts())[1]).toMatch(/^continue\b/);
+  expect((await t.sent("session/load")).map(row => row.params.cwd)).toEqual([cwd]);
+  expect(t.attempt(id)?.spec).toMatchObject({ cwd, model: "fast" });
+}, 60_000);
+
 describe("a schedule that loses its agent after the thread's model changed", () => {
   it.each([["isolated", undefined], ["isolated", "fast"], ["live", undefined], ["live", "fast"]] as const)(
     "carries on (%s, own model %s)", async (mode, model) => {
@@ -322,3 +335,30 @@ it("retries a restarted schedule whose thread lookup failed for a moment", async
   await t.completed(id);
   expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
 }, 60_000);
+
+describe("an isolated dispatch that loses its agent after the thread's model changed", () => {
+  it.each([undefined, "fast"])("is continued (own model %s)", async model => {
+    const t = await host(() => false);
+    const parked = vi.spyOn(t.orch as any, "notifyParkedTurn");
+    const id = await t.start("isolated", model ? { model } : {});
+    await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
+    t.changeModel("slow");
+    await t.killAgent();
+    await t.h.releasePrompt();
+    await t.completed(id);
+    expect((await t.prompts())[1]).toMatch(/^continue\b/);
+    expect((await t.models()).at(-1)).toBe(model ?? "slow");
+    expect(parked).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it.each([undefined, "fast"])("is sent if the agent died first (own model %s)", async model => {
+    const t = await host(arm => arm === 1, { beforeDeath: () => t.changeModel("slow") });
+    const parked = vi.spyOn(t.orch as any, "notifyParkedTurn");
+    await t.h.releasePrompt();
+    const id = await t.start("isolated", model ? { model } : {});
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+    expect((await t.models()).at(-1)).toBe(model ?? "slow");
+    expect(parked).not.toHaveBeenCalled();
+  }, 60_000);
+});

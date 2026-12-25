@@ -1042,6 +1042,8 @@ export class Orchestrator {
   private readonly restartOwed = new Map<string, number>();
   /** Ends a restart delay early, by queue channel. */
   private readonly restartWaits = new Map<string, () => void>();
+  /** Dispatches continued after a lost agent or bridge: they may take a new model or effort. */
+  private readonly lostDispatches = new Set<string>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
   private resumeLookupRetries?: Map<string, { generation: number; nextCheck: number; expiresAt: number; running?: boolean }>;
@@ -10948,7 +10950,8 @@ export class Orchestrator {
       const batched = spec.kind === "report_back" && effectiveSession === "live" && !isResume && queueFence?.isLast?.()
         ? this.dispatchWatcher?.batchReportBacks(spec) : undefined;
       this.store.turnAttempts.registerOwner(this.attemptBoot);
-      const attempt = this.store.turnAttempts.claim(spec, identity, this.attemptBoot, "dispatch", operatorResume);
+      const attempt = this.store.turnAttempts.claim(spec, identity, this.attemptBoot, "dispatch", operatorResume,
+        this.lostDispatches.has(spec.id));
       unstartedClaim = attempt;
       await this.refreshDispatchChoice(spec);
       let outcomeOwned = false;
@@ -11987,7 +11990,7 @@ export class Orchestrator {
         // already acted on, so comparing it here only adds drift.
       });
       attemptStore.registerOwner(this.attemptBoot);
-      attempt = attemptStore.claim(spec, identity, this.attemptBoot);
+      attempt = attemptStore.claim(spec, identity, this.attemptBoot, "dispatch", false, this.lostDispatches.has(spec.id));
       lifecycle = {
         isCurrent: () =>
           !this.restartCutoff && Boolean(attempt && attemptStore.isCurrent(attempt)),
@@ -16435,6 +16438,7 @@ export class Orchestrator {
       if (this.adoptedTurns.get(queueRef) === spec.id) this.adoptedTurns.delete(queueRef);
     }
     this.assertQueueFence(fence);
+    this.lostDispatches.add(spec.id);
     const resume = this.store.turnAttempts.get(spec.id)!.promptStarted;
     // Live follows the thread's settings, as any continuation does. Isolated keeps its preset.
     return this.dispatchInjectTurnWithEvidence({ ...spec, resume }, !!fence, fence, awaitFinalCard);
@@ -17276,6 +17280,7 @@ export class Orchestrator {
     if (hold && !(await hold && this.store.turnAttempts.get(attempt.id)?.state === "suspended")) return;
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
+    this.lostDispatches.add(attempt.id);
     const message = await this.resumeTurnManually(attempt.id, queueFence, true);
     this.logger.info({ attempt: attempt.id, message }, "lost remote turn continuation requested");
     if (/^(Cannot resume|No interrupted)/.test(message) && attempt.spec?.target) {
@@ -18347,7 +18352,8 @@ export class Orchestrator {
 
   /** Operator-initiated resume from `/seam workflows` — bypasses max-age
    *  and the auto-resume flag (the operator clicked Resume).
-   *  `continuing` is Seam continuing a run by itself: a schedule then keeps its own settings. */
+   *  `continuing` is Seam continuing a run by itself: a schedule or isolated dispatch then keeps
+   *  its own settings. */
   async resumeTurnManually(id: string, queueFence?: ChannelQueueFence, continuing = false): Promise<string> {
     const delegated = this.store.turnAttempts.get(id);
     if (delegated?.state === "suspended" && delegated.remoteRecovery) {
@@ -18387,15 +18393,17 @@ export class Orchestrator {
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
     const spec = stale.find((s) => s.id === id);
     if (spec) {
+      // A live dispatch runs under the thread's settings either way.
+      const asOperator = !continuing || (spec.session === "live" && !spec.preset && !spec.agentId);
       if (queueFence) {
         const refusal = await this.dispatchContinuationRefusal(spec);
         if (refusal) return `Cannot resume \`${id}\` — ${refusal}.`;
-        const admitted = await this.dispatchWatcher?.requeueStale(id, true,
+        const admitted = await this.dispatchWatcher?.requeueStale(id, asOperator,
           (spec, operatorResume) => this.dispatchInjectTurn(spec, operatorResume, queueFence));
         return admitted ? `Continuation requested for dispatch \`${id}\`; ownership and session/load checks still apply.`
           : `Cannot resume \`${id}\` — the suspended execution could not be authorized for continuation.`;
       }
-      const refusal = await this.requestDispatchContinuation(spec, true);
+      const refusal = await this.requestDispatchContinuation(spec, asOperator);
       return refusal
         ? `Cannot resume \`${id}\` — ${refusal}.`
         : `▶️ Continuation requested for dispatch \`${id}\`; ownership and session/load checks still apply.`;

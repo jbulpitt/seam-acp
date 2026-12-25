@@ -2,6 +2,7 @@
  *  Real router, sessiond and adapter-child; the provider is a fixture. */
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
@@ -13,8 +14,10 @@ afterAll(async () => { await executables?.close(); });
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0)) await close(); });
 
-async function running() {
-  const h = await savedSessionHost({ ...executables });
+const slowExitAgent = fileURLToPath(new URL("./fixtures/slow-exit-acp-agent.mjs", import.meta.url));
+
+async function running(options: { agentFixture?: string } = {}) {
+  const h = await savedSessionHost({ ...executables, ...options });
   cleanups.push(() => h.close());
   const runtime = await h.makeRouter().getOrStartRuntime(h.record);
   const child = (runtime as any).child;
@@ -31,6 +34,18 @@ describe("disposing a bridge-hosted runtime", () => {
     expect(await runtime.disposeWithOutcome()).toBe("sigterm");
 
     expect(exit).not.toHaveBeenCalled();
+  });
+
+  it("returns only once a slow agent's process is gone", async () => {
+    const { h, runtime } = await running({ agentFixture: slowExitAgent });
+    const pid = Number((await fs.readFile(path.join(h.root, "agent.pids"), "utf8")).trim().split("\n").at(-1));
+    const started = Date.now();
+
+    // "sigterm": the bridge said it was gone before the 3s limit.
+    expect(await runtime.disposeWithOutcome()).toBe("sigterm");
+
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1_500);
+    expect(() => process.kill(pid, 0)).toThrow("ESRCH");
   });
 
   it("still waits out the limit when the bridge can't answer", async () => {

@@ -201,6 +201,19 @@ describe("live-turn status and answer delivery", () => {
     expect(h.messages).toEqual([ANSWER]);
   });
 
+  it("does not auto-compact an agy-acp thread, which has no transcript", async () => {
+    const h = setup("fast", undefined, "google-chat", "agy-acp", "unknown");
+    const compact = vi.spyOn(h.orch as any, "runAgyAutoCompact").mockResolvedValue(undefined);
+    h.prompt.mockImplementationOnce(async () => {
+      await h.feed({ sessionUpdate: "usage_update", used: 120_000, size: 128_000 } as SessionUpdate);
+      await h.feed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: ANSWER } });
+      return { stopReason: "end_turn" };
+    });
+    await h.run();
+    expect(compact).not.toHaveBeenCalled();
+    expect(h.messages).toEqual([ANSWER]);
+  });
+
   it.each([
     { name: "missing host metadata", agentId: "agy", harness: "unknown" },
     { name: "a Google Cloud agent", agentId: "agy-vertex-school", harness: "agy" },

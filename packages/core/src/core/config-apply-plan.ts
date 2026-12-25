@@ -6,8 +6,9 @@ import type { SessionStore } from "./session-store.js";
 import { normalizeRole, type SessionRouter } from "./session-router.js";
 import type { BridgeHub } from "./bridge-hub.js";
 import type { ModelCatalogService } from "./model-catalog/service.js";
+import type { CatalogModel } from "@seam/adapters";
 import type { ThreadSessionControlDeps } from "./runtime-transition.js";
-import { RuntimeTransition, type RuntimeSettingsDeps } from "./runtime-transition.js";
+import { RuntimeTransition, normalizeStoredEffort, type RuntimeSettingsDeps } from "./runtime-transition.js";
 import { type ConfigMutationService, type ConfigMutationInput, type ConfigProposal, type MutationActor, type ConfigMutationTier, type ProposedField, type ChannelPresetChanges, type ThreadPresetChanges } from "./config-mutation.js";
 import { configTarget, configOverrideFields, CONFIG_DEFAULT_FIELDS, type ConfigDefaultField, type OverrideCounts } from "./config-target.js";
 import { parseStatusCardStyle, parseSimpleCardGif, type SessionRecord, type SessionConfigState, type PermissionPolicyMode, type StatusCardStyle, type Preset } from "./types.js";
@@ -542,6 +543,23 @@ export class ConfigApplyPlan {
     return null;
   }
 
+  /** The model's own list decides; callers pass unknown models through. */
+  private unsupportedEffort(agentId: string, model: CatalogModel, effort: string): string | undefined {
+    const choices = model.effort.choices.map((choice) => choice.id);
+    if (choices.includes(effort)) return undefined;
+    return `Effort \`${effort}\` is not supported by \`${agentId}/${model.id}\`. ` +
+      `Choose ${choices.map((value) => `\`${value}\``).join(", ")}.`;
+  }
+
+  /** Refuses a save whose effort the model left in use by presets cannot run. */
+  private effortInUseError(effective: ReturnType<SessionRouter["describeConfig"]>,
+    effort = effective.effort.value): string | undefined {
+    const { agent, location, model } = effective;
+    const inUse = this.modelCatalog.model({ agentId: agent.value, location: location.value }, model.value);
+    const error = inUse && effort ? this.unsupportedEffort(agent.value, inUse, effort) : undefined;
+    return error && `${error} \`${inUse!.id}\` is the model that would be in use, from the ${model.source}. Nothing was saved.`;
+  }
+
   /** Names the preset overriding a model or effort just saved through JSON. */
   private hiddenJsonSettingsNote(json: string, saved: SessionConfigState,
     effective: ReturnType<SessionRouter["describeConfig"]>): string {
@@ -590,7 +608,8 @@ export class ConfigApplyPlan {
       let permission: PermissionPolicyMode | undefined;
       for (const field of supplied) {
         if (field === "queue-mode") continue;
-        const value = values[field]!.trim();
+        // Effort levels are lowercase; model ids keep the case typed.
+        const value = field === "effort" ? values[field]!.trim().toLowerCase() : values[field]!.trim();
         const clear = value === "inherit" || value === "__inherit__" || (["effort", "card", "gif"].includes(field) && value === "default") || (field === "role" && value === "auto");
         if (field === "agent") {
           const parsed = requestedAgent;
@@ -648,6 +667,10 @@ export class ConfigApplyPlan {
           message: `Invalid catalog selection: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
+      // A preset can keep another model in use under the saved effort.
+      const refusal = this.effortInUseError(
+        this.router.describeConfig({ ...record, configJson: this.store.writeConfig(cfg) }));
+      if (refusal) return { ok: false, message: refusal };
       return { ok: true, prepared: { kind: "json", cfg } };
     }
 
@@ -712,20 +735,13 @@ export class ConfigApplyPlan {
           `\`${nextAgentId}@${nextLocation}\`; refresh the catalog and retry.`,
       };
     }
-    const effortChoices = catalogModel.effort.choices.map((choice) => choice.id);
     const pinnedEffort = values.effort !== null
       ? (clearEffort ? catalogModel.effort.selectionDefault : requestedEffort)
       : (inheritSelection ? inherited.effort.value ?? undefined : catalogModel.id !== describedBefore.model.value || agentChanged
           ? catalogModel.effort.selectionDefault
           : undefined);
-    if (pinnedEffort && !effortChoices.includes(pinnedEffort)) {
-      return {
-        ok: false,
-        message:
-          `Effort \`${pinnedEffort}\` is not supported by \`${nextAgentId}/${catalogModel.id}\`. ` +
-          `Choose ${effortChoices.map((value) => `\`${value}\``).join(", ")}.`,
-      };
-    }
+    const effortError = pinnedEffort ? this.unsupportedEffort(nextAgentId, catalogModel, pinnedEffort) : undefined;
+    if (effortError) return { ok: false, message: effortError };
     let resolvedRepo: string | undefined;
     if (values.repo !== null) {
       const requestedRepo = values.repo?.trim();
@@ -803,6 +819,12 @@ export class ConfigApplyPlan {
           }
           this.persistConfig(current, cfg);
           current = this.store.get(record.id) ?? current;
+        }
+        // `inherit` can move the model out from under a saved effort.
+        if (changes.model !== undefined || changes.effort !== undefined) {
+          const refusal = this.effortInUseError(this.router.describeConfig(current),
+            normalizeStoredEffort(changes.effort ?? undefined));
+          if (refusal) throw new Error(refusal);
         }
         if (prepared.permission) await this.runtime.applyPermissionMode(current);
         await this.runtime.applySavedSelection(current, before, { keepSessionOnCwdChange: true });

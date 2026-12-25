@@ -1,6 +1,8 @@
 // A restarted controller has nothing attached to the slots its predecessor left.
 import { afterAll, expect, it, vi } from "vitest";
 import { MessageFlags } from "discord.js";
+import { pino } from "pino";
+import { attachCompactedSession } from "../packages/core/src/core/session-actions.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 
@@ -63,6 +65,19 @@ it("a change that keeps the conversation stops an idle one too", async () => {
     await f.router.invalidate(f.h.record.id, { clearAcpSession: false });
     expect(await f.alive()).toBe(false);
     expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("attaching a compacted conversation stops the slot on the one it replaces", async () => {
+  const f = await restarted();
+  try {
+    const outcome = await attachCompactedSession({ store: f.h.store, router: f.router, logger: pino({ level: "silent" }) }, {
+      record: f.h.store.get(f.h.record.id)!, sourceId: SAVED_SESSION, newId: "compacted-conversation",
+      observedAtStart: SAVED_SESSION, intent: "attach",
+    });
+    expect(outcome.attached).toBe(true);
+    expect(await f.alive()).toBe(false);
+    expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe("compacted-conversation");
   } finally { await f.close(); }
 }, 35_000);
 

@@ -6061,11 +6061,12 @@ export class Orchestrator {
       ...(described.effort.value ? { effort: described.effort.value } : {}),
       summary: built.seed,
     });
+    const acOldId = record.acpSessionId;
     record.acpSessionId = acNewId; // keep the in-memory record in sync (see getOrStartRuntime)
     this.store.upsert({ ...record, updatedUtc: new Date().toISOString() }, {
       source: "Orchestrator.runAgyAutoCompact", cause: "attach auto-compacted provider session",
     });
-    await this.router.invalidate(record.id, { clearAcpSession: false });
+    await this.router.invalidate(record.id, { clearAcpSession: false, outgoingSessionId: acOldId });
 
     const elapsedSec = Math.round((Date.now() - compactStartedAt) / 1000);
     const summaryText = built.seed;

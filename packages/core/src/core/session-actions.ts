@@ -107,7 +107,7 @@ export async function attachCompactedSession(
       source: "attachCompactedSession", cause: plan.reason,
     })) {
       outcome = { attached: true, reason: plan.reason };
-      await router.invalidate(record.id, { clearAcpSession: false });
+      await router.invalidate(record.id, { clearAcpSession: false, outgoingSessionId: plan.expect });
     } else {
       outcome = { attached: false, reason: "rebound-elsewhere" };
     }

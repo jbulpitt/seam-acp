@@ -145,6 +145,8 @@ export type SessionInvalidationOptions = {
   operatorIntent?: "replace-session";
   /** A person's switch or folder change: stop a slot nothing is attached to even mid-turn. */
   stopUnattached?: boolean;
+  /** The conversation being left, when the thread already names the new one. */
+  outgoingSessionId?: string;
 } & ({ clearAcpSession: true; bindingChange: SessionBindingChange }
   | { clearAcpSession?: false; bindingChange?: never });
 
@@ -1220,8 +1222,9 @@ export class SessionRouter {
         ).catch(() => {});
       }
       await this.retireRuntime(sessionId, rt, "invalidate");
-    } else if (outgoing?.acpSessionId && this.unattached) {
-      await this.retireUnattached(this.unattached, outgoing,
+    } else if (outgoing && this.unattached) {
+      const leaving = opts?.outgoingSessionId ?? outgoing.acpSessionId;
+      if (leaving) await this.retireUnattached(this.unattached, { ...outgoing, acpSessionId: leaving },
         opts?.operatorIntent === "replace-session" || opts?.stopUnattached === true);
     }
     if (opts?.clearAcpSession) {

@@ -299,6 +299,8 @@ export class RuntimeTransition {
       agent: selection.agent, model: selection.model, effort: selection.effort || null,
     }, actor);
     if (!applied.ok) throw new Error(applied.error);
+    // While the thread still names the old conversation, so its running turn is found.
+    await this.router.reattachBusy?.(target.id);
     const current = this.deps.store.get(target.id) ?? target;
     this.deps.store.upsert({ ...current, acpSessionId: selection.acpSessionId, updatedUtc: new Date().toISOString() }, {
       source: "RuntimeTransition.adoptMigratedSession", cause: "attach migrated provider session",
@@ -307,7 +309,8 @@ export class RuntimeTransition {
     const migrated = this.deps.router.describeConfig(target);
     // D10: retire the source only after its prompt; load the seeded target next.
     await this.router.transitionWhenIdle(target.id, async keepSessionOnCwdChange => {
-      await this.retire(target.id, { clearAcpSession: false, clearStartFailure: true });
+      await this.retire(target.id, { clearAcpSession: false, clearStartFailure: true,
+        outgoingSessionId: current.acpSessionId });
       await this.router.applySavedRuntimeSelection(this.deps.store.get(target.id) ?? target, migrated, keepSessionOnCwdChange);
     }, { replacePending: true });
     await this.deps.identityCommitted?.(target.id);

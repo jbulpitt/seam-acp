@@ -14041,6 +14041,12 @@ export class Orchestrator {
             }
             // Its agent died mid-turn and the bridge recovery now owns it.
             if (done.remoteRecovery) return;
+            // Whoever parked it, such as a restart inside this run, recorded why.
+            if (done.stalledReason) {
+              this.patchScheduledStatus(id, `retained: ${done.stalledReason}`);
+              await this.notifyParkedTurn(done);
+              return;
+            }
             throw DispatchSuspendedError.defect(done.id,
               "the scheduled turn returned without settling its attempt");
           }

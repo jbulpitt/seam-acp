@@ -39,10 +39,13 @@ async function host(dies: (arm: number) => boolean,
 
   const killAgent = async () => {
     const pid = Number((await fs.readFile(`${h.root}/agent.pids`, "utf8")).trim().split("\n").at(-1));
+    const alive = async () => (await h.client.listSlots()).health
+      .filter(row => row.exitCode === undefined && row.signal === undefined).map(row => row.slot);
+    const doomed = await alive();
     process.kill(pid, "SIGKILL");
-    // Until sessiond has recorded the exit.
-    await vi.waitFor(async () => expect((await h.client.listSlots()).health
-      .some(row => row.exitCode === undefined && row.signal === undefined)).toBe(false), { timeout: 10_000 });
+    // Until sessiond has recorded the exit. Its replacement may already be running.
+    await vi.waitFor(async () => expect((await alive()).filter(slot => doomed.includes(slot))).toEqual([]),
+      { timeout: 10_000 });
   };
   const slots = h.slots as any;
   const arm = slots.armRecovery.bind(slots);

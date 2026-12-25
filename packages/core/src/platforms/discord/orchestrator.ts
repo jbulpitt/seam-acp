@@ -4747,6 +4747,8 @@ export class Orchestrator {
             // A corrected window can clear an earlier conservative estimate.
             agyAutoCompactNeeded =
               this.config.AGY_AUTO_COMPACT_THRESHOLD > 0 &&
+              // agy-acp has no transcript to compact from.
+              described.agent.value !== "agy-acp" &&
               (described.agent.value.startsWith("agy") || this.router.getProfile(described.agent.value, described.location.value)?.harness === "agy") &&
               used / size >= this.config.AGY_AUTO_COMPACT_THRESHOLD;
             void refresh();
@@ -16878,7 +16880,7 @@ export class Orchestrator {
           this.continueLostRemoteTurn(attempt, "the slot exited without a result");
         }
         finishAdoption();
-      }));
+      }).catch(err => this.logger.warn({ err, attempt: attempt.id }, "remote recovery exit handling failed")));
     });
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot,
       phase: snapshot.recovery.phase, retry: snapshot.recovery.retry },
@@ -17904,8 +17906,9 @@ export class Orchestrator {
     let file: MessageRef | undefined;
     // Discord parts can look alike, so each message counts for one of them.
     const forms = parts.map(part => this.postedForm(part.payload, attempt.spec));
-    const keys = forms.map(form => JSON.stringify([form.text?.trim(), form.file?.size, String(form.file?.name),
-      form.panel?.title, form.panel?.description]));
+    // Emoji by name only: an unusable one is stored that way, so its twin has to claim too.
+    const keys = forms.map(form => JSON.stringify([form.text?.trim().replace(/<a?:(\w+):\d+>/g, ":$1:"),
+      form.file?.size, String(form.file?.name), form.panel?.title, form.panel?.description]));
     const claimed = new Set<string>();
     const unposted = new Set<string>();
     for (const [index, part] of parts.entries()) {

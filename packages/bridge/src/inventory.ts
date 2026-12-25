@@ -13,6 +13,7 @@ import {
   standingAgyPinKeys,
   describeProvenanceMode,
   makeAgyProfile,
+  makeAgyAcpProfile,
   makeClaudeProfile,
   makeCodexProfile,
   makeCopilotProfile,
@@ -252,6 +253,17 @@ export function loadHostAdapters(
       },
     });
   }
+  const makeAgyRuntime = () => {
+    const shared = {
+      credentialScope: env.AGY_CREDENTIAL_SCOPE ?? "antigravity-oauth:default",
+      cwd: options.cwd ?? process.cwd(),
+      baseEnv: env,
+    };
+    return agyUnpinned
+      ? makeAgyUnpinnedRuntime(shared)
+      : makeAgyNativeRuntime({ ...shared, executable: agyNativeBin!, runtimeRoot: agyRuntimeRoot!,
+          version: agyVersion!, sha256: agySha256! });
+  };
   const factories: Array<{
     id: string;
     bin: string;
@@ -322,25 +334,17 @@ export function loadHostAdapters(
       bin: agyUnpinned ? "agy" : agyNativeBin!,
       strict: true,
       make: () => makeAgyProfile({
-        runtime: agyUnpinned
-          ? makeAgyUnpinnedRuntime({
-              credentialScope: env.AGY_CREDENTIAL_SCOPE ?? "antigravity-oauth:default",
-              cwd: options.cwd ?? process.cwd(),
-              baseEnv: env,
-            })
-          : makeAgyNativeRuntime({
-              executable: agyNativeBin!,
-              runtimeRoot: agyRuntimeRoot!,
-              version: agyVersion!,
-              sha256: agySha256!,
-              credentialScope: env.AGY_CREDENTIAL_SCOPE ?? "antigravity-oauth:default",
-              cwd: options.cwd ?? process.cwd(),
-              baseEnv: env,
-            }),
+        runtime: makeAgyRuntime(),
         defaultModel: agyDefaultModel!,
         staticModels: agyModels,
         printTimeoutSeconds: options.turnTimeoutSeconds,
       }),
+    }] : []),
+    // #1098 pilot: agy's own ACP server, only where the host asks for it.
+    ...(agyLoadable && env.AGY_ACP_ENABLED === "true" ? [{
+      id: "agy-acp",
+      bin: agyUnpinned ? "agy" : agyNativeBin!,
+      make: () => makeAgyAcpProfile({ runtime: makeAgyRuntime(), defaultModel: agyDefaultModel! }),
     }] : []),
     {
       id: "codex",
@@ -438,6 +442,7 @@ export function inventoryFromAdapters(
     [env.CLAUDE_VERTEX_AGENT_ID?.trim() || "claude-vertex"]: env.CLAUDE_CLI_PATH?.trim() || "claude-agent-acp",
   };
   const rows: HelloAgentInventory[] = [];
+  bins["agy-acp"] = bins.agy!;
   for (const [id, adapter] of adapters) {
     const bin = bins[id] ?? (adapter.harness === "agy" ? bins.agy! : id);
     let installed = commandExists(bin);

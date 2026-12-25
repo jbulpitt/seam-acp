@@ -39,6 +39,8 @@ export interface AgyNativeSpawnOptions {
   /** R5: own the LS/tool descendants as well as the CLI during teardown. */
   detached?: boolean;
   mcpHome?: string;
+  /** Settings added on top of the approved environment. */
+  env?: Record<string, string>;
   stdio: readonly [
     "pipe" | "ignore" | "inherit",
     "pipe" | "ignore" | "inherit",
@@ -544,6 +546,7 @@ export class AgyNativeRuntime implements AgyLaunchRuntime {
       env.HOME = home;
       delete env.USERPROFILE;
     }
+    Object.assign(env, options.env);
     if (!Array.isArray(options.stdio) || options.stdio.length !== 3) {
       throw new Error("native AGY descriptor-bound launch requires exactly three stdio entries");
     }

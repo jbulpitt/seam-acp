@@ -22,7 +22,9 @@ export interface AdapterChildBootstrap {
 
 export interface AdapterChildResume {
   initialize: unknown;
-  load: { sessionId: string; cwd: unknown; mcpServers: unknown };
+  load: { sessionId: string; cwd: unknown; mcpServers: unknown; _meta?: unknown };
+  /** Acknowledged `session/set_config_option` params, reapplied in order after load. */
+  settings?: Array<{ configId: string; [key: string]: unknown }>;
   /** The acknowledged Codex mode, reapplied after load. */
   modeId?: string;
   recovery: {

@@ -526,8 +526,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       if (update?.sessionUpdate === "user_message_chunk") {
         const text = record(update.content)?.text;
         const interrupted = typeof text === "string" && !!state.promptHash && isPrompt(text, state.promptHash);
-        // The last match wins. Unless the prompt is found, only what follows the last
-        // prompt is kept, so earlier turns cannot get in.
+        // The last match wins. Without one, only what follows the last replayed prompt is
+        // kept; that is an earlier turn's if the interrupted prompt was not replayed.
         if (interrupted || state.replayed !== "interrupted") {
           state.text = "";
           state.toolCalled = false;

@@ -3108,7 +3108,7 @@ export class Orchestrator {
           // exists, the clock is this task's start so a hung boot still ends.
           lastActivityAt: () => {
             if (recovery) return recovery.lastActivityAt();
-            if (this.restartWaits.has(channelId)) return startedAt = Date.now();
+            if (this.restartWaits?.has(channelId)) return startedAt = Date.now();
             // An offline host is a reconnect wait, not a silent provider.
             for (const phase of this.dispatchAcquisitions) {
               const attempt = this.store.turnAttempts.get(phase.dispatchId);

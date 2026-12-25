@@ -258,6 +258,20 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
     runtime: () => runtime };
 }
 
+it("logs a slot exit that is handled after the store closed (#1462)", async () => {
+  const h = await setup();
+  await drain();
+  const warn = vi.spyOn((h.orch as any).logger, "warn");
+
+  h.exit();
+  h.store.close();
+  await drain();
+
+  expect(warn).toHaveBeenCalledWith({ attempt: "inbound-1",
+    err: expect.objectContaining({ message: "The database connection is not open" }) },
+  "remote recovery exit handling failed");
+});
+
 describe("adoption preserves recorded stream delivery", () => {
   it.each(["inbound", "schedule", "dispatch"] as const)("does not resend the pre-restart %s final", async source => {
     const h = await setup(source, "full", { stream: { texts: ["SEAM880_FINAL"], delivered: 1 } });

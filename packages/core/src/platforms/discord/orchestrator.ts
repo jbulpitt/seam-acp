@@ -16877,7 +16877,7 @@ export class Orchestrator {
           this.continueLostRemoteTurn(attempt, "the slot exited without a result");
         }
         finishAdoption();
-      }));
+      }).catch(err => this.logger.warn({ err, attempt: attempt.id }, "remote recovery exit handling failed")));
     });
     this.logger.info({ attempt: attempt.id, location: binding.location, slot: binding.slot,
       phase: snapshot.recovery.phase, retry: snapshot.recovery.retry },

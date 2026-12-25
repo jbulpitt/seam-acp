@@ -19,7 +19,8 @@ import type {
 
 export interface SupervisedBridgeFrame {
   seq: number;
-  type: "data" | "stderr" | "recovery" | "recovery_result" | "session" | "exit";
+  /** "killed": a child the controller stopped is gone. Not "exit", which means it stopped by itself. */
+  type: "data" | "stderr" | "recovery" | "recovery_result" | "session" | "exit" | "killed";
   data?: string;
   recovery?: RemoteRecoverySnapshot;
   recoveryResult?: RemoteRecoveryResult;
@@ -120,6 +121,8 @@ export class SupervisedSlots {
     timer: NodeJS.Timeout;
   }>();
   private readonly undeliverable = new Map<number, string>();
+  /** Slots being killed whose child has not been seen to exit. */
+  private readonly killing = new Set<number>();
   private readonly adapterChildPath: string;
 
   constructor(private readonly options: SupervisedSlotsOptions) {
@@ -369,8 +372,15 @@ export class SupervisedSlots {
 
   async kill(slot: number): Promise<void> {
     await this.serial(slot, async () => {
+      // Marked first: the exit can arrive before the reply.
+      this.killing.add(slot);
       try {
-        await this.options.client.kill({ slot });
+        const reply = await this.options.client.kill({ slot });
+        if (reply.alreadyDead && this.killing.delete(slot)) this.options.onFrame({ slot, seq: 0, type: "killed" });
+      } catch (error) {
+        // Nothing was stopped, so a later exit is the child's own.
+        this.killing.delete(slot);
+        throw error;
       } finally {
         const binding = this.bindings.get(slot);
         if (binding) { binding.dead = true; binding.mode = "idle"; }
@@ -509,6 +519,10 @@ export class SupervisedSlots {
       binding.dead = true;
       if (binding.exitSeen) return;
       binding.exitSeen = true;
+      if (this.killing.delete(slot)) {
+        this.options.onFrame({ slot, seq: frame.seq, type: "killed" });
+        return;
+      }
     }
     if (frame.type === "recovery" && frame.recovery) this.recoveries.set(slot, frame.recovery);
     if (frame.type === "session" && frame.session) this.sessions.set(slot, frame.session);

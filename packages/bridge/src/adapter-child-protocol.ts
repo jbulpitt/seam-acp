@@ -32,6 +32,8 @@ export interface AdapterChildResume {
     acpSessionId: string;
     continuation: string;
     originalRequestId: string | number;
+    /** Finds the turn's own prompt in the `session/load` replay; records before it lack it. */
+    promptHash?: string;
   };
 }
 

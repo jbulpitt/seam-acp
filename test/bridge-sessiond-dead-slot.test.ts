@@ -135,6 +135,25 @@ describe("#631 a killed slot has no recovery to adopt", () => {
   });
 });
 
+describe("a killed child is reported as killed, not as an exit", () => {
+  it.each([false, true])("once it is gone (already exited: %s)", async exited => {
+    const { socketPath, childPath } = await sessiond();
+    const only = await bridge(socketPath, childPath);
+    only.slots.configure(4, { agentId: "fixture" });
+    await expect(only.slots.writeInput(4, "one\n")).resolves.toBe(true);
+    if (exited) {
+      await only.slots.writeInput(4, "exit-now\n");
+      await until(() => only.frames.some((frame) => frame.slot === 4 && frame.type === "exit"), "the exit frame");
+    }
+    only.frames.length = 0;
+
+    await only.slots.kill(4);
+    await until(() => only.frames.some((frame) => frame.slot === 4 && frame.type === "killed"), "the killed frame");
+
+    expect(only.frames.filter((frame) => frame.type === "exit")).toEqual([]);
+  });
+});
+
 describe("#631 a restarted bridge recovers live slots' recovery records", () => {
   it.each([false, true])("inventory stays read-only; explicit rebind can query an idle child (rebound=%s)", async rebound => {
     const { server, socketPath, childPath } = await sessiond(`

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   remoteRung1KindBackoff,
   remoteRung1Budget,
@@ -45,6 +45,12 @@ interface ArmedRecovery {
   terminal: boolean;
   resultLimitExceeded: boolean;
   inputObserved: boolean;
+  /** A hash of the first text block of the prompt that started this turn. */
+  promptHash?: string;
+  /** An earlier agent process had this turn; what it is sent now is the continuation. */
+  resumed: boolean;
+  /** The load replay has shown a prompt, or the interrupted one itself. */
+  replayed?: "prompt" | "interrupted";
   /** A prompt may have gone to the agent. */
   promptMayBeWritten: boolean;
   replyGate?: CodexReplyGate;
@@ -96,6 +102,23 @@ function textChunk(message: JsonRpcRecord, sessionId: string): string | undefine
     : undefined;
 }
 
+/** Recognises a prompt in a replay without keeping its text: its length and a hash. */
+function hashPrompt(text: string, length = text.trim().length): string {
+  return `${length}:${createHash("sha256").update(text.trim().slice(0, length)).digest("hex")}`;
+}
+
+/** Copilot replays a resource link on a new line in the same chunk as the prompt. */
+function isPrompt(replayed: string, hash: string): boolean {
+  const length = Number.parseInt(hash, 10);
+  const rest = replayed.trim().slice(length);
+  return (!rest || /^[^\S\n]*\n/.test(rest)) && hashPrompt(replayed, length) === hash;
+}
+
+function firstTextHash(blocks: unknown): string | undefined {
+  const text = Array.isArray(blocks) ? record(blocks.find(block => record(block)?.type === "text"))?.text : undefined;
+  return typeof text === "string" ? hashPrompt(text) : undefined;
+}
+
 /** Copilot marks what a subagent sends in its parent's session. */
 function fromCopilotSubagent(update: Record<string, unknown> | undefined): boolean {
   return !!record(record(update?._meta)?.["github.com/copilot"])?.agentId;
@@ -119,6 +142,21 @@ function toolBreak(state: ArmedRecovery, next: string): string {
   if (!state.toolCalled || !next) return "";
   state.toolCalled = false;
   return "\n\n".slice(/\n*$/.exec(state.text)![0].length + /^\n*/.exec(next)![0].length);
+}
+
+/** Adds reply text; returns the newlines put before it. */
+function appendReply(state: ArmedRecovery, text: string): string {
+  const gap = toolBreak(state, text);
+  if (state.text.length + gap.length + text.length <= MAX_RESULT_CHARS) state.text += gap + text;
+  else state.resultLimitExceeded = true;
+  return gap;
+}
+
+/** A subagent's tools run while the main agent is still writing. Claude and Copilot mark its calls. */
+function noteToolCall(state: ArmedRecovery, update: Record<string, unknown> | undefined): void {
+  if (update?.sessionUpdate === "tool_call" && state.text
+    && !record(record(update._meta)?.claudeCode)?.parentToolUseId
+    && !fromCopilotSubagent(update)) state.toolCalled = true;
 }
 
 function terminalFor(message: JsonRpcRecord, id: string | number | undefined): boolean {
@@ -294,6 +332,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       submissionId: unknown;
       acpSessionId: unknown;
       continuation: unknown;
+      /** From the resume record; older records have none. */
+      promptHash?: string;
     }, resumed = false): RemoteRecoverySnapshot {
       const policy = hooks.policyFor(slot);
       if (!policy) throw new Error("rung-1 recovery is not configured for this slot");
@@ -334,6 +374,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         resultLimitExceeded: false,
         inputObserved: false,
         promptMayBeWritten: resumed,
+        resumed,
+        ...(input.promptHash ? { promptHash: input.promptHash } : {}),
         ...(hooks.agentId === "codex" && !typedFailures.has(slot) ? { replyGate: new CodexReplyGate() } : {}),
         snapshot,
       };
@@ -368,6 +410,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         || (typeof message.id !== "string" && typeof message.id !== "number")) return;
       state.originalRequestId = message.id;
       state.activeRequestId = message.id;
+      if (!state.resumed) state.promptHash = firstTextHash(params.prompt);
       publish(slot, state, { phase: "executing", disposition: "none" });
     },
 
@@ -387,9 +430,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       const chunk = textChunk(message, state.acpSessionId);
       if (chunk !== undefined) {
         const text = state.replyGate ? state.replyGate.push(chunk) : chunk;
-        const gap = toolBreak(state, text);
-        if (state.text.length + gap.length + text.length <= MAX_RESULT_CHARS) state.text += gap + text;
-        else state.resultLimitExceeded = true;
+        const gap = appendReply(state, text);
         // Its own frame, so the agent's chunk reaches the controller unchanged.
         const before = gap ? textFrame(state.acpSessionId, gap) : "";
         if (state.replyGate) {
@@ -407,10 +448,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       const params = record(message.params);
       if (message.method === "session/update" && params?.sessionId === state.acpSessionId) {
         const update = record(params.update);
-        // A subagent's tools run while the main agent is still writing. Claude and Copilot mark its calls.
-        if (update?.sessionUpdate === "tool_call" && state.text
-          && !record(record(update._meta)?.claudeCode)?.parentToolUseId
-          && !fromCopilotSubagent(update)) state.toolCalled = true;
+        noteToolCall(state, update);
         progress(slot, state, params.update);
       }
 
@@ -474,6 +512,37 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       };
     },
 
+    /**
+     * `session/load` replays the whole conversation. The turn being resumed starts
+     * at its own prompt; a continuation or compaction summary after it is inside it.
+     */
+    observeReplay(slot: number, line: string): void {
+      const state = armed.get(slot);
+      const message = parseLine(line);
+      if (!state || state.terminal || !message) return;
+      const params = record(message.params);
+      if (message.method !== "session/update" || params?.sessionId !== state.acpSessionId) return;
+      const update = record(params.update);
+      if (update?.sessionUpdate === "user_message_chunk") {
+        const text = record(update.content)?.text;
+        const interrupted = typeof text === "string" && !!state.promptHash && isPrompt(text, state.promptHash);
+        // The last match wins. Without one, only what follows the last replayed prompt is
+        // kept; that is an earlier turn's if the interrupted prompt was not replayed.
+        if (interrupted || state.replayed !== "interrupted") {
+          state.text = "";
+          state.toolCalled = false;
+          state.resultLimitExceeded = false;
+          state.replayed = interrupted ? "interrupted" : "prompt";
+        }
+        return;
+      }
+      // With no prompt replayed there is no telling whose text this is.
+      if (!state.replayed || subagentText(message)) return;
+      const chunk = textChunk(message, state.acpSessionId);
+      if (chunk !== undefined) appendReply(state, chunk);
+      else noteToolCall(state, update);
+    },
+
     snapshot(slot: number): RemoteRecoverySnapshot | undefined {
       const value = armed.get(slot)?.snapshot;
       return value ? { ...value } : undefined;
@@ -499,6 +568,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       acpSessionId: string;
       continuation: string;
       originalRequestId: string | number;
+      promptHash?: string;
     } | undefined {
       const state = armed.get(slot);
       if (!state || state.terminal || state.originalRequestId === undefined) return undefined;
@@ -507,6 +577,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         acpSessionId: state.acpSessionId,
         continuation: state.continuation,
         originalRequestId: state.originalRequestId,
+        ...(state.promptHash ? { promptHash: state.promptHash } : {}),
       };
     },
 

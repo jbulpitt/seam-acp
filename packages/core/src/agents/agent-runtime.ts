@@ -418,6 +418,7 @@ export class AgentRuntime {
   private observedContextUsed?: number;
   private lastModelFallbackNotice?: string;
   private readonly pendingModelNotices: string[] = [];
+  private startNotice?: { message: string; sent: () => void };
   private readonly betweenTurns?: BetweenTurnsOutput;
   /** The turn this runtime is running, for whoever is waiting on it. */
   private turn?: object;
@@ -1564,6 +1565,12 @@ export class AgentRuntime {
     for (const message of this.pendingModelNotices.splice(0)) {
       await this.emit({ kind: "recovery", message });
     }
+    if (this.startNotice) {
+      const { message, sent } = this.startNotice;
+      this.startNotice = undefined;
+      await this.emit({ kind: "recovery", message });
+      sent();
+    }
 
     const prompt: Array<import("@agentclientprotocol/sdk").ContentBlock> = [];
     if (text) prompt.push({ type: "text", text });
@@ -2053,6 +2060,11 @@ export class AgentRuntime {
     this.pendingModelNotices.push(notice);
   }
 
+  /** Delivered with the next prompt; `sent` runs once it has been. */
+  queueStartNotice(message: string, sent: () => void): void {
+    this.startNotice = { message, sent };
+  }
+
   private queueRejectedModelNotice(modelId: string, error: unknown): void {
     const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
     const codeDetail = typeof code === "number" || typeof code === "string" ? ` (code ${code})` : "";
@@ -2520,9 +2532,16 @@ export class AgentRuntime {
       } catch {
         /* ignore */
       }
-      const exitPromise = new Promise((resolve) => {
-        child.once("exit", resolve);
-        child.once("error", resolve);
+      const exited = child.exitCode != null || child.signalCode != null;
+      // A bridge slot reports a stop asked for here as "killed", not as an exit,
+      // so nothing that watches for a crash hears it.
+      let killed = false;
+      let unwatch: (() => void) | undefined;
+      const exitPromise = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        child.once("error", () => resolve());
+        unwatch = (child as { onKilled?: (done: () => void) => () => void })
+          .onKilled?.(() => { killed = true; resolve(); });
       });
 
       // Production children are bridge slots; the bridge's sessiond owns the
@@ -2535,18 +2554,23 @@ export class AgentRuntime {
       }
 
       // Wait up to 3 seconds for graceful exit
-      await Promise.race([
-        exitPromise,
-        new Promise((resolve) => setTimeout(resolve, 3000))
-      ]);
+      let limit: ReturnType<typeof setTimeout> | undefined;
+      if (!exited) {
+        await Promise.race([
+          exitPromise,
+          new Promise((resolve) => { limit = setTimeout(resolve, 3000); })
+        ]);
+      }
+      clearTimeout(limit);
+      unwatch?.();
 
       // Force kill if still alive
-      if (child.exitCode === null && child.signalCode === null) {
+      if (!killed && child.exitCode === null && child.signalCode === null) {
         try {
           child.kill("SIGKILL");
           outcome = "sigkill";
         } catch { /* ignore */ }
-      } else if (child.signalCode === null) {
+      } else if (child.exitCode !== null && child.signalCode === null) {
         outcome = "clean";
       }
     }

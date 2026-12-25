@@ -102,7 +102,11 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
       currentModeId = "agent";
-      update("replayed history");
+      // A file, so a test can write the history after the first agent has gone.
+      const history = process.env.FAKE_AGENT_HISTORY;
+      if (history && fs.existsSync(history)) for (const entry of JSON.parse(fs.readFileSync(history, "utf8"))) {
+        send({ method: "session/update", params: { sessionId: message.params.sessionId, update: entry } });
+      } else update("replayed history");
       const reply = () => send({ id: message.id, result: modes() });
       if (process.env.FAKE_AGENT_LOAD_GATE && !fs.existsSync(process.env.FAKE_AGENT_LOAD_GATE)) {
         const timer = setInterval(() => {

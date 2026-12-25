@@ -1193,7 +1193,7 @@ describe("a saved effort the model in use cannot run (#1456)", () => {
     const h = makeHarness({ catalog: await maxEffortCatalog() });
     h.threadPresets.set(THREAD, { model: { value: "claude-unlisted" } });
     expect(await set(h, maxOnGpt)).toContain("Config replaced");
-    expect(starts(h).model).toBe("claude-unlisted");
+    expect(starts(h)).toMatchObject({ model: "claude-unlisted", effort: "max" });
     h.store.close();
   });
 
@@ -1227,6 +1227,53 @@ describe("a saved effort the model in use cannot run (#1456)", () => {
     expect(await set(h, { "queue-mode": "on" })).toContain("Updated");
     expect(await set(h, { effort: "inherit" })).toContain("Updated");
     expect(() => starts(h)).not.toThrow();
+    h.store.close();
+  });
+});
+
+describe("a saved effort the model in use lacks, at start (#1465)", () => {
+  const set = async (h: ReturnType<typeof makeHarness>, values: Record<string, string>) => {
+    const call = interaction(values);
+    await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
+    return call.replies.at(-1) ?? "";
+  };
+  const record = (h: ReturnType<typeof makeHarness>) => read(h.store).record;
+  const describe_ = (h: ReturnType<typeof makeHarness>) => h.router.describeConfig(record(h));
+  /** A thread following its channel's `gpt-5.4`, with its own effort `max`. */
+  const following = async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog(), channelPreset: { model: { value: "gpt-5.4" } } });
+    await set(h, { effort: "max" });
+    return h;
+  };
+
+  it("starts on the default after a channel model change and returns to the saved level", async () => {
+    const h = await following();
+    expect(await set(h, { scope: "channel", model: "claude-opus-5" })).toContain("Channel default updated");
+    expect(describe_(h)).toMatchObject({ effort: { value: "default", source: "default" }, effortUnavailable: "max",
+      effortIgnoredNote: "Effort `max` isn't available for `claude-opus-5`, so this thread is using `default`." });
+    expect(h.router.planRuntimeSpawn(record(h))).toMatchObject({ model: "claude-opus-5", effort: undefined });
+    expect(read(h.store).cfg.reasoningEffort).toBe("max");
+
+    await set(h, { scope: "channel", model: "gpt-5.4" });
+    expect(describe_(h).effort.value).toBe("max");
+    expect(describe_(h).effortUnavailable).toBeUndefined();
+    expect(h.router.planRuntimeSpawn(record(h)).effort).toBe("max");
+    h.store.close();
+  });
+
+  it("re-attaches a process running a level the catalog no longer lists", async () => {
+    const h = makeHarness({ catalog: await maxEffortCatalog() });
+    const started = { version: 2 as const, agent: "claude", location: "local", session: "live",
+      model: "claude-opus-5", effort: "max", cwd: reposRoot, config: "" };
+    expect(h.router.planRuntimeSpawn(record(h), true, started).effort).toBeUndefined();
+    h.store.close();
+  });
+
+  it("judges a schedule's effort against the schedule's own model", async () => {
+    const h = await following();
+    const identity = (h.orch as any).resolveIsolatedScheduleIdentity(record(h), { model: "claude-opus-5" });
+    expect(identity).toMatchObject({ ok: true, model: "claude-opus-5", effort: "default" });
+    expect((h.orch as any).resolveIsolatedScheduleIdentity(record(h)).effort).toBe("max");
     h.store.close();
   });
 });

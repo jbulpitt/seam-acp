@@ -275,6 +275,8 @@ export interface ConfigDescription {
    * keeps `config_describe` from reporting a personality the agent won't deliver.
    */
   effortIgnoredNote?: string;
+  /** The saved effort the model in use lacks; `effort` then holds its default. */
+  effortUnavailable?: string;
   /**
    * Status-card layout (#96 / channel inherit). Session overlay wins, then
    * thread preset, then channel preset, then `"full"`. Read at render time so
@@ -691,6 +693,20 @@ export class SessionRouter {
           `effective effort is ${effort.value ? `"${effort.value}"` : "none"}.`;
       }
     }
+    // A known model cannot start with a level it does not list, so it starts on
+    // its default. The saved level stays for when the model changes back.
+    let effortUnavailable: string | undefined;
+    const inUse = this.modelCatalog.model({ agentId: agent.value, location: locationValue }, model.value);
+    if (effort.source === "session config" && effort.value && inUse && !catalogEfforts.includes(effort.value)) {
+      const fallback = inUse.effort.selectionDefault;
+      // A saved `default` asks for no particular level, so there is nothing to report.
+      if (effort.value !== "default") {
+        effortUnavailable = effort.value;
+        effortIgnoredNote = `Effort \`${effort.value}\` isn't available for \`${inUse.id}\`, ` +
+          `so this thread is using \`${fallback}\`.`;
+      }
+      effort = { value: fallback, source: "default" };
+    }
 
     // cwd — explicit session overlay > thread preset > channel preset >
     // defaultCwd. See resolveSessionCwd (#207).
@@ -817,6 +833,7 @@ export class SessionRouter {
         ? { value: cfg.messagesWhileBusy, source: "session config" }
         : { value: defaultMessagesWhileBusy(this.midturnReplyMode), source: "default" },
       ...(effortIgnoredNote ? { effortIgnoredNote } : {}),
+      ...(effortUnavailable ? { effortUnavailable } : {}),
     };
   }
 
@@ -1120,6 +1137,8 @@ export class SessionRouter {
         model: after.model.value,
         effort: after.effort.value ?? undefined,
       });
+      // A later respawn must not ask for the level this model lacks.
+      if (after.effortUnavailable) runtime.effortOverride = selection.raw.effort;
       if (modelChanged) await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
       if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
         await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
@@ -1661,10 +1680,15 @@ export class SessionRouter {
       );
     }
     const cfg = this.store.readConfig(record);
-    const catalogSelection = this.modelCatalog.resolve(
-      { agentId, location },
-      { model: started?.model ?? described.model.value, effort: (started?.effort ?? described.effort.value) || undefined }
-    );
+    const binding = { agentId, location };
+    const runModel = started?.model ?? described.model.value;
+    // A retained process may run a level the catalog has since dropped.
+    const dropped = !!started?.effort && !!this.modelCatalog.model(binding, runModel) &&
+      !this.modelCatalog.effortChoices(binding, runModel).includes(started.effort);
+    const catalogSelection = this.modelCatalog.resolve(binding, {
+      model: runModel,
+      effort: dropped ? undefined : (started?.effort ?? described.effort.value) || undefined,
+    });
     const model = catalogSelection.raw.model;
     // Until this runtime observes usage, preserve capacity rather than guess
     // that a resumed history is empty. In particular an explicit switch to a

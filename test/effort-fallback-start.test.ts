@@ -1,0 +1,148 @@
+/** A saved effort the model in use lacks no longer stops the thread from starting (#1465). */
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { pino } from "pino";
+import { savedSessionHost } from "./helpers/saved-session-recovery.js";
+import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
+import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
+import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+
+let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
+beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
+afterAll(async () => { await executables?.close(); });
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
+
+const NOTE = "⚠️ Effort `max` isn't available for `big`, so this thread is using `default`.";
+
+/** The agent offers `low` and `high`; the thread has `max` saved. */
+async function host() {
+  const h = await savedSessionHost({ ...executables, metaEffort: true, models: ["big"] });
+  cleanups.push(() => h.close());
+  simulateRetiredOwnerProcess();
+  h.store.upsert({ ...h.record, configJson: JSON.stringify({ model: "big", reasoningEffort: "max" }) });
+  const cards: string[] = [];
+
+  async function boot() {
+    const router = h.makeRouter();
+    const orch = h.makeOrchestrator(router, {
+      sendPanel: async (channel: unknown, panel: unknown) => {
+        cards.push(JSON.stringify(panel));
+        return { channel, id: "working-card" };
+      },
+      findMessageByNonce: async () => ({ status: "absent" }),
+      editMessage: async () => {},
+    });
+    (orch as any).config.SEAM_TURN_RESUME_ENABLED = true;
+    orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
+      markSessionBridge: () => {} } as any);
+    await orch.loadPlugins();
+    const watcher = createRuntimeDispatchWatcher({ attempts: h.store.turnAttempts, dataDir: h.root,
+      logger: pino({ level: "silent" }) as any, resumeEnabled: true, pollMs: 200, runtime: orch as any });
+    orch.setDispatchWatcher(watcher);
+    cleanups.push(() => { watcher.stop(); orch.suspendForRestart(); });
+    return { router, orch };
+  }
+
+  const typed = async (orch: any, messageId: string) => {
+    await orch.handleIncomingMessage({ messageId, channel: { platform: "discord", id: h.record.channelRef },
+      authorId: "fixture-user", authorName: "Fixture", authorIsBot: false, text: `continue ${messageId}` });
+    await expect.poll(() => h.store.turnAttempts.get(`inbound-${messageId}`)?.state, { timeout: 30_000 })
+      .toBe("completed");
+  };
+  const handoff = (orch: any, id: string) => orch.dispatchInjectTurn({ id, target: h.record.channelRef,
+    prompt: `continue ${id}`, session: "live", kind: "handoff", stream: false,
+    createdUtc: new Date().toISOString() });
+  const notes = () => h.notices.map(notice => notice.text).filter(text => text.includes("isn't available"));
+  const saved = () => h.store.readConfig(h.store.get(h.record.id)!);
+  /** Effort sent to the agent each time its session was opened. */
+  const opened = async () => (await h.requests())
+    .filter(row => row.method === "session/new" || row.method === "session/load")
+    .map(row => row.params._meta?.claudeCode?.options?.effort);
+  return { h, boot, typed, handoff, notes, saved, opened, cards };
+}
+
+describe("a saved effort the model in use lacks", () => {
+  it("starts on the default, keeps the saved level and says so once across restarts", async () => {
+    const t = await host();
+    const first = await t.boot();
+    await t.typed(first.orch, "one");
+    await t.typed(first.orch, "two");
+    await first.router.disposeAll();
+    const second = await t.boot();
+    await t.typed(second.orch, "three");
+    // The new controller re-attached the running agent; this one starts it again.
+    await second.router.invalidate(t.h.record.id);
+    await t.typed(second.orch, "four");
+
+    expect(t.notes()).toEqual([NOTE]);
+    expect(t.saved().reasoningEffort).toBe("max");
+    const efforts = await t.opened();
+    expect(efforts.length).toBeGreaterThanOrEqual(2);
+    expect(efforts).not.toContain("max");
+    expect(t.cards[0]).toContain("default");
+    expect(t.cards.join()).not.toContain("max");
+  }, 90_000);
+
+  it("runs a handoff nobody is watching and notes it in the thread once", async () => {
+    const t = await host();
+    const { orch } = await t.boot();
+    for (const id of ["first-handoff", "second-handoff"]) {
+      await expect(t.handoff(orch, id)).resolves.toMatchObject({ output: expect.stringContaining("resumed ok") });
+    }
+    expect(t.notes()).toEqual([NOTE]);
+    expect(await t.opened()).not.toContain("max");
+  }, 90_000);
+
+  it("runs an isolated handoff, without a note", async () => {
+    const t = await host();
+    const { orch } = await t.boot();
+    // What an isolated run additionally asks of the bridge hub.
+    orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => t.h.mux, onBridgeReady: () => () => {},
+      markSessionBridge: () => {}, get: () => ({ mux: t.h.mux, host: { workspaceRoot: t.h.root } }),
+      mcpServersForBridgeSpawn: () => null, defaultCwdForLocation: () => t.h.root, rpc: async () => ({}) } as any);
+    await expect(orch.dispatchInjectTurn({ id: "isolated-handoff", target: t.h.record.channelRef,
+      prompt: "continue isolated-handoff", session: "isolated", kind: "handoff", stream: false,
+      createdUtc: new Date().toISOString() })).resolves.toMatchObject({ output: expect.stringContaining("resumed ok") });
+    expect(t.notes()).toEqual([]);
+    expect(await t.opened()).not.toContain("max");
+  }, 90_000);
+
+  it("notes it again only after the saved level has been usable in between", async () => {
+    const t = await host();
+    const { orch, router } = await t.boot();
+    const save = (reasoningEffort: string) => {
+      const row = t.h.store.get(t.h.record.id)!;
+      t.h.store.upsert({ ...row, configJson: t.h.store.writeConfig({ ...t.saved(), reasoningEffort }) });
+    };
+    await t.typed(orch, "one");
+    await router.invalidate(t.h.record.id);
+    save("high");
+    await t.typed(orch, "two");
+    expect(t.saved().effortNoteSent).toBeUndefined();
+    await router.invalidate(t.h.record.id);
+    save("max");
+    await t.typed(orch, "three");
+    expect(t.notes()).toEqual([NOTE, NOTE]);
+  }, 90_000);
+
+  /** A channel save leaves the running agent as it was, so there is nothing to say yet. */
+  it("waits to say so until the running agent no longer has the level", async () => {
+    const t = await host();
+    const { orch, router } = await t.boot();
+    const save = (reasoningEffort: string) => {
+      const row = t.h.store.get(t.h.record.id)!;
+      t.h.store.upsert({ ...row, configJson: t.h.store.writeConfig({ ...t.saved(), reasoningEffort }) });
+    };
+    save("high");
+    await t.typed(orch, "one");
+    // Stands for a running agent that started with the level now unavailable.
+    router.getRuntime(t.h.record.id)!.effortOverride = "max";
+    save("max");
+    await t.typed(orch, "two");
+    expect(t.notes()).toEqual([]);
+    await router.invalidate(t.h.record.id);
+    await t.typed(orch, "three");
+    expect(t.notes()).toEqual([NOTE]);
+  }, 90_000);
+});

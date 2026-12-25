@@ -4061,6 +4061,7 @@ export class Orchestrator {
     // Each callback owns its captured card, including after the next turn starts.
     let bgSettleTimer: NodeJS.Timeout | undefined;
 
+    await this.noteUnavailableEffort(record, channel);
     const cfg = this.store.readConfig(record);
     const described = this.router.describeConfig(record);
     const effectiveCwd = described.cwd.value;
@@ -11322,6 +11323,7 @@ export class Orchestrator {
       let dispatchSpeechOrdinal = 0;
       if (dispatchSpeech) this.voiceConsoleSpeechByChannel.set(spec.target, dispatchSpeech);
       let result: InjectTurnResult | undefined;
+      if (isLiveDispatch) await this.noteUnavailableEffort(record, target);
       // Tools look authors up by the session's current home, which can move while a batch waits.
       const authorsRef = (this.store.get(record.id) ?? record).channelRef;
       const authorsEntry = isLiveDispatch && authors ? this.setTurnAuthors(authorsRef, authors) : undefined;
@@ -13465,6 +13467,28 @@ export class Orchestrator {
     }
   }
 
+  /** Says once that this thread's saved effort is set aside for the model in use. */
+  private async noteUnavailableEffort(record: SessionRecord, channel: ChannelRef): Promise<void> {
+    const before = this.store.get(record.id) ?? record;
+    const described = this.router.describeConfig(before);
+    const key = described.effortUnavailable &&
+      `${described.agent.value}/${described.model.value}:${described.effortUnavailable}`;
+    if (key === this.store.readConfig(before).effortNoteSent) return;
+    // A channel save does not reach a running agent until it restarts.
+    if (key && this.router.getRuntime(record.id)?.effortOverride === described.effortUnavailable) return;
+    try {
+      if (key) await this.adapter.sendMessage(channel, `⚠️ ${described.effortIgnoredNote}`);
+      const live = this.store.get(record.id) ?? record;
+      const cfg = this.store.readConfig(live);
+      if (key) cfg.effortNoteSent = key;
+      else delete cfg.effortNoteSent;
+      this.persistConfig(live, cfg);
+      Object.assign(record, this.store.get(record.id));
+    } catch (err) {
+      this.logger.warn({ err, sessionId: record.id }, "unavailable-effort note failed");
+    }
+  }
+
   /**
    * Isolated-schedule execution identity (#208).
    *
@@ -13523,7 +13547,8 @@ export class Orchestrator {
       profile,
       location: described.location.value,
       model: overrideModel ?? described.model.value,
-      effort: described.effort.value,
+      // Judged against the model the job runs, which may be the schedule's own.
+      effort: (overrideModel ? this.router.describeConfig(record, { model: overrideModel }) : described).effort.value,
       cwd: overrideCwd ?? described.cwd.value,
     };
   }

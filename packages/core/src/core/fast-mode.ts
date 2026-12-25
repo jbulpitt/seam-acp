@@ -85,7 +85,7 @@ export function fastModeUnsupportedRefusal(
   advertised: ReadonlyArray<string> = [],
   configId = FAST_MODE_CONFIG_ID
 ): string {
-  if (advertised.length && !fastModeOnValue({ onValue: FAST_MODE_ON, offValue: FAST_MODE_OFF }, advertised)) {
+  if (advertised.length && !fastModeOnValue(advertised)) {
     return `Refused: the live ${agentId}/${model} session offers ${advertised.join(", ")} for "${configId}", ` +
       `and Seam can't tell which of those turns Fast on, so Fast mode is unavailable.`;
   }

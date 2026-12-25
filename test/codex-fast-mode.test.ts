@@ -17,7 +17,9 @@ afterEach(() => { vi.unstubAllEnvs(); });
 
 function runtime(optionType: "select" | "boolean" | "missing" = "select", values = ["off", "on"], initial = "off") {
   let current = initial;
-  const options = () => optionType === "missing" ? [] : [{
+  const model = { id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-fast",
+    options: [{ value: "gpt-fast", name: "gpt-fast" }] };
+  const options = () => optionType === "missing" ? [model] : [model, {
     id: "fast-mode", name: "Fast mode", category: "model_config", type: optionType,
     currentValue: optionType === "boolean" ? current !== "off" : current,
     ...(optionType === "select" ? { options: values.map(value => ({ value, name: value })) } : {}),
@@ -164,6 +166,52 @@ describe("a Fast option Seam can't map", () => {
     await rt.newSession({ cwd: "/repo" });
     await expect((rt as any).setFastMode(true)).rejects.toThrow(`offers ${values.join(", ")} for "fast-mode"`);
     expect(connection.setSessionConfigOption).not.toHaveBeenCalled();
+  });
+});
+
+// A controller restart attaches the running agent without a session/new or load.
+describe("Codex Fast after a re-attach", () => {
+  const attached = (...args: Parameters<typeof runtime>) => {
+    const made = runtime(...args);
+    Object.assign(made.rt, { sessionId: "codex-existing" });
+    return made;
+  };
+  const writes = (connection: ReturnType<typeof runtime>["connection"]) =>
+    connection.setSessionConfigOption.mock.calls.map(([input]) => input.value);
+
+  it.each([[["off", "on"], "on"], [["off", "fast"], "fast"]])("writes off and confirms it: %j", async (values, on) => {
+    const { rt, connection } = attached("select", values, on);
+    await rt.setFastMode(false);
+    expect(writes(connection)).toEqual(["off"]);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: false, applied: false });
+    expect(rt.getConfigCurrentValue("fast-mode")).toBe("off");
+  });
+
+  it.each([[["off", "on"], "on"], [["off", "fast"], "fast"]])("turns on: %j", async (values, on) => {
+    const { rt, connection } = attached("select", values);
+    expect(rt.getFastModeAvailability()).toEqual({ available: true });
+    await rt.setFastMode(true);
+    expect(writes(connection)).toEqual(["off", on]);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: true, applied: true });
+  });
+
+  it("turns off on a model without the option", async () => {
+    const { rt, connection } = attached("missing");
+    await rt.setFastMode(false);
+    await rt.setFastMode(false);
+    expect(writes(connection)).toEqual(["off", "off"]);
+    expect(rt.getFastModeOutcome()).toEqual({ requested: false, applied: false });
+    await expect(rt.setFastMode(true)).rejects.toThrow(/fast-mode/);
+  });
+
+  it.each([
+    ["the write fails", () => Promise.reject(new Error("Codex is gone")), "Codex is gone"],
+    ["the reply reports nothing", async () => ({}), "not confirmed off"],
+  ])("does not record off when %s", async (_name, reply, message) => {
+    const { rt, connection } = attached();
+    connection.setSessionConfigOption.mockImplementationOnce(reply as never);
+    await expect(rt.setFastMode(false)).rejects.toThrow(message);
+    expect(rt.getFastModeOutcome()).toMatchObject({ requested: false, applied: null });
   });
 });
 

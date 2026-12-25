@@ -7,20 +7,10 @@ export const FAST_MODE_ON = "on";
 /** Value that disables Fast. */
 export const FAST_MODE_OFF = "off";
 
-/** codex-acp's dearer speed above Fast, on some models. Never what Fast means. */
-const ULTRAFAST = "ultrafast";
-
-/** Which advertised value turns Fast on: `onValue`, else the one other speed besides off
- *  (codex-acp 2.17 calls it `fast`). Undefined when the list doesn't settle it.
- *  Any value but `offValue` reads as on. */
-export function fastModeOnValue(
-  spec: Pick<FastModeDescriptor, "onValue" | "offValue">,
-  advertised: ReadonlyArray<string>,
-): string | undefined {
-  if (advertised.includes(spec.onValue)) return spec.onValue;
-  if (!advertised.includes(spec.offValue)) return undefined;
-  const others = advertised.filter((value) => value !== spec.offValue && value !== ULTRAFAST);
-  return others.length === 1 ? others[0] : undefined;
+/** The advertised value that turns Fast on: `on`, or `fast` from codex-acp 2.17.
+ *  Never another tier. Any value but `offValue` reads as on. */
+export function fastModeOnValue(advertised: ReadonlyArray<string>): string | undefined {
+  return ["on", "fast"].find((value) => advertised.includes(value));
 }
 
 /** Eligibility is not proof: the current model must advertise this option. */

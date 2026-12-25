@@ -36,8 +36,9 @@ export async function savedSessionHost(options: {
   /** What a gated prompt says once released. */
   finalText?: string;
   sessionGone?: boolean;
-  /** Each new session has its own id, and cannot be loaded until it has had a prompt. */
-  forgetsUnprompted?: boolean;
+  /** Each new session has its own id, and cannot be loaded until it has had a prompt;
+   * the refusal is worded as this agent words it. */
+  forgetsUnprompted?: "codex" | "claude";
   /** Refuse a load from any folder but the first one, as AGY does. */
   folderBound?: boolean;
   /** A "not found" load answer, with what `session/status` then says. Claude's
@@ -165,7 +166,7 @@ export async function savedSessionHost(options: {
       ...(options.writerLock ? { FAKE_AGENT_WRITER_LOCK: path.join(root, "session.writer") } : {}),
       ...(options.folderBound ? { FAKE_AGENT_SESSION_CWD: root } : {}),
       ...(options.sessionGone ? { FAKE_AGENT_MISSING_SESSION: SAVED_SESSION } : {}),
-      ...(options.forgetsUnprompted ? { FAKE_AGENT_FORGETS_UNPROMPTED: "1" } : {}),
+      ...(options.forgetsUnprompted ? { FAKE_AGENT_FORGETS_UNPROMPTED: options.forgetsUnprompted } : {}),
       ...(options.notFound ? { FAKE_AGENT_NOT_FOUND: NOT_FOUND_SESSION, FAKE_AGENT_STATUS: options.notFound.status,
         ...(options.notFound.oldWording ? { FAKE_AGENT_NOT_FOUND_OLD: "1" } : {}),
         ...(options.notFound.codex ? { FAKE_AGENT_NOT_FOUND_CODEX: "1" } : {}) } : {}) },
@@ -183,7 +184,7 @@ export async function savedSessionHost(options: {
     configJson: "{}", createdUtc: now, updatedUtc: now };
   store.upsert(record);
   // The Claude cases keep the fixture's "codex" id, so the classifier is told that id too.
-  const classifyError = options.notFound && !options.notFound.codex
+  const classifyError = options.forgetsUnprompted === "claude" || options.notFound && !options.notFound.codex
     ? (error: unknown) => classifyClaudeError(error, "codex") : classifyCodexError;
   const profile = { id: "codex", defaultModel: "default", classifyError,
     ...(options.models ? { staticModels: ["default", ...options.models].map(id => ({ modelId: id, name: id })) } : {}),

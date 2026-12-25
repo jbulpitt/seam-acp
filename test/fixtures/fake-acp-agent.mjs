@@ -48,7 +48,9 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
       currentModeId = "agent";
-      const sessionId = process.env.FAKE_AGENT_FORGETS_UNPROMPTED ? `unsaved-${process.pid}`
+      // A UUID, as Claude's classifier reads no other id.
+      const sessionId = process.env.FAKE_AGENT_FORGETS_UNPROMPTED
+        ? `00000000-0000-4000-8000-${String(process.pid).padStart(12, "0")}`
         : process.env.FAKE_AGENT_NEW_SESSION_ID ?? "s1";
       const reply = () => send({ id: message.id, result: { sessionId, ...modes() } });
       if (process.env.FAKE_AGENT_NEW_GATE && !fs.existsSync(process.env.FAKE_AGENT_NEW_GATE)) {
@@ -84,11 +86,16 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
       // As Claude and Codex do, keep no conversation for a session that never had a prompt.
-      const unprompted = () => message.params.sessionId.startsWith("unsaved-")
+      const unprompted = () => message.params.sessionId.startsWith("00000000-0000-4000-8000-")
         && !fs.readFileSync(process.env.FAKE_AGENT_REQUESTS, "utf8").trim().split("\n").map((row) => JSON.parse(row))
           .some((row) => row.method === "session/prompt" && row.params.sessionId === message.params.sessionId);
-      if (process.env.FAKE_AGENT_MISSING_SESSION === message.params.sessionId
-          || (process.env.FAKE_AGENT_FORGETS_UNPROMPTED && unprompted())) {
+      const forgotten = process.env.FAKE_AGENT_FORGETS_UNPROMPTED && unprompted();
+      if (forgotten && process.env.FAKE_AGENT_FORGETS_UNPROMPTED === "claude") {
+        const id = message.params.sessionId;
+        send({ id: message.id, error: { code: -32002, message: `Resource not found: ${id}`, data: { uri: id } } });
+        continue;
+      }
+      if (process.env.FAKE_AGENT_MISSING_SESSION === message.params.sessionId || forgotten) {
         const details = `no rollout found for session ${message.params.sessionId}`;
         process.stderr.write(`${details}\n`);
         setTimeout(() => send({ id: message.id,

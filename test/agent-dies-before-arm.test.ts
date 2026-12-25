@@ -1,5 +1,6 @@
 /** An agent that dies before its recovery arm is accepted gets the turn run again (#1480). */
 import { promises as fs } from "node:fs";
+import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { pino } from "pino";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
@@ -7,6 +8,7 @@ import { prepareSessionExecutables } from "./helpers/saved-session-executables.j
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
+import { scheduledOccurrenceKey } from "../packages/core/src/core/scheduled-prompts/occurrence-store.js";
 
 let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
 beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
@@ -23,9 +25,10 @@ const KINDS = ["typed", "dispatch", "isolated"] as const;
 
 /** `dies` says which arms, counted from 1, find their agent dead. `hold` keeps restart delays waiting. */
 async function host(dies: (arm: number) => boolean,
-  options: { away?: boolean; hold?: boolean; unsaved?: boolean; beforeDeath?: () => void } = {}) {
+  options: { away?: boolean; hold?: boolean; unsaved?: "codex" | "claude"; beforeDeath?: () => void } = {}) {
   let slept = 0;
-  const h = await savedSessionHost({ ...executables, promptGate: true, forgetsUnprompted: options.unsaved, recoverySleep: ms => {
+  const h = await savedSessionHost({ ...executables, promptGate: true, forgetsUnprompted: options.unsaved,
+    models: ["fast"], recoverySleep: ms => {
     slept += ms;
     return options.hold ? new Promise<void>(() => {}) : new Promise<void>(resolve => setTimeout(resolve, 0));
   } });
@@ -71,6 +74,30 @@ async function host(dies: (arm: number) => boolean,
   cleanups.push(() => { watcher.stop(); orch.suspendForRestart(); });
 
   const channel = { platform: "discord", id: h.record.channelRef };
+  /** A typed message that waits its turn. */
+  const queueMessage = (text: string) => void (orch.handleIncomingMessage({ messageId: "1480-queued", channel,
+    authorId: "fixture-user", authorName: "Fixture", authorIsBot: false, text,
+    userMessageAction: "queue" } as any) as Promise<unknown>).catch(() => {});
+  /** Runs a one-off occurrence now, and returns its attempt id. */
+  function schedule(sessionMode: "live" | "isolated", own: { cwd?: string; model?: string } = {}) {
+    const now = new Date().toISOString();
+    const row = { id: "1480-schedule", platform: "discord", channelRef: h.record.channelRef, parentRef: null,
+      name: "Fixture schedule", promptText: "ORIGINAL-WORK", cron: "0 0 1 1 *", timezone: "UTC",
+      model: null, cwd: null, targetChannel: null, outputType: "messages" as const, sessionMode,
+      catchupSeconds: 0, enabled: true, legacyAttachmentCount: 0, createdBy: "fixture-user",
+      createdUtc: now, updatedUtc: now, lastRunUtc: null, lastStatus: null, nextRunUtc: null,
+      pinnedSessionId: null, ...own };
+    h.store.upsertScheduled(row);
+    const key = scheduledOccurrenceKey(row.id, "2026-12-25T12:00:00.000Z");
+    void orch.runScheduledPrompt(row.id, key).catch(() => {});
+    return key.id;
+  }
+  async function ownFolder() {
+    const cwd = path.join(h.root, "own");
+    await fs.mkdir(cwd);
+    return cwd;
+  }
+  const sent = async (method: string) => (await h.requests()).filter(row => row.method === method);
   async function start(kind: Kind) {
     if (kind === "typed") {
       void (orch.handleIncomingMessage({ messageId: "1480-typed", channel, authorId: "fixture-user",
@@ -89,8 +116,8 @@ async function host(dies: (arm: number) => boolean,
   const attempt = (id: string) => h.store.turnAttempts.get(id);
   const completed = (id: string) => vi.waitFor(
     () => expect(attempt(id)?.outcome).toMatchObject({ status: "completed" }), { timeout: 40_000 });
-  return { h, orch, channel, start, prompts, notices, attempt, completed, killAgent,
-    arms: () => arms, slept: () => slept };
+  return { h, orch, channel, start, schedule, ownFolder, queueMessage, sent, prompts, notices, attempt,
+    completed, killAgent, arms: () => arms, slept: () => slept };
 }
 
 describe.each(KINDS)("a %s turn whose agent dies before the arm", kind => {
@@ -104,18 +131,19 @@ describe.each(KINDS)("a %s turn whose agent dies before the arm", kind => {
     expect(t.notices().join("\n")).toContain("Sending the message again");
   }, 60_000);
 
-  it("sends it to a new session when the first one was never saved", async () => {
-    const t = await host(arm => arm === 1, { unsaved: true });
+  it.each(["codex", "claude"] as const)("sends it to a new session when %s never saved the first", async agent => {
+    const t = await host(arm => arm === 1, { unsaved: agent });
     await t.h.releasePrompt();
     const id = await t.start(kind);
     await t.completed(id);
-    const requests = await t.h.requests();
-    const sent = requests.filter(row => row.method === "session/prompt");
-    expect(sent.map(row => row.params.prompt[0].text)).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
-    expect(t.attempt(id)?.acpSessionId).toBe(sent[0].params.sessionId);
-    expect(requests.filter(row => row.method === "session/new")).toHaveLength(2);
+    const prompted = await t.sent("session/prompt");
+    expect(prompted.map(row => row.params.prompt[0].text)).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+    expect(t.attempt(id)?.acpSessionId).toBe(prompted[0].params.sessionId);
+    expect(await t.sent("session/new")).toHaveLength(2);
     // An isolated session with no prompt is not worth a load.
-    if (kind === "isolated") expect(requests.filter(row => row.method === "session/load")).toEqual([]);
+    if (kind === "isolated") expect(await t.sent("session/load")).toEqual([]);
+    // Nothing was in that conversation, so there is nothing to report as lost.
+    expect(t.h.notices.map(notice => notice.text).join("\n")).not.toMatch(/conversation|no longer exists/i);
   }, 60_000);
 
   it("sends the original after a restart that came before the first send", async () => {
@@ -164,10 +192,10 @@ describe("an arm that keeps finding its agent dead", () => {
     expect(t.notices().at(-1)).toContain("Stopped after the agent stopped 7 times in a row");
   }, 120_000);
 
-  it("sends nothing after a Cancel during the wait", async () => {
+  it.each(KINDS)("sends nothing for a %s turn cancelled during the wait", async kind => {
     const t = await host(() => true, { hold: true });
     await t.h.releasePrompt();
-    const id = await t.start("typed");
+    const id = await t.start(kind);
     await vi.waitFor(() => expect(t.notices().join("\n")).toContain("in 10 seconds"), { timeout: 40_000 });
     await t.orch.cancelChannel(t.channel as any);
     await new Promise(resolve => setTimeout(resolve, 2_000));
@@ -188,3 +216,49 @@ it("continues, and does not resend, when an earlier send had arrived", async () 
   expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK"), expect.stringMatching(/^continue\b/)]);
   expect(t.arms()).toBe(3);
 }, 60_000);
+
+it.each(["typed", "dispatch"] as const)("runs the restarted %s turn before a queued message", async kind => {
+  const t = await host(arm => arm === 1, { beforeDeath: () => t.queueMessage("SECOND-WORK") });
+  await t.h.releasePrompt();
+  const id = await t.start(kind);
+  await t.completed(id);
+  await vi.waitFor(async () => expect(await t.prompts()).toEqual([
+    expect.stringContaining("ORIGINAL-WORK"), expect.stringContaining("SECOND-WORK")]), { timeout: 30_000 });
+}, 60_000);
+
+describe("a schedule whose agent dies", () => {
+  it("restarts an isolated run in its own folder and on its own model", async () => {
+    const t = await host(arm => arm === 1);
+    const cwd = await t.ownFolder();
+    await t.h.releasePrompt();
+    const id = t.schedule("isolated", { cwd, model: "fast" });
+    await t.completed(id);
+    expect((await t.sent("session/new")).map(row => row.params.cwd)).toEqual([cwd, cwd]);
+    expect((await t.sent("session/set_config_option")).filter(row => row.params.configId === "model")
+      .map(row => row.params.value)).toEqual(["fast", "fast"]);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+    expect(t.attempt(id)?.spec).toMatchObject({ cwd, model: "fast" });
+  }, 60_000);
+
+  it("restarts a live run in the thread's session", async () => {
+    const t = await host(arm => arm === 1);
+    await t.h.releasePrompt();
+    const id = t.schedule("live");
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+  }, 60_000);
+
+  it("continues an isolated run in its own folder, with boot resume off", async () => {
+    const t = await host(() => false);
+    (t.orch as any).config.SEAM_TURN_RESUME_ENABLED = false;
+    const cwd = await t.ownFolder();
+    const id = t.schedule("isolated", { cwd, model: "fast" });
+    await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
+    await t.killAgent();
+    await t.h.releasePrompt();
+    await t.completed(id);
+    expect((await t.prompts())[1]).toMatch(/^continue\b/);
+    expect((await t.sent("session/load")).map(row => row.params.cwd)).toEqual([cwd]);
+    expect(t.attempt(id)?.spec).toMatchObject({ cwd, model: "fast" });
+  }, 60_000);
+});

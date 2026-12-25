@@ -914,6 +914,12 @@ export class TurnAttemptStore {
     a.acpSessionId = sessionId;
   }
 
+  /** Whether any turn has sent a prompt to this ACP session. */
+  sessionPrompted(sessionId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM turn_attempts WHERE acp_session_id=? AND prompt_started=1 LIMIT 1")
+      .get(sessionId);
+  }
+
   /** Written immediately BEFORE prompt submission. A crash in that tiny gap is
    * ambiguous; continuation is safe, replay of the original task is not.
    * Returns true when nothing had been sent before, so this send is the original. */

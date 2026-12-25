@@ -7596,7 +7596,11 @@ export class Orchestrator {
             viableOptions: [{ id: "fresh-context", rung: 4 }] }, DEFAULT_ERROR_RULES);
           this.logger.warn({ err, session: record.id, lostSessionId, resolution },
             "saved session is gone; recovering with fresh context");
-          await this.adapter.sendMessage({ platform: record.platform, id: record.channelRef,
+          // The agent died before this turn's first prompt reached it: there is no context to lose.
+          const empty = !!lostSessionId && !held?.promptStarted
+            && held?.submissions?.some(send => send.acpSessionId === lostSessionId && send.agentExit)
+            && !this.store.turnAttempts.sessionPrompted(lostSessionId);
+          if (!empty) await this.adapter.sendMessage({ platform: record.platform, id: record.channelRef,
             ...(record.parentRef ? { parentId: record.parentRef } : {}) },
           otherFolder
             ? `The saved conversation belongs to the old folder, so a fresh conversation is starting in the new folder without the earlier context.\nCause: ${classification.details}`
@@ -13570,7 +13574,7 @@ export class Orchestrator {
    *  blue cards. Owns last_run/last_status only — the manager owns next_run.
    *  Read-only w.r.t. the thread's live session. */
   async runScheduledPrompt(id: string, key = scheduledOccurrenceKey(id), manualResume = false,
-    queueFence?: ChannelQueueFence, onReserved?: () => void): Promise<void> {
+    queueFence?: ChannelQueueFence, onReserved?: () => void, continuing = false): Promise<void> {
     const row = this.store.scheduledOccurrences.get(key.id)?.row ?? this.store.getScheduled(id);
     if (!row) return;
     // Direct/manual recovery callers have the same durable admission boundary
@@ -13589,7 +13593,7 @@ export class Orchestrator {
         occurrenceId: key.id, scheduleId: row.id, name: row.name, platform: row.platform,
         channelRef: row.channelRef, parentRef: row.parentRef, mode: row.sessionMode,
       });
-      await this.runDurableScheduledPrompt(row, key, manualResume, queueFence);
+      await this.runDurableScheduledPrompt(row, key, manualResume, queueFence, continuing);
     } finally {
       try { endActivity(); } finally { endTurn(); }
     }
@@ -13646,7 +13650,7 @@ export class Orchestrator {
   }
 
   private async runDurableScheduledPrompt(row: ScheduledPrompt, key: ScheduledOccurrenceKey, manualResume = false,
-    queueFence?: ChannelQueueFence): Promise<void> {
+    queueFence?: ChannelQueueFence, continuing = false): Promise<void> {
     const saved = this.store.scheduledOccurrences.get(key.id);
     let prior = this.store.turnAttempts.get(key.id);
     if (saved && prior?.state === "completed") { await this.deliverScheduledCompletion(saved, prior); return; }
@@ -13689,7 +13693,8 @@ export class Orchestrator {
     // `startPrompt` requires a recorded ACP id, so the feature flag is the only
     // pre-runtime gate. session/load capability is verified by the same strict
     // reattachment path used for human turns (#302).
-    if (prior?.promptStarted && !manualResume && !reauthAccepted
+    // The resume switch is about boot; it does not stop a run that lost its agent or bridge.
+    if (prior?.promptStarted && !manualResume && !reauthAccepted && !continuing
       && !this.config.SEAM_TURN_RESUME_ENABLED) return;
     try {
       this.store.turnAttempts.registerOwner(this.attemptBoot);
@@ -17266,7 +17271,7 @@ export class Orchestrator {
     if (hold && !(await hold && this.store.turnAttempts.get(attempt.id)?.state === "suspended")) return;
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
-    const message = await this.resumeTurnManually(attempt.id, queueFence);
+    const message = await this.resumeTurnManually(attempt.id, queueFence, true);
     this.logger.info({ attempt: attempt.id, message }, "lost remote turn continuation requested");
     if (/^(Cannot resume|No interrupted)/.test(message) && attempt.spec?.target) {
       await this.postResumeNotice(attempt.spec.target,
@@ -18335,8 +18340,9 @@ export class Orchestrator {
   }
 
   /** Operator-initiated resume from `/seam workflows` — bypasses max-age
-   *  and the auto-resume flag (the operator clicked Resume). */
-  async resumeTurnManually(id: string, queueFence?: ChannelQueueFence): Promise<string> {
+   *  and the auto-resume flag (the operator clicked Resume).
+   *  `continuing` is Seam continuing a run by itself: a schedule then keeps its own settings. */
+  async resumeTurnManually(id: string, queueFence?: ChannelQueueFence, continuing = false): Promise<string> {
     const delegated = this.store.turnAttempts.get(id);
     if (delegated?.state === "suspended" && delegated.remoteRecovery) {
       await this.adoptRemoteRecovery(delegated);
@@ -18349,7 +18355,8 @@ export class Orchestrator {
         const occurrence = this.store.scheduledOccurrences.get(marker.scheduleOccurrenceId);
         const attempt = this.store.turnAttempts.get(marker.scheduleOccurrenceId);
         if (!occurrence || attempt?.state !== "suspended") return `Cannot resume \`${id}\` — no suspended occurrence.`;
-        const run = this.runScheduledPrompt(occurrence.scheduleId, occurrence, true, queueFence);
+        const run = this.runScheduledPrompt(occurrence.scheduleId, occurrence, !continuing, queueFence,
+          undefined, continuing);
         if (queueFence) await run;
         else void run.catch(err => this.logger.warn({ id, err }, "manual scheduled continuation deferred"));
         return `Continuation requested for \`${id}\`; ownership and provider guards still apply.`;

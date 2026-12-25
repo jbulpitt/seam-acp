@@ -1209,10 +1209,13 @@ describe("a saved effort the model in use cannot run (#1456)", () => {
     h.store.close();
   });
 
-  it.each(["inherit", "auto", "High"])("accepts model:inherit with effort:%s", async effort => {
+  it.each([
+    ["inherit", undefined], ["auto", "auto"], ["High", "high"],
+  ])("accepts model:inherit with effort:%s over a saved max", async (effort, stored) => {
     const h = makeHarness({ catalog: await maxEffortCatalog() });
-    await set(h, { model: "gpt-5.4", effort: "low" });
+    await set(h, { model: "gpt-5.4", effort: "max" });
     expect(await set(h, { model: "inherit", effort })).toContain("Updated");
+    expect(h.threadPresets.get(THREAD)?.effort?.value).toBe(stored);
     expect(() => starts(h)).not.toThrow();
     h.store.close();
   });

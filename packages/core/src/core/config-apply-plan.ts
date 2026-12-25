@@ -608,7 +608,8 @@ export class ConfigApplyPlan {
       let permission: PermissionPolicyMode | undefined;
       for (const field of supplied) {
         if (field === "queue-mode") continue;
-        const value = values[field]!.trim();
+        // Effort levels are lowercase; model ids keep the case typed.
+        const value = field === "effort" ? values[field]!.trim().toLowerCase() : values[field]!.trim();
         const clear = value === "inherit" || value === "__inherit__" || (["effort", "card", "gif"].includes(field) && value === "default") || (field === "role" && value === "auto");
         if (field === "agent") {
           const parsed = requestedAgent;
@@ -822,7 +823,7 @@ export class ConfigApplyPlan {
         // `inherit` can move the model out from under a saved effort.
         if (changes.model !== undefined || changes.effort !== undefined) {
           const refusal = this.effortInUseError(this.router.describeConfig(current),
-            normalizeStoredEffort(changes.effort?.toLowerCase()));
+            normalizeStoredEffort(changes.effort ?? undefined));
           if (refusal) throw new Error(refusal);
         }
         if (prepared.permission) await this.runtime.applyPermissionMode(current);

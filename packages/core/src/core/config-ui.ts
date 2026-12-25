@@ -69,7 +69,8 @@ export function installConfigUi(deps: ConfigUiDependencies) {
     prepareSet: (channel, request) => deps.plan().prepareConfigSet(ensure(channel), channel, request),
     applySet: async (channel, request, prepared, actor, options) => {
       const result = await deps.plan().applyPreparedConfigSet(ensure(channel), channel, request, prepared, actor, options);
-      return result.ok ? { ok: true, effective: result.effective, restartRequested: result.restartRequested, pending: result.pending } : result;
+      return result.ok ? { ok: true, effective: result.effective, restartRequested: result.restartRequested, pending: result.pending,
+        hiddenNote: result.hiddenNote } : result;
     },
     prepareChannelSet: (channel, request) => deps.plan().prepareChannelSet(channel, request),
     applyChannelSet: (channel, prepared, actor) => deps.plan().applyChannelSet(channel, prepared, actor),

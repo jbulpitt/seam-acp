@@ -542,6 +542,32 @@ export class ConfigApplyPlan {
     return null;
   }
 
+  /** Names the preset overriding a model or effort just saved through JSON. */
+  private hiddenJsonSettingsNote(json: string, saved: SessionConfigState,
+    effective: ReturnType<SessionRouter["describeConfig"]>): string {
+    const typed = JSON.parse(json) as SessionConfigState;
+    const binding = { agentId: effective.agent.value, location: effective.location.value };
+    const modelId = (model: string) => this.modelCatalog.model(binding, model)?.id ?? model;
+    let fromThread = 0;
+    const lines = ([
+      ["model", typed.model, saved.model, modelId],
+      ["effort", typed.reasoningEffort, saved.reasoningEffort, (effort: string) => effort],
+    ] as const).flatMap(([field, supplied, value, canonical]) => {
+      const winner = effective[field];
+      if (!supplied || !value || (winner.source !== "thread preset" && winner.source !== "channel preset")) return [];
+      // A null preset effort is `auto`, which already means the backend default.
+      if (winner.value === null ? value === "default" : canonical(winner.value) === value) return [];
+      if (winner.source === "thread preset") fromThread++;
+      return [`⚠️ The saved ${field} \`${value}\` has no effect right now. The ${winner.source} sets ${field} ` +
+        `\`${winner.value ?? "auto"}\`, which overrides it.`];
+    });
+    // Clearing a thread setting also deletes the session value.
+    if (fromThread) lines.push(fromThread === 1
+      ? "Clearing that thread setting with `inherit` also discards the saved value."
+      : "Clearing those thread settings with `inherit` also discards the saved values.");
+    return lines.join("\n");
+  }
+
   async prepareConfigSet(
     record: SessionRecord,
     channel: ChannelRef,
@@ -748,7 +774,7 @@ export class ConfigApplyPlan {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean; hiddenNote?: string }
     | { ok: false; message: string; rollbackError: string }
   > {
     if (prepared.kind === "overlay") {
@@ -903,8 +929,11 @@ export class ConfigApplyPlan {
         { reload: prepared.kind === "json", keepSessionOnCwdChange: true });
       mutationStarted = false;
       if (opts.applyName) await this.identityEffects.flush(committed.id);
+      const hiddenNote = prepared.kind === "json"
+        ? this.hiddenJsonSettingsNote(request.json!, prepared.cfg, effective) : "";
       return { ok: true, record: committed, effective, restartRequested,
-        pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id) };
+        pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id),
+        ...(hiddenNote ? { hiddenNote } : {}) };
     } catch (err) {
       let rollbackError = "";
       try {

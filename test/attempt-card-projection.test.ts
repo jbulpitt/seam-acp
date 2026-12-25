@@ -96,6 +96,14 @@ describe("durable attempt status-card projection (#576)", () => {
     expect(projectAttemptCard(stopped, stopped)).toEqual({ state: "Failed", action: "Cancelled" });
   });
 
+  it("says cancelled once for a reason that starts with the word", () => {
+    const reset = { ...base(), state: "cancelled" as const, outcome: { id: "inbound-1", target: "worker",
+      status: "failed" as const, error: "cancelled because an operator replaced the bound ACP session",
+      finishedUtc: "2026-09-23T06:48:12.685Z" } };
+    expect(projectAttemptCard(reset, reset)?.action)
+      .toBe("Cancelled — because an operator replaced the bound ACP session");
+  });
+
   it("refuses to infer a terminal card from the same active generation", () => {
     const attempt = base();
     // Protects the active-owner guard: deleting this check lets an in-flight turn

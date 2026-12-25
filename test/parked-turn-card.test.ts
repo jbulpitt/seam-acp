@@ -64,6 +64,16 @@ beforeEach(() => {
 afterEach(() => { for (const watcher of watchers.splice(0)) watcher.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
 describe("recorded parked-turn context", () => {
+  it("ends a reason that has its own full stop only once", async () => {
+    const orch = controller();
+    const reason = "Remote bridge is offline. Make sure the bridge is running.";
+    store.turnAttempts.markStalled(id, reason);
+    await orch.notifyParkedTurn(store.turnAttempts.get(id));
+    const card = store.listOpenChoiceCards("discord", "worker")[0]!;
+    expect(card.body).toContain(`is parked: ${reason}`);
+    expect(card.body).not.toContain("..");
+  });
+
   it("reads a frozen schedule and identity for both the actual card and workflows row", async () => {
     const scheduledId = "scheduled-recorded-context";
     const row: ScheduledPrompt = {

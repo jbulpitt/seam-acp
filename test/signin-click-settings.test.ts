@@ -11,10 +11,12 @@ import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
 const WAKE_ID = "44444444-4444-4444-8444-444444444444";
 // A click right after a restart, and one after the boot sweep has reattached the kept process.
-const RESTARTS = ["restarted", "swept"] as const;
+// "rolled": the bridge restarted too, as in a release, and reports what its kept processes retain.
+const RESTARTS = ["restarted", "swept", "rolled", "rolled-swept"] as const;
 
-async function parkThenSave(source: "message" | "wake" | "schedule", saved: "folder" | "model" | "effort" | "agent" | "newSessionModel",
-  apply = saved !== "agent", restart?: typeof RESTARTS[number], broken?: "load" | "host") {
+async function parkThenSave(source: "message" | "wake" | "schedule",
+  saved: "nothing" | "folder" | "model" | "effort" | "agent" | "newSessionModel",
+  apply = saved !== "agent", restart?: typeof RESTARTS[number], broken?: "load" | "host", keptLink = false) {
   const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"],
     promptGate: true });
   // Released up front: the fixture answers any prompt it is sent after sign-in.
@@ -38,6 +40,19 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
   return { router, orch, watcher };
   };
   let { router, orch, watcher } = boot();
+  const sweep = async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    orch.sweepUnownedSlots("fixture");
+    await vi.advanceTimersByTimeAsync(90_000);
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(router.hasRuntime(h.record.id)).toBe(true), { timeout: 10_000 });
+  };
+  if (keptLink) {
+    // The bridge does not answer the disarm, so the park keeps the attempt's link to its process.
+    const sendCmd = h.mux.sendCmd.bind(h.mux);
+    vi.spyOn(h.mux, "sendCmd").mockImplementation(async (action, payload, timeout) =>
+      action === "disarmRung1Recovery" ? { disarmed: false } : sendCmd(action, payload, timeout));
+  }
   await watcher.start();
   if (source === "schedule") {
     const now = new Date().toISOString();
@@ -61,22 +76,28 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
   const id = source === "wake" ? WAKE_ID : h.store.turnAttempts.list("suspended")[0]!.id;
   expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", acpSessionId: SAVED_SESSION,
     stalledReason: expect.stringMatching(/^reauth-waiting:/) });
+  expect(!!h.store.turnAttempts.get(id)!.remoteRecovery).toBe(keptLink);
+  if (keptLink) vi.mocked(h.mux.sendCmd).mockRestore();
 
   const moved = path.join(h.root, "moved");
   await fs.mkdir(moved);
   const record = h.store.get(h.record.id)!;
   const before = router.describeConfig(record);
   if (saved === "folder") h.store.upsert({ ...record, repoPath: moved });
+  else if (saved === "nothing") {}
   else if (saved === "agent") h.store.upsert({ ...record, agentId: "claude" });
   else h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record),
     ...(saved === "effort" ? { reasoningEffort: "high" } : { model: "newer" }) }) });
   // Not applying leaves the change saved only, as after a restart.
   if (apply) await router.applySavedRuntimeSelection(h.store.get(record.id)!, before, true);
+  // So that the process kept across the restart is one with the saved settings.
+  if (apply && restart) await router.getOrStartRuntime(h.store.get(record.id)!);
   // A restart keeps the agent process and drops the change that was queued for it.
   if (restart) {
     watcher.stop();
     await router.disposeAll();
     h.reconnectController(true);
+    if (restart.startsWith("rolled")) await h.restartBridge();
     // Both boots are this process, so record the first one as exited.
     const db = (h.store as unknown as { db: import("better-sqlite3").Database }).db;
     for (const row of db.prepare("SELECT id, process_json FROM turn_attempt_owners").all() as Array<{ id: string; process_json: string }>) {
@@ -87,13 +108,7 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
     await watcher.start();
     await orch.reconcileRemoteRecoveries();
     // 90s after the bridge is ready.
-    if (restart === "swept") {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      orch.sweepUnownedSlots("fixture");
-      await vi.advanceTimersByTimeAsync(90_000);
-      vi.useRealTimers();
-      await vi.waitFor(() => expect(router.hasRuntime(h.record.id)).toBe(true), { timeout: 10_000 });
-    }
+    if (restart.endsWith("swept")) await sweep();
   }
   await fs.rm(path.join(h.root, "auth.failure"), { force: true });
   if (broken === "load") await fs.writeFile(path.join(h.root, "load.failure"), "fixture outage");
@@ -115,7 +130,7 @@ async function parkThenSave(source: "message" | "wake" | "schedule", saved: "fol
 
   const rows = (await h.requests()).slice(sent);
   const prompts = rows.filter(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"));
-  return { h, orch, sent, watcher, id, moved, rows, prompts, replies, newCards: cards.slice(parkedCards),
+  return { h, orch, sweep, sent, watcher, id, moved, rows, prompts, replies, newCards: cards.slice(parkedCards),
     attempt: h.store.turnAttempts.get(id)!,
     async close() { watcher.stop(); await h.close(); } };
 }
@@ -199,9 +214,43 @@ describe("a setting saved while a turn waits for sign-in", () => {
       } finally { await t.close(); }
     }, 60_000);
 
+  // Nothing saved, or saved and applied before the release: the kept process is already right.
+  it.each((["nothing", "folder"] as const).flatMap(saved => (["rolled", "rolled-swept"] as const).map(restart => ({ saved, restart }))))(
+    "keeps a process that already has the settings ($saved saved, $restart)", async ({ saved, restart }) => {
+      const t = await parkThenSave("message", saved, saved === "folder", restart);
+      try {
+        expect(t.replies).toEqual([expect.stringMatching(/^Continuing the parked turn\./)]);
+        expect(t.attempt).toMatchObject({ state: "completed" });
+        expect(t.prompts).toHaveLength(1);
+        expect(t.rows.filter(row => row.method === "session/load")).toEqual([]);
+        if (saved === "folder") expect((await t.h.requests())
+          .find(row => row.pid === t.prompts[0].pid && row.method === "session/load")?.params.cwd).toBe(t.moved);
+      } finally { await t.close(); }
+    }, 30_000);
+
+  // A park that could not release its link hands it back at the click.
+  // The boot sweep leaves such a slot alone, so there is no swept variant.
+  it.each((["restarted", "rolled"] as const).flatMap(restart => (["message", "wake", "schedule"] as const).map(source => ({ source, restart }))))(
+    "runs the parked $source that kept its link with the folder saved before a restart ($restart)", async ({ source, restart }) => {
+      const t = await parkThenSave(source, "folder", false, restart, undefined, true);
+      try {
+        expect(t.replies).toEqual([expect.stringMatching(/^Continuing the parked turn\./)]);
+        await vi.waitFor(async () => {
+          await t.watcher.tick();
+          expect(t.h.store.turnAttempts.get(t.id)).toMatchObject({ state: "completed" });
+        }, { timeout: 20_000 });
+        const rows = (await t.h.requests()).slice(t.sent);
+        const prompts = rows.filter(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"));
+        expect(prompts).toHaveLength(1);
+        expect(rows.find(row => row.pid === prompts[0].pid && row.method === "session/load")?.params.cwd).toBe(t.moved);
+      } finally { await t.close(); }
+    }, 60_000);
+
   // The click comes before the boot sweep and the host is away, so the old process survives.
-  it.each(["message", "wake", "schedule"] as const)(
-    "resumes the parked %s with the saved folder after the host was unreachable for the click", async source => {
+  it.each((["reconnected", "restarted", "restarted-swept"] as const).flatMap(back =>
+    (["message", "wake", "schedule"] as const).map(source => ({ source, back }))))(
+    "resumes the parked $source with the saved folder after the host was unreachable for the click (bridge $back)",
+    async ({ source, back }) => {
       const t = await parkThenSave(source, "folder", false, "restarted", "host");
       try {
         expect(t.attempt.state).toBe("suspended");
@@ -230,7 +279,9 @@ describe("a setting saved while a turn waits for sign-in", () => {
         expect(replies).toEqual([expect.stringMatching(/^Cannot resume /)]);
         expect(card()?.id).toBe(parkedCard);
 
-        t.h.reconnectController();
+        if (back === "reconnected") t.h.reconnectController();
+        else await t.h.restartBridge();
+        if (back === "restarted-swept") await t.sweep();
         await press(parkedCard);
         expect(replies[1]).toContain("Continuation requested");
         await t.watcher.tick();

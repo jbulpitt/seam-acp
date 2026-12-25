@@ -26,7 +26,7 @@ export interface SubmissionEvidence {
   billing: "unknown";
   observedUpdateTypes: string[];
   /** Set when the agent died on this send: how many in a row did no work, and their notice. */
-  agentExit?: { count: number; notice?: MessageRef };
+  agentExit?: { count: number; notice?: MessageRef; cause?: string };
   observedUpdateCorrelation: "active_session_window";
   /** These are session-window observations, NOT submission-correlated acks.
    * Retain count + last identity rather than unbounded raw stream history. */

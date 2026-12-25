@@ -727,13 +727,15 @@ export class TurnAttemptStore {
         AND json_extract(runtime_json, '$.remoteRecovery.delegatedUtc')=?`)
       .run(a.id, a.generation, a.ownerBoot, binding.submissionId,
         binding.acpSessionId, binding.location, binding.slot, binding.delegatedUtc).changes === 1;
-    if (released) {
-      // Copied now: a later claim writes the settings the turn continues with.
-      this.db.prepare(`INSERT OR REPLACE INTO released_slots (location, slot, acp_session_id, attempt_id, identity)
-        SELECT ?, ?, ?, id, identity FROM turn_attempts WHERE id=?`)
-        .run(binding.location, binding.slot, binding.acpSessionId, a.id);
-    }
+    if (released) this.recordKeptProcess(a.id, binding);
     return released;
+  }
+
+  private recordKeptProcess(attemptId: string, binding: RemoteRecoveryBinding): void {
+    // Copied now: a later claim writes the settings the turn continues with.
+    this.db.prepare(`INSERT OR REPLACE INTO released_slots (location, slot, acp_session_id, attempt_id, identity)
+      SELECT ?, ?, ?, id, identity FROM turn_attempts WHERE id=?`)
+      .run(binding.location, binding.slot, binding.acpSessionId, attemptId);
   }
 
   keptItsProcess(attemptId: string): boolean {
@@ -762,6 +764,8 @@ export class TurnAttemptStore {
         AND json_extract(runtime_json, '$.remoteRecovery.slot')=?`)
       .run(new Date().toISOString(), a.id, a.generation, `${REAUTH_WAITING_PREFIX}%`,
         `${REAUTH_CHECKING_TEXT}%`, binding.submissionId, binding.slot).changes === 1;
+      // A sign-in park handed back here keeps its process too.
+      if (released && current?.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX)) this.recordKeptProcess(a.id, binding);
       if (released && neverReceived) {
         this.db.prepare(`UPDATE turn_attempts SET runtime_json=json_set(runtime_json,
             (SELECT '$.submissions[' || key || '].outcome' FROM json_each(runtime_json, '$.submissions')

@@ -1495,9 +1495,11 @@ export class SessionRouter {
   private startedIdentity(record: SessionRecord, location: string, slot: number | undefined,
     acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): ExecutionIdentity | null {
     if (slot === undefined) return null;
-    // A sign-in park releases the attempt's link, and the slot then reports no submission.
-    const attempt = submissionId ? this.store.turnAttempts.findByRemoteSlot(location, slot, acpSessionId, submissionId)
-      : this.store.turnAttempts.findReleasedSlot(location, slot, acpSessionId);
+    // A sign-in park releases the attempt's link. The slot then reports no submission, or, from a
+    // restarted bridge replaying its output, the released one.
+    const attempt = (submissionId
+      ? this.store.turnAttempts.findByRemoteSlot(location, slot, acpSessionId, submissionId) : null)
+      ?? this.store.turnAttempts.findReleasedSlot(location, slot, acpSessionId);
     if (!attempt || attempt.spec.target !== record.channelRef) return null;
     const identity = parseExecutionIdentity(attempt.identity);
     if (identity?.location !== location) return null;

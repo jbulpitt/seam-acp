@@ -5,6 +5,12 @@
 import fs from "node:fs";
 if (process.env.FAKE_AGENT_PIDS) fs.appendFileSync(process.env.FAKE_AGENT_PIDS, `${process.pid}\n`);
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+// Like claude-agent-acp: on SIGTERM, answer the open prompt as cancelled and exit 0.
+let openPrompt;
+if (process.env.FAKE_AGENT_SIGTERM_EXIT) process.once("SIGTERM", () => {
+  if (openPrompt !== undefined) send({ id: openPrompt, result: { stopReason: "cancelled" } });
+  setTimeout(() => process.exit(0), 50);
+});
 let buffer = "";
 let clientReply;
 let formReplyPending = false;
@@ -165,6 +171,8 @@ process.stdin.on("data", (chunk) => {
           } });
         } else finish();
       } else {
+        openPrompt = message.id;
+        if (text.includes("exit now")) process.exit(0);
         update("working on it");
         if (process.env.FAKE_AGENT_PROMPT_GATE) {
           const timer = setInterval(() => {

@@ -35,6 +35,8 @@ const agentOutput = createLineFramer();
 let child: ChildProcess | undefined;
 let bootstrap: AdapterChildBootstrap | undefined;
 let stopping = false;
+/** This process or its agent was stopped from outside: the turn is interrupted, not ended. */
+let interrupted = false;
 
 // This descriptor belongs to the holder, not to the agent's ACP streams.
 if (process.env.SEAM_SLOT_GROUP_FD === "3") {
@@ -125,7 +127,8 @@ function start(config: AdapterChildBootstrap): void {
         type: "recovery_result",
         recoveryResult: result,
       });
-      resumeRecord.clear();
+      // An interrupted turn keeps its record. Seam's own kill removes it in sessiond.
+      if (!interrupted) resumeRecord.clear();
     },
   });
 
@@ -237,6 +240,7 @@ function start(config: AdapterChildBootstrap): void {
     exitWithRefusal(spawnRefusalFrame(error).spawnError);
   });
   child.on("exit", (code, signal) => {
+    if (signal) interrupted = true;
     const tail = agentOutput.flush();
     if (tail) {
       const decision = recovery.observeOutput(config.slot, tail);
@@ -247,8 +251,8 @@ function start(config: AdapterChildBootstrap): void {
       });
     }
     recovery.childExited(config.slot, signal ?? `code ${code}`);
-    // Ending on its own (not by a signal, as at shutdown) leaves nothing to resume.
-    if (!signal) resumeRecord.clear();
+    // Only an agent ending by itself leaves nothing to resume.
+    if (!interrupted) resumeRecord.clear();
     if (stopping) process.exit(0);
     if (signal) process.kill(process.pid, signal);
     process.exit(code ?? 1);
@@ -367,6 +371,7 @@ process.stdin.on("end", () => {
 function stop(signal: NodeJS.Signals): void {
   if (stopping) return;
   stopping = true;
+  interrupted = true;
   if (!child || child.exitCode !== null || child.signalCode !== null) process.exit(0);
   child.kill(signal);
 }

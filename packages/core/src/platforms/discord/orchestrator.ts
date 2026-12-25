@@ -3914,6 +3914,7 @@ export class Orchestrator {
     let humanAttempt: TurnAttempt | undefined = scheduledAttempt;
     let humanOutcomeOwned = false;
     let humanDelivered = false;
+    let unsentLine = false;
     let humanPromptSubmitted = false;
     let humanActivitySubmitted = false;
     let humanOutput = "";
@@ -4478,6 +4479,10 @@ export class Orchestrator {
     };
     try {
       await waitForHost();
+      // A send that failed before a sign-in stop goes out ahead of the resumed reply.
+      const held = humanAttempt?.deliveryPayload;
+      const owed = held?.kind === "messages" && !!held.stream && held.stream.delivered < held.texts.length;
+      if (owed) await this.recoverRecordedDelivery(humanAttempt!, channel);
       if (this.store.needsAgyIdentityRebuild(record.id)) {
         const binding = this.router.describeConfig(record);
         await rebuildMigratedAgySession(this.store, record,
@@ -5093,13 +5098,26 @@ export class Orchestrator {
         ));
       }
 
+      // Recorded is not delivered: a line still unsent keeps delivery from being marked done.
+      if (owed && humanOutcomeOwned && result !== "timeout") {
+        const resolution = await wrapUpStep("unsent-text", () => this.recoverRecordedDelivery(
+          this.store.turnAttempts.get(humanAttempt!.id)!, channel));
+        unsentLine = resolution !== "delivered";
+        if (unsentLine) this.logger.warn({ attempt: humanAttempt!.id, resolution },
+          "an earlier line of this turn is still unsent");
+      }
+      // With nothing visible from this run, say so. Under a reply, the log is enough.
+      const undelivered = unsentLine && !textSent;
+
       if (!textSent && result !== "timeout" && !(result as { cancelled?: boolean }).cancelled) {
         // Turn completed but the agent produced no visible text (e.g. tools ran
         // but emitted no assistant message). Make it visible so the user isn't
         // left wondering if their message was received.
-        const empty = "_Agent completed with no text response._";
+        const empty = undelivered ? "The turn failed before its response was delivered."
+          : `_Agent completed with no ${humanStreamIndex ? "further text" : "text response"}._`;
         await wrapUpStep("empty-response-notice", async () => {
-          if (humanAttempt && humanOutcomeOwned) {
+          // Text sent before a sign-in stop already holds this attempt's delivery receipt.
+          if (humanAttempt && humanOutcomeOwned && !humanStreamIndex) {
             await this.sendTerminalAttemptDelivery(humanAttempt.id, channel, {
               kind: "message",
               text: empty,
@@ -5126,6 +5144,9 @@ export class Orchestrator {
       } else if (result.cancelled) {
         status.setState("Failed");
         status.setAction("Cancelled");
+      } else if (undelivered) {
+        status.setState("Failed");
+        status.setAction("Response not delivered");
       } else {
         status.setState("Done");
         status.setAction(result.stopReason);
@@ -5218,6 +5239,10 @@ export class Orchestrator {
         const refusal = humanOutcomeOwned ? null : humanRefusal();
         if (refusal) throw refusal;
         if (err instanceof ReauthParked) {
+          // Parking ends the attempt's ownership, and with it the right to send what is buffered.
+          cancelFlushTimer();
+          await flushChunks().catch((sendErr) => this.logger.warn({ err: sendErr, session: record.id,
+            attempt: humanAttempt!.id }, "text written before the sign-in stop was not sent"));
           const parked = parkReauthAttempt(this.store.turnAttempts, humanAttempt.id, err.park, humanResume);
           if (parked) {
             status.setState("Waiting");
@@ -5374,7 +5399,9 @@ export class Orchestrator {
         }).catch((err) =>
           this.logger.warn({ err, id: liveMarkerId }, "live-turn marker finish failed")
         ));
-        if (humanAttempt && humanOutcomeOwned && humanDelivered) this.store.turnAttempts.markDeliveryDone(humanAttempt.id);
+        if (humanAttempt && humanOutcomeOwned && humanDelivered && !unsentLine) {
+          this.store.turnAttempts.markDeliveryDone(humanAttempt.id);
+        }
         if (this.liveTurnByChannel.get(channel.id) === liveMarkerId) {
           this.liveTurnByChannel.delete(channel.id);
         }
@@ -11361,6 +11388,8 @@ export class Orchestrator {
         this.assertQueueFence(queueFence);
       } catch (err) {
         if (err instanceof ReauthParked && attempt && lifecycle && !outcomeOwned) {
+          // Buffered text goes above the card. flush() cancels the idle timer and only logs a failed send.
+          await msgRenderer?.flush();
           const parked = parkReauthAttempt(this.store.turnAttempts, spec.id, err.park, previousAttempt?.promptStarted === true);
           if (parked) {
             await this.postReauthCard(spec.target, spec.id, err.park, err.message);

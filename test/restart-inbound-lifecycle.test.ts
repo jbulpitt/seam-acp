@@ -1193,6 +1193,67 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(h.runtime.prompt).not.toHaveBeenCalled();
   });
 
+  const LINE = "line before restart";
+  const FAILED = "The turn failed before its response was delivered.";
+  const RECONNECTED = "🔌 Reconnected to session";
+
+  /** A line is streamed, the controller restarts, and the next one continues the turn. */
+  async function lineThenRestart(h: ReturnType<typeof setup>, silent: boolean) {
+    simulateRetiredOwnerProcess();
+    const first = h.run(); await h.started;
+    await h.emit(LINE);
+    await h.event({ kind: "tool-start", toolCallId: "tool", title: "Tool" }).catch(() => {});
+    h.orch.suspendForRestart(); h.release();
+    await expect(first).rejects.toMatchObject({ suspension: "shutdown" });
+    h.runtime.prompt.mockImplementationOnce(async () => {
+      if (!silent) await h.emit("final answer");
+      return { stopReason: "end_turn" };
+    });
+    await h.run(h.make());
+    return h.store.turnAttempts.get("inbound-1")!;
+  }
+  const posted = (h: ReturnType<typeof setup>) => h.adapter.sendMessage.mock.calls.map(call => call[1]);
+
+  it.each([false, true])("says nothing failed under a resumed reply with no history access (silent: %s)", async (silent) => {
+    const h = setup();
+    vi.spyOn(h.store.turnAttempts, "acknowledgeStreamDelivery").mockImplementationOnce(() => {});
+    h.adapter.findMessageByNonce.mockResolvedValue({ status: "indeterminate",
+      reason: "Google Chat nonce lookup is unsupported until history access is configured" });
+    const attempt = await lineThenRestart(h, silent);
+    expect(posted(h)).toEqual([LINE, RECONNECTED, silent ? FAILED : "final answer"]);
+    expect(attempt.statusCardState?.status.input.state).toBe(silent ? "Failed" : "Done");
+    expect(attempt.deliveryUncertainReason).toContain("unsupported until history access");
+    await h.make().recoverInterruptedTurns();
+    expect(posted(h)).toHaveLength(3);
+    expect(h.store.getInbound("1")?.state).toBe("completed");
+  });
+
+  it.each([false, true])("a later start after a visible reply only sends the missing line (it goes through: %s)", async (recovers) => {
+    const h = setup();
+    let failing = true;
+    const arrived = new Set<string>();
+    h.adapter.sendMessage.mockImplementation(async (channel: any, text: string, delivery?: { nonce?: string }) => {
+      if (failing && text === LINE) throw new Error("fixture send failure");
+      if (delivery?.nonce) arrived.add(delivery.nonce);
+      return { channel, id: "message" };
+    });
+    h.adapter.findMessageByNonce.mockImplementation((async (_channel: unknown, nonce: string) => arrived.has(nonce)
+      ? { status: "found", message: { channel: { platform: "discord", id: "worker" }, id: "message" } }
+      : { status: "absent" }) as never);
+    const attempt = await lineThenRestart(h, false);
+    expect(posted(h)).not.toContain(FAILED);
+    expect(attempt.statusCardState?.status.input.state).toBe("Done");
+    expect(attempt.deliveryDone).toBe(false);
+    failing = !recovers;
+    const before = posted(h).length;
+    await h.make().recoverInterruptedTurns();
+    // A send that fails again is still a call; what arrives is the line alone.
+    expect(posted(h).slice(before)).toEqual([LINE]);
+    const after = h.store.turnAttempts.get("inbound-1")!;
+    expect(after.deliveryDone).toBe(recovers);
+    expect(after.statusCardState?.status.input.state).toBe("Done");
+  });
+
   it("confirms a Discord-accepted nonce after crashing before delivery acknowledgments", async () => {
     const h = setup();
     h.runtime.prompt.mockImplementationOnce(async () => {

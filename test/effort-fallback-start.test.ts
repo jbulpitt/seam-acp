@@ -2,13 +2,13 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import Database from "better-sqlite3";
 import { pino } from "pino";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { parseExecutionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
-import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 
 let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
 beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
@@ -139,14 +139,17 @@ describe("a saved effort the model in use lacks", () => {
 
   it.each(["returns", "disappears"] as const)("continues an interrupted turn when the level %s meanwhile", async change => {
     const levels = change === "returns" ? ["low", "high"] : ["low", "high", "max"];
-    // The legacy child resumes nothing itself, so the next controller has to continue the turn.
     const t = await host({ effortLevels: levels, legacy: true, promptGate: true });
     const first = await t.boot();
-    const id = "interrupted-handoff";
-    await enqueueDispatchSpec(t.h.root, { id, target: t.h.record.channelRef, prompt: "ORIGINAL-WORK",
-      session: "live", kind: "handoff", stream: false, createdUtc: new Date().toISOString() },
-    t.h.store.turnAttempts);
-    await first.watcher.start({ waitForInitialDispatches: false });
+    // A typed message: its restart recovery refuses a turn whose recorded effort changed.
+    const message = { messageId: "interrupted", channel: { platform: "discord", id: t.h.record.channelRef },
+      authorId: "fixture-user", authorName: "Fixture", authorIsBot: false, text: "ORIGINAL-WORK" };
+    const now = new Date().toISOString();
+    t.h.store.admitInbound({ ...message, platform: "discord", channelRef: t.h.record.channelRef,
+      parentRef: null, sessionRecordId: t.h.record.id, attachments: [], createdUtc: now });
+    t.h.store.claimInbound(message.messageId, 0, now);
+    const id = `inbound-${message.messageId}`;
+    const run = ((first.orch as any).handleIncomingMessageInner(message) as Promise<void>).catch(() => {});
     await expect.poll(async () => (await t.prompts()).length, { timeout: 30_000 }).toBe(1);
     const openedBefore = await t.opened();
     expect(openedBefore.at(-1)).toBe(change === "returns" ? undefined : "max");
@@ -155,12 +158,20 @@ describe("a saved effort the model in use lacks", () => {
     first.watcher.stop();
     first.orch.suspendForRestart();
     await first.router.disposeAll();
+    await run;
+    // With no recovery record on the bridge, the next controller continues the turn itself
+    // and first checks that its recorded model and effort are unchanged.
+    const suspended = t.h.store.turnAttempts.get(id)!;
+    expect(suspended).toMatchObject({ state: "suspended", promptStarted: true });
+    const sql = new Database(t.h.db);
+    sql.prepare("UPDATE turn_attempts SET runtime_json=json_remove(runtime_json, '$.remoteRecovery') WHERE id=?").run(id);
+    sql.close();
     for (const pid of await t.pids()) { try { process.kill(pid, "SIGKILL"); } catch {} }
     if (change === "returns") levels.push("max"); else levels.pop();
     await t.h.releasePrompt();
     t.h.reconnectController(true);
     const second = await t.boot();
-    await second.watcher.start({ waitForInitialDispatches: false });
+    await second.orch.recoverInterruptedTurns();
     await expect.poll(() => t.h.store.turnAttempts.get(id)?.state, { timeout: 30_000 }).toBe("completed");
 
     expect((await t.prompts()).at(-1)).toMatch(/\bcontinue\b/i);

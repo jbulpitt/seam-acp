@@ -40,7 +40,7 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>, what
 
 const line = (message: Record<string, unknown>) => `${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`;
 
-async function host(root: string, modeId?: string, options: { legacy?: boolean; loadGate?: string } = {}) {
+async function host(root: string, modeId?: string, options: { legacy?: boolean; loadGate?: string; env?: NodeJS.ProcessEnv } = {}) {
   const bin = path.join(root, "bin");
   if (modeId) {
     await fs.mkdir(bin, { recursive: true });
@@ -64,6 +64,7 @@ async function host(root: string, modeId?: string, options: { legacy?: boolean; 
       FAKE_AGENT_PIDS: path.join(root, "agent.pids"),
       ...(modeId ? { FAKE_AGENT_REQUIRE_MODE: modeId } : {}),
       ...(options.loadGate ? { FAKE_AGENT_LOAD_GATE: options.loadGate } : {}),
+      ...options.env,
     },
     onStderr: () => undefined,
     onFrame: (frame) => frames.push(frame),
@@ -177,6 +178,55 @@ describe("#777 the retained adapter child decides reconciliation", () => {
 });
 
 describe("#631 host restart mid-turn", () => {
+  it("restores the session's _meta and config options before continuing", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-settings-"));
+    roots.push(root);
+    await fs.chmod(root, 0o700);
+    const requests = path.join(root, "requests.jsonl");
+    const env = { FAKE_AGENT_REQUESTS: requests };
+    const first = await host(root, undefined, { env });
+    const meta = { claudeCode: { options: { effort: "low" } } };
+    first.slots.configure(5, { agentId: "copilot", cwd: root, rung1Recovery: DEFAULT_REMOTE_RUNG1_POLICY });
+    await first.slots.writeInput(5, line({ id: 1, method: "initialize", params: { protocolVersion: 1 } }));
+    await first.slots.writeInput(5, line({ id: 2, method: "session/new", params: { cwd: root, mcpServers: [], _meta: meta } }));
+    await until(() => first.frames.find((f) => f.data?.includes("\"sessionId\":\"s1\"")), "session/new");
+    const sets: Array<[string, string]> = [["model", "a"], ["reasoning_effort", "low"], ["fast-mode", "on"], ["model", "b"]];
+    for (const [index, [configId, value]] of sets.entries()) {
+      await first.slots.writeInput(5, line({ id: 10 + index, method: "session/set_config_option",
+        params: { sessionId: "s1", configId, value } }));
+      await until(() => first.frames.find((f) => f.data?.includes(`"id":${10 + index},"result"`)), "the option acknowledgement");
+    }
+    await first.slots.armRecovery(5, { submissionId: "sub-5", acpSessionId: "s1", continuation: "continue" });
+    await first.slots.writeInput(5, line({ id: 7, method: "session/prompt",
+      params: { sessionId: "s1", prompt: [{ type: "text", text: "long job" }] } }));
+    await until(() => first.frames.find((f) => f.data?.includes("working on it")), "the turn to start");
+    await until(() => existsSync(path.join(root, "resume", "5.json")) ? true : undefined, "the resume record");
+
+    await first.server.close();
+    servers.splice(servers.indexOf(first.server), 1);
+    first.client.close();
+    const state = JSON.parse(await fs.readFile(path.join(root, "slots.json"), "utf8")) as { slots: Array<{ identity: { pid: number; pgid: number } }> };
+    for (const slot of state.slots) try { process.kill(-slot.identity.pgid, "SIGKILL"); } catch { /* gone */ }
+    const agentPids = (await fs.readFile(path.join(root, "agent.pids"), "utf8")).trim().split("\n").map(Number);
+    for (const pid of agentPids) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    await until(() => [...state.slots.map(slot => slot.identity.pid), ...agentPids]
+      .every(pid => !readSessiondProcessIdentity(pid)) ? true : undefined, "shutdown to finish");
+    await fs.writeFile(requests, "");
+
+    const second = await host(root, undefined, { env: { ...env, FAKE_AGENT_REJECT_CONFIG: "fast-mode" } });
+    await second.slots.rebind();
+    const replay = await second.slots.replay(5, 0);
+    replay.activate();
+    const result = await until(() => [...replay.result.frames, ...second.frames]
+      .find((f) => f.type === "recovery_result"), "the recovery result");
+    expect(result.recoveryResult).toMatchObject({ status: "completed" });
+    const sent = (await fs.readFile(requests, "utf8")).trim().split("\n")
+      .map((text) => JSON.parse(text) as { method: string; params: Record<string, unknown> });
+    expect(sent.map(({ method, params }) => params.configId ? `${params.configId}=${params.value}` : method))
+      .toEqual(["initialize", "session/load", "reasoning_effort=low", "fast-mode=on", "model=b", "session/prompt"]);
+    expect(sent[1]!.params._meta).toEqual(meta);
+  }, 60_000);
+
   it("does not call a resumed turn unsent when the new agent dies while loading", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-1419r-"));
     roots.push(root);

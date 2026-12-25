@@ -119,7 +119,9 @@ process.stdin.on("data", (chunk) => {
       currentModeId = message.params.modeId;
       send({ id: message.id, result: {} });
     } else if (message.method === "session/set_config_option") {
-      send({ id: message.id, result: { configOptions: [] } });
+      send(process.env.FAKE_AGENT_REJECT_CONFIG === message.params.configId
+        ? { id: message.id, error: { code: -32602, message: "fixture rejected option" } }
+        : { id: message.id, result: { configOptions: [] } });
     } else if (message.method === "session/prompt") {
       const text = message.params.prompt.map((part) => part.text ?? "").join("");
       if (process.env.FAKE_AGENT_CONNECTION_FAILURE && fs.existsSync(process.env.FAKE_AGENT_CONNECTION_FAILURE)) {

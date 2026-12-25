@@ -7383,7 +7383,7 @@ export class Orchestrator {
   setBridgeHub(hub: BridgeHub): void {
     this.bridgeHub = hub;
     this.router.onUnattachedSlots?.({
-      retire: async (record, stopBusy) => { await this.retireUnattachedSlots(record, stopBusy); },
+      retire: (record, stopBusy) => this.retireUnattachedSlots(record, stopBusy),
       reattachBusy: (record) => this.reattachBusySlot(record),
     });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
@@ -17541,10 +17541,6 @@ export class Orchestrator {
     return record.acpSessionId && connected && !connected.has(host) ? host : undefined;
   }
 
-  private slotIsBusy(record: SessionRecord, location: string, row: BridgeSlotHealth): boolean {
-    return this.router.retainedBusy(record, row) || this.slotHasTurnOwner(location, row.slot);
-  }
-
   /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it. */
   private async reattachBusySlot(record: SessionRecord): Promise<boolean> {
     for (const { location, row } of await this.unattachedSlots(record)) {
@@ -17556,20 +17552,21 @@ export class Orchestrator {
 
   /** What an attached runtime's disposal would have done, for the slots that have none. */
   private async retireUnattachedSlots(record: SessionRecord, stopBusy: boolean):
-    Promise<{ stopped: string[]; unconfirmed: string[]; unreadable: string[] }> {
+    Promise<{ stopped: string[]; unconfirmed: string[]; unreadable: string[]; busy: boolean }> {
     const stopped: string[] = [];
     const unconfirmed: string[] = [];
     const unreadable: string[] = [];
+    let busy = false;
     for (const { location, row } of await this.unattachedSlots(record, unreadable)) {
-      if (!stopBusy && this.slotIsBusy(record, location, row)) {
-        if (!this.slotHasTurnOwner(location, row.slot)) this.router.rebindRetainedSlot(record, row, location);
-        this.router.queueRuntimeTransition(record.id, async () => {}, { reload: true });
+      // A turn another owner is about to re-attach counts as running.
+      if (!stopBusy && (this.router.retainedBusy(record, row) || this.slotHasTurnOwner(location, row.slot))) {
+        busy = true;
         continue;
       }
       this.logger.info({ location, slot: row.slot, sessionId: record.id }, "stopping this thread's unattached slot");
       (await this.stopLingeringSlot(location, row.slot) ? stopped : unconfirmed).push(location);
     }
-    return { stopped, unconfirmed, unreadable };
+    return { stopped, unconfirmed, unreadable, busy };
   }
 
   /** Stop a slot this controller no longer owns, and wait until it is gone. */

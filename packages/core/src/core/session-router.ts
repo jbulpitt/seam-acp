@@ -132,8 +132,8 @@ export type CancelElicitationsFn = (
 ) => Promise<void>;
 
 export type UnattachedSlots = {
-  /** Stops the thread's leftover slots. A busy one is stopped only if `stopBusy`, else after its turn. */
-  retire(record: SessionRecord, stopBusy: boolean): Promise<void>;
+  /** Stops the thread's leftover slots, busy ones only if `stopBusy`. `busy`: one was left running. */
+  retire(record: SessionRecord, stopBusy: boolean): Promise<{ busy: boolean }>;
   reattachBusy(record: SessionRecord): Promise<boolean>;
 };
 
@@ -1064,7 +1064,11 @@ export class SessionRouter {
   async applyPendingRuntimeTransition(sessionId: string): Promise<void> {
     const pending = this.pendingRuntimeTransitions.get(sessionId);
     if (!pending) return;
-    if (!pending.applying && await this.reattachBusy(sessionId)) return;
+    if (!pending.applying && this.unattached && !this.runtimes.has(sessionId)) {
+      if (await this.reattachBusy(sessionId)) return;
+      // A newer change may have replaced this one while the hosts were being asked.
+      if (this.pendingRuntimeTransitions.get(sessionId) !== pending) return this.applyPendingRuntimeTransition(sessionId);
+    }
     const runtime = this.runtimes.get(sessionId);
     pending.applying ??= Promise.resolve().then(async () => {
       await pending.apply(pending.keepSessionOnCwdChange);
@@ -1216,8 +1220,8 @@ export class SessionRouter {
         ).catch(() => {});
       }
       await this.retireRuntime(sessionId, rt, "invalidate");
-    } else if (outgoing?.acpSessionId) {
-      await this.unattached?.retire(outgoing,
+    } else if (outgoing?.acpSessionId && this.unattached) {
+      await this.retireUnattached(this.unattached, outgoing,
         opts?.operatorIntent === "replace-session" || opts?.stopUnattached === true);
     }
     if (opts?.clearAcpSession) {
@@ -1240,6 +1244,21 @@ export class SessionRouter {
       this.lastStartFailure.delete(sessionId);
     }
     if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef });
+  }
+
+  private async retireUnattached(slots: UnattachedSlots, record: SessionRecord, stopBusy: boolean): Promise<void> {
+    // A running turn is attached like any other, and replaced once it ends.
+    let waiting = !stopBusy && await slots.reattachBusy(record);
+    if (!waiting) {
+      // As retireRuntime does: nothing re-attaches or starts while the old process is stopping.
+      const stopping = slots.retire(record, stopBusy);
+      const barrier: Promise<void> = stopping.then(() => {}, () => {}).then(() => {
+        if (this.retirements.get(record.id) === barrier) this.retirements.delete(record.id);
+      });
+      this.retirements.set(record.id, barrier);
+      waiting = (await stopping).busy;
+    }
+    if (waiting) this.queueRuntimeTransition(record.id, async () => {}, { reload: true });
   }
 
   /** Cleanly abort the active turn for a session without terminating the agent process. */

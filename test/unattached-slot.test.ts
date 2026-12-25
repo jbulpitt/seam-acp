@@ -66,6 +66,31 @@ it("a change that keeps the conversation stops an idle one too", async () => {
   } finally { await f.close(); }
 }, 35_000);
 
+it("a message arriving while the slot is stopping does not re-attach it", async () => {
+  const f = await restarted();
+  try {
+    const stopping = f.router.invalidate(f.h.record.id, { clearAcpSession: false });
+    const next = await f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+    await stopping;
+    expect(next.getSlot()).not.toBe(f.slot);
+    expect(await f.alive()).toBe(false);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a change replaced while the hosts are being asked does not run", async () => {
+  const f = await restarted();
+  try {
+    const older = vi.fn(async () => {});
+    const newer = vi.fn(async () => {});
+    f.router.queueRuntimeTransition(f.h.record.id, older);
+    const applying = f.router.applyPendingRuntimeTransition(f.h.record.id);
+    f.router.queueRuntimeTransition(f.h.record.id, newer, { replacePending: true });
+    await applying;
+    expect(older).not.toHaveBeenCalled();
+    expect(newer).toHaveBeenCalledTimes(1);
+  } finally { await f.close(); }
+}, 35_000);
+
 it("leaves a running turn alone and replaces its process once the turn ends", async () => {
   const f = await restarted({ busy: true });
   try {

@@ -1119,7 +1119,8 @@ export class SessionRouter {
     }
 
     const runtime = this.getRuntime(record.id);
-    if (runtime) {
+    // Only a new model or level needs resolving: a saved level the model lacks would not.
+    if (runtime && (modelChanged || effortChanged)) {
       const selection = this.modelCatalog.resolve(binding, {
         model: after.model.value,
         effort: after.effort.value ?? undefined,

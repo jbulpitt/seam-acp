@@ -89,7 +89,7 @@ import {
 } from "@seam/adapters";
 import { DEFAULT_ERROR_RULES } from "../../core/error-resolution-rules.js";
 import type { ISessionManager } from "@seam/adapters";
-import { resolveForStart, type ModelCatalogService, type CatalogBinding } from "../../core/model-catalog/service.js";
+import { lacksEffort, resolveForStart, type ModelCatalogService, type CatalogBinding } from "../../core/model-catalog/service.js";
 import type { ModelIntelligenceRefreshResult } from "../../core/model-intelligence/manager.js";
 import { parseRichHistory, renderHistory, type HistoryEvent, type RichHistory } from "../../core/compaction/source-reader.js";
 import { MessageReader } from "../../core/message-reader.js";
@@ -7127,8 +7127,13 @@ export class Orchestrator {
     /** `null` = seed text is already complete (Rebuild). Omit for compaction lead-in. */
     leadIn?: string | null;
   }): Promise<string> {
-    const { profile, restrictionChannelId, cwd, model, effort, summary } = args;
+    const { profile, restrictionChannelId, cwd, model, summary } = args;
     const location = args.location ?? LOCAL_LOCATION;
+    // As at a thread start, a level the model lacks runs on its default.
+    const binding = { agentId: profile.id, location };
+    const effort = args.effort && lacksEffort(this.modelCatalog, binding, model ?? "default", args.effort)
+      ? resolveForStart(this.modelCatalog, binding, { model: model ?? "default", effort: args.effort }).raw.effort
+      : args.effort;
     // #308: protects compaction/rebuild seed turns; deleting it lets a direct
     // AgentRuntime construction evade the same channel allowlist as dispatch.
     this.router.assertAgentAllowedForChannel(profile.id, restrictionChannelId);

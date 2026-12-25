@@ -285,6 +285,67 @@ describe("#631 host restart mid-turn", () => {
     expect(existsSync(`${reject}.hit`)).toBe(true);
   }, 60_000);
 
+  // A record written by the release before has no hash of the prompt.
+  it.each([false, true])("keeps only the interrupted turn's text from a long replay; older record=%s", async older => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-history-"));
+    roots.push(root);
+    await fs.chmod(root, 0o700);
+    const history = path.join(root, "history.json");
+    const first = await host(root, undefined, { env: { FAKE_AGENT_HISTORY: history } });
+    first.slots.configure(5, { agentId: "copilot", cwd: root, rung1Recovery: DEFAULT_REMOTE_RUNG1_POLICY });
+    await first.slots.writeInput(5, line({ id: 1, method: "initialize", params: { protocolVersion: 1 } }));
+    await first.slots.writeInput(5, line({ id: 2, method: "session/new", params: { cwd: root, mcpServers: [] } }));
+    await until(() => first.frames.find((f) => f.data?.includes("\"sessionId\":\"s1\"")), "session/new");
+    await first.slots.armRecovery(5, { submissionId: "sub-5", acpSessionId: "s1", continuation: "continue" });
+    await first.slots.writeInput(5, line({ id: 7, method: "session/prompt",
+      params: { sessionId: "s1", prompt: [{ type: "text", text: "long job" }] } }));
+    await until(() => first.frames.find((f) => f.data?.includes("working on it")), "the turn to start");
+    await until(() => existsSync(path.join(root, "resume", "5.json")) ? true : undefined, "the resume record");
+
+    await first.server.close();
+    servers.splice(servers.indexOf(first.server), 1);
+    first.client.close();
+    const state = JSON.parse(await fs.readFile(path.join(root, "slots.json"), "utf8")) as { slots: Array<{ identity: { pid: number; pgid: number } }> };
+    for (const slot of state.slots) try { process.kill(-slot.identity.pgid, "SIGKILL"); } catch { /* gone */ }
+    const agentPids = (await fs.readFile(path.join(root, "agent.pids"), "utf8")).trim().split("\n").map(Number);
+    for (const pid of agentPids) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    await until(() => [...state.slots.map(slot => slot.identity.pid), ...agentPids]
+      .every(pid => !readSessiondProcessIdentity(pid)) ? true : undefined, "shutdown to finish");
+    const chunk = (sessionUpdate: string, text: string) => ({ sessionUpdate, content: { type: "text", text } });
+    await fs.writeFile(history, JSON.stringify([
+      chunk("user_message_chunk", "an earlier prompt"),
+      chunk("agent_message_chunk", "x".repeat(3 * 1024 * 1024)),
+      chunk("user_message_chunk", "long job"),
+      chunk("agent_message_chunk", "half done"),
+      { sessionUpdate: "tool_call", toolCallId: "t1", title: "Fixture tool" },
+      // A provider retry and Claude's interrupt marker; only the prompt's hash sees past them.
+      ...(older ? [] : [
+        chunk("user_message_chunk", "continue"),
+        chunk("agent_message_chunk", "after the retry. "),
+        chunk("user_message_chunk", "[Request interrupted by user for tool use]"),
+      ]),
+    ]));
+    const record = path.join(root, "resume", "5.json");
+    const saved = JSON.parse(await fs.readFile(record, "utf8"));
+    const bootstrap = JSON.parse(Buffer.from(saved.initialStdinBase64, "base64").toString());
+    expect(bootstrap.resume.recovery.promptHash).toEqual(expect.any(String));
+    if (older) {
+      delete bootstrap.resume.recovery.promptHash;
+      saved.initialStdinBase64 = Buffer.from(`${JSON.stringify(bootstrap)}\n`).toString("base64");
+      await fs.writeFile(record, JSON.stringify(saved));
+    }
+
+    const second = await host(root);
+    await second.slots.rebind();
+    const replay = await second.slots.replay(5, 0);
+    replay.activate();
+    const seen = () => [...replay.result.frames, ...second.frames];
+    const result = await until(() => seen().find((f) => f.type === "recovery_result"), "the recovery result");
+    expect(result.recoveryResult).toMatchObject({ status: "completed",
+      text: `half done\n\n${older ? "" : "after the retry. "}resumed ok` });
+    expect(seen().some((f) => f.data?.includes("an earlier prompt"))).toBe(false);
+  }, 60_000);
+
   it("does not call a resumed turn unsent when the new agent dies while loading", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-1419r-"));
     roots.push(root);
@@ -380,7 +441,7 @@ describe("#631 host restart mid-turn", () => {
     expect(answer.data).toContain("\"id\":7");
     const result = await until(() => seen().find((f) => f.type === "recovery_result"), "the recovery result");
     expect(result.recoveryResult).toMatchObject({ submissionId: "sub-5", status: "completed" });
-    expect(result.recoveryResult?.text).toContain("resumed ok");
+    expect(result.recoveryResult?.text).toBe("resumed ok");
     // The reload's history replay is not the controller's to see again.
     expect(seen().some((f) => f.data?.includes("replayed history"))).toBe(false);
     await until(() => existsSync(record) ? undefined : true, "the record to be cleared");

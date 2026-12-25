@@ -95,6 +95,7 @@ export class AgyUnpinnedRuntime implements AgyLaunchRuntime {
     }
     const env = buildApprovedEnvironment(this.baseEnv, this.adc);
     if (options.mcpHome) applyMcpHome(env, options.mcpHome);
+    Object.assign(env, options.env);
     // Resolve again. A self-update between turns is the binary this child
     // runs. Do not snapshot it and do not pass a retained descriptor.
     const executable = resolveOrdinaryAgyExecutable(this.baseEnv);

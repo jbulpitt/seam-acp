@@ -919,13 +919,33 @@ describe("#1452 text written just before a sign-in stop", () => {
     h.store.close();
   });
 
-  it.each([true, false])("says so and keeps delivery open when the line keeps failing (silent: %s)", async (silent) => {
+  const FAILED = "The turn failed before its response was delivered.";
+  const cardState = (h: ReturnType<typeof harness>, id: string) => h.store.turnAttempts.get(id)?.statusCardState?.status.input.state;
+
+  it.each([true, false])("keeps delivery open when the line keeps failing (silent: %s)", async (silent) => {
     const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
     unreliable(h);
+    const warn = vi.spyOn((h.orch as unknown as { logger: { warn(obj: unknown, msg?: string): void } }).logger, "warn");
     const id = await parkAndContinue(h, silent);
-    expect(outcome(h)).toEqual([...(silent ? [] : ["RESUMED-ONCE"]), "The turn failed before its response was delivered."]);
+    // Under a reply the warning is the only trace; with no reply the thread is told.
+    expect(outcome(h)).toEqual([silent ? FAILED : "RESUMED-ONCE"]);
+    expect(cardState(h, id)).toBe(silent ? "Failed" : "Done");
+    expect(warn).toHaveBeenCalledWith({ attempt: id, resolution: "deferred" },
+      "an earlier line of this turn is still unsent");
     expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
     expect(h.store.turnAttempts.isDeliveryDispositionTerminal(id)).toBe(false);
+    h.store.close();
+  });
+
+  it.each([true, false])("records the line as unconfirmed when history cannot be read (silent: %s)", async (silent) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    unreliable(h);
+    Object.assign(adapterOf(h), { findMessageByNonce: async () => ({ status: "indeterminate", reason: "no history access" }) });
+    const id = await parkAndContinue(h, silent);
+    expect(outcome(h)).toEqual([silent ? FAILED : "RESUMED-ONCE"]);
+    expect(cardState(h, id)).toBe(silent ? "Failed" : "Done");
+    expect(h.store.turnAttempts.get(id)?.deliveryUncertainReason).toBe("no history access");
+    expect(h.store.turnAttempts.isDeliveryProven(id)).toBe(false);
     h.store.close();
   });
 

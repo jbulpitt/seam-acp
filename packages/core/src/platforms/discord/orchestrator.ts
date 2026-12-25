@@ -3914,6 +3914,7 @@ export class Orchestrator {
     let humanAttempt: TurnAttempt | undefined = scheduledAttempt;
     let humanOutcomeOwned = false;
     let humanDelivered = false;
+    let unsentLine = false;
     let humanPromptSubmitted = false;
     let humanActivitySubmitted = false;
     let humanOutput = "";
@@ -5097,17 +5098,23 @@ export class Orchestrator {
         ));
       }
 
-      // Recorded is not delivered: if that line is still unsent, the turn fails and delivery stays open.
+      // Recorded is not delivered: a line still unsent keeps delivery from being marked done.
       if (owed && humanOutcomeOwned && result !== "timeout") {
-        await wrapUpStep("unsent-text", () => this.sendTerminalAttemptDelivery(humanAttempt!.id, channel,
-          this.store.turnAttempts.get(humanAttempt!.id)!.deliveryPayload!));
+        const resolution = await wrapUpStep("unsent-text", () => this.recoverRecordedDelivery(
+          this.store.turnAttempts.get(humanAttempt!.id)!, channel));
+        unsentLine = resolution !== "delivered";
+        if (unsentLine) this.logger.warn({ attempt: humanAttempt!.id, resolution },
+          "an earlier line of this turn is still unsent");
       }
+      // With nothing visible from this run, say so. Under a reply, the log is enough.
+      const undelivered = unsentLine && !textSent;
 
       if (!textSent && result !== "timeout" && !(result as { cancelled?: boolean }).cancelled) {
         // Turn completed but the agent produced no visible text (e.g. tools ran
         // but emitted no assistant message). Make it visible so the user isn't
         // left wondering if their message was received.
-        const empty = `_Agent completed with no ${humanStreamIndex ? "further text" : "text response"}._`;
+        const empty = undelivered ? "The turn failed before its response was delivered."
+          : `_Agent completed with no ${humanStreamIndex ? "further text" : "text response"}._`;
         await wrapUpStep("empty-response-notice", async () => {
           // Text sent before a sign-in stop already holds this attempt's delivery receipt.
           if (humanAttempt && humanOutcomeOwned && !humanStreamIndex) {
@@ -5137,6 +5144,9 @@ export class Orchestrator {
       } else if (result.cancelled) {
         status.setState("Failed");
         status.setAction("Cancelled");
+      } else if (undelivered) {
+        status.setState("Failed");
+        status.setAction("Response not delivered");
       } else {
         status.setState("Done");
         status.setAction(result.stopReason);
@@ -5389,7 +5399,9 @@ export class Orchestrator {
         }).catch((err) =>
           this.logger.warn({ err, id: liveMarkerId }, "live-turn marker finish failed")
         ));
-        if (humanAttempt && humanOutcomeOwned && humanDelivered) this.store.turnAttempts.markDeliveryDone(humanAttempt.id);
+        if (humanAttempt && humanOutcomeOwned && humanDelivered && !unsentLine) {
+          this.store.turnAttempts.markDeliveryDone(humanAttempt.id);
+        }
         if (this.liveTurnByChannel.get(channel.id) === liveMarkerId) {
           this.liveTurnByChannel.delete(channel.id);
         }

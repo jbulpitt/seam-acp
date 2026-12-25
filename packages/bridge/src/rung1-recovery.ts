@@ -102,9 +102,16 @@ function textChunk(message: JsonRpcRecord, sessionId: string): string | undefine
     : undefined;
 }
 
-/** Recognises a prompt in a replay without keeping its text. */
-function hashPrompt(text: string): string {
-  return createHash("sha256").update(text.trim()).digest("hex");
+/** Recognises a prompt in a replay without keeping its text: its length and a hash. */
+function hashPrompt(text: string, length = text.trim().length): string {
+  return `${length}:${createHash("sha256").update(text.trim().slice(0, length)).digest("hex")}`;
+}
+
+/** Copilot replays a resource link on a new line in the same chunk as the prompt. */
+function isPrompt(replayed: string, hash: string): boolean {
+  const length = Number.parseInt(hash, 10);
+  const rest = replayed.trim().slice(length);
+  return (!rest || /^[^\S\n]*\n/.test(rest)) && hashPrompt(replayed, length) === hash;
 }
 
 function firstTextHash(blocks: unknown): string | undefined {
@@ -518,7 +525,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       const update = record(params.update);
       if (update?.sessionUpdate === "user_message_chunk") {
         const text = record(update.content)?.text;
-        const interrupted = typeof text === "string" && hashPrompt(text) === state.promptHash;
+        const interrupted = typeof text === "string" && !!state.promptHash && isPrompt(text, state.promptHash);
         // The last match wins. Unless the prompt is found, only what follows the last
         // prompt is kept, so earlier turns cannot get in.
         if (interrupted || state.replayed !== "interrupted") {

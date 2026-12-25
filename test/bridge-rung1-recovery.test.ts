@@ -675,6 +675,12 @@ describe("a resumed turn's text after session/load", () => {
       { record }).text).toBe("Half. Done.");
   });
 
+  it("finds a prompt Copilot replays with a resource link after it", () => {
+    const linked = user("job  \n\n[Resource link: file:///tmp/a.bin]");
+    expect(resumed([user("first"), agent("Old."), linked, agent("A. "), user("continue"), agent("B. ")],
+      { record: recorded([text("job  ")]) }).text).toBe("A. B. Done.");
+  });
+
   it.each([
     { name: "the replayed text differs", record: undefined },
     { name: "the record predates the hash", record: turn },

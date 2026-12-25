@@ -47,6 +47,8 @@ export interface SubmissionEvidence {
   failure?: { kind: AdapterErrorKind };
   /** The bridge lost output from this send, so its update types are incomplete. */
   outputGap?: true;
+  /** Nothing had been sent for this turn before this send. */
+  original?: true;
   retry?: { number: number; delayMs: number; mode: "continue" | "resend"; previousSubmissionId: string };
   outcome: "unknown" | "completed" | "cancelled" | "failed" | "not_sent";
   finishedUtc?: string;

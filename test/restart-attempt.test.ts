@@ -297,12 +297,16 @@ describe("#250 durable attempt winner", () => {
     expect(provenDead({ ...owner!, host: "different-synthetic-host" })).toBe(false);
   });
 
-  it("lets a migrate_self move to another session only while its manifest has not run", () => {
+  it("lets an attempt move to another session only while nothing has been sent", () => {
+    simulateRetiredOwnerProcess();
     const attempts = database().open().turnAttempts;
     attempts.registerOwner("boot-A");
-    const a = attempts.claim({ ...spec, kind: "migrate_self" }, identity, "boot-A");
-    attempts.bind(a, "lost");
-    attempts.bind(a, "fresh"); attempts.startPrompt(a);
+    const first = attempts.claim(spec, identity, "boot-A");
+    attempts.bind(first, "lost"); attempts.suspendBoot("boot-A");
+    // A restart before the send: the saved session never had a prompt and cannot be loaded.
+    const a = attempts.claim(spec, identity, "boot-B");
+    attempts.bind(a, "fresh");
+    expect(attempts.startPrompt(a)).toBe(true);
     expect(() => attempts.bind(a, "other-session")).toThrow("attempt is already bound to a different ACP session");
     expect(attempts.get(spec.id)?.acpSessionId).toBe("fresh");
   });

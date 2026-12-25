@@ -90,6 +90,9 @@ export interface BridgeSlotHealth {
   slot: number;
   alive: boolean;
   pid: number | null;
+  /** Present once sessiond has recorded the process's exit. */
+  exitCode?: number | null;
+  signal?: string | null;
   /** Null when the bridge has never observed the event, never 0. */
   lastStdoutMsAgo: number | null;
   lastStdinMsAgo: number | null;

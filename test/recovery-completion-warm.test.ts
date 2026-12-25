@@ -8,6 +8,7 @@ import { elicitationCustomId } from "../packages/core/src/core/elicitation/types
 import type { ChannelRef, ComponentEvent, DeliveryNonceLookup, DeliveryNonceOptions, ElicitationCardPost, MessageRef } from "../packages/core/src/platforms/chat-adapter.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
+import { discordHistory } from "./helpers/discord-history.js";
 
 const executables = await prepareSessionExecutables();
 afterAll(() => executables.close());
@@ -17,21 +18,19 @@ describe("recovered completion retains the known-session writer", () => {
     const h = await savedSessionHost({ ...executables, writerLock: true });
     const cards: ElicitationCardPost[] = [];
     const edits: Array<{ ref: MessageRef; card: ElicitationCardPost }> = [];
-    const receipts = new Map<string, { message: MessageRef; at: number }>();
+    const receipts = new Map<string, MessageRef>();
+    const history = discordHistory();
     const adapter = {
       sendMessage: async (channel: ChannelRef, text: string, delivery?: DeliveryNonceOptions) => {
         const key = `${channel.id}:${delivery?.nonce}`;
         const prior = delivery?.nonce && receipts.get(key);
-        if (prior && delivery?.enforceNonce) return prior.message;
-        const message = { channel, id: `fixture-message-${h.notices.length}` };
+        if (prior && delivery?.enforceNonce) return prior;
+        const message = { channel, id: history.post(channel.id, { content: text }) };
         h.notices.push({ channel, text });
-        if (delivery?.nonce) receipts.set(key, { message, at: Date.now() });
+        if (delivery?.nonce) receipts.set(key, message);
         return message;
       },
-      findMessageByNonce: async (channel: ChannelRef, nonce: string, sinceMs: number): Promise<DeliveryNonceLookup> => {
-        const receipt = receipts.get(`${channel.id}:${nonce}`);
-        return receipt && receipt.at >= sinceMs ? { status: "found", message: receipt.message } : { status: "absent" };
-      },
+      findMessageByNonce: history.find,
       sendElicitationCard: async (_channel: unknown, card: ElicitationCardPost) => {
         cards.push(card);
         return { channel: { platform: "discord", id: h.record.channelRef }, id: "original-form-card" };

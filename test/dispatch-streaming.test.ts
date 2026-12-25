@@ -12,6 +12,7 @@ import { dispatchDirs, type DispatchSpec } from "../packages/core/src/core/dispa
 import type { Logger } from "../packages/core/src/lib/logger.js";
 import type { SessionRecord, StructuredPanel } from "../packages/core/src/core/types.js";
 import type { ChannelRef, MessageRef } from "../packages/core/src/platforms/chat-adapter.js";
+import { discordHistory } from "./helpers/discord-history.js";
 
 const silent = pino({ level: "silent" }) as unknown as Logger;
 
@@ -223,19 +224,18 @@ describe("bounded dispatch streaming", () => {
     });
     const { adapter } = spyAdapter(log);
     const attempted: Array<{ text: string; nonce: string }> = [], visible: string[] = [];
-    const receipts = new Map<string, MessageRef>();
+    const history = discordHistory();
     vi.spyOn(adapter, "sendMessage").mockImplementation(async (channel, text, delivery?: any) => {
       if (delivery?.nonce) {
         attempted.push({ text, nonce: delivery.nonce });
         if (text.length > 2000) throw Object.assign(new Error("synthetic content exceeds 2000"), { code: 50035, status: 400 });
         if (text === lead) { first.release(); await ack.waiting; }
         visible.push(text);
-        receipts.set(delivery.nonce, { channel, id: `message-${visible.length}` });
+        history.post(channel.id, { content: text });
       }
       return { channel, id: `message-${visible.length}` };
     });
-    Object.assign(adapter, { findMessageByNonce: async (_channel: ChannelRef, nonce: string) => receipts.has(nonce)
-      ? { status: "found", message: receipts.get(nonce) } : { status: "absent" } });
+    Object.assign(adapter, { findMessageByNonce: history.find });
     const orch = makeOrch({ dataDir, rt, adapter, logger });
     const turn = orch.dispatchInjectTurn(baseSpec({ id: "bounds-1211", returnTo: "thread-caller" }));
     try { await fed.waiting; }
@@ -897,16 +897,15 @@ describe("dispatch stream delivery ownership", () => {
     const prefix = "PREFIX " + "p".repeat(900);
     const tail = "DISTINCT TAIL " + "t".repeat(900);
     const chunks = [prefix + "\n\n", ...Array.from({ length: 80 }, (_, i) => `queued ${i} ` + "q".repeat(90)), tail];
-    const visible: string[] = [], receipts = new Set<string>();
+    const visible: string[] = [], receipts = new Set<string>(), history = discordHistory();
     const send = vi.spyOn(adapter, "sendMessage").mockImplementation(async (channel, text, delivery?: any) => {
       if (delivery?.nonce) {
-        if (!receipts.has(delivery.nonce)) { visible.push(text); receipts.add(delivery.nonce); }
+        if (!receipts.has(delivery.nonce)) { visible.push(text); receipts.add(delivery.nonce); history.post(channel.id, { content: text }); }
         if (text === prefix) { started.release(); await ack.waiting; }
       }
       return { channel, id: `visible-${visible.length}` };
     });
-    const find = vi.fn(async (channel: ChannelRef, nonce: string) => receipts.has(nonce)
-      ? { status: "found", message: { channel, id: "found" } } : { status: "absent" });
+    const find = vi.fn(history.find);
     Object.assign(adapter, { findMessageByNonce: find });
     let handler: any;
     rt.onEvent = h => { handler = h; };

@@ -21,6 +21,7 @@ import {
   StreamingMessageRenderer,
   streamingMessageChunks,
 } from "../packages/core/src/core/streaming-message-renderer.js";
+import { discordHistory } from "./helpers/discord-history.js";
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => { for (const f of cleanups.splice(0).reverse()) await f(); vi.restoreAllMocks(); });
@@ -708,15 +709,12 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       }),
     };
     const visible: string[] = [];
-    const nonces = new Map<string, { channel: any; id: string }>();
-    h.adapter.sendMessage.mockImplementation(async (channel: any, text: string, delivery?: { nonce?: string }) => {
-      const nonce = delivery?.nonce;
-      if (nonce && nonces.has(nonce)) return nonces.get(nonce)!;
-      const ref = { channel, id: `message-${visible.length}` };
+    const history = discordHistory();
+    h.adapter.sendMessage.mockImplementation(async (channel: any, text: string) => {
       visible.push(text);
-      if (nonce) nonces.set(nonce, ref);
-      return ref;
+      return { channel, id: history.post(channel.id, { content: text }) };
     });
+    h.adapter.findMessageByNonce.mockImplementation(history.find);
     const restarted = h.make({
       muxFor: (requested: string) => requested === "remote-one" ? mux : undefined,
       slotHealthFor: () => [],
@@ -1223,7 +1221,9 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(h.adapter.findMessageByNonce).toHaveBeenCalledWith(
       { platform: "discord", id: "worker" },
       receipt.deliveryNonce,
-      expect.any(Number)
+      expect.any(Number),
+      // History has no nonce, so the lookup also carries what was posted.
+      expect.objectContaining({ text: "accepted exactly once" })
     );
     // Protects against replay after Discord accepted but SQLite did not; if
     // deleted, this exact crash produces the duplicate described in #305.

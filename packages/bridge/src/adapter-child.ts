@@ -178,14 +178,12 @@ function start(config: AdapterChildBootstrap): void {
   const RESUME_RESTORE = "seam-resume-restore";
   const resumeOutput = (line: string): boolean => {
     if (!resuming) return false;
-    let message: { id?: unknown; method?: unknown; error?: { message?: unknown } };
+    let message: { id?: unknown; error?: { message?: unknown } };
     try {
       message = JSON.parse(line) as typeof message;
     } catch {
       return false;
     }
-    // session/load replays the conversation; the controller already has it.
-    if (resuming.phase === "load" && message.method === "session/update") return true;
     if (resuming.phase === "initialize" && message.id === RESUME_INITIALIZE) {
       if (message.error) {
         exitWithRefusal(`resume after restart: initialize failed (${String(message.error.message ?? "error")})`);
@@ -231,8 +229,21 @@ function start(config: AdapterChildBootstrap): void {
     return false;
   };
 
+  /** session/load replays the conversation; the controller already has it. */
+  const replayOutput = (line: string): boolean => {
+    if (resuming?.phase !== "load") return false;
+    try {
+      if ((JSON.parse(line) as { method?: unknown }).method !== "session/update") return false;
+    } catch {
+      return false;
+    }
+    recovery.observeReplay(config.slot, line, resuming.resume.continued);
+    return true;
+  };
+
   child.stdout?.on("data", (chunk: Buffer | string) => {
     for (const line of agentOutput.push(chunk.toString())) {
+      if (replayOutput(line)) continue;
       const decision = recovery.observeOutput(config.slot, line);
       observeSession(line, false);
       if (resumeOutput(line)) continue;

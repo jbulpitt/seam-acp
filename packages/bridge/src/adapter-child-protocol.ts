@@ -27,6 +27,8 @@ export interface AdapterChildResume {
   settings?: Array<{ configId: string; [key: string]: unknown }>;
   /** The acknowledged Codex mode, reapplied after load. */
   modeId?: string;
+  /** This turn had already been continued after an earlier restart. */
+  continued?: boolean;
   recovery: {
     submissionId: string;
     acpSessionId: string;

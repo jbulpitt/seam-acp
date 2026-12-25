@@ -45,6 +45,8 @@ interface ArmedRecovery {
   terminal: boolean;
   resultLimitExceeded: boolean;
   inputObserved: boolean;
+  /** The load replay has shown a prompt, so text after it can be placed. */
+  replayedPrompt?: boolean;
   /** A prompt may have gone to the agent. */
   promptMayBeWritten: boolean;
   replyGate?: CodexReplyGate;
@@ -119,6 +121,21 @@ function toolBreak(state: ArmedRecovery, next: string): string {
   if (!state.toolCalled || !next) return "";
   state.toolCalled = false;
   return "\n\n".slice(/\n*$/.exec(state.text)![0].length + /^\n*/.exec(next)![0].length);
+}
+
+/** Adds reply text; returns the newlines put before it. */
+function appendReply(state: ArmedRecovery, text: string): string {
+  const gap = toolBreak(state, text);
+  if (state.text.length + gap.length + text.length <= MAX_RESULT_CHARS) state.text += gap + text;
+  else state.resultLimitExceeded = true;
+  return gap;
+}
+
+/** A subagent's tools run while the main agent is still writing. Claude and Copilot mark its calls. */
+function noteToolCall(state: ArmedRecovery, update: Record<string, unknown> | undefined): void {
+  if (update?.sessionUpdate === "tool_call" && state.text
+    && !record(record(update._meta)?.claudeCode)?.parentToolUseId
+    && !fromCopilotSubagent(update)) state.toolCalled = true;
 }
 
 function terminalFor(message: JsonRpcRecord, id: string | number | undefined): boolean {
@@ -387,9 +404,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       const chunk = textChunk(message, state.acpSessionId);
       if (chunk !== undefined) {
         const text = state.replyGate ? state.replyGate.push(chunk) : chunk;
-        const gap = toolBreak(state, text);
-        if (state.text.length + gap.length + text.length <= MAX_RESULT_CHARS) state.text += gap + text;
-        else state.resultLimitExceeded = true;
+        const gap = appendReply(state, text);
         // Its own frame, so the agent's chunk reaches the controller unchanged.
         const before = gap ? textFrame(state.acpSessionId, gap) : "";
         if (state.replyGate) {
@@ -407,10 +422,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       const params = record(message.params);
       if (message.method === "session/update" && params?.sessionId === state.acpSessionId) {
         const update = record(params.update);
-        // A subagent's tools run while the main agent is still writing. Claude and Copilot mark its calls.
-        if (update?.sessionUpdate === "tool_call" && state.text
-          && !record(record(update._meta)?.claudeCode)?.parentToolUseId
-          && !fromCopilotSubagent(update)) state.toolCalled = true;
+        noteToolCall(state, update);
         progress(slot, state, params.update);
       }
 
@@ -472,6 +484,34 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
           ? `${JSON.stringify({ ...message, id: state.originalRequestId })}\n`
           : line,
       };
+    },
+
+    /**
+     * `session/load` replays the whole conversation. Only what followed the
+     * interrupted prompt is part of the turn being resumed.
+     * `continued`: an earlier restart already sent this turn the continuation.
+     */
+    observeReplay(slot: number, line: string, continued = false): void {
+      const state = armed.get(slot);
+      const message = parseLine(line);
+      if (!state || state.terminal || !message) return;
+      const params = record(message.params);
+      if (message.method !== "session/update" || params?.sessionId !== state.acpSessionId) return;
+      const update = record(params.update);
+      if (update?.sessionUpdate === "user_message_chunk") {
+        // That earlier continuation is a prompt inside this turn, not the start of another.
+        if (continued && record(update.content)?.text === state.continuation) return;
+        state.text = "";
+        state.toolCalled = false;
+        state.resultLimitExceeded = false;
+        state.replayedPrompt = true;
+        return;
+      }
+      // With no prompt replayed there is no telling whose text this is.
+      if (!state.replayedPrompt || subagentText(message)) return;
+      const chunk = textChunk(message, state.acpSessionId);
+      if (chunk !== undefined) appendReply(state, chunk);
+      else noteToolCall(state, update);
     },
 
     snapshot(slot: number): RemoteRecoverySnapshot | undefined {

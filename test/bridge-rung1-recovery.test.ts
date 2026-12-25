@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createResumeRecorder } from "../packages/bridge/src/adapter-child-resume.js";
 import type {
   AdapterErrorKind,
   RemoteRecoveryResult,
@@ -602,5 +606,70 @@ describe("#1365 text either side of a tool call", () => {
     const h = harness();
     expect(h.recovery.observeOutput(4, copilotSubagentSay).forward).toBeNull();
     expect(h.recovery.observeOutput(4, say("Mine.")).forward).toBe(say("Mine."));
+  });
+});
+
+describe("a resumed turn's text after session/load", () => {
+  const update = (value: Record<string, unknown>, sessionId = "resumed") =>
+    line({ method: "session/update", params: { sessionId, update: value } });
+  const agent = (text: string, sessionId?: string) =>
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }, sessionId);
+  const user = (text: string) => update({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+  const toolCall = update({ sessionUpdate: "tool_call", toolCallId: "t", title: "Bash" });
+
+  function resumed(replay: string[], options: { continued?: boolean; codex?: boolean; reply?: string } = {}) {
+    const h = harness({ codex: options.codex });
+    h.recovery.arm(4, { submissionId: "s", acpSessionId: "resumed", continuation: "continue" }, true);
+    for (const frame of replay) h.recovery.observeReplay(4, frame, options.continued);
+    h.recovery.observeInput(4, line({ id: 7, method: "session/prompt", params: { sessionId: "resumed" } }));
+    h.recovery.observeOutput(4, agent(options.reply ?? "Done."));
+    h.recovery.observeOutput(4, line({ id: 7, result: { stopReason: "end_turn" } }));
+    return h.results[0]!;
+  }
+
+  it("keeps what the interrupted turn had said and drops earlier turns", () => {
+    expect(resumed([user("first"), agent("Old."), user("second"), agent("Half."), toolCall]).text)
+      .toBe("Half.\n\nDone.");
+  });
+
+  it("keeps nothing when the replay shows no prompt, or belongs to another session", () => {
+    expect(resumed([agent("Old.")]).text).toBe("Done.");
+    expect(resumed([user("mine"), agent("Child.", "child-session")]).text).toBe("Done.");
+  });
+
+  it("does not let earlier turns reach the result limit", () => {
+    const result = resumed([user("first"), agent("x".repeat(3 * 1024 * 1024)), user("second")]);
+    expect(result).toMatchObject({ status: "completed", text: "Done." });
+  });
+
+  it("treats an earlier restart's continuation as part of the turn", () => {
+    const replay = [user("first"), agent("Old."), user("job"), agent("One. "), user("continue"), agent("Two. ")];
+    expect(resumed(replay, { continued: true }).text).toBe("One. Two. Done.");
+    expect(resumed(replay).text).toBe("Two. Done.");
+  });
+
+  it("marks the resume record of a turn that was already continued", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "seam-continued-"));
+    try {
+      const file = path.join(dir, "4.json");
+      const turn = { submissionId: "s", acpSessionId: "resumed", continuation: "continue", originalRequestId: 7 };
+      const recorder = createResumeRecorder(file, { slot: 4, config: {}, resume: {
+        initialize: {}, load: { sessionId: "resumed", cwd: dir, mcpServers: [] }, recovery: turn,
+      } } as never);
+      const saved = () => JSON.parse(Buffer.from(
+        JSON.parse(readFileSync(file, "utf8")).initialStdinBase64, "base64").toString()).resume.continued;
+      recorder.record(turn);
+      expect(saved()).toBe(true);
+      recorder.record({ ...turn, submissionId: "next" });
+      expect(saved()).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("still sees a Codex failure sent as reply text", () => {
+    const capacity = "Selected model is at capacity. Please try a different model.";
+    const result = resumed([user("first"), agent("Old."), user("second")], { codex: true, reply: capacity });
+    expect(result.status).toBe("failed");
   });
 });

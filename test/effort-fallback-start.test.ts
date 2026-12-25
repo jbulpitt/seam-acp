@@ -172,6 +172,19 @@ describe("a saved effort the model in use lacks", () => {
     expect(t.notes()).toEqual([NOTE]);
   }, 90_000);
 
+  it("says nothing about a re-attached agent still running a level the catalog dropped", async () => {
+    const levels = ["low", "high", "max"];
+    const t = await host({ effortLevels: levels });
+    const first = await t.boot();
+    await t.typed(first.orch, "one");
+    await first.router.disposeAll();
+    levels.pop();
+    const second = await t.boot();
+    await t.typed(second.orch, "two");
+    expect(t.notes()).toEqual([]);
+    expect(await t.opened()).toEqual(["max"]);
+  }, 90_000);
+
   it("restarts a re-attached agent before saying which level it runs", async () => {
     const t = await host();
     const first = await t.boot();

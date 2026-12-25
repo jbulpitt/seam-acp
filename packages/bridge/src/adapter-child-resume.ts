@@ -17,12 +17,16 @@ export interface ResumeRecord {
 
 export function createResumeRecorder(file: string | undefined, bootstrap: AdapterChildBootstrap) {
   let initialize: unknown = bootstrap.resume?.initialize;
-  let session: { cwd?: unknown; mcpServers?: unknown } | undefined = bootstrap.resume
-    ? { cwd: bootstrap.resume.load.cwd, mcpServers: bootstrap.resume.load.mcpServers }
+  let session: { cwd?: unknown; mcpServers?: unknown; _meta?: unknown } | undefined = bootstrap.resume
+    ? { cwd: bootstrap.resume.load.cwd, mcpServers: bootstrap.resume.load.mcpServers, _meta: bootstrap.resume.load._meta }
     : undefined;
   let recorded: string | undefined;
   let modeId = bootstrap.resume?.modeId;
   const modeRequests = new Map<unknown, string | undefined>();
+  // Model, effort and other options; `session/load` does not restore them on every agent.
+  type Setting = NonNullable<AdapterChildResume["settings"]>[number];
+  const settings = new Map((bootstrap.resume?.settings ?? []).map((params) => [params.configId, params]));
+  const settingRequests = new Map<unknown, Setting>();
 
   return {
     observeInput(line: string): void {
@@ -31,8 +35,12 @@ export function createResumeRecorder(file: string | undefined, bootstrap: Adapte
         const message = JSON.parse(line) as { id?: unknown; method?: unknown; params?: Record<string, unknown> };
         if (message.method === "initialize") initialize = message.params;
         else if (message.method === "session/new" || message.method === "session/load") {
-          session = { cwd: message.params?.cwd, mcpServers: message.params?.mcpServers };
+          session = { cwd: message.params?.cwd, mcpServers: message.params?.mcpServers, _meta: message.params?._meta };
+          settings.clear();
+          settingRequests.clear();
           if (bootstrap.config.agentId === "codex") modeRequests.set(message.id, undefined);
+        } else if (message.method === "session/set_config_option" && message.params?.configId !== "mode") {
+          settingRequests.set(message.id, message.params as Setting);
         } else if (bootstrap.config.agentId === "codex") {
           const selected = message.method === "session/set_mode" ? message.params?.modeId
             : message.method === "session/set_config_option" && message.params?.configId === "mode" ? message.params.value : undefined;
@@ -43,11 +51,22 @@ export function createResumeRecorder(file: string | undefined, bootstrap: Adapte
       }
     },
 
-    /** Persist mode changes only after the agent accepts them. */
+    /** Persist mode and option changes only after the agent accepts them. */
     observeOutput(line: string): void {
-      if (!file || !modeRequests.size) return;
+      if (!file || (!modeRequests.size && !settingRequests.size)) return;
       try {
-        const message = JSON.parse(line) as { id?: unknown; error?: unknown; result?: { modes?: { currentModeId?: string } } };
+        const message = JSON.parse(line) as { id?: unknown; method?: unknown; error?: unknown; result?: { modes?: { currentModeId?: string } } };
+        if (message.method !== undefined) return;
+        const setting = settingRequests.get(message.id);
+        if (setting) {
+          settingRequests.delete(message.id);
+          if (message.error) return;
+          // Latest last: setting a model can reset the effort chosen before it.
+          settings.delete(setting.configId);
+          settings.set(setting.configId, setting);
+          recorded = undefined;
+          return;
+        }
         if (!modeRequests.has(message.id)) return;
         const selected = modeRequests.get(message.id);
         modeRequests.delete(message.id);
@@ -61,7 +80,9 @@ export function createResumeRecorder(file: string | undefined, bootstrap: Adapte
       if (!file || !recovery || recorded === recovery.submissionId || initialize === undefined || !session) return;
       const resume: AdapterChildResume = {
         initialize,
-        load: { sessionId: recovery.acpSessionId, cwd: session.cwd, mcpServers: session.mcpServers ?? [] },
+        load: { sessionId: recovery.acpSessionId, cwd: session.cwd, mcpServers: session.mcpServers ?? [],
+          ...(session._meta !== undefined ? { _meta: session._meta } : {}) },
+        ...(settings.size ? { settings: [...settings.values()] } : {}),
         ...(modeId ? { modeId } : {}),
         recovery,
       };

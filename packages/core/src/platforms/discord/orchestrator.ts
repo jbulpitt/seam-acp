@@ -68,6 +68,7 @@ import type {
   ChannelRef,
   DeliveryNonceLookup,
   DeliveryNonceOptions,
+  PostedForm,
   ComponentEvent,
   ChoiceInteraction,
   IncomingMessage,
@@ -17615,6 +17616,39 @@ export class Orchestrator {
     return [{ payload, nonce }];
   }
 
+  /** What one recorded part looks like once posted. */
+  private postedForm(
+    payload: Exclude<DurableDeliveryPayload, { kind: "messages" }>,
+    turnOrigin?: DispatchSpec
+  ): Pick<PostedForm, "text" | "file" | "panel"> {
+    if (payload.kind === "file") return { file: { name: payload.file.filename,
+      size: Buffer.from(payload.file.dataBase64, "base64").length } };
+    if (payload.kind === "panel") {
+      // Blocks leave a panel's description and post on their own.
+      const description = this.capturedAgentTextParts(agentChoiceOutput(payload.panel.description ?? "", turnOrigin))
+        .map(part => "text" in part && part.text.trim() ? part.text : "").join("");
+      return { panel: { ...payload.panel, description } };
+    }
+    const text = agentChoiceOutput(payload.text, turnOrigin);
+    const [first] = this.capturedAgentTextParts(text);
+    if (!first || !("fence" in first)) return { text };
+    const { lang, content, ext } = first.fence;
+    if (lang === ATTACH_FENCE_LANG) {
+      const requested = (content.split("\n").find(line => line.trim()) ?? "").trim();
+      return requested ? { file: { name: path.basename(requested) } } : {};
+    }
+    // Inline, or uploaded as a snippet when long.
+    return { text, file: { size: Buffer.byteLength(content),
+      name: ext === "Dockerfile" ? /^Dockerfile(\.\d+)?$/ : new RegExp(`^snippet-\\d+\\.${ext}$`) } };
+  }
+
+  /** Only Discord's history drops the nonce, so only its lookup is told what was posted. */
+  private lookUpDelivery(channel: ChannelRef, nonce: string, sinceMs: number, posted?: PostedForm) {
+    return channel.platform === "discord" && posted
+      ? this.adapter.findMessageByNonce!(channel, nonce, sinceMs, posted)
+      : this.adapter.findMessageByNonce!(channel, nonce, sinceMs);
+  }
+
   private async sendDeliveryPart(
     channel: ChannelRef,
     payload: Exclude<DurableDeliveryPayload, { kind: "messages" }>,
@@ -17780,18 +17814,23 @@ export class Orchestrator {
       if (!message && attempt.deliveryPayload && attempt.deliveryNonce && attempt.deliveryStartedUtc) {
         const parts = await this.deliveryParts(attempt.deliveryPayload, attempt.deliveryNonce);
         if (!parts.length || !this.adapter.findMessageByNonce) throw new Error("The final reply has no nonce-backed attachment destination.");
-        const sinceMs = Date.parse(attempt.deliveryStartedUtc) - 300_000;
+        const startedMs = Date.parse(attempt.deliveryStartedUtc);
+        const sinceMs = startedMs - 300_000;
         let found: DeliveryNonceLookup = { status: "absent" };
-        // Code blocks and files have no nonce, so use the last text message.
+        // Use the last text message, not a code block or an attached file.
         for (const part of parts.reverse()) {
-          found = await this.adapter.findMessageByNonce(channel, part.nonce, sinceMs);
+          const form = this.postedForm(part.payload, attempt.spec);
+          const block = part.payload.kind === "message" && !!form.file;
+          found = await this.adapter.findMessageByNonce(channel, part.nonce, sinceMs,
+            block ? undefined : { ...form, startedMs, newest: true });
           if (found.status !== "absent") break;
         }
         if (found.status === "absent") {
           // A reply of only blocks or files has no text message, so the audio gets its own.
           if (!this.adapter.sendFile) throw new Error("The final Discord reply was not found for its speech attachment.");
           const nonce = deliveryNonce(`reply-audio-${attemptId}`);
-          found = await this.adapter.findMessageByNonce(channel, nonce, sinceMs);
+          found = await this.adapter.findMessageByNonce(channel, nonce, sinceMs,
+            { file: { name: file.filename, size: file.data.length }, startedMs });
           if (found.status === "indeterminate") throw new Error(found.reason);
           const posted = found.status === "found" ? found.message
             : await this.adapter.sendFile(channel, { ...file, speech: true }, { nonce, enforceNonce: true });
@@ -17843,7 +17882,8 @@ export class Orchestrator {
       );
       return "abandoned";
     }
-    const sinceMs = Date.parse(attempt.deliveryStartedUtc) - 5 * 60_000;
+    const startedMs = Date.parse(attempt.deliveryStartedUtc);
+    const sinceMs = startedMs - 5 * 60_000;
     // The receipt timestamp anchors the history window for delivery evidence.
     if (!Number.isFinite(sinceMs)) {
       this.store.turnAttempts.abandonDelivery(attempt.id, "recorded delivery timestamp is invalid");
@@ -17861,11 +17901,20 @@ export class Orchestrator {
     }
 
     let file: MessageRef | undefined;
+    // Discord parts can look alike, so each message counts for one of them.
+    const forms = parts.map(part => this.postedForm(part.payload, attempt.spec));
+    const keys = forms.map(form => JSON.stringify([form.text?.trim(), form.file?.size, String(form.file?.name),
+      form.panel?.title, form.panel?.description]));
+    const claimed = new Set<string>();
+    const unposted = new Set<string>();
     for (const [index, part] of parts.entries()) {
-      if (index < delivered) continue;
+      // A delivered part is read again only to claim its message from a later twin.
+      if (index < delivered && !(channel.platform === "discord" && keys.indexOf(keys[index]!, delivered) >= 0)) continue;
       let observed;
       try {
-        observed = await this.adapter.findMessageByNonce!(channel, part.nonce, sinceMs);
+        // Once a twin was missing, anything that looks like it now is what we just posted.
+        observed = await this.lookUpDelivery(channel, part.nonce, sinceMs,
+          unposted.has(keys[index]!) ? undefined : { ...forms[index]!, startedMs, claimed });
       } catch (err) {
         if (propagateError) throw err;
         const permanent = permanentDiscordDeliveryCause(err);
@@ -17877,23 +17926,33 @@ export class Orchestrator {
         this.logger.warn({ err, id: attempt.id, platform: channel.platform }, "platform nonce lookup deferred");
         return "deferred";
       }
+      if (observed.status === "found") claimed.add(observed.message.id);
+      if (index < delivered) continue;
+      const trace = (outcome: "found" | "sent" | "indeterminate", matched?: "nonce" | "content") =>
+        this.logger.info({ id: attempt.id, part: index, outcome, matched }, "recorded delivery part looked up");
       if (observed.status === "found") {
+        trace("found", observed.by ?? "nonce");
         if (part.payload.kind === "file") file = observed.message;
         this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
         continue;
       }
       if (observed.status === "indeterminate") {
         // An incomplete history scan leaves delivery uncertain, not abandoned.
+        trace("indeterminate");
         this.store.turnAttempts.markDeliveryUncertain(attempt.id, observed.reason);
         return "uncertain";
       }
+      unposted.add(keys[index]!);
       try {
         // The same enforced nonce closes the lookup/send race at Discord: if a
         // concurrent create won, Discord returns it rather than creating another.
         let unsent = false;
         file = await this.sendDeliveryPart(channel, part.payload, part.nonce, attempt.spec, () => { unsent = true; });
         // A block or file has no nonce to find, so a retry must start after it. An unsent one stops the count here.
-        if (!unsent) this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
+        if (!unsent) {
+          this.store.turnAttempts.acknowledgeStreamDelivery(attempt, index);
+          trace("sent");
+        }
       } catch (err) {
         if (propagateError) throw err;
         const permanent = permanentDiscordDeliveryCause(err);

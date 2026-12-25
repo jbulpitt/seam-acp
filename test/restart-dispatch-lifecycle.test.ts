@@ -20,6 +20,7 @@ import { executionIdentity } from "../packages/core/src/core/dispatch/execution-
 import { attachLocalBridge, localBridgeHub } from "./local-bridge-fixture.js";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import type { AgentAdapter } from "@seam/adapters";
+import { discordHistory } from "./helpers/discord-history.js";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const f of cleanups.splice(0).reverse()) f(); vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -262,24 +263,23 @@ describe("#1363 prepared speech on a re-attached reply with no prose", () => {
       const h = await adoptedCard();
       const posted: string[] = [];
       const attachments = new Map<string, { name: string }>();
-      const nonces = new Set<string>();
+      const history = discordHistory();
       const edit = vi.fn(async () => {});
       let uploads = 0;
       h.adapter.sendMessage.mockImplementation(async (channel: any, text?: string) => {
         posted.push(text!); return { channel, id: "code" };
       });
       Object.assign(h.adapter, {
-        sendFile: vi.fn(async (channel: any, file: { filename: string }, delivery: { nonce: string }) => {
+        sendFile: vi.fn(async (channel: any, file: { filename: string; data: Buffer }) => {
           const outcome = ++uploads === 1 ? first : "succeeds";
           if (outcome === "is rejected") throw new Error("upload refused");
           posted.push(file.filename);
           attachments.set(file.filename, { name: file.filename });
-          nonces.add(delivery.nonce);
+          history.post(channel.id, { files: [{ name: file.filename, size: file.data.length }] });
           if (outcome === "is accepted but unacknowledged") throw new Error("connection lost");
-          return { channel, id: "audio" };
+          return { channel, id: "history-1" };
         }),
-        findMessageByNonce: vi.fn(async (channel: any, nonce: string) => nonces.has(nonce)
-          ? { status: "found", message: { channel, id: "audio" } } : { status: "absent" }),
+        findMessageByNonce: vi.fn(history.find),
         // The real attach step, which leaves a message that already has the file alone.
         appendFile: DiscordAdapter.prototype.appendFile,
         fetchSendableChannel: async () => ({ messages: { fetch: async () => ({ attachments, edit }) } }),
@@ -301,7 +301,7 @@ describe("#1363 prepared speech on a re-attached reply with no prose", () => {
       expect(posted).toEqual(["```\ncode only\n```", "speech.ogg"]);
       expect(uploads).toBe(first === "is rejected" ? 2 : 1);
       expect(edit).not.toHaveBeenCalled();
-      expect(attempt().replyAudio).toMatchObject({ state: "delivered", messageId: "audio" });
+      expect(attempt().replyAudio).toMatchObject({ state: "delivered", messageId: "history-1" });
     });
 });
 
@@ -1097,14 +1097,12 @@ describe("#1326 a streamed handoff across a controller restart", () => {
       idle: async () => {}, watchInFlightHang: async () => {},
     }) as any);
     const visible: string[] = [];
-    const nonces = new Set<string>();
-    h.adapter.sendMessage.mockImplementation((async (channel: any, text: string, delivery?: { nonce?: string }) => {
-      if (!delivery?.nonce || !nonces.has(delivery.nonce)) visible.push(text);
-      if (delivery?.nonce) nonces.add(delivery.nonce);
-      return { channel, id: `sent-${visible.length}` };
+    const history = discordHistory();
+    h.adapter.sendMessage.mockImplementation((async (channel: any, text: string) => {
+      visible.push(text);
+      return { channel, id: history.post(channel.id, { content: text }) };
     }) as any);
-    h.adapter.findMessageByNonce.mockImplementation((async (channel: any, nonce: string) => nonces.has(nonce)
-      ? { status: "found", message: { channel, id: "found" } } : { status: "absent" }) as any);
+    h.adapter.findMessageByNonce.mockImplementation(history.find as any);
     h.spec.stream = true;
     h.spec.returnTo = undefined;
     const first = h.orch.dispatchInjectTurn(h.spec).catch(() => {});

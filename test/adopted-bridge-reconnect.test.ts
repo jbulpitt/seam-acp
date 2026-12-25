@@ -20,6 +20,7 @@ import { enqueueDispatchSpec, dispatchDirs } from "../packages/core/src/core/dis
 import { existsSync } from "node:fs";
 import type { ScheduledPrompt } from "../packages/core/src/core/scheduled-prompts/types.js";
 import { deliveryChunkNonce, deliveryNonce } from "../packages/core/src/core/dispatch/delivery-proof.js";
+import { discordHistory } from "./helpers/discord-history.js";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -185,18 +186,16 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
     releaseRecoveryRuntime: (_id: string, rt: AgentRuntime) => rt.releaseRecovery(),
   });
   const visible: string[] = options.stream?.texts.slice(0, options.stream.visible ?? options.stream.delivered) ?? [];
-  const nonces = new Set(visible.map((_, index) => deliveryChunkNonce(deliveryNonce(attempt.id), index)));
+  const history = discordHistory();
+  for (const content of visible) history.post(attempt.spec.target, { content });
   const adapter = {
-    sendMessage: vi.fn(async (channel: any, text: string, delivery?: { nonce?: string }) => {
-      if (!delivery?.nonce || !nonces.has(delivery.nonce)) visible.push(text);
-      if (delivery?.nonce) nonces.add(delivery.nonce);
-      return { channel, id: `message-${visible.length}` };
+    sendMessage: vi.fn(async (channel: any, text: string, _delivery?: { nonce?: string }) => {
+      visible.push(text);
+      return { channel, id: history.post(channel.id, { content: text }) };
     }),
     editPanel: vi.fn(async (_ref: any, _panel: any) => {}),
     deleteMessage: vi.fn(async () => {}),
-    findMessageByNonce: vi.fn(async (_channel: any, nonce: string) => nonces.has(nonce)
-      ? { status: "found", message: { channel: _channel, id: "found" } }
-      : { status: "absent" }),
+    findMessageByNonce: vi.fn(history.find),
   };
   const orch = new Orchestrator({ logger: pino({ level: "silent" }) as any,
     modelCatalog: fixtureModelCatalog([]), store, router: router as any,

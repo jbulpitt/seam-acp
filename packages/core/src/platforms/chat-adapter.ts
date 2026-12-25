@@ -42,9 +42,22 @@ export interface DeliveryChannelContext {
   continued?: (destination: ChannelRef) => void;
 }
 
+/** A recorded delivery as it should look, for a history that returns no nonce. */
+export interface PostedForm {
+  /** When delivery started; nothing older can be it. */
+  startedMs: number;
+  text?: string;
+  file?: { name: string | RegExp; size?: number };
+  panel?: StructuredPanel;
+  /** Messages already matched to another part. */
+  claimed?: ReadonlySet<string>;
+  /** Take the newest match instead of the oldest. */
+  newest?: boolean;
+}
+
 /** Result of asking the platform whether this bot already created a nonce. */
 export type DeliveryNonceLookup =
-  | { status: "found"; message: MessageRef }
+  | { status: "found"; message: MessageRef; by?: "content" }
   | { status: "absent" }
   | { status: "indeterminate"; reason: string };
 
@@ -162,7 +175,8 @@ export interface ChatAdapter {
   findMessageByNonce?(
     channel: ChannelRef,
     nonce: string,
-    sinceMs: number
+    sinceMs: number,
+    posted?: PostedForm
   ): Promise<DeliveryNonceLookup>;
 
   /** Optional: platforms that support threads should implement this. */

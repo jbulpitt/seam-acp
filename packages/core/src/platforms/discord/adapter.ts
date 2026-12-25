@@ -73,6 +73,7 @@ import type {
   ChoiceInteraction,
   DeliveryNonceLookup,
   DeliveryNonceOptions,
+  PostedForm,
   ElicitationCardPost,
   IncomingMessage,
   MessageAttachment,
@@ -207,6 +208,28 @@ export function buildDiscordFileSendPayload(file: DiscordFileSend): MessageCreat
 }
 
 const PLATFORM = "discord";
+
+/** Room for this host's clock to run ahead of Discord's. Wider would reach the previous reply. */
+const POSTED_CLOCK_SLACK_MS = 2_000;
+
+/** Discord renames some uploads, spaces to underscores for one. */
+const plainFileName = (name: string): string => name.replace(/[^A-Za-z0-9.-]/g, "");
+
+function looksPosted(message: Message, posted: PostedForm): boolean {
+  if (message.createdTimestamp < posted.startedMs - POSTED_CLOCK_SLACK_MS || posted.claimed?.has(message.id)) return false;
+  // Discord trims the content it stores.
+  if (posted.text?.trim() && message.content?.trim() === posted.text.trim()) return true;
+  const { file } = posted;
+  if (file && [...(message.attachments?.values() ?? [])].some(attachment =>
+    (file.size === undefined || attachment.size === file.size)
+      && (typeof file.name === "string" ? plainFileName(attachment.name) === plainFileName(file.name)
+        : file.name.test(attachment.name)))) return true;
+  const embed = posted.panel && message.embeds?.[0];
+  if (!embed) return false;
+  const panel = clampPanelForDiscord(posted.panel!);
+  return (embed.title ?? "") === (panel.title ?? "").trim()
+    && (embed.description ?? "") === (panel.description ?? "").trim();
+}
 
 /** Build Discord action rows for a choice card. Multi-select (#94) is one
  *  String Select + Confirm; single-select layout is unchanged. */
@@ -1216,7 +1239,8 @@ export class DiscordAdapter implements ChatAdapter {
   async findMessageByNonce(
     channel: ChannelRef,
     nonce: string,
-    sinceMs: number
+    sinceMs: number,
+    posted?: PostedForm
   ): Promise<DeliveryNonceLookup> {
     const ch = await this.fetchSendableChannel(channel.id);
     const botId = this.client.user?.id;
@@ -1225,12 +1249,16 @@ export class DiscordAdapter implements ChatAdapter {
     if (!botId) return { status: "indeterminate", reason: "Discord bot identity unavailable" };
 
     let before: string | undefined;
+    // History carries no nonce; only a message still cached from its own send does.
+    let lookalike: Message | undefined;
+    const scanned = (): DeliveryNonceLookup => lookalike
+      ? { status: "found", message: { channel, id: lookalike.id }, by: "content" } : { status: "absent" };
     const maxPages = 50;
     for (let page = 0; page < maxPages; page += 1) {
       const messages = await ch.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
       // Protects end-of-history as authoritative absence; deleting it turns an
       // empty channel into an indeterminate boot-time retry.
-      if (messages.size === 0) return { status: "absent" };
+      if (messages.size === 0) return scanned();
       let oldestMs = Number.POSITIVE_INFINITY;
       for (const message of messages.values()) {
         oldestMs = Math.min(oldestMs, message.createdTimestamp);
@@ -1239,10 +1267,13 @@ export class DiscordAdapter implements ChatAdapter {
         if (message.author.id === botId && String(message.nonce ?? "") === nonce) {
           return { status: "found", message: { channel, id: message.id } };
         }
+        if (posted && message.author.id === botId && !message.nonce && looksPosted(message, posted)
+          && (!lookalike || (posted.newest ? message.createdTimestamp > lookalike.createdTimestamp
+            : message.createdTimestamp < lookalike.createdTimestamp))) lookalike = message;
       }
       // Protects absence from being inferred before the full relevant interval
       // was inspected; deleting the boundary can duplicate an older result.
-      if (oldestMs <= sinceMs || messages.size < 100) return { status: "absent" };
+      if (oldestMs <= sinceMs || messages.size < 100) return scanned();
       before = messages.last()?.id;
       // Protects against a cursor stall becoming an unbounded boot loop; if
       // deleted, a malformed/cached page can prevent startup from settling.

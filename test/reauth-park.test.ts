@@ -847,7 +847,7 @@ describe("#1452 text written just before a sign-in stop", () => {
     h.store.close();
   });
 
-  it("still parks, and resumes, when that send fails", async () => {
+  it("still parks when that send fails", async () => {
     const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
     stopAfterText(h);
     const warn = vi.spyOn((h.orch as unknown as { logger: { warn(obj: unknown, msg?: string): void } }).logger, "warn");
@@ -863,11 +863,79 @@ describe("#1452 text written just before a sign-in stop", () => {
     expect(warn).toHaveBeenCalledWith(
       expect.objectContaining({ err: expect.objectContaining({ message: "fixture send failure" }) }),
       "text written before the sign-in stop was not sent");
-    resumeOutcome(h, false);
+    h.store.close();
+  });
+
+  /** Sends of the line fail while `failing` says so; `arrives` posts it before failing. */
+  function unreliable(h: ReturnType<typeof harness>, arrives = false) {
+    const state = { failing: true };
+    const nonces = new Map<string, MessageRef>();
+    const adapter = adapterOf(h) as unknown as {
+      sendMessage(channel: unknown, text: string, options?: { nonce?: string }): Promise<MessageRef>;
+      findMessageByNonce(channel: unknown, nonce: string): Promise<unknown>;
+    };
+    const send = adapter.sendMessage.bind(adapter);
+    adapter.sendMessage = async (channel, text, options) => {
+      const fails = state.failing && text === PARTIAL;
+      if (fails && !arrives) throw new Error("fixture send failure");
+      const ref = await send(channel, text);
+      if (options?.nonce) nonces.set(options.nonce, ref);
+      if (fails) throw new Error("fixture send failure");
+      return ref;
+    };
+    adapter.findMessageByNonce = async (_channel, nonce) => nonces.has(nonce)
+      ? { status: "found", message: nonces.get(nonce) } : { status: "absent" };
+    return state;
+  }
+
+  /** A tool starting sends the line, the park flushes it again, then the turn is continued. */
+  async function parkAndContinue(h: ReturnType<typeof harness>, silent: boolean, atClick?: () => void) {
+    h.prompt.mockImplementationOnce(async () => {
+      await say(h, PARTIAL);
+      await (h.runtime as unknown as { emit(event: unknown): Promise<void> })
+        .emit({ kind: "tool-start", toolCallId: "fixture-tool", title: "Fixture tool" }).catch(() => {});
+      throw new RequestError(-32603, OAUTH, { errorKind: "authentication_failed" });
+    });
+    const id = await parkMessage(h);
+    if (silent) h.prompt.mockImplementationOnce(async () => ({ stopReason: "end_turn" }) as never);
+    else resumeOutcome(h, false);
+    atClick?.();
     await clickReauth(h);
     await settleContinuations(h);
-    expect(h.messages.filter(isText)).toEqual(["RESUMED-ONCE"]);
+    return id;
+  }
+  const NOTICE = "_Agent completed with no further text._";
+  const outcome = (h: ReturnType<typeof harness>) =>
+    h.messages.filter(text => isText(text) || text.includes("Agent completed") || text.includes("turn failed"));
+
+  it.each([true, false])("posts a line that failed before the card once, after sign-in (silent: %s)", async (silent) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    const sends = unreliable(h);
+    const id = await parkAndContinue(h, silent, () => { sends.failing = false; });
+    expect(outcome(h)).toEqual([PARTIAL, silent ? NOTICE : "RESUMED-ONCE"]);
+    expect(h.messages.indexOf(PARTIAL)).toBeGreaterThan(h.messages.findIndex(card));
     expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    expect(h.store.turnAttempts.isDeliveryProven(id)).toBe(true);
+    h.store.close();
+  });
+
+  it.each([true, false])("says so and keeps delivery open when the line keeps failing (silent: %s)", async (silent) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    unreliable(h);
+    const id = await parkAndContinue(h, silent);
+    expect(outcome(h)).toEqual([...(silent ? [] : ["RESUMED-ONCE"]), "The turn failed before its response was delivered."]);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    expect(h.store.turnAttempts.isDeliveryDispositionTerminal(id)).toBe(false);
+    h.store.close();
+  });
+
+  it.each([true, false])("does not repeat a line that arrived although its send failed (silent: %s)", async (silent) => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }));
+    unreliable(h, true);
+    const id = await parkAndContinue(h, silent);
+    // Both sends before the card arrived; nothing sends it again after the click.
+    expect(h.messages.slice(h.messages.findIndex(card)).filter(text => text === PARTIAL)).toEqual([]);
+    expect(h.store.turnAttempts.isDeliveryProven(id)).toBe(true);
     h.store.close();
   });
 

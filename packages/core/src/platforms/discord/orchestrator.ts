@@ -4478,6 +4478,10 @@ export class Orchestrator {
     };
     try {
       await waitForHost();
+      // A send that failed before a sign-in stop goes out ahead of the resumed reply.
+      const held = humanAttempt?.deliveryPayload;
+      const owed = held?.kind === "messages" && !!held.stream && held.stream.delivered < held.texts.length;
+      if (owed) await this.recoverRecordedDelivery(humanAttempt!, channel);
       if (this.store.needsAgyIdentityRebuild(record.id)) {
         const binding = this.router.describeConfig(record);
         await rebuildMigratedAgySession(this.store, record,
@@ -5093,11 +5097,17 @@ export class Orchestrator {
         ));
       }
 
+      // Recorded is not delivered: if that line is still unsent, the turn fails and delivery stays open.
+      if (owed && humanOutcomeOwned && result !== "timeout") {
+        await wrapUpStep("unsent-text", () => this.sendTerminalAttemptDelivery(humanAttempt!.id, channel,
+          this.store.turnAttempts.get(humanAttempt!.id)!.deliveryPayload!));
+      }
+
       if (!textSent && result !== "timeout" && !(result as { cancelled?: boolean }).cancelled) {
         // Turn completed but the agent produced no visible text (e.g. tools ran
         // but emitted no assistant message). Make it visible so the user isn't
         // left wondering if their message was received.
-        const empty = "_Agent completed with no text response._";
+        const empty = `_Agent completed with no ${humanStreamIndex ? "further text" : "text response"}._`;
         await wrapUpStep("empty-response-notice", async () => {
           // Text sent before a sign-in stop already holds this attempt's delivery receipt.
           if (humanAttempt && humanOutcomeOwned && !humanStreamIndex) {

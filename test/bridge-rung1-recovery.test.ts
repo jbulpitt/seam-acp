@@ -113,6 +113,23 @@ describe("#467 bridge-owned rung 1", () => {
     } }));
   }
 
+  it.each([
+    ["claude", "Prompt is too long"],
+    ["claude", "API Error: an image in the conversation could not be processed and was removed."],
+    ["codex", JSON.stringify({ error: { type: "invalid_request_error", message: "bad history", code: null } })],
+  ] as const)("stops a %s rejection that comes after progress: %s", async (agent, title) => {
+    vi.useFakeTimers();
+    const h = harness({ [agent]: true, policy: DEFAULT_REMOTE_RUNG1_POLICY });
+    sendCodex(h);
+    // Progress resets the retry count, so a retried rejection like this never ended (#1495).
+    h.recovery.observeOutput(4, line({ method: "session/update", params: { sessionId: "provider-session",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Compacting" } } } }));
+    expect(h.recovery.observeOutput(4, typedFailure(17, title)).forward).toContain(JSON.stringify(title));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.writes).toEqual([]);
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", error: title })]);
+  });
+
   it("retries a typed end_turn failure through the real adapter classifier, keeping its session", async () => {
     vi.useFakeTimers();
     const h = harness({ codex: true, policy: DEFAULT_REMOTE_RUNG1_POLICY });

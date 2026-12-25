@@ -5099,7 +5099,8 @@ export class Orchestrator {
         // left wondering if their message was received.
         const empty = "_Agent completed with no text response._";
         await wrapUpStep("empty-response-notice", async () => {
-          if (humanAttempt && humanOutcomeOwned) {
+          // Text sent before a sign-in stop already holds this attempt's delivery receipt.
+          if (humanAttempt && humanOutcomeOwned && !humanStreamIndex) {
             await this.sendTerminalAttemptDelivery(humanAttempt.id, channel, {
               kind: "message",
               text: empty,
@@ -5218,6 +5219,10 @@ export class Orchestrator {
         const refusal = humanOutcomeOwned ? null : humanRefusal();
         if (refusal) throw refusal;
         if (err instanceof ReauthParked) {
+          // Parking ends the attempt's ownership, and with it the right to send what is buffered.
+          cancelFlushTimer();
+          await flushChunks().catch((sendErr) => this.logger.warn({ err: sendErr, session: record.id,
+            attempt: humanAttempt!.id }, "text written before the sign-in stop was not sent"));
           const parked = parkReauthAttempt(this.store.turnAttempts, humanAttempt.id, err.park, humanResume);
           if (parked) {
             status.setState("Waiting");

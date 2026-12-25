@@ -1,4 +1,6 @@
 /** A saved effort the model in use lacks no longer stops the thread from starting (#1465). */
+import { promises as fs } from "node:fs";
+import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { pino } from "pino";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
@@ -6,6 +8,7 @@ import { prepareSessionExecutables } from "./helpers/saved-session-executables.j
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { parseExecutionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
+import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 
 let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
 beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
@@ -17,8 +20,8 @@ afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await 
 const NOTE = "⚠️ Effort `max` isn't available for `big`, so this thread is using `default`.";
 
 /** The agent offers `low` and `high`; the thread has `max` saved. */
-async function host() {
-  const h = await savedSessionHost({ ...executables, metaEffort: true, models: ["big"] });
+async function host(options: Parameters<typeof savedSessionHost>[0] = {}) {
+  const h = await savedSessionHost({ ...executables, metaEffort: true, models: ["big"], ...options });
   cleanups.push(() => h.close());
   simulateRetiredOwnerProcess();
   h.store.upsert({ ...h.record, configJson: JSON.stringify({ model: "big", reasoningEffort: "max" }) });
@@ -38,7 +41,7 @@ async function host() {
       logger: pino({ level: "silent" }) as any, resumeEnabled: true, pollMs: 200, runtime: orch as any });
     orch.setDispatchWatcher(watcher);
     cleanups.push(() => { watcher.stop(); orch.suspendForRestart(); });
-    return { router, orch };
+    return { router, orch, watcher };
   }
 
   const typed = async (orch: any, messageId: string) => {
@@ -56,13 +59,16 @@ async function host() {
   const opened = async () => (await h.requests())
     .filter(row => row.method === "session/new" || row.method === "session/load")
     .map(row => row.params._meta?.claudeCode?.options?.effort);
+  const prompts = async () => (await h.requests().catch(() => []))
+    .filter(row => row.method === "session/prompt").map(row => row.params.prompt[0].text as string);
+  const pids = async () => (await fs.readFile(path.join(h.root, "agent.pids"), "utf8")).trim().split("\n").map(Number);
   /** The level the turn was recorded with, which recovery compares. */
   const recorded = (id: string) => parseExecutionIdentity(h.store.turnAttempts.get(id)!.identity)!.effort;
   const save = (reasoningEffort: string) => {
     const row = h.store.get(h.record.id)!;
     h.store.upsert({ ...row, configJson: h.store.writeConfig({ ...saved(), reasoningEffort }) });
   };
-  return { h, boot, typed, handoff, notes, saved, opened, recorded, save };
+  return { h, boot, typed, handoff, notes, saved, opened, recorded, save, prompts, pids };
 }
 
 describe("a saved effort the model in use lacks", () => {
@@ -128,6 +134,41 @@ describe("a saved effort the model in use lacks", () => {
     expect(t.notes()).toEqual([]);
     await router.invalidate(t.h.record.id);
     await t.typed(orch, "three");
+    expect(t.notes()).toEqual([NOTE]);
+  }, 90_000);
+
+  it.each(["returns", "disappears"] as const)("continues an interrupted turn when the level %s meanwhile", async change => {
+    const levels = change === "returns" ? ["low", "high"] : ["low", "high", "max"];
+    // The legacy child resumes nothing itself, so the next controller has to continue the turn.
+    const t = await host({ effortLevels: levels, legacy: true, promptGate: true });
+    const first = await t.boot();
+    const id = "interrupted-handoff";
+    await enqueueDispatchSpec(t.h.root, { id, target: t.h.record.channelRef, prompt: "ORIGINAL-WORK",
+      session: "live", kind: "handoff", stream: false, createdUtc: new Date().toISOString() },
+    t.h.store.turnAttempts);
+    await first.watcher.start({ waitForInitialDispatches: false });
+    await expect.poll(async () => (await t.prompts()).length, { timeout: 30_000 }).toBe(1);
+    const openedBefore = await t.opened();
+    expect(openedBefore.at(-1)).toBe(change === "returns" ? undefined : "max");
+
+    // The controller stops and the agent process is lost with it.
+    first.watcher.stop();
+    first.orch.suspendForRestart();
+    await first.router.disposeAll();
+    for (const pid of await t.pids()) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    if (change === "returns") levels.push("max"); else levels.pop();
+    await t.h.releasePrompt();
+    t.h.reconnectController(true);
+    const second = await t.boot();
+    await second.watcher.start({ waitForInitialDispatches: false });
+    await expect.poll(() => t.h.store.turnAttempts.get(id)?.state, { timeout: 30_000 }).toBe("completed");
+
+    expect((await t.prompts()).at(-1)).toMatch(/\bcontinue\b/i);
+    // A second claim of the same turn, which is where its recorded effort is compared.
+    expect(t.h.store.turnAttempts.get(id)!.generation).toBeGreaterThan(1);
+    expect((await t.opened()).at(-1)).toBe(change === "returns" ? "max" : undefined);
+    expect(t.recorded(id)).toBe("max");
+    expect(t.saved().reasoningEffort).toBe("max");
     expect(t.notes()).toEqual([NOTE]);
   }, 90_000);
 

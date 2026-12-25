@@ -208,7 +208,7 @@ function read(store: SessionStore) {
 }
 
 /** Real catalog service: `claude-opus-5` lacks `max` (except on `fullHost`), `gpt-5.4` has it. */
-async function maxEffortCatalog(opts?: { fullHost?: string; liveSwitch?: boolean }) {
+async function maxEffortCatalog(opts?: { fullHost?: string; liveSwitch?: boolean; isOnline?: () => boolean }) {
   const binding = { agentId: "claude", location: "local" };
   const all = fixtureModelCatalog([{ ...profiles[0], effort: { mechanism: "meta", levels: ["low", "high", "max"] } } as AgentAdapter])
     .models(binding).map(model => !opts?.liveSwitch ? model : { ...model, applicationMode: "live" as const,
@@ -218,7 +218,7 @@ async function maxEffortCatalog(opts?: { fullHost?: string; liveSwitch?: boolean
     bindings: model.bindings.filter(entry => entry.effort !== "max") });
   const bindings = [binding, ...(opts?.fullHost ? [{ agentId: "claude", location: opts.fullHost }] : [])];
   const catalog = new ModelCatalogService({ store: new ModelCatalogStore(":memory:"), logger: silent,
-    bindings: () => bindings, fetch: async target => {
+    bindings: () => bindings, ...(opts?.isOnline ? { isOnline: opts.isOnline } : {}), fetch: async target => {
       const provider = `fixture-1456-${target.location}`;
       return { schemaVersion: 1, scope: { fingerprint: catalogScopeFingerprint({ provider }), provider },
         models: target.location === opts?.fullHost ? all : limited, source: "fixture", sourceVersion: "1",
@@ -1268,6 +1268,20 @@ describe("a saved effort the model in use lacks, at start (#1465)", () => {
     h.store.close();
   });
 
+  it("sends the saved level through while the catalog is stale", async () => {
+    let online = true;
+    const h = makeHarness({ catalog: await maxEffortCatalog({ isOnline: () => online }) });
+    await set(h, { model: "claude-opus-5" });
+    saveEffort(h, "max");
+    online = false;
+    const plan = h.router.planRuntimeSpawn(record(h));
+    expect(plan).toMatchObject({ model: "claude-opus-5", effort: "max" });
+    expect(plan.effortFallback).toBeUndefined();
+    online = true;
+    expect(h.router.planRuntimeSpawn(record(h)).effortFallback).toMatchObject({ saved: "max" });
+    h.store.close();
+  });
+
   it("counts choosing default over the unusable saved level as a change", async () => {
     const h = await following();
     await set(h, { scope: "channel", model: "claude-opus-5" });
@@ -1275,7 +1289,9 @@ describe("a saved effort the model in use lacks, at start (#1465)", () => {
     expect(planned.plannedChanges.effort.changed).toBe(true);
     await set(h, { effort: "default" });
     await set(h, { scope: "channel", model: "gpt-5.4" });
-    expect(describe_(h).effort.value).toBe("default");
+    // Choosing default clears the pin, so `max` does not come back with the old model.
+    expect(read(h.store).cfg.reasoningEffort).toBeUndefined();
+    expect(describe_(h).effort.value).not.toBe("max");
     h.store.close();
   });
 
@@ -1295,12 +1311,12 @@ describe("a saved effort the model in use lacks, at start (#1465)", () => {
   });
 
   it("restarts the agent for a live model switch to a model without the level", async () => {
-    const h = makeHarness({ catalog: await maxEffortCatalog({ liveSwitch: true }) });
-    await set(h, { model: "gpt-5.4" });
-    saveEffort(h, "max");
+    const h = makeHarness({ catalog: await maxEffortCatalog({ liveSwitch: true }),
+      channelPreset: { model: { value: "gpt-5.4" } } });
+    await set(h, { effort: "max" });
     const before = describe_(h);
-    await set(h, { model: "claude-opus-5" });
-    saveEffort(h, "max");
+    await set(h, { scope: "channel", model: "claude-opus-5" });
+    expect(describe_(h)).toMatchObject({ model: { value: "claude-opus-5" }, effort: { value: "max" } });
     const invalidate = vi.spyOn(h.router, "invalidate").mockResolvedValue(undefined as never);
     await h.router.applySavedRuntimeSelection(record(h), before);
     expect(invalidate).toHaveBeenCalledWith(record(h).id, { clearAcpSession: false });

@@ -61,11 +61,15 @@ export function lacksEffort(
 
 /** For starting a process: a model without the requested level starts on its default. */
 export function resolveForStart(
-  catalog: Pick<ModelCatalogService, "model" | "resolve">, binding: CatalogBinding,
+  catalog: Pick<ModelCatalogService, "model" | "resolve" | "lookup">, binding: CatalogBinding,
   selection: { model: string; effort?: string | null }
 ): ResolvedCatalogSelection {
-  const lacking = !!selection.effort && lacksEffort(catalog, binding, selection.model, selection.effort);
-  return catalog.resolve(binding, lacking ? { model: selection.model } : selection);
+  const { model, effort } = selection;
+  if (!effort || !lacksEffort(catalog, binding, model, effort)) return catalog.resolve(binding, selection);
+  const fallback = catalog.resolve(binding, { model });
+  // A stale list may be wrong about the level, so the provider judges it.
+  if (catalog.lookup(binding).state !== "stale") return fallback;
+  return { ...fallback, normalized: { ...fallback.normalized, effort }, raw: { ...fallback.raw, effort } };
 }
 
 export type CatalogRefreshReason = "startup" | "scheduled" | "manual" | "session";

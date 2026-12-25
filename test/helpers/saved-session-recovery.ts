@@ -9,7 +9,7 @@ import { makeMux, type AgentAdapter } from "@seam/adapters";
 import { classifyCodexError } from "../../packages/adapters/src/profiles/codex.js";
 import { classifyClaudeError } from "../../packages/adapters/src/profiles/claude.js";
 import { SessiondServer } from "../../packages/bridge/src/sessiond-server.js";
-import { SessiondClient } from "../../packages/bridge/src/sessiond-client.js";
+import { SessiondClient, SessiondClientError } from "../../packages/bridge/src/sessiond-client.js";
 import { SupervisedSlots, forwardInput } from "../../packages/bridge/src/supervised-slots.js";
 import { SessionRouter } from "../../packages/core/src/core/session-router.js";
 import { SessionStore } from "../../packages/core/src/core/session-store.js";
@@ -92,7 +92,9 @@ export async function savedSessionHost(options: {
       void this.handle(frame).catch(error => this.deliver(frame.type === "rpc"
         ? { type: "rpc_reply", id: frame.id, ok: false, error: error.message }
         : frame.type === "data" ? { slot: frame.slot, type: "exit", code: 1, spawnError: error.message }
-        : { type: "cmd_reply", cmdId: frame.cmdId, error: error.message }));
+        : { type: "cmd_reply", cmdId: frame.cmdId, error: error.message,
+          // As the real bridge does (bridge/src/index.ts); the controller's retries key on it.
+          ...(error instanceof SessiondClientError ? { errorCode: error.code } : {}) }));
     }
     async handle(frame: any) {
       if (frame.type === "data") {

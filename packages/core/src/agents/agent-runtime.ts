@@ -1344,6 +1344,31 @@ export class AgentRuntime {
     return new Promise<never>(() => {});
   }
 
+  /** A refused arm is not worth repeating once the slot's process has exited (#1480). */
+  private async throwIfAgentGone(send: BridgeHealthSource["sendCmd"], slot: number, refusal: unknown): Promise<void> {
+    const code = (refusal as { code?: unknown } | null)?.code;
+    if (code !== "slot_not_alive" && code !== "slot_not_found") return;
+    let listed: { health?: BridgeSlotHealth[] } | undefined;
+    try {
+      listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
+    } catch (error) {
+      if (error instanceof BridgeUnreachableError) throw error;
+      this.logger.warn({ err: error, slot }, "could not check whether the refused slot is still alive");
+      return;
+    }
+    if (!listed?.health) return;
+    // `alive: false` without an exit record can be a process that could not be identified just now.
+    const row = listed.health.find(row => row.slot === slot);
+    if (row && (row.alive !== false || (row.exitCode === undefined && row.signal === undefined))) return;
+    try { this.child?.kill(); } catch { /* already gone */ }
+    // The exit may not have been reported, so evict here too.
+    this.onDead?.();
+    const error = new Error(`the agent process exited before this message was sent (${errorMessage(refusal)})`,
+      { cause: refusal });
+    attachErrorClassification(error, { agentId: this.profile.id, errorKind: "agent_exit", details: error.message });
+    throw error;
+  }
+
   private async armUnsentRecovery(
     send: BridgeHealthSource["sendCmd"], slot: number, sid: string,
     evidence: SubmissionEvidence, signal: AbortSignal,
@@ -1357,6 +1382,8 @@ export class AgentRuntime {
         signal,
         windowMs: error => error instanceof BridgeUnreachableError
           ? BRIDGE_RECONNECT_WAIT_MS : providerRetryWindow("unclassified"),
+        // Polls for the bridge do not use up the refusal schedule.
+        kind: error => error instanceof BridgeUnreachableError ? "bridge_lost" : "refused",
         delays: error => {
           if (error instanceof BridgeUnreachableError) {
             bridgeLost ??= error;
@@ -1382,7 +1409,12 @@ export class AgentRuntime {
                 { cause: firstRefusal ?? bridgeLost });
             }
           }
-          return this.armRemoteRecovery(send, slot, sid, evidence.id);
+          try {
+            return await this.armRemoteRecovery(send, slot, sid, evidence.id);
+          } catch (refusal) {
+            await this.throwIfAgentGone(send, slot, refusal);
+            throw refusal;
+          }
         },
         onRetry: async (error, retry, delayMs) => {
           const away = error instanceof BridgeUnreachableError;

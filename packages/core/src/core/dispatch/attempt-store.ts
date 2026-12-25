@@ -1297,7 +1297,8 @@ export class TurnAttemptStore {
 
   /** Match executing claims by generation; keep boot-based operator recovery. */
   suspend(id: string, ownerBoot: string, generation?: number): boolean {
-    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?
+    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?,
+      prompt_started=CASE WHEN ${NEVER_SENT} THEN 0 ELSE prompt_started END
       WHERE id=? AND owner_boot=? AND state='active' AND (? IS NULL OR generation=?)`)
       .run(new Date().toISOString(), id, ownerBoot, generation ?? null, generation ?? null).changes === 1;
   }

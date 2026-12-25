@@ -605,6 +605,7 @@ export const DISPATCH_SETTLEMENT_WARN_MS = 5_000;
 const PLATFORM = "discord";
 /** Delay before each restart of an agent that keeps dying without doing work; one more death ends the turn. */
 const AGENT_RESTART_DELAYS_MS = [0, ...providerRetryBackoff("unclassified")!];
+type AgentRestart = { exit: { count: number; notice?: MessageRef }; early: boolean; delayMs: number | undefined };
 const AGENT_WORK_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
 function permanentDiscordDeliveryCause(err: unknown): string | null {
@@ -16357,8 +16358,9 @@ export class Orchestrator {
     const kind = readErrorClassification(error)?.errorKind;
     if (kind !== "agent_exit" && kind !== "host_oom" && kind !== "connection_closed") return false;
     const current = this.store.turnAttempts.get(attempt.id);
-    if (this.restartCutoff || !current?.promptStarted || !current.remoteRecovery
+    if (this.restartCutoff || !current?.promptStarted
       || !this.store.turnAttempts.isCurrent(attempt)) return false;
+    if (!current.remoteRecovery) return kind === "agent_exit" && this.restartUnsentTurn(current, error);
     if (!this.store.turnAttempts.suspend(attempt.id, this.attemptBoot)) return false;
     this.logger.warn({ err: error, attempt: attempt.id, location: current.remoteRecovery.location,
       slot: current.remoteRecovery.slot }, "active turn lost its child; recovering the recorded session");
@@ -16367,11 +16369,38 @@ export class Orchestrator {
     return true;
   }
 
+  /** The agent exited before this send left: wait as for any exit (#1429), then run the turn again (#1480). */
+  private restartUnsentTurn(attempt: TurnAttempt, error: unknown): boolean {
+    const send = attempt.submissions?.at(-1);
+    if (send?.generation !== attempt.generation || send.outcome !== "not_sent") return false;
+    const cause = error instanceof Error ? error.message : String(error);
+    const target: ChannelRef = { platform: this.platformForAttempt(attempt), id: attempt.spec.target };
+    const restart = this.nextAgentRestart(attempt, send.id, "");
+    if (restart.delayMs === undefined) {
+      void this.announceAgentExit(attempt, send.id, cause, restart, "", target);
+      return false;
+    }
+    // Suspending a turn that never reached the agent also clears promptStarted.
+    if (!this.store.turnAttempts.suspend(attempt.id, this.attemptBoot)) return false;
+    const suspended = this.store.turnAttempts.get(attempt.id)!;
+    this.restartHolds.set(attempt.id, this.waitToRestartAgent(suspended, restart.delayMs, restart.early));
+    void this.announceAgentExit(suspended, send.id, cause, restart,
+      suspended.promptStarted ? "Continuing the interrupted turn" : "Sending the message again", target);
+    this.logger.warn({ err: error, attempt: attempt.id },
+      "the agent exited before this message was sent; running the turn again");
+    void (suspended.spec.session === "live"
+      ? this.adoptRemoteRecovery(suspended) : this.requestLostRemoteContinuation(suspended))
+      .catch(err => this.logger.error({ err, attempt: attempt.id }, "unsent turn restart failed"));
+    return true;
+  }
+
   private async adoptRemoteRecovery(attempt: TurnAttempt): Promise<boolean> {
-    if (!attempt.remoteRecovery) return false;
+    // An unsent turn has no bridge binding; a pending restart takes its place.
+    if (!attempt.remoteRecovery && !this.restartHolds.has(attempt.id)) return false;
     if (await this.handBackReauthRecovery(attempt)) return true;
     if (this.adoptingRemoteResults.has(attempt.id)) return true;
-    if (attempt.spec.session !== "live" && !this.bridgeHub?.muxFor(attempt.remoteRecovery.location)) {
+    if (attempt.spec.session !== "live" && attempt.remoteRecovery
+      && !this.bridgeHub?.muxFor(attempt.remoteRecovery.location)) {
       return this.adoptRemoteRecoveryOwned(attempt);
     }
 
@@ -16388,9 +16417,9 @@ export class Orchestrator {
             if (current.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX)
               || isAwaitingReauth(current.stalledReason)) return;
             // Continue at the admission already held, ahead of queued successors.
-            await this.requestLostRemoteContinuation(current, attempt.remoteRecovery!, fence);
+            await this.requestLostRemoteContinuation(current, fence, attempt.remoteRecovery);
             const next = this.store.turnAttempts.get(attempt.id);
-            if (next?.state !== "suspended" || !next.remoteRecovery) return;
+            if (next?.state !== "suspended" || (!next.remoteRecovery && !this.restartHolds.has(next.id))) return;
             attempt = next;
             continue;
           }
@@ -16404,20 +16433,22 @@ export class Orchestrator {
         lastActivityAt: () => {
           const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
           const runtime = record && this.router.getRuntime(record.id);
-          const observed = this.bridgeHub?.slotHealthFor?.(attempt.remoteRecovery!.location)
-            ?.find(row => row.slot === attempt.remoteRecovery!.slot)?.recovery;
+          const binding = attempt.remoteRecovery;
+          const observed = binding && this.bridgeHub?.slotHealthFor?.(binding.location)
+            ?.find(row => row.slot === binding.slot)?.recovery;
           return Math.max(...[
-            Date.parse(attempt.remoteRecovery!.delegatedUtc),
+            Date.parse(binding?.delegatedUtc ?? attempt.updatedUtc),
             record ? Date.parse(record.updatedUtc) : NaN,
             runtime?.lastActivityAtMs ?? NaN,
-            isRemoteRecoverySnapshot(observed) && observed.submissionId === attempt.remoteRecovery!.submissionId
+            isRemoteRecoverySnapshot(observed) && observed.submissionId === binding?.submissionId
               ? Date.parse(observed.updatedUtc) : NaN,
           ].filter(Number.isFinite));
         },
         onWatchdog: async error => {
           let cause = `${error.message}; the bridge owner has not reported a terminal result. `
             + "The outcome is unknown; the session and its owner are retained.";
-          const binding = attempt.remoteRecovery!;
+          const binding = attempt.remoteRecovery;
+          if (!binding) return;
           const mux = this.bridgeHub?.muxFor(binding.location);
           try {
             if (mux) await mux.sendCmd("reconcileRung1Recovery", {
@@ -16759,28 +16790,18 @@ export class Orchestrator {
         try { child.kill(); } catch { /* already gone */ }
         if (adoptedRenderer && openingHeld) heldText = withHeldText(result.text);
         const cause = result.error || "the agent process exited before the turn finished";
-        const owed = this.restartOwed.get(current.id);
-        this.restartOwed.delete(current.id);
-        const exit = this.countAgentExit(current, result, owed !== undefined);
-        // After a try that a queued message brought forward, the rest of that wait still has to pass.
-        const early = owed !== undefined && exit.count > 1;
-        const delayMs = early ? owed : AGENT_RESTART_DELAYS_MS[exit.count - 1];
-        if (delayMs !== undefined) {
-          if (this.continueLostRemoteTurn(current, cause, unsent, false, { ms: delayMs, early })) {
+        const restart = this.nextAgentRestart(current, result.submissionId, result.text);
+        if (restart.delayMs !== undefined) {
+          if (this.continueLostRemoteTurn(current, cause, unsent, false,
+            { ms: restart.delayMs, early: restart.early })) {
             // With an earlier send that arrived, the turn stays started and "continue" is what goes out.
             const resending = unsent && !this.store.turnAttempts.get(current.id)?.promptStarted;
-            const next = resending ? "Sending the message again" : "Continuing the interrupted turn";
-            // The notice already gives the time of the next try.
-            if (early) this.store.turnAttempts.recordAgentExit(current.id, result.submissionId, { ...exit, cause });
-            else void this.postExitNotice(current, result.submissionId, { ...exit, cause }, delayMs
-              ? `⚠️ ${cause}\nThe agent stopped ${exit.count} times in a row without doing any work. ${next} in ${
-                delayMs < 60_000 ? `${delayMs / 1_000} seconds` : `${delayMs / 60_000} minutes`}.`
-              : `⚠️ ${cause}\n${next} in its recorded session.`, target);
+            void this.announceAgentExit(current, result.submissionId, cause, restart,
+              resending ? "Sending the message again" : "Continuing the interrupted turn", target);
           }
           return;
         }
-        const stopped = `Stopped after the agent stopped ${exit.count} times in a row without doing any work.`;
-        await this.postExitNotice(current, result.submissionId, { ...exit, cause }, `⚠️ ${cause}\n${stopped}`, target);
+        const stopped = await this.announceAgentExit(current, result.submissionId, cause, restart, "", target);
         result = { ...result, error: `${cause}. ${stopped} Send the message again to retry.` };
       }
       if (recoveryRuntime) {
@@ -17194,21 +17215,28 @@ export class Orchestrator {
     this.logger.warn({ attempt: attempt.id, location: binding.location, slot: binding.slot, cause },
       "delegated turn lost its bridge owner; continuing it in its recorded session");
     if (attempt.spec.session === "live" && this.adoptingRemoteResults.has(attempt.id)) return true;
-    void this.requestLostRemoteContinuation(attempt, binding).catch((err) =>
+    void this.requestLostRemoteContinuation(attempt, undefined, binding).catch((err) =>
       this.logger.error({ err, attempt: attempt.id }, "lost remote turn continuation failed"));
     return true;
   }
 
-  private async requestLostRemoteContinuation(attempt: TurnAttempt,
-    binding: NonNullable<TurnAttempt["remoteRecovery"]>, queueFence?: ChannelQueueFence): Promise<void> {
+  /** `binding` is the old owner to stop; an unsent turn has none. */
+  private async requestLostRemoteContinuation(attempt: TurnAttempt, queueFence?: ChannelQueueFence,
+    binding?: NonNullable<TurnAttempt["remoteRecovery"]>): Promise<void> {
     const record = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt));
     const warm = this.unreceivedPrompts.delete(attempt.id) && !!record
-      && this.router.getRuntime(record.id)?.getSlot() === binding.slot;
+      && this.router.getRuntime(record.id)?.getSlot() === binding?.slot;
     const hold = this.restartHolds.get(attempt.id);
     this.restartHolds.delete(attempt.id);
     // Never run two processes on one session: the old slot goes first, unless it is the session's warm child.
-    if (!warm) await this.stopLingeringSlot(binding.location, binding.slot);
+    if (binding && !warm) await this.stopLingeringSlot(binding.location, binding.slot);
     if (hold && !await hold) return;
+    // A dispatch can only be resumed once the watcher has let go of the run that failed.
+    const queueRef = this.queueChannelRef(attempt.spec.target, this.platformForAttempt(attempt));
+    while (!this.restartCutoff && this.dispatchWatcher?.inFlightIdsForTarget(queueRef).includes(attempt.id)) {
+      // A real timer: the watcher needs the event loop to finish.
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
     if (this.restartCutoff) return;
     this.assertQueueFence(queueFence);
     const message = await this.resumeTurnManually(attempt.id, queueFence);
@@ -17219,15 +17247,43 @@ export class Orchestrator {
     }
   }
 
+  /** Counts this exit and says how long to wait; no `delayMs` means stop. */
+  private nextAgentRestart(attempt: TurnAttempt, submissionId: string,
+    text: string): AgentRestart {
+    const owed = this.restartOwed.get(attempt.id);
+    this.restartOwed.delete(attempt.id);
+    const exit = this.countAgentExit(attempt, submissionId, text, owed !== undefined);
+    // After a try that a queued message brought forward, the rest of that wait still has to pass.
+    const early = owed !== undefined && exit.count > 1;
+    return { exit, early, delayMs: early ? owed : AGENT_RESTART_DELAYS_MS[exit.count - 1] };
+  }
+
+  /** Records the exit and updates its notice. Returns the sentence used when giving up. */
+  private async announceAgentExit(attempt: TurnAttempt, submissionId: string, cause: string,
+    { exit, early, delayMs }: AgentRestart, next: string, channel: ChannelRef): Promise<string> {
+    const stopped = `Stopped after the agent stopped ${exit.count} times in a row without doing any work.`;
+    // The notice already gives the time of the next try.
+    if (early && delayMs !== undefined) {
+      this.store.turnAttempts.recordAgentExit(attempt.id, submissionId, { ...exit, cause });
+      return stopped;
+    }
+    const line = delayMs === undefined ? stopped : delayMs
+      ? `The agent stopped ${exit.count} times in a row without doing any work. ${next} in ${
+        delayMs < 60_000 ? `${delayMs / 1_000} seconds` : `${delayMs / 60_000} minutes`}.`
+      : `${next} in its recorded session.`;
+    await this.postExitNotice(attempt, submissionId, { ...exit, cause }, `⚠️ ${cause}\n${line}`, channel);
+    return stopped;
+  }
+
   /** How many sends in a row, ending with this one, lost their agent without doing any work. */
-  private countAgentExit(attempt: TurnAttempt, result: RemoteRecoveryResult,
+  private countAgentExit(attempt: TurnAttempt, submissionId: string, text: string,
     early: boolean): { count: number; notice?: MessageRef } {
     const sends = attempt.submissions ?? [];
-    const dead = sends.findIndex(send => send.id === result.submissionId);
+    const dead = sends.findIndex(send => send.id === submissionId);
     let last = dead - 1;
     while (last >= 0 && !sends[last]!.agentExit) last--;
     const prior = sends[last]?.agentExit;
-    const worked = !!result.text || sends.slice(last + 1, dead + 1)
+    const worked = !!text || sends.slice(last + 1, dead + 1)
       .some(send => send.observedUpdateTypes?.some(type => AGENT_WORK_UPDATES.has(type)));
     if (worked || !prior) return { count: 1 };
     // An early try does not use up a step.

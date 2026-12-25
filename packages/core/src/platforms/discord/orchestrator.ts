@@ -1339,6 +1339,7 @@ export class Orchestrator {
         this.logger.warn({ err, attemptId: id }, "permission cleanup after turn failed")));
       // A replaced session cancels what was parked on it; only a parked turn still has a stalled reason.
       const gone = this.store.turnAttempts.get(id);
+      if (gone) this.trackContinuation(this.showExitNoticeStopped(gone));
       if (gone?.state === "cancelled" && gone.source === "inbound") this.finishCancelledInbound(gone);
       // A parked batch turn holds no queue link, so cancelling it must start what waited behind it.
       else if (gone?.state === "cancelled" && gone.spec.kind === "parked"
@@ -16704,8 +16705,8 @@ export class Orchestrator {
             const resending = unsent && !this.store.turnAttempts.get(current.id)?.promptStarted;
             const next = resending ? "Sending the message again" : "Continuing the interrupted turn";
             // The notice already gives the time of the next try.
-            if (early) this.store.turnAttempts.recordAgentExit(current.id, result.submissionId, exit);
-            else void this.postExitNotice(current, result.submissionId, exit, delayMs
+            if (early) this.store.turnAttempts.recordAgentExit(current.id, result.submissionId, { ...exit, cause });
+            else void this.postExitNotice(current, result.submissionId, { ...exit, cause }, delayMs
               ? `⚠️ ${cause}\nThe agent stopped ${exit.count} times in a row without doing any work. ${next} in ${
                 delayMs < 60_000 ? `${delayMs / 1_000} seconds` : `${delayMs / 60_000} minutes`}.`
               : `⚠️ ${cause}\n${next} in its recorded session.`, target);
@@ -16713,7 +16714,7 @@ export class Orchestrator {
           return;
         }
         const stopped = `Stopped after the agent stopped ${exit.count} times in a row without doing any work.`;
-        await this.postExitNotice(current, result.submissionId, exit, `⚠️ ${cause}\n${stopped}`, target);
+        await this.postExitNotice(current, result.submissionId, { ...exit, cause }, `⚠️ ${cause}\n${stopped}`, target);
         result = { ...result, error: `${cause}. ${stopped} Send the message again to retry.` };
       }
       if (recoveryRuntime) {
@@ -17169,7 +17170,7 @@ export class Orchestrator {
 
   /** One notice for a run of exits, edited as it goes on. The count is saved before anything can fail. */
   private async postExitNotice(attempt: TurnAttempt, submissionId: string,
-    exit: { count: number; notice?: MessageRef }, text: string, channel: ChannelRef): Promise<void> {
+    exit: { count: number; notice?: MessageRef; cause?: string }, text: string, channel: ChannelRef): Promise<void> {
     this.store.turnAttempts.recordAgentExit(attempt.id, submissionId, exit);
     let { notice } = exit;
     try {
@@ -17180,9 +17181,29 @@ export class Orchestrator {
     }
     try {
       notice ??= await this.adapter.sendMessage(channel, text);
-      this.store.turnAttempts.recordAgentExit(attempt.id, submissionId, { count: exit.count, notice });
+      this.store.turnAttempts.recordAgentExit(attempt.id, submissionId, { ...exit, notice });
+      // The turn may have been cancelled while this notice was on its way.
+      const current = this.store.turnAttempts.get(attempt.id);
+      if (current) await this.showExitNoticeStopped(current);
     } catch (err) {
       this.logger.warn({ err, attempt: attempt.id }, "exit notice failed");
+    }
+  }
+
+  /** A turn cancelled while waiting to restart its agent: stop its notice saying it is continuing. */
+  private async showExitNoticeStopped(attempt: TurnAttempt): Promise<void> {
+    // Only while the dead send is the latest one; a later send means the turn did continue.
+    const exit = attempt.submissions?.at(-1)?.agentExit;
+    if (attempt.state !== "cancelled" || !exit?.notice) return;
+    const reason = attempt.outcome?.error;
+    const why = reason === REPLACED_BY_NEWER_MESSAGE_REASON ? "Stopped for a newer message."
+      : reason === OPERATOR_SESSION_REPLACED_REASON ? "Stopped, because this thread's session was replaced."
+      : reason === "cancelled by operator" ? "Stopped, because it was cancelled."
+      : `Stopped: ${reason}`;
+    try {
+      await this.adapter.editMessage(exit.notice, exit.cause ? `⚠️ ${exit.cause}\n${why}` : why);
+    } catch (err) {
+      this.logger.warn({ err, attempt: attempt.id }, "exit notice could not be updated");
     }
   }
 

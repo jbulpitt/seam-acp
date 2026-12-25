@@ -679,6 +679,63 @@ describe("/seam config set named parameters", () => {
     store.close();
   });
 
+  const saveJson = async (h: ReturnType<typeof makeHarness>, json: Record<string, unknown>) => {
+    const call = interaction({ json: JSON.stringify(json) });
+    await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
+    return call.edits.at(-1)!;
+  };
+  const replaced = "Config replaced; next turn starts a fresh runtime.";
+
+  it("says when the thread preset hides a model and effort saved as JSON (#1285)", async () => {
+    const h = makeHarness();
+    h.threadPresets.set(THREAD, { model: { value: "claude-opus-5" }, effort: { value: "high" } });
+
+    expect(await saveJson(h, { model: "gpt-5.4", reasoningEffort: "low" })).toBe(
+      `${replaced}\n` +
+        "⚠️ The saved model `gpt-5.4` has no effect right now. The thread preset sets model `claude-opus-5`, " +
+        "which overrides it. It would take effect if that preset setting were removed.\n" +
+        "⚠️ The saved effort `low` has no effect right now. The thread preset sets effort `high`, " +
+        "which overrides it. It would take effect if that preset setting were removed."
+    );
+    // The wording changes nothing: the JSON is stored and the preset still wins.
+    expect(read(h.store).cfg).toMatchObject({ model: "gpt-5.4", reasoningEffort: "low" });
+    expect(h.router.describeConfig(read(h.store).record)).toMatchObject({
+      model: { value: "claude-opus-5" }, effort: { value: "high" },
+    });
+    h.store.close();
+  });
+
+  it("names the channel preset, and both presets when each hides the saved model (#1285)", async () => {
+    const h = makeHarness({ channelPreset: { model: { value: "claude-opus-5" } } });
+    expect(await saveJson(h, { model: "gpt-5.4" })).toBe(
+      `${replaced}\n` +
+        "⚠️ The saved model `gpt-5.4` has no effect right now. The channel preset sets model `claude-opus-5`, " +
+        "which overrides it. It would take effect if that preset setting were removed."
+    );
+
+    h.threadPresets.set(THREAD, { model: { value: "claude-opus-5" } });
+    expect(await saveJson(h, { model: "gpt-5.4" })).toBe(
+      `${replaced}\n` +
+        "⚠️ The saved model `gpt-5.4` has no effect right now. The thread preset sets model `claude-opus-5`, " +
+        "which overrides it, and the channel preset sets `claude-opus-5`. " +
+        "It would take effect only if both preset settings were removed."
+    );
+    h.store.close();
+  });
+
+  it("warns only about the saved values that are not the ones in use (#1285)", async () => {
+    const h = makeHarness();
+    h.threadPresets.set(THREAD, { model: { value: "claude-opus-5" }, effort: { value: "high" } });
+
+    // Saved model matches the pin, and no effort was typed.
+    expect(await saveJson(h, { model: "claude-opus-5", role: "qa" })).toBe(replaced);
+    const effortOnly = await saveJson(h, { model: "claude-opus-5", reasoningEffort: "low" });
+    expect(effortOnly).toContain("saved effort `low` has no effect");
+    expect(effortOnly).not.toContain("saved model");
+    expect(await saveJson(h, { reasoningEffort: "high" })).toBe(replaced);
+    h.store.close();
+  });
+
   it("applies an explicit host binding through the same agent autocomplete value", async () => {
     const { orch, store, threadPresets } = makeHarness();
     const call = interaction({ agent: "codex@mac" });
@@ -971,6 +1028,18 @@ describe("configured /seam new (#294)", () => {
     expect(effective.statusCardStyle.value).toBe("simple");
     expect(effective.simpleCardGif.value).toBe(true);
     clearHarness.store.close();
+  });
+
+  it("tells /seam new when the channel preset hides the JSON model (#1285)", async () => {
+    const h = makeHarness({ channelPreset: { model: { value: "claude-opus-5" } } });
+    const call = interaction({ json: '{"model":"gpt-5.4"}' });
+    await acknowledgedHandler(call.i, () => (h.orch as any).cmdNew(call.i));
+    expect(call.edits.at(-1)).toMatch(/^Created and configured thread .* Effective: .*model `claude-opus-5`/);
+    expect(call.edits.at(-1)).toContain(
+      "\n⚠️ The saved model `gpt-5.4` has no effect right now. The channel preset sets model `claude-opus-5`, " +
+        "which overrides it. It would take effect if that preset setting were removed."
+    );
+    h.store.close();
   });
 
   it("retains a created thread but rolls back and reports actual state on a mid-apply failure", async () => {

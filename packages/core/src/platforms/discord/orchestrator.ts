@@ -15293,7 +15293,8 @@ export class Orchestrator {
         await this.identityEffects.flush(record.id);
         await replyToInteraction(i,
           `Created and configured thread <#${thread.id}>. Effective: ` +
-            `${this.configSetSummary(applied.effective)}.`
+            `${this.configSetSummary(applied.effective)}.` +
+            (applied.hiddenNote ? `\n${applied.hiddenNote}` : "")
         );
         return;
       }
@@ -19787,7 +19788,7 @@ export class Orchestrator {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean; hiddenNote?: string }
     | { ok: false; message: string; rollbackError: string }
   > {
     return this.getConfigApplyPlan().applyPreparedConfigSet(record, channel, request, prepared, actor, opts);

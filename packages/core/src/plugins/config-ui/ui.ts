@@ -1007,7 +1007,8 @@ export class ConfigUi {
     if (validated.prepared.kind === "json") {
       await i.reply((applied.pending && !request.rebuild
         ? "Config saved; applies when the current reply finishes."
-        : "Config replaced; next turn starts a fresh runtime.") + rebuildNote);
+        : "Config replaced; next turn starts a fresh runtime.") + rebuildNote +
+        (applied.hiddenNote ? `\n${applied.hiddenNote}` : ""));
       return;
     }
     const changed = request.supplied.map((name) => `\`${name}\``).join(", ");

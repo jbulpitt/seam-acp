@@ -170,6 +170,8 @@ function start(config: AdapterChildBootstrap): void {
     /** Mode and options still to reapply, and the one awaiting its reply. */
     pending: Array<{ method: string; params: Record<string, unknown> }>;
     sent?: { method: string; params: Record<string, unknown> };
+    /** Set by a cancel: the turn is not continued, and later input waits for the load. */
+    held?: string[];
   } | undefined;
   const RESUME_INITIALIZE = "seam-resume-initialize";
   const RESUME_LOAD = "seam-resume-load";
@@ -211,8 +213,12 @@ function start(config: AdapterChildBootstrap): void {
         writeAgent(`${JSON.stringify({ jsonrpc: "2.0", id: RESUME_RESTORE, ...resuming.sent })}\n`);
         return true;
       }
-      const { recovery: turn } = resuming.resume;
+      const { resume: { recovery: turn }, held } = resuming;
       resuming = undefined;
+      if (held) {
+        for (const line of held) forwardInput(line);
+        return true;
+      }
       process.stderr.write(`[adapter-child] resumed session ${turn.acpSessionId} after a restart; continuing the turn\n`);
       deliverInput(Buffer.from(`${JSON.stringify({
         jsonrpc: "2.0",
@@ -333,13 +339,35 @@ function start(config: AdapterChildBootstrap): void {
         config.config.requestedCwd && config.config.cwd
           ? { from: config.config.requestedCwd, to: config.config.cwd } : undefined,
         config.config.absentMcpServers);
-      if (!permissions.observeInput(line)) continue;
-      recovery.observeInput(config.slot, line);
-      observeSession(line, true);
-      resumeRecord.observeInput(line);
-      resumeRecord.record(recovery.resumable(config.slot));
-      if (!writeAgent(line)) exitWithRefusal("agent stdin is closed; input could not be delivered");
+      if (!holdForResume(line)) forwardInput(line);
     }
+  }
+
+  function forwardInput(line: string): void {
+    if (!permissions.observeInput(line)) return;
+    recovery.observeInput(config.slot, line);
+    observeSession(line, true);
+    resumeRecord.observeInput(line);
+    resumeRecord.record(recovery.resumable(config.slot));
+    if (!writeAgent(line)) exitWithRefusal("agent stdin is closed; input could not be delivered");
+  }
+
+  function holdForResume(line: string): boolean {
+    if (!resuming) return false;
+    if (resuming.held) {
+      resuming.held.push(line);
+      return true;
+    }
+    let message: { method?: unknown; params?: { sessionId?: unknown } };
+    try { message = JSON.parse(line) as typeof message; } catch { return false; }
+    const { load, recovery: turn } = resuming.resume;
+    if (message.method !== "session/cancel" || message.params?.sessionId !== load.sessionId) return false;
+    resuming.held = [];
+    recovery.observeInput(config.slot, line);
+    // The agent never got this prompt, so nothing else will answer it.
+    publish({ v: ADAPTER_CHILD_PROTOCOL_VERSION, type: "data",
+      data: `${JSON.stringify({ jsonrpc: "2.0", id: turn.originalRequestId, result: { stopReason: "cancelled" } })}\n` });
+    return true;
   }
 
   consume = handle;

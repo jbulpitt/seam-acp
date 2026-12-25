@@ -40,7 +40,8 @@ export function projectAttemptCard(
     return {
       state: "Failed",
       action: reason && reason !== "cancelled by operator"
-        ? action("Cancelled", reason)
+        // Some reasons start with the word themselves.
+        ? action("Cancelled", reason.replace(/^cancelled:? /, ""))
         : "Cancelled",
     };
   }

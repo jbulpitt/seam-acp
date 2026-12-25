@@ -28,7 +28,7 @@ async function host(dies: (arm: number) => boolean,
   options: { away?: boolean; hold?: boolean; unsaved?: "codex" | "claude" | "copilot"; beforeDeath?: () => void } = {}) {
   let slept = 0;
   const h = await savedSessionHost({ ...executables, promptGate: true, forgetsUnprompted: options.unsaved,
-    models: ["fast"], recoverySleep: ms => {
+    models: ["fast", "slow"], recoverySleep: ms => {
     slept += ms;
     return options.hold ? new Promise<void>(() => {}) : new Promise<void>(resolve => setTimeout(resolve, 0));
   } });
@@ -58,6 +58,8 @@ async function host(dies: (arm: number) => boolean,
   };
 
   const router = h.makeRouter();
+  // The fixture's registry is empty, and an isolated run revokes its token as it ends.
+  Object.assign((router as any).seamMcp.registry, { revokeSession: () => {} });
   const edits: string[] = [];
   const orch = h.makeOrchestrator(router, {
     sendPanel: async (channel: unknown) => ({ channel, id: "working-card" }),
@@ -66,7 +68,7 @@ async function host(dies: (arm: number) => boolean,
   });
   (orch as any).config.SEAM_TURN_RESUME_ENABLED = true;
   orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
-    markSessionBridge: () => {}, defaultCwdForLocation: () => h.root,
+    markSessionBridge: () => {}, defaultCwdForLocation: () => h.root, rpc: async () => ({}),
     get: () => ({ mux: h.mux, host: { workspaceRoot: h.root } }), mcpServersForBridgeSpawn: () => undefined } as any);
   await orch.loadPlugins();
   const watcher = createRuntimeDispatchWatcher({ attempts: h.store.turnAttempts, dataDir: h.root,
@@ -99,6 +101,13 @@ async function host(dies: (arm: number) => boolean,
     return cwd;
   }
   const sent = async (method: string) => (await h.requests()).filter(row => row.method === method);
+  const models = async () => (await sent("session/set_config_option"))
+    .filter(row => row.params.configId === "model").map(row => row.params.value);
+  /** As `/seam config model` saves it. */
+  function changeModel(model: string) {
+    const record = h.store.get(h.record.id)!;
+    h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record), model }) });
+  }
   async function start(kind: Kind) {
     if (kind === "typed") {
       void (orch.handleIncomingMessage({ messageId: "1480-typed", channel, authorId: "fixture-user",
@@ -119,7 +128,7 @@ async function host(dies: (arm: number) => boolean,
     () => expect(attempt(id)?.outcome).toMatchObject({ status: "completed" }), { timeout: 40_000 });
   const watch = () => watcher.start({ waitForInitialDispatches: false });
   return { h, orch, channel, start, watch, schedule, ownFolder, queueMessage, sent, prompts, notices, attempt,
-    completed, killAgent, arms: () => arms, slept: () => slept };
+    completed, killAgent, models, changeModel, arms: () => arms, slept: () => slept };
 }
 
 describe.each(KINDS)("a %s turn whose agent dies before the arm", kind => {
@@ -194,6 +203,14 @@ describe("an arm that keeps finding its agent dead", () => {
     expect(t.notices().at(-1)).toContain("Stopped after the agent stopped 7 times in a row");
   }, 120_000);
 
+  it("tells an operator that a waiting dispatch will run", async () => {
+    const t = await host(() => true, { hold: true });
+    await t.h.releasePrompt();
+    const id = await t.start("dispatch");
+    await vi.waitFor(() => expect(t.notices().join("\n")).toContain("in 10 seconds"), { timeout: 40_000 });
+    expect(await t.orch.resumeTurnManually(id)).toContain("waiting to restart its agent");
+  }, 60_000);
+
   it.each(KINDS)("sends nothing for a %s turn cancelled during the wait", async kind => {
     const t = await host(() => true, { hold: true });
     await t.h.releasePrompt();
@@ -266,3 +283,39 @@ describe("a schedule whose agent dies", () => {
     expect(t.attempt(id)?.spec).toMatchObject({ cwd, model: "fast" });
   }, 60_000);
 });
+
+describe("a schedule that loses its agent after the thread's model changed", () => {
+  it.each([["isolated", undefined], ["isolated", "fast"], ["live", undefined], ["live", "fast"]] as const)(
+    "carries on (%s, own model %s)", async (mode, model) => {
+      const t = await host(() => false);
+      const parked = vi.spyOn(t.orch as any, "notifyParkedTurn");
+      const id = t.schedule(mode, model ? { model } : {});
+      await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
+      t.changeModel("slow");
+      await t.killAgent();
+      await t.h.releasePrompt();
+      await t.completed(id);
+      expect((await t.prompts())[1]).toMatch(/^continue\b/);
+      // A live run has no model of its own.
+      expect((await t.models()).at(-1)).toBe(mode === "isolated" && model ? model : "slow");
+      expect(parked).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(t.h.store.getScheduled("1480-schedule")?.lastStatus).toBe("ok"));
+    }, 60_000);
+});
+
+it("retries a restarted schedule whose thread lookup failed for a moment", async () => {
+  const t = await host(arm => arm === 1);
+  const lookup = vi.fn(async () => ({ locked: false, archived: false }))
+    .mockResolvedValueOnce({ locked: false, archived: false })
+    .mockRejectedValueOnce(new Error("Discord is unavailable"));
+  (t.orch as any).adapter.getThreadLiveState = lookup;
+  await t.h.releasePrompt();
+  const id = t.schedule("isolated");
+  await vi.waitFor(() => expect(t.attempt(id)?.resumeLookupFailure?.waiting).toBe(true), { timeout: 30_000 });
+  // The next minute's check, now.
+  await vi.waitFor(() => expect((t.orch as any).resumeLookupRetries?.get(id)).toBeDefined());
+  (t.orch as any).resumeLookupRetries.get(id).nextCheck = 0;
+  await t.orch.reconcileRemoteRecoveries();
+  await t.completed(id);
+  expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+}, 60_000);

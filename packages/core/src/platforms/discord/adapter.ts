@@ -1,6 +1,7 @@
 import { replyToInteraction, acknowledgeComponentInteraction, awaitAcknowledgedInteraction, ignoreCollectorTimeout } from "./interaction-response.js";
 import { runAcknowledged } from "../interaction-response.js";
 import { discordMessageAgeMs, discordMessageLink } from "./message-link.js";
+import { terminalCardState } from "../../core/status-panel.js";
 import type { ComponentAcknowledgement } from "../interaction-response.js";
 import {
   Client,
@@ -425,6 +426,10 @@ export function classifyDiscordInteraction(interaction: {
 /** An edit slower than this is logged with its message's age. */
 const SLOW_EDIT_MS = 5_000;
 
+/** Discord allows few edits to messages over an hour old, and the channel's other edits wait behind a refused one. */
+const OLD_CARD_AGE_MS = 59 * 60_000;
+const OLD_CARD_EDIT_SPACING_MS = 60_000;
+
 /**
  * discord.js v14 chat adapter.
  *
@@ -444,6 +449,7 @@ export class DiscordAdapter implements ChatAdapter {
   private readonly client: Client;
   private readonly logger: Logger;
   private statusEditSequence = 0;
+  private readonly oldCardEdits = new Map<string, { sentAt: number; state?: string; timer?: NodeJS.Timeout }>();
   private readonly config: Config;
   private readonly slashHandler: SlashHandler;
   private readonly autocompleteHandler?: AutocompleteHandler;
@@ -1133,6 +1139,7 @@ export class DiscordAdapter implements ChatAdapter {
   }
 
   async stop(): Promise<void> {
+    for (const held of this.oldCardEdits.values()) clearTimeout(held.timer);
     try {
       await this.client.destroy();
     } catch (err) {
@@ -1998,10 +2005,40 @@ export class DiscordAdapter implements ChatAdapter {
       ...(ageMs === undefined ? {} : { ageSeconds: Math.round(ageMs / 1000) }) }, "slow message edit");
   }
 
+  /**
+   * True when the edit was put off. A running card over an hour old is written
+   * at most once a minute unless its state changes; the latest panel wins.
+   */
+  private deferOldCardEdit(message: MessageRef, panel: StructuredPanel): boolean {
+    const held = this.oldCardEdits.get(message.id);
+    clearTimeout(held?.timer);
+    const state = panel.status?.state;
+    if (!state || terminalCardState(state) || (discordMessageAgeMs(message.id) ?? 0) < OLD_CARD_AGE_MS) {
+      this.oldCardEdits.delete(message.id);
+      return false;
+    }
+    const wait = held?.state === state ? held.sentAt + OLD_CARD_EDIT_SPACING_MS - Date.now() : 0;
+    if (wait <= 0) {
+      this.oldCardEdits.set(message.id, { sentAt: Date.now(), state });
+      return false;
+    }
+    held!.timer = setTimeout(() => {
+      held!.sentAt = Date.now();
+      void this.writePanel(message, panel).catch((err) =>
+        this.logger.warn({ err, channelId: message.channel.id, messageId: message.id }, "old status card edit failed"));
+    }, wait);
+    held!.timer.unref?.();
+    return true;
+  }
+
   async editPanel(
     message: MessageRef,
     panel: StructuredPanel
   ): Promise<void> {
+    if (!this.deferOldCardEdit(message, panel)) await this.writePanel(message, panel);
+  }
+
+  private async writePanel(message: MessageRef, panel: StructuredPanel): Promise<void> {
     const sequence = panel.status ? ++this.statusEditSequence : undefined;
     const terminal = panel.status?.state === "Done" || panel.status?.state === "Failed" || panel.status?.state === "Interrupted"
       ? { sequence, channelId: message.channel.id, messageId: message.id, targetState: panel.status.state }
@@ -2038,6 +2075,9 @@ export class DiscordAdapter implements ChatAdapter {
         } }, "status card terminal PATCH acknowledged");
       }
     } catch (err) {
+      // A state that never landed must not hold its retry.
+      const held = this.oldCardEdits.get(message.id);
+      if (held) held.state = undefined;
       if (terminal) this.logger.warn({ ...terminal, err }, "status card terminal PATCH failed");
       throw err;
     }

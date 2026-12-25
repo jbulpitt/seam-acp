@@ -1,0 +1,271 @@
+// A setting saved while a turn waits for sign-in, then the sign-in click. Real
+// router, sessiond and adapter-child; the provider is a fixture.
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { pino } from "pino";
+import { describe, expect, it, vi } from "vitest";
+import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
+import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
+
+const WAKE_ID = "44444444-4444-4444-8444-444444444444";
+// A click right after a restart, and one after the boot sweep has reattached the kept process.
+const RESTARTS = ["restarted", "swept"] as const;
+
+async function parkThenSave(source: "message" | "wake" | "schedule", saved: "folder" | "model" | "effort" | "agent" | "newSessionModel",
+  apply = saved !== "agent", restart?: typeof RESTARTS[number], broken?: "load" | "host") {
+  const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"],
+    promptGate: true });
+  // Released up front: the fixture answers any prompt it is sent after sign-in.
+  await h.releasePrompt();
+  const cards: string[] = [];
+  // The fixture gives a codex model change a new session; on claude it keeps the conversation.
+  if (saved === "model" && !apply && !restart) throw new Error("model cases apply");
+  if (saved === "model") h.store.upsert({ ...h.record, agentId: "claude" });
+  const boot = () => {
+  const router = h.makeRouter();
+  const orch = h.makeOrchestrator(router, {
+    sendChoiceCard: async (channel: unknown, card: { panel: unknown }) => {
+      cards.push(JSON.stringify(card.panel));
+      return { channel, id: `card-${cards.length}` };
+    },
+    editChoiceCard: async () => {},
+  });
+  const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
+    dataDir: h.root, logger: pino({ level: "silent" }), pollMs: 1_000_000 });
+  orch.setDispatchWatcher(watcher);
+  return { router, orch, watcher };
+  };
+  let { router, orch, watcher } = boot();
+  await watcher.start();
+  if (source === "schedule") {
+    const now = new Date().toISOString();
+    h.store.upsertScheduled({ id: "signin-schedule", platform: "discord", channelRef: h.record.channelRef,
+      parentRef: null, name: "fixture", promptText: "ORIGINAL-SIGNIN", cron: "0 * * * *", timezone: "UTC",
+      model: null, cwd: null, targetChannel: null, outputType: "messages", sessionMode: "live", enabled: true,
+      catchupSeconds: 0, legacyAttachmentCount: 0, createdBy: "fixture-user", createdUtc: now, updatedUtc: now,
+      lastRunUtc: null, lastStatus: null, nextRunUtc: null });
+    await orch.runScheduledPrompt("signin-schedule").catch(() => {});
+  } else if (source === "message") {
+    await (orch as any).handleIncomingMessage({ messageId: "signin-message",
+      channel: { platform: "discord", id: h.record.channelRef },
+      authorId: "fixture-user", authorIsBot: false, text: "ORIGINAL-SIGNIN" }).catch(() => {});
+  } else {
+    await enqueueDispatchSpec(h.root, { id: WAKE_ID, target: h.record.channelRef, session: "live", location: "fixture",
+      prompt: "ORIGINAL-SIGNIN", createdUtc: new Date().toISOString(), kind: "wake", reportBack: false },
+    h.store.turnAttempts);
+    await watcher.tick();
+  }
+  await watcher.drain();
+  const id = source === "wake" ? WAKE_ID : h.store.turnAttempts.list("suspended")[0]!.id;
+  expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", acpSessionId: SAVED_SESSION,
+    stalledReason: expect.stringMatching(/^reauth-waiting:/) });
+
+  const moved = path.join(h.root, "moved");
+  await fs.mkdir(moved);
+  const record = h.store.get(h.record.id)!;
+  const before = router.describeConfig(record);
+  if (saved === "folder") h.store.upsert({ ...record, repoPath: moved });
+  else if (saved === "agent") h.store.upsert({ ...record, agentId: "claude" });
+  else h.store.upsert({ ...record, configJson: h.store.writeConfig({ ...h.store.readConfig(record),
+    ...(saved === "effort" ? { reasoningEffort: "high" } : { model: "newer" }) }) });
+  // Not applying leaves the change saved only, as after a restart.
+  if (apply) await router.applySavedRuntimeSelection(h.store.get(record.id)!, before, true);
+  // A restart keeps the agent process and drops the change that was queued for it.
+  if (restart) {
+    watcher.stop();
+    await router.disposeAll();
+    h.reconnectController(true);
+    // Both boots are this process, so record the first one as exited.
+    const db = (h.store as unknown as { db: import("better-sqlite3").Database }).db;
+    for (const row of db.prepare("SELECT id, process_json FROM turn_attempt_owners").all() as Array<{ id: string; process_json: string }>) {
+      db.prepare("UPDATE turn_attempt_owners SET process_json=? WHERE id=?")
+        .run(JSON.stringify({ ...JSON.parse(row.process_json), start: "0" }), row.id);
+    }
+    ({ router, orch, watcher } = boot());
+    await watcher.start();
+    await orch.reconcileRemoteRecoveries();
+    // 90s after the bridge is ready.
+    if (restart === "swept") {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      orch.sweepUnownedSlots("fixture");
+      await vi.advanceTimersByTimeAsync(90_000);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(router.hasRuntime(h.record.id)).toBe(true), { timeout: 10_000 });
+    }
+  }
+  await fs.rm(path.join(h.root, "auth.failure"), { force: true });
+  if (broken === "load") await fs.writeFile(path.join(h.root, "load.failure"), "fixture outage");
+  if (broken === "host") h.disconnectBridge();
+  const sent = (await h.requests()).length;
+  const parkedCards = cards.length;
+
+  const replies: string[] = [];
+  const signIn = h.store.listOpenChoiceCards("discord", h.record.channelRef)[0]!;
+  // A change that starts a new session has already closed the card.
+  if (signIn) await (orch as any).handleChoiceCardInteraction({ kind: "button",
+    channel: { platform: "discord", id: h.record.channelRef }, customId: makeChoiceCustomId(signIn.id, 0),
+    messageId: "card-1", userId: "fixture-user", userName: "Fixture", deferUpdate: async () => {},
+    replyEphemeral: async () => {}, followUpEphemeral: async (text: string) => { replies.push(text); },
+    showModal: async () => {} });
+  await watcher.tick();
+  await watcher.drain();
+  await (orch as any).settleTrackedContinuations();
+
+  const rows = (await h.requests()).slice(sent);
+  const prompts = rows.filter(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"));
+  return { h, orch, sent, watcher, id, moved, rows, prompts, replies, newCards: cards.slice(parkedCards),
+    attempt: h.store.turnAttempts.get(id)!,
+    async close() { watcher.stop(); await h.close(); } };
+}
+
+describe("a setting saved while a turn waits for sign-in", () => {
+  it.each((["message", "wake", "schedule"] as const).flatMap(source =>
+    (["folder", "effort", "model"] as const).map(saved => ({ source, saved }))))(
+    "runs the parked $source once with the $saved saved since", async ({ source, saved }) => {
+      const t = await parkThenSave(source, saved);
+      try {
+        expect(t.replies).toEqual([expect.stringMatching(/^Continuing the parked turn\./)]);
+        expect(t.attempt).toMatchObject({ state: "completed", acpSessionId: SAVED_SESSION,
+          outcome: { status: "completed" } });
+        expect(t.prompts).toHaveLength(1);
+        expect(t.prompts[0].params.sessionId).toBe(SAVED_SESSION);
+        const own = t.rows.filter(row => row.pid === t.prompts[0].pid);
+        const loaded = own.find(row => row.method === "session/load")!;
+        if (saved === "folder") expect(loaded.params.cwd).toBe(t.moved);
+        if (saved === "effort") expect(loaded.params._meta.claudeCode.options.effort).toBe("high");
+        if (saved === "model") expect(own.map(row => row.params?.value)).toContain("newer");
+        expect(t.newCards).toEqual([]);
+      } finally { await t.close(); }
+    }, 30_000);
+
+  it.each(RESTARTS.flatMap(restart => (["message", "wake", "schedule"] as const).flatMap(source =>
+    (["folder", "effort", "model"] as const).map(saved => ({ source, saved, restart })))))(
+    "runs the parked $source once with the $saved saved before a restart ($restart)", async ({ source, saved, restart }) => {
+      const t = await parkThenSave(source, saved, false, restart);
+      try {
+        expect(t.replies).toEqual([expect.stringMatching(/^Continuing the parked turn\./)]);
+        expect(t.attempt).toMatchObject({ state: "completed", acpSessionId: SAVED_SESSION,
+          outcome: { status: "completed" } });
+        expect(t.prompts).toHaveLength(1);
+        expect(t.prompts[0].params.sessionId).toBe(SAVED_SESSION);
+        // The process that answered was started after the click, with what is saved.
+        const own = t.rows.filter(row => row.pid === t.prompts[0].pid);
+        const loaded = own.find(row => row.method === "session/load")!;
+        if (saved === "folder") expect(loaded.params.cwd).toBe(t.moved);
+        if (saved === "effort") expect(loaded.params._meta.claudeCode.options.effort).toBe("high");
+        if (saved === "model") expect(own.map(row => row.params?.value)).toContain("newer");
+        expect(t.newCards).toEqual([]);
+      } finally { await t.close(); }
+    }, 30_000);
+
+  it.each(RESTARTS.flatMap(restart => (["message", "wake", "schedule"] as const).map(source => ({ source, restart }))))(
+    "cancels the parked $source for a saved model that needs a new conversation ($restart)", async ({ source, restart }) => {
+      const t = await parkThenSave(source, "newSessionModel", false, restart);
+      try {
+        expect(t.replies).toEqual(["Authentication was recorded. The parked turn did not continue: " +
+          "the saved settings start a new conversation, so it was cancelled. Send the request again."]);
+        expect(t.attempt.state).toBe("cancelled");
+        expect(t.prompts).toEqual([]);
+        // Both boots listen on this store, so the notice can appear once for each.
+        expect(t.h.notices.some(n => n.text.includes("Cancelled the parked turn"))).toBe(true);
+      } finally { await t.close(); }
+    }, 30_000);
+
+  it.each(RESTARTS.flatMap(restart => (["message", "wake", "schedule"] as const).map(source => ({ source, restart }))))(
+    "says how to run the parked $source when the replacement process can't load ($restart)", async ({ source, restart }) => {
+      const t = await parkThenSave(source, "folder", false, restart, "load");
+      try {
+        expect(t.replies).toEqual([expect.stringMatching(
+          /^Authentication was recorded\. The parked turn did not continue: .+\. It is still parked; someone who can change this thread's settings can run it with `\/seam workflows resume:/s)]);
+        expect(t.replies[0]).toContain(`/seam workflows resume:${t.id}`);
+        expect(t.attempt.state).toBe("suspended");
+        expect(t.prompts).toEqual([]);
+
+        await fs.rm(path.join(t.h.root, "load.failure"));
+        // Skip the router's 30s pause after a failed start.
+        (t.orch as any).router.lastStartFailure.clear();
+        // What the command and the card's Resume button run.
+        const resumed = await (t.orch as any).performWorkflowAction("resume", t.id, t.h.record.channelRef);
+        expect(resumed).toContain("Continuation requested");
+        await t.watcher.tick();
+        await t.watcher.drain();
+        await (t.orch as any).settleTrackedContinuations();
+        expect(t.h.store.turnAttempts.get(t.id)).toMatchObject({ state: "completed" });
+        const rows = (await t.h.requests()).slice(t.sent);
+        const prompt = rows.find(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"))!;
+        expect(rows.find(row => row.pid === prompt.pid && row.method === "session/load")!.params.cwd).toBe(t.moved);
+      } finally { await t.close(); }
+    }, 60_000);
+
+  // The click comes before the boot sweep and the host is away, so the old process survives.
+  it.each(["message", "wake", "schedule"] as const)(
+    "resumes the parked %s with the saved folder after the host was unreachable for the click", async source => {
+      const t = await parkThenSave(source, "folder", false, "restarted", "host");
+      try {
+        expect(t.attempt.state).toBe("suspended");
+        // Each Resume comes after the router's 30s pause, so the start fails for the same reason again.
+        const afterPause = () => (t.orch as any).router.lastStartFailure.clear();
+        afterPause();
+        const away = await (t.orch as any).performWorkflowAction("resume", t.id, t.h.record.channelRef);
+        expect(away).toMatch(/^Cannot resume /);
+        expect(t.h.store.turnAttempts.get(t.id)!.state).toBe("suspended");
+
+        // The parked card's Resume button stays usable after that answer.
+        await (t.orch as any).notifyParkedTurn(t.h.store.turnAttempts.get(t.id));
+        const card = () => t.h.store.listOpenChoiceCards("discord", t.h.record.channelRef)
+          .find(open => open.options.some(option => option.label.startsWith("Resume ")));
+        const replies: string[] = [];
+        const press = async (cardId: string) => {
+          afterPause();
+          await (t.orch as any).handleChoiceCardInteraction({ kind: "button",
+            channel: { platform: "discord", id: t.h.record.channelRef }, customId: makeChoiceCustomId(cardId, 0),
+            messageId: "parked-card", userId: "fixture-user", userName: "Fixture", deferUpdate: async () => {},
+            replyEphemeral: async () => {}, followUpEphemeral: async (text: string) => { replies.push(text); },
+            showModal: async () => {} });
+        };
+        const parkedCard = card()!.id;
+        await press(parkedCard);
+        expect(replies).toEqual([expect.stringMatching(/^Cannot resume /)]);
+        expect(card()?.id).toBe(parkedCard);
+
+        t.h.reconnectController();
+        await press(parkedCard);
+        expect(replies[1]).toContain("Continuation requested");
+        await t.watcher.tick();
+        await t.watcher.drain();
+        await (t.orch as any).settleTrackedContinuations();
+        await vi.waitFor(() => expect(t.h.store.turnAttempts.get(t.id)).toMatchObject({ state: "completed" }),
+          { timeout: 20_000 });
+        const requests = await t.h.requests();
+        const prompt = requests.slice(t.sent).find(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"))!;
+        const loaded = requests.find(row => row.pid === prompt.pid && row.method === "session/load")!;
+        expect(loaded.params.cwd).toBe(t.moved);
+      } finally { await t.close(); }
+    }, 60_000);
+
+  it.each(["message", "wake"] as const)(
+    "has already said so when the saved change cancelled the parked %s", async source => {
+      const t = await parkThenSave(source, "agent", true);
+      try {
+        expect(t.attempt.state).toBe("cancelled");
+        expect(t.h.notices.filter(n => n.text.includes("Cancelled the parked turn"))).toHaveLength(1);
+        expect(t.replies).toEqual([]);
+        expect(t.prompts).toEqual([]);
+      } finally { await t.close(); }
+    }, 30_000);
+
+  it("says a message did not continue when the thread's agent changed", async () => {
+    const t = await parkThenSave("message", "agent");
+    try {
+      expect(t.replies).toEqual(["Authentication was recorded. The parked turn did not continue: " +
+        "thread switched from codex to claude"]);
+      expect(t.prompts).toEqual([]);
+      expect(t.attempt).toMatchObject({ state: "suspended", stalledReason: "thread switched from codex to claude" });
+      // The parked-turn card offers the way to run it.
+      expect(t.newCards).toHaveLength(1);
+      expect(t.newCards[0]).toContain("/seam workflows resume:");
+    } finally { await t.close(); }
+  }, 30_000);
+});

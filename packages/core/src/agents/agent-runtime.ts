@@ -1128,13 +1128,21 @@ export class AgentRuntime {
       });
   }
 
-  /** Claude's wrapper says "Resource not found" for a missing conversation and
-   * also when Claude exits cleanly while starting (#1308). `session/status`
-   * looks for the transcript on the agent's host, so only its answer counts. */
+  /** Recognizes a "not found" load answer about the session being loaded.
+   *
+   * Copilot names it in the message, which is enough. Claude's wrapper says
+   * "Resource not found" for a missing conversation and also when Claude exits
+   * cleanly while starting (#1308); `session/status` looks for the transcript on
+   * the agent's host, so there only its answer counts. */
   private async checkMissingSession(error: unknown, sessionId: string): Promise<void> {
     const { code, message } = error as { code?: unknown; message?: string };
-    if (code !== -32002
-      || (errorData(error)?.sessionId !== sessionId && message !== `Resource not found: ${sessionId}`)) return;
+    if (code !== -32002) return;
+    if (message === `Resource not found: Session ${sessionId} not found`) {
+      attachErrorClassification(error as object,
+        classified(this.profile.id, "session_gone", { details: message }));
+      return;
+    }
+    if (errorData(error)?.sessionId !== sessionId && message !== `Resource not found: ${sessionId}`) return;
     let missing = false;
     try {
       await Promise.race([

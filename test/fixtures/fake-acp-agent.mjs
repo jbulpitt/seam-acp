@@ -78,14 +78,20 @@ process.stdin.on("data", (chunk) => {
       // or codex-acp 2.17.0's for a missing conversation.
       if (process.env.FAKE_AGENT_NOT_FOUND === message.params.sessionId) {
         const id = message.params.sessionId;
-        send({ id: message.id, error: process.env.FAKE_AGENT_NOT_FOUND_CODEX
+        // Copilot names the session in the message; "another" names one it was not asked for.
+        const named = process.env.FAKE_AGENT_NOT_FOUND_COPILOT === "another"
+          ? "99999999-2222-4333-8444-555555555555" : id;
+        send({ id: message.id, error: process.env.FAKE_AGENT_NOT_FOUND_COPILOT
+          ? { code: -32002, message: `Resource not found: Session ${named} not found`,
+            data: { uri: `Session ${named} not found` } }
+          : process.env.FAKE_AGENT_NOT_FOUND_CODEX
           ? { code: -32002, message: `Session not found: ${id}`, data: { sessionId: id } }
           : process.env.FAKE_AGENT_NOT_FOUND_OLD
           ? { code: -32002, message: `Resource not found: ${id}`, data: { uri: id } }
           : { code: -32002, message: "Resource not found", data: { sessionId: id } } });
         continue;
       }
-      // As Claude and Codex do, keep no conversation for a session that never had a prompt.
+      // As Claude, Codex and Copilot do, keep no conversation for a session that never had a prompt.
       const unprompted = () => message.params.sessionId.startsWith("00000000-0000-4000-8000-")
         && !fs.readFileSync(process.env.FAKE_AGENT_REQUESTS, "utf8").trim().split("\n").map((row) => JSON.parse(row))
           .some((row) => row.method === "session/prompt" && row.params.sessionId === message.params.sessionId);
@@ -93,6 +99,11 @@ process.stdin.on("data", (chunk) => {
       if (forgotten && process.env.FAKE_AGENT_FORGETS_UNPROMPTED === "claude") {
         const id = message.params.sessionId;
         send({ id: message.id, error: { code: -32002, message: `Resource not found: ${id}`, data: { uri: id } } });
+        continue;
+      }
+      if (forgotten && process.env.FAKE_AGENT_FORGETS_UNPROMPTED === "copilot") {
+        const gone = `Session ${message.params.sessionId} not found`;
+        send({ id: message.id, error: { code: -32002, message: `Resource not found: ${gone}`, data: { uri: gone } } });
         continue;
       }
       if (process.env.FAKE_AGENT_MISSING_SESSION === message.params.sessionId || forgotten) {

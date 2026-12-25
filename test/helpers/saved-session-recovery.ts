@@ -8,6 +8,7 @@ import { pino } from "pino";
 import { makeMux, type AgentAdapter } from "@seam/adapters";
 import { classifyCodexError } from "../../packages/adapters/src/profiles/codex.js";
 import { classifyClaudeError } from "../../packages/adapters/src/profiles/claude.js";
+import { classifyCopilotError } from "../../packages/adapters/src/profiles/copilot.js";
 import { SessiondServer } from "../../packages/bridge/src/sessiond-server.js";
 import { SessiondClient, SessiondClientError } from "../../packages/bridge/src/sessiond-client.js";
 import { SupervisedSlots, forwardInput } from "../../packages/bridge/src/supervised-slots.js";
@@ -38,12 +39,14 @@ export async function savedSessionHost(options: {
   sessionGone?: boolean;
   /** Each new session has its own id, and cannot be loaded until it has had a prompt;
    * the refusal is worded as this agent words it. */
-  forgetsUnprompted?: "codex" | "claude";
+  forgetsUnprompted?: "codex" | "claude" | "copilot";
   /** Refuse a load from any folder but the first one, as AGY does. */
   folderBound?: boolean;
   /** A "not found" load answer, with what `session/status` then says. Claude's
    * wording and classifier unless `codex`. */
-  notFound?: { status: "saved" | "missing" | "unsupported"; oldWording?: boolean; codex?: boolean };
+  notFound?: { status: "saved" | "missing" | "unsupported"; oldWording?: boolean; codex?: boolean;
+    /** Copilot's wording, naming the session asked for or another one. */
+    copilot?: "this" | "another" };
   legacy?: boolean;
   oldAuthDisarm?: boolean;
   authFailure?: boolean;
@@ -169,7 +172,8 @@ export async function savedSessionHost(options: {
       ...(options.forgetsUnprompted ? { FAKE_AGENT_FORGETS_UNPROMPTED: options.forgetsUnprompted } : {}),
       ...(options.notFound ? { FAKE_AGENT_NOT_FOUND: NOT_FOUND_SESSION, FAKE_AGENT_STATUS: options.notFound.status,
         ...(options.notFound.oldWording ? { FAKE_AGENT_NOT_FOUND_OLD: "1" } : {}),
-        ...(options.notFound.codex ? { FAKE_AGENT_NOT_FOUND_CODEX: "1" } : {}) } : {}) },
+        ...(options.notFound.codex ? { FAKE_AGENT_NOT_FOUND_CODEX: "1" } : {}),
+        ...(options.notFound.copilot ? { FAKE_AGENT_NOT_FOUND_COPILOT: options.notFound.copilot } : {}) } : {}) },
     onFrame: frame => socket.deliver(frame), onStderr: () => {} });
   slots = makeSlots();
   let mux = makeMux({ id: "fixture" });
@@ -183,8 +187,10 @@ export async function savedSessionHost(options: {
     parentRef: null, agentId: "codex", acpSessionId: options.notFound ? NOT_FOUND_SESSION : SAVED_SESSION, repoPath: root,
     configJson: "{}", createdUtc: now, updatedUtc: now };
   store.upsert(record);
-  // The Claude cases keep the fixture's "codex" id, so the classifier is told that id too.
-  const classifyError = options.forgetsUnprompted === "claude" || options.notFound && !options.notFound.codex
+  // These cases keep the fixture's "codex" id, so the classifier is told that id too.
+  const classifyError = options.forgetsUnprompted === "copilot" || options.notFound?.copilot
+    ? (error: unknown) => classifyCopilotError(error, "codex")
+    : options.forgetsUnprompted === "claude" || options.notFound && !options.notFound.codex
     ? (error: unknown) => classifyClaudeError(error, "codex") : classifyCodexError;
   const profile = { id: "codex", defaultModel: "default", classifyError,
     ...(options.models ? { staticModels: ["default", ...options.models].map(id => ({ modelId: id, name: id })) } : {}),

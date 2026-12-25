@@ -758,6 +758,7 @@ export class RuntimeTransition {
     const selectionBefore = locationChanged ? this.captureSelection(target, {
       platform: target.platform, id: target.channelRef, ...(target.parentRef ? { parentId: target.parentRef } : {}),
     }, before, "agent") : undefined;
+    const held = this.holdSaved(target);
     const persisted = this.applyTargetIdentity(
       target,
       {
@@ -789,6 +790,7 @@ export class RuntimeTransition {
           : " Previous ACP session was not restored because the effective agent/model/location no longer match.") };
       }
     }
+    held.saved();
     const currentSelection = this.deps.store.get(target.id) ?? target;
     if (this.router.getRuntime(target.id)?.busy && (
       reset.sessionReset ||
@@ -853,6 +855,14 @@ export class RuntimeTransition {
     // A later failure must still say the conversation was replaced.
     const lead = () => replacedMissing ? `${missingNotice} ` : "";
     const rethrow = (error: Error): never => { if (replacedMissing) error.message = lead() + error.message; throw error; };
+    // Keeps the original error; the saved settings go back to what the agent still has.
+    const putBack = (error: unknown, settings: readonly SavedSetting[]): unknown => {
+      // A new agent, location or folder stays saved, with the settings chosen for it.
+      if (agentChanged || locationChanged || cwdChanged) return error;
+      const unsaved = held.restore(settings, reset.sessionReset);
+      if (unsaved && error instanceof Error) error.message += `; the saved settings could not be restored: ${unsaved}`;
+      return error;
+    };
 
     try {
       if (reset.sessionReset) {
@@ -893,12 +903,7 @@ export class RuntimeTransition {
         }
       }
     } catch (error) {
-      // The running agent keeps its speed, so the saved one must too. A reset session takes the saved one.
-      if (fastModeChanged && profile.fastMode?.applicationMode === "live" && !reset.sessionReset) {
-        const unsaved = this.restoreFastMode(target, before.fastMode.value, actor);
-        if (unsaved) throw new Error(`${error instanceof Error ? error.message : String(error)}; Fast rollback failed: ${unsaved}`, { cause: error });
-      }
-      throw error;
+      throw putBack(error, ["model", "effort", "fastMode"]);
     }
 
     if (replacedMissing) warnings.push(missingNotice);
@@ -909,7 +914,12 @@ export class RuntimeTransition {
 
     if (fastModeChanged && profile.fastMode?.applicationMode === "live" && !reset.sessionReset) {
       try { await this.applyLiveFastMode(this.deps.store.get(target.id) ?? target, nextFastMode, before.fastMode.value, actor, runtime); }
-      catch (error) { return { ok: false, error: lead() + (error instanceof Error ? error.message : String(error)) }; }
+      catch (error) {
+        // The model is already on the agent; Fast and effort are not.
+        const unsaved = held.restore(["effort", "fastMode"], false);
+        return { ok: false, error: lead() + (error instanceof Error ? error.message : String(error))
+          + (unsaved ? `; the saved settings could not be restored: ${unsaved}` : "") };
+      }
       if (nextFastMode) warnings.push(fastModeCostWarning(profile.fastMode));
     }
 
@@ -928,7 +938,13 @@ export class RuntimeTransition {
       const liveValues = runtime.getConfigSelectValues(configId);
       if (!rawEffort || liveValues.includes(rawEffort)) {
         if (!reset.sessionReset || plannedChanges.effort.changed) {
-          if (rawEffort) await runtime.setConfigOption(configId, rawEffort).catch(rethrow);
+          if (rawEffort) {
+            await runtime.setConfigOption(configId, rawEffort).catch((error: Error) => {
+              // A fresh session already runs the saved model, so only a live one is put back.
+              if (!reset.sessionReset) putBack(error, ["effort"]);
+              return rethrow(error);
+            });
+          }
         }
       } else {
         return {
@@ -1015,6 +1031,42 @@ export class RuntimeTransition {
     actor: MutationActor
   ): { ok: true } | { ok: false; error: string } {
     return new ConfigApplyPlan({ mutation: this.deps.mutation, store: this.deps.store }).applyTargetIdentity(target, changes, actor);
+  }
+
+  /** The saved model, effort and Fast around one change, so one the agent never got does not stay saved. */
+  private holdSaved(target: SessionRecord) {
+    const key = threadPresetKey(target.platform, target.channelRef);
+    const row = () => this.deps.store.get(target.id) ?? target;
+    const read = () => ({
+      preset: (this.deps.mutation.readThreadPresetEntry(key) ?? {}) as SavedValues,
+      config: { ...this.deps.store.readConfig(row()) } as SavedValues,
+    });
+    const sessionId = row().acpSessionId;
+    const described = this.deps.router.describeConfig(row());
+    const before = read();
+    let written = before;
+    return {
+      saved: () => { written = read(); },
+      /** Returns why the settings could not be put back, if they could not. */
+      restore: (settings: readonly SavedSetting[], sessionCleared: boolean): string | undefined => {
+        // With no conversation yet, the choice is kept for the thread's first start.
+        if (!sessionId) return undefined;
+        const now = read();
+        const preset = revertSaved(now.preset, before.preset, written.preset, settings);
+        const overlay = this.deps.mutation.restoreThreadPresetEntry(key, Object.keys(preset).length ? preset : undefined);
+        if (!overlay.ok) return overlay.error;
+        const config = revertSaved(now.config, before.config, written.config,
+          settings.flatMap(setting => CONFIG_KEYS[setting])) as SessionConfigState;
+        this.deps.store.upsert({ ...row(), configJson: this.deps.store.writeConfig(config), updatedUtc: new Date().toISOString() });
+        // A newer agent, model or location keeps its own conversation.
+        const restored = this.deps.router.describeConfig(row());
+        if (sessionCleared && (["agent", "model", "location"] as const).every(field => restored[field].value === described[field].value)) {
+          this.deps.store.compareAndSwapAcpSession(target.id, "", sessionId,
+            { source: "RuntimeTransition.configure", cause: "change did not reach the agent" });
+        }
+        return undefined;
+      },
+    };
   }
 
   private captureSelection(record: SessionRecord, channel: ChannelRef, describedBefore: ConfigDescription, kind: "agent" | "model") {
@@ -1389,6 +1441,24 @@ export class RuntimeTransition {
     await this.deps.identityCommitted?.(record.id);
     return this.deps.store.get(record.id)?.namePrefix != null;
   }
+}
+
+type SavedValues = Record<string, unknown>;
+type SavedSetting = "model" | "effort" | "fastMode";
+const CONFIG_KEYS: Record<SavedSetting, string[]> = {
+  model: ["model", "lastContextUsage"], effort: ["reasoningEffort"], fastMode: [],
+};
+
+/** Undoes what `written` changed from `before`, except where something newer has replaced it. */
+function revertSaved(current: SavedValues, before: SavedValues, written: SavedValues, keys: readonly string[]): SavedValues {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const next = { ...current };
+  for (const key of keys) {
+    if (same(before[key], written[key]) || !same(current[key], written[key])) continue;
+    if (before[key] === undefined) delete next[key];
+    else next[key] = before[key];
+  }
+  return next;
 }
 
 function unverifiedModelWarning(model: string, binding: CatalogBinding): string {

@@ -30,17 +30,19 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(agentId = "claude") {
-  const modelCatalog = fixtureModelCatalog(profiles);
+function fixture(agentId = "claude", agents = profiles, tierCEnabled = false) {
+  if (tierCEnabled) fs.writeFileSync(path.join(dir, "presets.json"), "{}");
+  const modelCatalog = fixtureModelCatalog(agents);
   const router = new SessionRouter({
-    store, logger, profiles, modelCatalog, defaultAgentId: agentId,
+    store, logger, profiles: agents, modelCatalog, defaultAgentId: agentId,
     defaultModel: "old", defaultPermissionMode: "ask",
   });
-  const record = router.ensureSessionRecord({ platform: "discord", channelRef: "thread", parentRef: "channel", cwd: dir });
+  const record = router.ensureSessionRecord({ platform: "discord", channelRef: tierCEnabled ? "111111111111111111" : "thread", parentRef: "channel", cwd: dir });
   store.upsert({ ...record, acpSessionId: "existing-context", configJson: JSON.stringify({ model: "old", reasoningEffort: "low" }) }, { source: "fixture", cause: "set provider binding for test" });
   const mutation = new ConfigMutationService({
     store, logger, modelCatalog, describeConfig: record => router.describeConfig(record),
-    isAgentAvailable: id => Boolean(router.getProfile(id)), ollamaCloudEnabled: true,
+    isAgentAvailable: id => Boolean(router.getProfile(id)), ollamaCloudEnabled: true, tierCEnabled,
+    ...(tierCEnabled ? { presetsFile: path.join(dir, "presets.json"), reloadPresets: () => ({ ok: true }) } : {}),
   });
   const { plan } = createConfigFacades({
     store, router, mutation, modelCatalog, logger,
@@ -81,6 +83,17 @@ describe("configuration apply boundary", () => {
     expect(effort.ok && effort.plan.consequence).toBe("live-apply");
     expect(store.get(record.id)!.acpSessionId).toBe("existing-context");
     expect(store.listConfigMutations()).toHaveLength(0);
+  });
+
+  it("refuses to propose Fast on where saving it would not apply it", () => {
+    const agents = profiles.map(profile => profile.id === "codex"
+      ? { ...profile, fastMode: { configId: "fast-mode", applicationMode: "live" } } as unknown as AgentAdapter : profile);
+    const claude = fixture("claude", agents, true);
+    expect(claude.plan.prepare(claude.record, { threadPreset: { fastMode: true } }, actor))
+      .toMatchObject({ ok: false, error: expect.stringContaining("can't turn Fast on for claude") });
+    expect(claude.plan.prepare(claude.record, { threadPreset: { fastMode: false, role: "worker" } }, actor)).toMatchObject({ ok: true });
+    expect(claude.plan.prepare(claude.record, { threadPreset: { agent: "codex", fastMode: true } }, actor))
+      .toMatchObject({ ok: true });
   });
 
   it("describes agent replacement, naming-only writes, and requested reconstruction", () => {

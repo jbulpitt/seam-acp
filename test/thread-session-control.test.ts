@@ -225,6 +225,7 @@ function harness(opts: {
   });
 
   return {
+    deps: { ...deps, router: controlRouter },
     caller,
     target,
     records,
@@ -614,5 +615,24 @@ describe("ThreadSessionControlService", () => {
     });
     expect(h.mutations).toEqual([]);
     expect(h.invalidated).toEqual([]);
+  });
+});
+
+describe("a change the running agent does not take (#1490)", () => {
+  it.each([
+    ["effort", "setConfigOption", { effort: "high" }],
+    ["model", "setModel", { model: "qwen-new" }],
+  ] as const)("puts the saved %s back and keeps the error", async (_setting, method, change) => {
+    const copilot = { ...profile("copilot", "qwen-old", ["qwen-old", "qwen-new"]),
+      effort: { mechanism: "configOption", configId: "reasoning_effort", levels: ["low", "high"] } } as AgentAdapter;
+    const h = harness({ profiles: [copilot], target: record({ agentId: "copilot",
+      configJson: JSON.stringify({ model: "qwen-old", reasoningEffort: "low" }) }) });
+    const start = h.deps.router.getOrStartRuntime;
+    h.deps.router.getOrStartRuntime = async value => Object.assign(await start(value),
+      { [method]: async () => { throw new Error("not taken"); } });
+    await expect(h.service.configure(h.caller, h.target, change)).rejects.toThrow("not taken");
+    expect(JSON.parse(h.records.get(h.target.id)!.configJson)).toEqual({ model: "qwen-old", reasoningEffort: "low" });
+    expect(h.threadPresets.get("target")).toBeUndefined();
+    expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
   });
 });

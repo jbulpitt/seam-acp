@@ -145,6 +145,11 @@ export class ConfigApplyPlan {
     const before = this.router.describeConfig(record);
     const nextAgentId = changes?.agent ?? before.agent.value;
     const nextModel = changes?.model ?? before.model.value;
+    // A proposal only saves Fast. A live-Fast agent takes it when its session loads; the others never would.
+    if (input.threadPreset?.fastMode === true && this.router.getProfile(nextAgentId,
+      input.threadPreset.location ?? before.location.value)?.fastMode?.applicationMode !== "live") {
+      return { ok: false, error: `config_propose can't turn Fast on for ${nextAgentId}; use configure_thread, which applies it or says why not.` };
+    }
     const consequence = RuntimeTransition.consequence({
       previousAgentId: before.agent.value,
       nextAgentId,

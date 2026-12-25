@@ -215,6 +215,17 @@ const POSTED_CLOCK_SLACK_MS = 2_000;
 /** Discord renames some uploads, spaces to underscores for one. */
 const plainFileName = (name: string): string => name.replace(/[^A-Za-z0-9.-]/g, "");
 
+/** A renamed upload keeps the original, less its extension, in `title`. A different title is a
+ *  different file, even where the renamed names agree. */
+function sameFile(attachment: { name: string; title?: string | null }, name: string): boolean {
+  const samePlain = plainFileName(attachment.name) === plainFileName(name);
+  if (!attachment.title) return samePlain;
+  // The title may come back composed or trimmed.
+  const tidy = (part: string) => part.normalize("NFC").trim();
+  return tidy(attachment.title) === tidy(path.parse(name).name)
+    && (samePlain || path.extname(attachment.name) === path.extname(name));
+}
+
 /** Discord trims what it stores, and cuts a custom emoji the bot can't use down to `:name:`.
  *  No pattern over the whole text: a long code block is past what one may hold. */
 function sameContent(stored: string, posted: string): boolean {
@@ -235,12 +246,7 @@ function looksPosted(message: Message, posted: PostedForm): boolean {
   const { file } = posted;
   if (file && [...(message.attachments?.values() ?? [])].some(attachment =>
     (file.size === undefined || attachment.size === file.size)
-      // A renamed upload keeps the original, less its extension, in `title`. A different title is
-      // a different file, even where the renamed names agree.
-      && (typeof file.name === "string"
-        ? ((!attachment.title || attachment.title === path.parse(file.name).name)
-            && plainFileName(attachment.name) === plainFileName(file.name))
-          || (!!attachment.title && attachment.title + path.extname(attachment.name) === file.name)
+      && (typeof file.name === "string" ? sameFile(attachment, file.name)
         : file.name.test(attachment.name)))) return true;
   const embed = posted.panel && message.embeds?.[0];
   if (!embed) return false;

@@ -297,6 +297,20 @@ describe("#1461 names and emoji Discord stores differently", () => {
     expect(f.sends()).toBe(0);
   });
 
+  // Not observed: a title Discord composed or trimmed.
+  it.each([
+    ["a decomposed name", "report résumé 1.txt".normalize("NFD"), renamed],
+    ["a space before the extension", "report .txt", { name: "report_.txt", size: 4, title: "report" }],
+  ])("does not post %s again when the title is tidied", async (_label, name, stored) => {
+    const f = await fixture();
+    f.record(report(name));
+    f.arrived({ files: [stored] });
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.sends()).toBe(0);
+  });
+
   it("sends a file whose name differs only in characters Discord drops", async () => {
     const f = await fixture();
     f.record(report("report 報告 1.txt"));

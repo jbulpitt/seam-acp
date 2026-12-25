@@ -238,3 +238,83 @@ describe("#1458 matching a message by what was posted", () => {
       .toEqual({ status: "absent" });
   });
 });
+
+describe("#1461 names and emoji Discord stores differently", () => {
+  const report = (name: string): DurableDeliveryPayload => ({ kind: "file",
+    file: { filename: name, mimeType: "text/plain", dataBase64: Buffer.from("four").toString("base64") } });
+  // What Discord kept of an upload named "report résumé 1.txt".
+  const renamed = { name: "report_resume_1.txt", size: 4, title: "report résumé 1" };
+
+  it("does not post a file with an accented name again", async () => {
+    const f = await fixture();
+    f.record(report("report résumé 1.txt"));
+    f.arrived({ files: [renamed] });
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.sends()).toBe(0);
+  });
+
+  it("does not post an attach fence's accented file again", async () => {
+    const f = await fixture();
+    f.stream(["```seam-attach\nout/report résumé 1.txt\n```"]);
+    f.arrived({ files: [renamed] });
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.sends()).toBe(0);
+  });
+
+  it.each([
+    ["another accent", "report résumè 1.txt", renamed],
+    ["another extension", "report résumé 1.md", renamed],
+    ["another size", "report résumé 1.txt", { ...renamed, size: 5 }],
+  ])("still sends a file with %s", async (_label, name, stored) => {
+    const f = await fixture();
+    f.record(report(name));
+    f.arrived({ files: [stored] });
+
+    await f.recover();
+
+    expect(f.sends()).toBe(1);
+  });
+
+  it.each([
+    ["an unusable one", "Done <:nosuch:100000000000000000>", "Done :nosuch:"],
+    ["an animated one", "Done <a:nosuch:100000000000000000>", "Done :nosuch:"],
+    ["one of each", "(a.b) <:ours:1> <:nosuch:2>?", "(a.b) <:ours:1> :nosuch:?"],
+  ])("does not post a reply with %s again", async (_label, text, stored) => {
+    const f = await fixture();
+    f.record({ kind: "message", text });
+    f.arrived({ content: stored });
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.sends()).toBe(0);
+  });
+
+  it.each([
+    ["another name", "Done <:nosuch:1>", "Done :other:"],
+    ["another id", "Done <:nosuch:1>", "Done <:nosuch:2>"],
+    ["other punctuation", "(a.b) <:nosuch:1>", "(aXb) :nosuch:"],
+    ["a name where the reply had an id written out", "Done :nosuch:", "Done <:nosuch:1>"],
+  ])("still sends a reply when the message has %s", async (_label, text, stored) => {
+    const f = await fixture();
+    f.record({ kind: "message", text });
+    f.arrived({ content: stored });
+
+    await f.recover();
+
+    expect(f.sends()).toBe(1);
+  });
+
+  it("does not take an earlier emoji line for a later line naming it", async () => {
+    const f = await fixture();
+    f.stream(["<:nosuch:1>", ":nosuch:"], 1);
+    f.arrived({ content: ":nosuch:" });
+
+    await f.recover();
+
+    expect(f.sends()).toBe(1);
+  });
+});

@@ -1296,6 +1296,13 @@ export function claudeSessionMetadata(
     options.thinking = { type: "adaptive", display: thinkingDisplay };
   }
 
+  // Otherwise a second model call follows every turn to suggest the user's next prompt, which
+  // Seam never shows. This option beats a host's own setting, so to keep suggestions set
+  // CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true where this metadata is built (the controller).
+  if (process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION?.trim().toLowerCase() !== "true") {
+    options.promptSuggestions = false;
+  }
+
   // #536: use the supported feed, not a wrapper patch. The receiver retains
   // only lifecycle enums and message IDs; never raw SDK content. These
   // events do not count as output or change the existing retry heuristic.

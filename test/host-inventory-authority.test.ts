@@ -160,7 +160,7 @@ describe("the bridge is authoritative on every host", () => {
       expect(claude.newSessionMeta!("claude-opus-5-5", "high")).toEqual({
         claudeCode: {
           options: {
-            effort: "high", thinking: { type: "adaptive", display: "summarized" },
+            effort: "high", thinking: { type: "adaptive", display: "summarized" }, promptSuggestions: false,
           },
           emitRawSDKMessages: [{ type: "command_lifecycle" }, { type: "stream_event" }],
         },

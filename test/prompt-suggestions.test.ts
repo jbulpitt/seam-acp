@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { makeCodexProfile } from "@seam/adapters";
+import { makeClaudeProfile, makeCodexProfile, resolveSessionMetaCodec } from "@seam/adapters";
 
 // codex-acp makes a second model call after every turn unless this is "false".
 const FLAG = "CODEX_ACP_PROMPT_SUGGESTIONS";
@@ -36,5 +36,28 @@ describe("Codex next-prompt suggestions", () => {
   it("stay as the profile set them", async () => {
     vi.stubEnv(FLAG, undefined);
     expect(await spawnedValue({ extraEnv: { [FLAG]: "true" } })).toBe("true");
+  });
+});
+
+describe("Claude next-prompt suggestions", () => {
+  // claude-agent-acp asks for them unless the session's own options say false.
+  const FLAG = "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION";
+  const asked = (meta: Record<string, unknown> | undefined) => (meta as any).claudeCode.options.promptSuggestions;
+  const host = (id: string) => makeClaudeProfile({ id, defaultModel: "default" }).newSessionMeta!();
+  const controller = () => resolveSessionMetaCodec("claude", () => ({ defaultModel: "default" }))!();
+
+  it.each(["claude", "claude-vertex"])("are off for %s", (id) => {
+    vi.stubEnv(FLAG, undefined);
+    expect(asked(host(id))).toBe(false);
+  });
+
+  it("are off in the metadata the controller sends to bridges", () => {
+    vi.stubEnv(FLAG, "false");
+    expect(asked(controller())).toBe(false);
+  });
+
+  it("are left to Claude Code when turned on for the controller", () => {
+    vi.stubEnv(FLAG, "true");
+    expect(asked(controller())).toBeUndefined();
   });
 });

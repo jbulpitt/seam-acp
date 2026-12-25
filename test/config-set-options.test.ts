@@ -96,8 +96,7 @@ function interaction(
   return { i, replies, edits, order };
 }
 
-function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: string }; inbox?: boolean; withoutPresets?: boolean;
-  catalog?: ReturnType<typeof fixtureModelCatalog> }) {
+function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: string }; inbox?: boolean; withoutPresets?: boolean }) {
   const harnessDir = path.join(dir, `harness-${++harnessSequence}`);
   fs.mkdirSync(harnessDir, { recursive: true });
   const presetsFile = path.join(harnessDir, "channel-presets.json");
@@ -117,7 +116,7 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
     logger: silent,
     store,
     profiles,
-    modelCatalog: opts?.catalog ?? fixtureModelCatalog(profiles),
+    modelCatalog: fixtureModelCatalog(profiles),
     defaultAgentId: "claude",
     defaultModel: "claude-opus-5",
     defaultPermissionMode: "ask",
@@ -154,7 +153,7 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
       },
       sendMessage: vi.fn(async () => ({ id: "message" })),
     } as any,
-    modelCatalog: opts?.catalog ?? fixtureModelCatalog(profiles),
+    modelCatalog: fixtureModelCatalog(profiles),
     router,
     store,
     renderer: { codeBlock: (value: string) => value } as any,
@@ -697,8 +696,7 @@ describe("/seam config set named parameters", () => {
         "which overrides it.\n" +
         "⚠️ The saved effort `low` has no effect right now. The thread preset sets effort `high`, " +
         "which overrides it.\n" +
-        "To use them, clear the thread settings with `inherit`, then save this JSON again; " +
-        "clearing alone discards the saved values."
+        "Clearing those thread settings with `inherit` also discards the saved values."
     );
     // The wording changes nothing: the JSON is stored and the preset still wins.
     expect(read(h.store).cfg).toMatchObject({ model: "gpt-5.4", reasoningEffort: "low" });
@@ -708,118 +706,35 @@ describe("/seam config set named parameters", () => {
     h.store.close();
   });
 
-  it("keeps the saved model for when a channel preset is removed, as the note says (#1285)", async () => {
+  it("names the channel preset, and mentions `inherit` only for the thread value (#1285)", async () => {
     const h = makeHarness({ channelPreset: { model: { value: "claude-opus-5" } } });
-    expect(await saveJson(h, { model: "gpt-5.4" })).toBe(
-      `${replaced}\n` +
-        "⚠️ The saved model `gpt-5.4` has no effect right now. The channel preset sets model `claude-opus-5`, " +
-        "which overrides it. It would take effect if that preset setting were removed."
+    const channelLine = "⚠️ The saved model `gpt-5.4` has no effect right now. The channel preset sets model " +
+      "`claude-opus-5`, which overrides it.";
+    expect(await saveJson(h, { model: "gpt-5.4" })).toBe(`${replaced}\n${channelLine}`);
+
+    h.threadPresets.set(THREAD, { effort: { value: "high" } });
+    expect(await saveJson(h, { model: "gpt-5.4", reasoningEffort: "low" })).toBe(
+      `${replaced}\n${channelLine}\n` +
+        "⚠️ The saved effort `low` has no effect right now. The thread preset sets effort `high`, which overrides it.\n" +
+        "Clearing that thread setting with `inherit` also discards the saved value."
     );
-    await clear(h, "model", "channel");
-    expect(h.router.describeConfig(read(h.store).record).model).toEqual({ value: "gpt-5.4", source: "session config" });
     h.store.close();
   });
 
-  const run = async (h: ReturnType<typeof makeHarness>, options: Record<string, string>) => {
-    const call = interaction(options);
-    await acknowledgedHandler(call.i, () => (h.orch as any).cmdConfigSet(call.i));
-  };
-  const clear = async (h: ReturnType<typeof makeHarness>, field: "model" | "effort", scope?: "channel") => {
-    const call = interaction({ [field]: "inherit", ...(scope ? { scope } : {}) });
-    await (h.orch as any).configUi.ready;
-    await acknowledgedHandler(call.i, () => (h.orch as any).tryScopedConfigField(call.i, field, field));
-  };
-  /** Do whatever the note tells the person to do. */
-  const followAdvice = async (h: ReturnType<typeof makeHarness>, note: string, json: Record<string, unknown>) => {
-    // A printed command must work whichever line a person starts with.
-    for (const [, field, value] of [...note.matchAll(/run `\/seam config set (\w+):([^`]+)`/g)].reverse()) {
-      await run(h, { [field!]: value! });
-    }
-    if (/clear the thread settings? with `inherit`, then save this JSON again/.test(note)) {
-      for (const field of ["model", "effort"] as const) {
-        if (note.includes(`thread preset sets ${field}`)) await clear(h, field);
-      }
-      await saveJson(h, json);
-    }
-    if (note.includes("would take effect if that preset setting were removed")) await clear(h, "model", "channel");
-  };
-  const inUse = (h: ReturnType<typeof makeHarness>) => {
-    const { model, effort } = h.router.describeConfig(read(h.store).record);
-    return { model: model.value, effort: effort.value };
-  };
-  /** As the real catalog: JSON takes an unlisted model, and one listed model lacks `high`. */
-  const limitedCatalog = () => {
-    const base = fixtureModelCatalog(profiles);
-    const model: typeof base.model = (binding, id) => {
-      const found = base.model(binding, id);
-      return found?.id !== "claude-opus-5" ? found : { ...found,
-        effort: { ...found.effort, choices: found.effort.choices.filter(choice => choice.id !== "high") } };
-    };
-    return { ...base, model,
-      effortChoices: (binding, id) => model(binding, id)?.effort.choices.map(choice => choice.id) ?? [],
-      resolve: (binding, selection) => base.model(binding, selection.model) ? base.resolve(binding, selection)
-        : { normalized: { model: selection.model, effort: selection.effort ?? "" } } as ReturnType<typeof base.resolve>,
-    } as typeof base;
-  };
-
-  it("advice keeps a saved effort that was already in use (#1285)", async () => {
+  it("does discard the saved value when the thread setting is cleared with `inherit` (#1285)", async () => {
     const h = makeHarness();
-    await run(h, { model: "claude-opus-5" });
-    const json = { model: "gpt-5.4", reasoningEffort: "low" };
-    const note = await saveJson(h, json);
-    expect(inUse(h)).toEqual({ model: "claude-opus-5", effort: "low" });
-    await followAdvice(h, note, json);
-    expect(inUse(h)).toEqual({ model: "gpt-5.4", effort: "low" });
-    expect(note).toBe(
+    const pin = interaction({ model: "claude-opus-5" });
+    await acknowledgedHandler(pin.i, () => (h.orch as any).cmdConfigSet(pin.i));
+    expect(await saveJson(h, { model: "gpt-5.4" })).toBe(
       `${replaced}\n` +
         "⚠️ The saved model `gpt-5.4` has no effect right now. The thread preset sets model `claude-opus-5`, " +
-        "which overrides it. To use it, clear the thread setting with `inherit`, then save this JSON again; " +
-        "clearing alone discards the saved value."
+        "which overrides it.\n" +
+        "Clearing that thread setting with `inherit` also discards the saved value."
     );
-    // Clearing alone, as the note warns.
-    await run(h, { model: "claude-opus-5" });
-    await saveJson(h, json);
-    await clear(h, "model");
+    const clear = interaction({ model: "inherit" });
+    await (h.orch as any).configUi.ready;
+    await acknowledgedHandler(clear.i, () => (h.orch as any).tryScopedConfigField(clear.i, "model", "model"));
     expect(read(h.store).cfg.model).toBeUndefined();
-    h.store.close();
-  });
-
-  it.each([
-    { why: "a model the catalog does not list", pin: { model: "claude-opus-5" }, json: { model: "claude-next", reasoningEffort: "low" } },
-    { why: "an effort the pinned model lacks", pin: { model: "claude-opus-5", effort: "low" }, json: { model: "gpt-5.4", reasoningEffort: "high" } },
-  ])("advice works for $why (#1285)", async ({ pin, json }) => {
-    const h = makeHarness({ catalog: limitedCatalog() });
-    await run(h, pin);
-    const note = await saveJson(h, json);
-    await followAdvice(h, note, json);
-    expect(inUse(h)).toEqual({ model: json.model, effort: json.reasoningEffort });
-    h.store.close();
-  });
-
-  const otherAgent = { agent: { value: "codex" }, model: { value: "gpt-5.6-sol" } };
-
-  it("promises nothing on a session left on the agent the channel replaced (#1285)", async () => {
-    const h = makeHarness({ channelPreset: otherAgent });
-    const json = { model: "gpt-5.4" };
-    expect(await saveJson(h, json)).toBe(
-      `${replaced}\n` +
-        "⚠️ The saved model `gpt-5.4` has no effect right now. The channel preset sets model `gpt-5.6-sol`, which overrides it."
-    );
-    h.threadPresets.set(THREAD, { model: { value: "gpt-5.6-sol" } });
-    expect(await saveJson(h, json)).toBe(
-      `${replaced}\n` +
-        "⚠️ The saved model `gpt-5.4` has no effect right now. The thread preset sets model `gpt-5.6-sol`, which overrides it."
-    );
-    h.store.close();
-  });
-
-  it("gives no thread advice while the channel preset would still override (#1285)", async () => {
-    const h = makeHarness({ channelPreset: { model: { value: "claude-opus-5" } } });
-    h.threadPresets.set(THREAD, { model: { value: "claude-opus-5" } });
-    expect(await saveJson(h, { model: "gpt-5.4" })).toBe(
-      `${replaced}\n` +
-        "⚠️ The saved model `gpt-5.4` has no effect right now. The thread preset sets model `claude-opus-5`, which overrides it."
-    );
     h.store.close();
   });
 
@@ -1137,7 +1052,7 @@ describe("configured /seam new (#294)", () => {
     expect(call.edits.at(-1)).toMatch(/^Created and configured thread .* Effective: .*model `claude-opus-5`/);
     expect(call.edits.at(-1)).toContain(
       "\n⚠️ The saved model `gpt-5.4` has no effect right now. The channel preset sets model `claude-opus-5`, " +
-        "which overrides it. It would take effect if that preset setting were removed."
+        "which overrides it."
     );
     h.store.close();
   });

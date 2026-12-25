@@ -1355,10 +1355,7 @@ export class Orchestrator {
           .catch(err => this.logger.warn({ err, attemptId: id }, "waiting batch after a completed turn failed")));
       }
       if (gone?.stalledReason && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
-        this.trackContinuation(this.adapter.sendMessage({ platform: this.platformForAttempt(gone), id: gone.spec.target },
-          `🚫 Cancelled the parked turn \`${id}\`: this thread's session was replaced, for example by an agent or host change. ` +
-          "Send the request again if you still want it.").then(() => undefined, err =>
-          this.logger.warn({ err, attemptId: id }, "replaced parked-turn notice failed")));
+        this.trackContinuation(this.noticeReplacedPark(gone));
       }
       if (gone?.state === "cancelled" && gone.source === "dispatch"
         && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
@@ -2238,6 +2235,13 @@ export class Orchestrator {
     const lookup = attempt.resumeLookupFailure;
     if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < 15 * 60_000;
     return !reason || reason.startsWith(REAUTH_COMPLETED_PREFIX);
+  }
+
+  private noticeReplacedPark(attempt: TurnAttempt): Promise<void> {
+    return this.adapter.sendMessage({ platform: this.platformForAttempt(attempt), id: attempt.spec.target },
+      `🚫 Cancelled the parked turn \`${attempt.id}\`: this thread's session was replaced, for example by an agent or host change. ` +
+      "Send the request again if you still want it.").then(() => undefined, err =>
+      this.logger.warn({ err, attemptId: attempt.id }, "replaced parked-turn notice failed"));
   }
 
   /** A cancelled turn frees its thread: close its admission and start what was waiting. */
@@ -3334,9 +3338,9 @@ export class Orchestrator {
       }
     };
     return (queueFence ? run(queueFence) : this.queueOnChannel(this.queueChannelRef(row.channelRef, row.platform), run, undefined, undefined, row.messageId)).catch((err) => {
-      // Superseded covers a person's cancel: the work is not owed to an operator.
+      // Superseded is a person's cancel, or a refusal that leaves a turn parked: visible, but not a boot error.
       if (err instanceof DispatchSuspendedError && (err.suspension === "shutdown" || err.suspension === "superseded")) {
-        this.logger.info(
+        this.logger[err.suspension === "shutdown" ? "info" : "warn"](
           { err, channelRef: row.channelRef, messageId: row.messageId, suspension: err.suspension, reason: err.reason },
           "recovered inbound turn suspended"
         );
@@ -7518,7 +7522,15 @@ export class Orchestrator {
         // resume doesn't apply it. An ordinary acquisition does.
         if (resumeSessionId && this.store.turnAttempts.keptItsProcess(attemptId)
           && this.router.hasPendingRuntimeTransition(record.id)) {
-          await this.router.getOrStartRuntime(record, undefined, assertCurrent);
+          try {
+            await this.router.getOrStartRuntime(record, undefined, assertCurrent);
+          } finally {
+            // The boot claim cleared the stalled reason, so the settle listener stays quiet.
+            const gone = this.store.turnAttempts.get(attemptId);
+            if (gone?.state === "cancelled" && gone.outcome?.error === OPERATOR_SESSION_REPLACED_REASON) {
+              await this.noticeReplacedPark(gone);
+            }
+          }
           assertCurrent();
           runtime = await acquire();
           assertCurrent();
@@ -22197,8 +22209,11 @@ export class Orchestrator {
         // Boot leaves a started prompt for a person when auto-resume is off; a schedule tick still runs it.
         const byItself = hostAway && (!attempt.promptStarted || attempt.source === "schedule"
           || this.config.SEAM_TURN_RESUME_ENABLED === true);
+        // What supersedeWaitingTurns cancels; a newer message leaves a wake or schedule parked.
+        const unless = attempt.source === "inbound" || attempt.spec.kind === "parked"
+          ? ", unless a new message here replaces it first" : "";
         return `${reason.replace(/\.$/, "")}. ` + (byItself
-          ? "Your sign-in is kept: the turn continues by itself after Seam's next restart. Once the host is back, " +
+          ? `Your sign-in is kept: the turn continues by itself after Seam's next restart${unless}. Once the host is back, ` +
             `someone who can change this thread's settings can run it sooner with ${resume}`
           : `It is still parked; someone who can change this thread's settings can run it with ${resume}`);
       }

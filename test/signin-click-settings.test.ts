@@ -15,7 +15,7 @@ const WAKE_ID = "44444444-4444-4444-8444-444444444444";
 // "rolled": the bridge restarted too, as in a release, and reports what its kept processes retain.
 const RESTARTS = ["restarted", "swept", "rolled", "rolled-swept"] as const;
 
-async function parkThenSave(source: "message" | "wake" | "schedule",
+async function parkThenSave(source: "message" | "wake" | "schedule" | "handoff",
   saved: "nothing" | "folder" | "model" | "effort" | "agent" | "newSessionModel",
   apply = saved !== "agent", restart?: typeof RESTARTS[number], broken?: "load" | "host", keptLink = false, toolRan = false, autoResume = false) {
   const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"],
@@ -81,13 +81,17 @@ async function parkThenSave(source: "message" | "wake" | "schedule",
       channel: { platform: "discord", id: h.record.channelRef },
       authorId: "fixture-user", authorIsBot: false, text: "ORIGINAL-SIGNIN" }).catch(() => {});
   } else {
+    // The handoff tool records this row, and a report is only routed for a recorded dispatch.
+    if (source === "handoff") h.store.recordDelegation({ id: WAKE_ID, kind: "handoff",
+      sourceRef: "caller-thread", targetRef: h.record.channelRef });
     await enqueueDispatchSpec(h.root, { id: WAKE_ID, target: h.record.channelRef, session: "live", location: "fixture",
-      prompt: "ORIGINAL-SIGNIN", createdUtc: new Date().toISOString(), kind: "wake", reportBack: false },
+      prompt: "ORIGINAL-SIGNIN", createdUtc: new Date().toISOString(),
+      ...(source === "handoff" ? { kind: "handoff", returnTo: "caller-thread" } : { kind: "wake", reportBack: false }) },
     h.store.turnAttempts);
     await watcher.tick();
   }
   await watcher.drain();
-  const id = source === "wake" ? WAKE_ID : h.store.turnAttempts.list("suspended")[0]!.id;
+  const id = source === "wake" || source === "handoff" ? WAKE_ID : h.store.turnAttempts.list("suspended")[0]!.id;
   expect(h.store.turnAttempts.get(id)).toMatchObject({ state: "suspended", acpSessionId: SAVED_SESSION,
     stalledReason: expect.stringMatching(/^reauth-waiting:/) });
   expect(!!h.store.turnAttempts.get(id)!.remoteRecovery).toBe(keptLink);
@@ -109,6 +113,8 @@ async function parkThenSave(source: "message" | "wake" | "schedule",
   // As a release does: the agent process stays, the change queued for it is dropped.
   let scheduler: ScheduledPromptManager | undefined;
   const reboot = async (opts: { rolled?: boolean; away?: boolean } = {}) => {
+    // Its listeners stay on the shared store, but an exited process posts nothing.
+    (orch as any).adapter.sendMessage = async (channel: unknown) => ({ channel, id: "exited-boot" });
     watcher.stop();
     scheduler?.stop();
     readyListeners.clear();
@@ -227,8 +233,7 @@ describe("a setting saved while a turn waits for sign-in", () => {
           "the saved settings start a new conversation, so it was cancelled. Send the request again."]);
         expect(t.attempt.state).toBe("cancelled");
         expect(t.prompts).toEqual([]);
-        // Both boots listen on this store, so the notice can appear once for each.
-        expect(t.h.notices.some(n => n.text.includes("Cancelled the parked turn"))).toBe(true);
+        expect(t.h.notices.filter(n => n.text.includes("Cancelled the parked turn"))).toHaveLength(1);
       } finally { await t.close(); }
     }, 30_000);
 
@@ -352,6 +357,9 @@ describe("a setting saved while a turn waits for sign-in", () => {
           stalledReason: expect.stringMatching(/^reauth-completed:/) });
         expect(t.replies).toEqual([expect.stringMatching(
           /^Authentication was recorded\. The parked turn did not continue: .*Remote bridge is offline.*Your sign-in is kept/s)]);
+        // A newer message replaces a parked message, not a wake or a schedule.
+        expect(t.replies[0]!.includes("after Seam's next restart, unless a new message here replaces it first."))
+          .toBe(source === "message");
         const sinceClick = async () => (await t.h.requests()).slice(t.sent)
           .filter(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"));
         const settle = async () => {
@@ -390,11 +398,44 @@ describe("a setting saved while a turn waits for sign-in", () => {
       } finally { await t.close(); }
     }, 60_000);
 
-  it("logs a cancel at info while the restarted turn waits for its host", async () => {
+  // The host was away for the click, so only the restart learns the change needs a new conversation.
+  it.each(["message", "wake", "schedule", "handoff"] as const)(
+    "says once that the restart cancelled the parked %s for a new conversation", async source => {
+      const t = await parkThenSave(source, "newSessionModel", false, "restarted", "host");
+      try {
+        expect(t.attempt).toMatchObject({ state: "suspended",
+          stalledReason: expect.stringMatching(/^reauth-completed:/) });
+        const before = t.h.notices.length;
+        await t.reboot();
+        await (await t.start()).started;
+        const settle = async () => {
+          await t.now().watcher.tick();
+          await t.now().watcher.drain();
+          await (t.now().orch as any).settleTrackedContinuations();
+        };
+        await vi.waitFor(async () => {
+          await settle();
+          expect(t.h.store.turnAttempts.get(t.id)!.state).toBe("cancelled");
+        }, { timeout: 20_000 });
+        await settle();
+        expect(t.h.notices.slice(before).filter(n => n.text.includes("Cancelled the parked turn"))).toHaveLength(1);
+        // What the caller's agent is sent.
+        if (source === "handoff") await vi.waitFor(async () => {
+          await settle();
+          expect((await t.h.requests()).slice(t.sent).filter(row => row.method === "session/prompt"
+            && JSON.stringify(row).includes("replaced the bound ACP session"))).toHaveLength(1);
+        }, { timeout: 20_000 });
+        expect((await t.h.requests()).slice(t.sent).filter(row => row.method === "session/prompt"
+          && JSON.stringify(row).includes("ORIGINAL-SIGNIN") && !JSON.stringify(row).includes("seam-report-back"))).toEqual([]);
+      } finally { await t.close(); }
+    }, 60_000);
+
+  it("logs a cancel at warn, not error, while the restarted turn waits for its host", async () => {
     const t = await parkThenSave("message", "folder", false, "restarted", "host");
     try {
       await t.reboot({ away: true });
       const errors = vi.spyOn((t.now().orch as any).logger, "error");
+      const warns = vi.spyOn((t.now().orch as any).logger, "warn");
       const info = vi.spyOn((t.now().orch as any).logger, "info");
       const { started } = await t.start();
       await vi.waitFor(() => expect(info.mock.calls.map(call => call[1]))
@@ -402,8 +443,7 @@ describe("a setting saved while a turn waits for sign-in", () => {
       // What /seam cancel runs.
       await t.now().orch.cancelChannel({ platform: "discord", id: t.h.record.channelRef });
       await started;
-      await vi.waitFor(() => expect(info.mock.calls.map(call => call[1])
-        .concat(errors.mock.calls.map(call => call[1]))).toContainEqual(expect.stringMatching(/^recovered inbound turn/)));
+      await vi.waitFor(() => expect(warns.mock.calls.map(call => call[1])).toContain("recovered inbound turn suspended"));
       expect(errors.mock.calls.map(call => call[1])).not.toContain("recovered inbound turn failed");
       expect(t.h.store.turnAttempts.get(t.id)!.state).toBe("cancelled");
     } finally { vi.restoreAllMocks(); await t.close(); }

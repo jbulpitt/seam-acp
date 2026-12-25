@@ -253,6 +253,8 @@ export type MuxChild = ChildProcessByStdio<NodeWritable, NodeReadable, NodeReada
   /** Release this controller's binding and leave the agent running on the
    *  bridge. A later controller re-attaches through the slot id. */
   detach(): void;
+  /** Hear that the bridge stopped a killed child. Returns a cancel. */
+  onKilled(done: () => void): () => void;
 };
 
 type FakeProcess = EventEmitter & {

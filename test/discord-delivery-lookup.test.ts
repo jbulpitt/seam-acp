@@ -40,7 +40,7 @@ async function fixture() {
   const orch = new Orchestrator({
     logger: pino({ level: "info" }, { write: (line: string) => { lines.push(line); } }) as never,
     modelCatalog: fixtureModelCatalog([]), store, router: { setElicitationHandlers: () => {} } as never, adapter: adapter as never,
-    renderer: discordRenderer as never, config: { ...visualConfig, DATA_DIR: dir, REPOS_ROOT: dir,
+    renderer: discordRenderer as never, config: { ...visualConfig, DATA_DIR: dir, REPOS_ROOT: dir, ATTACH_ROOTS: [],
       REPO_EMOJIS: new Map(), channelPresets: new Map(), threadPresets: new Map() } as never });
   await orch.loadPlugins();
   const attempts = store.turnAttempts;
@@ -53,7 +53,7 @@ async function fixture() {
   const complete = () => attempts.complete(attempt, { id: spec.id, target: channel.id, status: "completed",
     output: "written", finishedUtc: new Date().toISOString() });
   return {
-    history, adapter, attempts, attempt, lines,
+    history, adapter, attempts, attempt, lines, dir,
     /** A message that reached Discord `afterMs` after delivery began. */
     arrived: (posted: Posted, afterMs = 200) => history.post(channel.id, { createdTimestamp: startedMs + afterMs, ...posted }),
     record(payload: DurableDeliveryPayload) {
@@ -277,6 +277,60 @@ describe("#1461 names and emoji Discord stores differently", () => {
     await f.recover();
 
     expect(f.sends()).toBe(1);
+  });
+
+  // What Discord kept of an upload named "report 報告 1.txt": no title is the case without one.
+  const stripped = (title?: string) => ({ name: "report_1.txt", size: 4, ...(title ? { title } : {}) });
+
+  it.each([
+    ["its own title", "report 報告 1.txt", stripped("report 報告 1")],
+    ["no title", "report 報告 1.txt", stripped()],
+    // Not observed: what Discord names an upload with nothing Latin in it.
+    ["a title, and only the extension left", "報告.txt", { name: ".txt", size: 4, title: "報告" }],
+  ])("does not post a stripped name with %s again", async (_label, name, stored) => {
+    const f = await fixture();
+    f.record(report(name));
+    f.arrived({ files: [stored] });
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.sends()).toBe(0);
+  });
+
+  // Not observed: a title Discord composed or trimmed.
+  it.each([
+    ["a decomposed name", "report résumé 1.txt".normalize("NFD"), renamed],
+    ["a space before the extension", "report .txt", { name: "report_.txt", size: 4, title: "report" }],
+  ])("does not post %s again when the title is tidied", async (_label, name, stored) => {
+    const f = await fixture();
+    f.record(report(name));
+    f.arrived({ files: [stored] });
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.sends()).toBe(0);
+  });
+
+  it("sends a file whose name differs only in characters Discord drops", async () => {
+    const f = await fixture();
+    f.record(report("report 報告 1.txt"));
+    f.arrived({ files: [stripped("report 計画 1")] });
+
+    await f.recover();
+
+    expect(f.sends()).toBe(1);
+  });
+
+  it("sends an attach fence's file after its look-alike, though a fence has no size", async () => {
+    const f = await fixture();
+    fs.mkdirSync(path.join(f.dir, "out"));
+    fs.writeFileSync(path.join(f.dir, "out", "report 報告 1.txt"), "four");
+    f.stream(["```seam-attach\nout/report 報告 1.txt\n```"]);
+    f.arrived({ files: [stripped("report 計画 1")] });
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.adapter.sendFile).toHaveBeenCalledOnce();
   });
 
   it.each([

@@ -5,7 +5,7 @@ import type { ChannelRef, PostedForm } from "../../packages/core/src/platforms/c
 export interface Posted {
   id?: string;
   content?: string;
-  files?: Array<{ name: string; size?: number }>;
+  files?: Array<{ name: string; size?: number; title?: string }>;
   embed?: { title?: string; description?: string };
   createdTimestamp?: number;
   author?: string;
@@ -18,7 +18,7 @@ export interface Posted {
 export function discordHistory() {
   const messages: Array<{ channelId: string; id: string; createdTimestamp: number; author: { id: string };
     nonce: string | null; content: string; embeds: Array<NonNullable<Posted["embed"]>>;
-    attachments: Collection<string, { name: string; size?: number }> }> = [];
+    attachments: Collection<string, { name: string; size?: number; title?: string }> }> = [];
   let clock = 0;
   const post = (channelId: string, posted: Posted = {}): string => {
     const id = posted.id ?? `history-${messages.length + 1}`;
@@ -26,7 +26,7 @@ export function discordHistory() {
       createdTimestamp: posted.createdTimestamp ?? (clock = Math.max(Date.now(), clock + 1)),
       content: (posted.content ?? "").trim(), embeds: posted.embed ? [posted.embed] : [],
       attachments: new Collection((posted.files ?? []).map((file, index) =>
-        [`${id}-${index}`, { name: file.name.replaceAll(" ", "_"), size: file.size }])) });
+        [`${id}-${index}`, { name: file.name.replaceAll(" ", "_"), size: file.size, title: file.title }])) });
     return id;
   };
   const adapter = Object.create(DiscordAdapter.prototype) as DiscordAdapter;

@@ -89,7 +89,7 @@ import {
 } from "@seam/adapters";
 import { DEFAULT_ERROR_RULES } from "../../core/error-resolution-rules.js";
 import type { ISessionManager } from "@seam/adapters";
-import type { ModelCatalogService, CatalogBinding } from "../../core/model-catalog/service.js";
+import { resolveForStart, type ModelCatalogService, type CatalogBinding } from "../../core/model-catalog/service.js";
 import type { ModelIntelligenceRefreshResult } from "../../core/model-intelligence/manager.js";
 import { parseRichHistory, renderHistory, type HistoryEvent, type RichHistory } from "../../core/compaction/source-reader.js";
 import { MessageReader } from "../../core/message-reader.js";
@@ -6283,7 +6283,7 @@ export class Orchestrator {
       const requestedModel = opts.model
         ?? this.modelCatalog.model(binding, "default")?.id
         ?? "default";
-      const selection = this.modelCatalog.resolve(binding, {
+      const selection = resolveForStart(this.modelCatalog, binding, {
         model: requestedModel,
         effort: opts.effort,
       });
@@ -7690,7 +7690,7 @@ export class Orchestrator {
     const requestedModel = opts.model
       ?? this.modelCatalog.model(binding, "default")?.id
       ?? "default";
-    const selection = this.modelCatalog.resolve(binding, {
+    const selection = resolveForStart(this.modelCatalog, binding, {
       model: requestedModel,
       effort: opts.effort,
     });
@@ -7712,7 +7712,8 @@ export class Orchestrator {
       spawnFn: planned.spawnFn,
       mcpServers: planned.mcpServers,
       model: selection.normalized.model,
-      effort: selection.normalized.effort,
+      // Turn identity records the level asked for, whatever the process starts with.
+      effort: opts.effort ?? selection.normalized.effort,
       location: opts.workerLocation,
     };
   }

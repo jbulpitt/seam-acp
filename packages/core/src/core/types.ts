@@ -46,6 +46,8 @@ export interface SessionConfigState {
   acpPromptCapabilities?: { sessionId: string; capabilities: import("@agentclientprotocol/sdk").PromptCapabilities | null };
   /** Reasoning effort for models that support it ("low" | "medium" | "high"). */
   reasoningEffort?: string;
+  /** The unavailable-effort note already posted, so it is said once. */
+  effortNoteSent?: string;
   /** Allowlist of tool names; empty = all allowed. */
   availableTools?: string[];
   /** Blocklist of tool names. */

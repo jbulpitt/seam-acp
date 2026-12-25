@@ -55,6 +55,8 @@ export async function savedSessionHost(options: {
   runtimeIdleTtlMs?: number;
   /** Claude-style effort: sent with the session, so changing it reloads. */
   metaEffort?: boolean;
+  /** Levels the catalog lists for `metaEffort`; a test may change the array mid-run. */
+  effortLevels?: string[];
   /** A second agent, `claude`, on the same fixture. */
   otherAgent?: boolean;
   /** Models the agent offers besides `default`. */
@@ -180,7 +182,7 @@ export async function savedSessionHost(options: {
     ? (error: unknown) => classifyClaudeError(error, "codex") : classifyCodexError;
   const profile = { id: "codex", defaultModel: "default", classifyError,
     ...(options.models ? { staticModels: ["default", ...options.models].map(id => ({ modelId: id, name: id })) } : {}),
-    ...(options.metaEffort ? { effort: { mechanism: "meta", levels: ["low", "high"] },
+    ...(options.metaEffort ? { effort: { mechanism: "meta", levels: options.effortLevels ?? ["low", "high"] },
       newSessionMeta: (_model?: string, effort?: string) => ({ claudeCode: { options: { effort } } }) } : {}),
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
   const profiles = options.otherAgent ? [profile, { ...profile, id: "claude" } as AgentAdapter] : [profile];

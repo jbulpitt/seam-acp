@@ -235,9 +235,12 @@ function looksPosted(message: Message, posted: PostedForm): boolean {
   const { file } = posted;
   if (file && [...(message.attachments?.values() ?? [])].some(attachment =>
     (file.size === undefined || attachment.size === file.size)
-      && (typeof file.name === "string" ? plainFileName(attachment.name) === plainFileName(file.name)
-        // A renamed upload keeps the original, less its extension, in `title`.
-        || (!!attachment.title && attachment.title + path.extname(attachment.name) === file.name)
+      // A renamed upload keeps the original, less its extension, in `title`. A different title is
+      // a different file, even where the renamed names agree.
+      && (typeof file.name === "string"
+        ? ((!attachment.title || attachment.title === path.parse(file.name).name)
+            && plainFileName(attachment.name) === plainFileName(file.name))
+          || (!!attachment.title && attachment.title + path.extname(attachment.name) === file.name)
         : file.name.test(attachment.name)))) return true;
   const embed = posted.panel && message.embeds?.[0];
   if (!embed) return false;

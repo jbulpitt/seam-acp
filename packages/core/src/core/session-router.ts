@@ -131,12 +131,20 @@ export type CancelElicitationsFn = (
   detail: string
 ) => Promise<void>;
 
+export type UnattachedSlots = {
+  /** Stops the thread's leftover slots. A busy one is stopped only if `stopBusy`, else after its turn. */
+  retire(record: SessionRecord, stopBusy: boolean): Promise<void>;
+  reattachBusy(record: SessionRecord): Promise<boolean>;
+};
+
 export type SessionInvalidationOptions = {
   clearStartFailure?: boolean;
   /** #580: positive operator intent that the outgoing ACP conversation is
    * being replaced. Omitting it keeps timeout/finalizer/eviction work eligible
    * for recovery and warning; `clearAcpSession` alone is not this evidence. */
   operatorIntent?: "replace-session";
+  /** A person's switch or folder change: stop a slot nothing is attached to even mid-turn. */
+  stopUnattached?: boolean;
 } & ({ clearAcpSession: true; bindingChange: SessionBindingChange }
   | { clearAcpSession?: false; bindingChange?: never });
 
@@ -500,6 +508,20 @@ export class SessionRouter {
   /** Where each thread's runtime sends what its agent writes between turns. */
   setBetweenTurnsOutput(create: (record: SessionRecord) => BetweenTurnsOutput): void {
     this.betweenTurnsOutput = create;
+  }
+
+  private unattached?: UnattachedSlots;
+
+  /** Slots outlive the runtime attached to them, for instance across a controller restart. */
+  onUnattachedSlots(handlers: UnattachedSlots): void {
+    this.unattached = handlers;
+  }
+
+  /** Attach to a turn still running where nothing is attached, so a change waits for it. */
+  async reattachBusy(sessionId: string): Promise<boolean> {
+    const record = this.store.get(sessionId);
+    if (!record || this.runtimes.has(sessionId)) return false;
+    return (await this.unattached?.reattachBusy(record)) ?? false;
   }
 
   private sessionReplaced?: (channel: { platform: string; id: string }) => void;
@@ -1042,6 +1064,7 @@ export class SessionRouter {
   async applyPendingRuntimeTransition(sessionId: string): Promise<void> {
     const pending = this.pendingRuntimeTransitions.get(sessionId);
     if (!pending) return;
+    if (!pending.applying && await this.reattachBusy(sessionId)) return;
     const runtime = this.runtimes.get(sessionId);
     pending.applying ??= Promise.resolve().then(async () => {
       await pending.apply(pending.keepSessionOnCwdChange);
@@ -1193,6 +1216,9 @@ export class SessionRouter {
         ).catch(() => {});
       }
       await this.retireRuntime(sessionId, rt, "invalidate");
+    } else if (outgoing?.acpSessionId) {
+      await this.unattached?.retire(outgoing,
+        opts?.operatorIntent === "replace-session" || opts?.stopUnattached === true);
     }
     if (opts?.clearAcpSession) {
       const record = this.store.get(sessionId);
@@ -1546,7 +1572,7 @@ export class SessionRouter {
   }
 
   /** An abandoned arm reads as busy with no prompt behind it. The next arm releases it. */
-  private retainedBusy(record: SessionRecord, slot: BridgeSlotHealth): boolean {
+  retainedBusy(record: SessionRecord, slot: BridgeSlotHealth): boolean {
     const arm = slot.recovery;
     if (arm?.phase === "armed" && this.store.turnAttempts.hasAbandonedRecoveryArm(
       record.channelRef, arm.acpSessionId, arm.submissionId)) return false;

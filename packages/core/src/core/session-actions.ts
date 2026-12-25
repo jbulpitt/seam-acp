@@ -243,7 +243,7 @@ export class SessionActions {
     const { record, store, router, binding, cwd } = this.deps;
     assertConversationFits(router, store.get(record.id) ?? record,
       { agent: binding.agentId, location: binding.location, cwd }, sessionId);
-    await router.invalidate(record.id);
+    await router.invalidate(record.id, { stopUnattached: true });
     store.upsert({ ...(store.get(record.id) ?? record), acpSessionId: sessionId, updatedUtc: new Date().toISOString() }, {
       source: "SessionActions.attach", cause: "operator attached provider session",
     });
@@ -285,7 +285,7 @@ export class SessionActions {
       await this.deps.services.afterTurns(record, newSessionId, async () => {
         assertConversationFits(router, store.get(record.id) ?? record,
           { agent: binding.agentId, location: binding.location, cwd: startCwd }, newSessionId);
-        await router.invalidate(record.id);
+        await router.invalidate(record.id, { stopUnattached: true });
         const current = store.get(record.id) ?? record;
         const importedCfg = store.readConfig(current);
         importedCfg.sessionCwdExplicit = true;

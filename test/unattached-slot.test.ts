@@ -1,0 +1,161 @@
+// A restarted controller has nothing attached to the slots its predecessor left.
+import { afterAll, expect, it, vi } from "vitest";
+import { MessageFlags } from "discord.js";
+import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
+import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
+
+const executables = await prepareSessionExecutables();
+afterAll(() => executables.close());
+const THREAD = "111111111111111111";
+
+/** A thread whose agent is running, then a new controller with nothing attached to it. */
+async function restarted(options: { busy?: boolean; offline?: boolean } = {}) {
+  const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true });
+  const previous = h.makeRouter();
+  const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
+  const slot = runtime.getSlot()!;
+  let original: Promise<unknown> | undefined;
+  if (options.busy) {
+    original = runtime.prompt("held synthetic reply");
+    void original.catch(() => {});
+    await vi.waitFor(async () => expect((await h.requests()).some(row => row.method === "session/prompt")).toBe(true));
+  }
+  await previous.disposeAll();
+  h.reconnectController(true);
+  const router = h.makeRouter();
+  const orch = h.makeOrchestrator(router) as any;
+  orch.config.threadPresets.set(THREAD, { location: "fixture" });
+  orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
+    connectedIds: () => new Set(options.offline ? [] : ["fixture"]) });
+  const alive = async () => (await h.slots.listSlots()).health.some(row => row.slot === slot && row.alive);
+  const kills = () => h.commands.filter(row => row.type === "kill" && row.slot === slot).length;
+  const command = async (name: "cmdAbort" | "cmdReset") => {
+    const replies: string[] = [];
+    vi.spyOn(orch, "recordFromInteraction").mockImplementation(() => h.store.get(h.record.id));
+    await orch[name]({ deferred: true, replied: false, ephemeral: true,
+      editReply: async (reply: { content: string }) => { replies.push(reply.content); },
+      followUp: async (reply: { content: string }) => { replies.push(reply.content); }, flags: MessageFlags.Ephemeral });
+    return replies.join("\n");
+  };
+  const close = async () => {
+    await h.releasePrompt();
+    await router.disposeAll();
+    await h.close();
+    await original?.catch(() => {});
+    vi.restoreAllMocks();
+  };
+  expect(await alive()).toBe(true);
+  return { h, router, orch, slot, alive, kills, command, close };
+}
+
+it("a reset stops the thread's slot that nothing is attached to", async () => {
+  const f = await restarted();
+  try {
+    await f.orch.resetChannel({ platform: "discord", id: THREAD });
+    expect(await f.alive()).toBe(false);
+    expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe("");
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a change that keeps the conversation stops an idle one too", async () => {
+  const f = await restarted();
+  try {
+    await f.router.invalidate(f.h.record.id, { clearAcpSession: false });
+    expect(await f.alive()).toBe(false);
+    expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("leaves a running turn alone and replaces its process once the turn ends", async () => {
+  const f = await restarted({ busy: true });
+  try {
+    await f.router.invalidate(f.h.record.id, { clearAcpSession: false });
+    expect(f.kills()).toBe(0);
+    expect(await f.alive()).toBe(true);
+    const running = f.router.getRuntime(f.h.record.id)!;
+    expect(running.busy).toBe(true);
+    await f.h.releasePrompt();
+    await vi.waitFor(() => expect(running.busy).toBe(false), { timeout: 10_000 });
+    const next = await f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+    expect(next.getSlot()).not.toBe(f.slot);
+    expect(await f.alive()).toBe(false);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("holds a saved change until the running turn ends", async () => {
+  const f = await restarted({ busy: true });
+  try {
+    const apply = vi.fn(async () => {});
+    await f.router.transitionWhenIdle(f.h.record.id, apply);
+    expect(apply).not.toHaveBeenCalled();
+    expect(f.router.hasPendingRuntimeTransition(f.h.record.id)).toBe(true);
+    const running = f.router.getRuntime(f.h.record.id)!;
+    await f.h.releasePrompt();
+    await vi.waitFor(() => expect(running.busy).toBe(false), { timeout: 10_000 });
+    await f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+    expect(apply).toHaveBeenCalledTimes(1);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a reset stops it even mid-turn", async () => {
+  const f = await restarted({ busy: true });
+  try {
+    await f.orch.resetChannel({ platform: "discord", id: THREAD });
+    expect(await f.alive()).toBe(false);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("/seam abort stops it and says so", async () => {
+  const f = await restarted({ busy: true });
+  try {
+    expect(await f.command("cmdAbort")).toContain("Stopped this thread's agent on `fixture`");
+    expect(await f.alive()).toBe(false);
+    expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe(SAVED_SESSION);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("says the host is unreachable instead of claiming the agent stopped", async () => {
+  const f = await restarted({ offline: true });
+  try {
+    expect(await f.command("cmdAbort")).toContain("Couldn't reach `fixture`");
+    expect(await f.command("cmdReset")).toContain("`fixture` isn't connected");
+    expect(await f.alive()).toBe(true);
+    expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe("");
+  } finally { await f.close(); }
+}, 35_000);
+
+it.each([
+  { name: "another thread's", threadId: "222222222222222222", acpSessionId: SAVED_SESSION },
+  { name: "a different conversation's", threadId: THREAD, acpSessionId: "another-conversation" },
+])("leaves $name slot running", async ({ threadId, acpSessionId }) => {
+  const f = await restarted();
+  try {
+    const sendCmd = f.h.mux.sendCmd.bind(f.h.mux);
+    vi.spyOn(f.h.mux, "sendCmd").mockImplementation(async (action, payload) => {
+      const reply = await sendCmd(action, payload) as any;
+      if (action === "listSlots") for (const row of reply.health) {
+        if (row.session) row.session = { ...row.session, threadId, acpSessionId };
+      }
+      return reply;
+    });
+    await f.orch.resetChannel({ platform: "discord", id: THREAD });
+    expect(f.kills()).toBe(0);
+    expect(await f.alive()).toBe(true);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("one slot that cannot be re-attached does not end the sweep", async () => {
+  const f = await restarted();
+  try {
+    const rows = [{ slot: 1, alive: true }, { slot: 2, alive: true }];
+    f.orch.setBridgeHub({ muxFor: () => ({ sendCmd: async () => ({ health: rows }), isBound: () => false }) });
+    vi.spyOn(f.router, "retainedSlotSession").mockReturnValue(f.h.store.get(f.h.record.id));
+    const rebind = vi.spyOn(f.router, "rebindRetainedSlot")
+      .mockImplementationOnce(() => { throw new Error("fixture attach failure"); })
+      .mockImplementation(() => undefined);
+    vi.useFakeTimers();
+    f.orch.sweepUnownedSlots("fixture");
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(rebind).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); await f.close(); }
+}, 35_000);

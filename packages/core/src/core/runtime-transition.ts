@@ -172,7 +172,7 @@ export interface ThreadSessionControlDeps {
     compareAndSwapAcpSession: SessionStore["compareAndSwapAcpSession"];
   };
   router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
-    "applySavedRuntimeSelection" | "hasPendingRuntimeTransition" | "holdRuntimeTransition" | "planRuntimeSpawn" |
+    "applySavedRuntimeSelection" | "reattachBusy" | "hasPendingRuntimeTransition" | "holdRuntimeTransition" | "planRuntimeSpawn" |
     "bindRecordLocation"> & {
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
@@ -790,6 +790,7 @@ export class RuntimeTransition {
       }
     }
     const currentSelection = this.deps.store.get(target.id) ?? target;
+    await this.router.reattachBusy?.(target.id);
     if (this.router.getRuntime(target.id)?.busy && (
       reset.sessionReset ||
       (modelChanged && (catalogModel?.applicationMode ?? "reload") === "reload") ||

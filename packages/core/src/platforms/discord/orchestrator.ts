@@ -7382,6 +7382,10 @@ export class Orchestrator {
 
   setBridgeHub(hub: BridgeHub): void {
     this.bridgeHub = hub;
+    this.router.onUnattachedSlots?.({
+      retire: async (record, stopBusy) => { await this.retireUnattachedSlots(record, stopBusy); },
+      reattachBusy: (record) => this.reattachBusySlot(record),
+    });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
   }
 
@@ -15983,9 +15987,18 @@ export class Orchestrator {
     const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
     if (!this.router.hasRuntime(record.id)) {
+      const left = await this.retireUnattachedSlots(record, true);
+      const unchecked = left.unreadable[0] ?? this.disconnectedHost(record);
+      const stoppedNote = left.stopped.length
+        ? `🛑 Stopped this thread's agent on \`${left.stopped.join("`, `")}\`, which was still running with nothing attached to it.`
+        : left.unconfirmed.length ? `⚠️ Couldn't confirm that the agent stopped on \`${left.unconfirmed[0]}\`.`
+          : unchecked ? `⚠️ Couldn't reach \`${unchecked}\`, so an agent may still be running there.`
+            : "";
       const queue = this.inspectChannelQueue(record.channelRef);
       await replyToInteraction(i, {
-        content: cancelled.cancelled
+        content: stoppedNote
+          ? `${stoppedNote}${cancelled.cancelled ? " Turn cancelled." : ""}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
+          : cancelled.cancelled
           ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
           : parked
           ? this.parkedCancelMessage(parked)
@@ -17416,7 +17429,8 @@ export class Orchestrator {
           if (this.slotHasTurnOwner(location, row.slot)) continue;
           const record = this.router.retainedSlotSession(location, row);
           if (record) {
-            this.router.rebindRetainedSlot(record, row, location);
+            try { this.router.rebindRetainedSlot(record, row, location); }
+            catch (err) { this.logger.warn({ err, location, slot: row.slot }, "could not re-attach a retained slot"); }
             continue;
           }
           if (record === undefined) {
@@ -17487,6 +17501,75 @@ export class Orchestrator {
         throw error;
       }
     }
+  }
+
+  /** Live slots running this thread's saved conversation with nothing attached to them. */
+  private async unattachedSlots(record: SessionRecord, unreadable: string[] = []):
+    Promise<Array<{ location: string; row: BridgeSlotHealth }>> {
+    const sessionId = record.acpSessionId;
+    if (!sessionId) return [];
+    const found = await Promise.all([...this.bridgeHub?.connectedIds?.() ?? []].map(async (location) => {
+      const mux = this.bridgeHub!.muxFor(location);
+      if (!mux) return [];
+      try {
+        const reply = await mux.sendCmd("listSlots", {}) as { health?: BridgeSlotHealth[] };
+        return (reply.health ?? []).filter((row) => {
+          const running = row.session?.acpSessionId
+            ?? (isRemoteRecoverySnapshot(row.recovery) ? row.recovery.acpSessionId : undefined);
+          // A slot already being stopped, or attached to something, is not ours to take.
+          if (row.alive !== true || running !== sessionId || mux.isBound(row.slot) || mux.killHeld?.(row.slot)) return false;
+          const thread = row.session?.threadId;
+          if (thread ? thread === record.channelRef
+            : this.store.findByAcpSessionId(sessionId).every((other) => other.id === record.id)) return true;
+          this.logger.warn({ location, slot: row.slot, sessionId: record.id, thread },
+            "leaving a slot that may belong to another thread");
+          return false;
+        }).map((row) => ({ location, row }));
+      } catch (err) {
+        this.logger.warn({ err, location, sessionId: record.id }, "could not list slots for this thread");
+        unreadable.push(location);
+        return [];
+      }
+    }));
+    return found.flat();
+  }
+
+  /** The thread's host, when it has a conversation and the host can't be asked about it. */
+  private disconnectedHost(record: SessionRecord): string | undefined {
+    const host = resolveThreadLocation(this.config, record.channelRef);
+    const connected = this.bridgeHub?.connectedIds?.();
+    return record.acpSessionId && connected && !connected.has(host) ? host : undefined;
+  }
+
+  private slotIsBusy(record: SessionRecord, location: string, row: BridgeSlotHealth): boolean {
+    return this.router.retainedBusy(record, row) || this.slotHasTurnOwner(location, row.slot);
+  }
+
+  /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it. */
+  private async reattachBusySlot(record: SessionRecord): Promise<boolean> {
+    for (const { location, row } of await this.unattachedSlots(record)) {
+      if (!this.router.retainedBusy(record, row) || this.slotHasTurnOwner(location, row.slot)) continue;
+      return !!this.router.rebindRetainedSlot(record, row, location)?.busy;
+    }
+    return false;
+  }
+
+  /** What an attached runtime's disposal would have done, for the slots that have none. */
+  private async retireUnattachedSlots(record: SessionRecord, stopBusy: boolean):
+    Promise<{ stopped: string[]; unconfirmed: string[]; unreadable: string[] }> {
+    const stopped: string[] = [];
+    const unconfirmed: string[] = [];
+    const unreadable: string[] = [];
+    for (const { location, row } of await this.unattachedSlots(record, unreadable)) {
+      if (!stopBusy && this.slotIsBusy(record, location, row)) {
+        if (!this.slotHasTurnOwner(location, row.slot)) this.router.rebindRetainedSlot(record, row, location);
+        this.router.queueRuntimeTransition(record.id, async () => {}, { reload: true });
+        continue;
+      }
+      this.logger.info({ location, slot: row.slot, sessionId: record.id }, "stopping this thread's unattached slot");
+      (await this.stopLingeringSlot(location, row.slot) ? stopped : unconfirmed).push(location);
+    }
+    return { stopped, unconfirmed, unreadable };
   }
 
   /** Stop a slot this controller no longer owns, and wait until it is gone. */
@@ -18685,10 +18768,12 @@ export class Orchestrator {
       });
       return;
     }
+    const unreachable = this.disconnectedHost(record);
     await this.resetChannel({ platform: record.platform, id: record.channelRef }, "Orchestrator.cmdReset");
     await replyToInteraction(i, {
       content:
-        "Session reset. Your next message will start a fresh ACP session (history is gone, but config is kept).",
+        "Session reset. Your next message will start a fresh ACP session (history is gone, but config is kept)."
+        + (unreachable ? `\n\n⚠️ \`${unreachable}\` isn't connected. An agent still running there is stopped about 90 seconds after it reconnects.` : ""),
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -22829,7 +22914,7 @@ export class Orchestrator {
       cwd: this.config.REPOS_ROOT,
     });
     const pinned = this.persistSessionCwd(record, resolved);
-    await this.router.invalidate(record.id);
+    await this.router.invalidate(record.id, { stopUnattached: true });
     return { ok: true, record: pinned };
   }
 

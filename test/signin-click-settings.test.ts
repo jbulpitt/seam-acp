@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { ScheduledPromptManager } from "../packages/core/src/core/scheduled-prompts/manager.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
 
 const WAKE_ID = "44444444-4444-4444-8444-444444444444";
@@ -16,15 +17,24 @@ const RESTARTS = ["restarted", "swept", "rolled", "rolled-swept"] as const;
 
 async function parkThenSave(source: "message" | "wake" | "schedule",
   saved: "nothing" | "folder" | "model" | "effort" | "agent" | "newSessionModel",
-  apply = saved !== "agent", restart?: typeof RESTARTS[number], broken?: "load" | "host", keptLink = false) {
+  apply = saved !== "agent", restart?: typeof RESTARTS[number], broken?: "load" | "host", keptLink = false, toolRan = false, autoResume = false) {
   const h = await savedSessionHost({ authFailure: true, metaEffort: true, otherAgent: true, models: ["newer"],
-    promptGate: true });
+    promptGate: true, authToolFirst: toolRan });
   // Released up front: the fixture answers any prompt it is sent after sign-in.
   await h.releasePrompt();
   const cards: string[] = [];
   // The fixture gives a codex model change a new session; on claude it keeps the conversation.
   if (saved === "model" && !apply && !restart) throw new Error("model cases apply");
   if (saved === "model") h.store.upsert({ ...h.record, agentId: "claude" });
+  // As the real hub: a bridge with no socket is not ready.
+  let away = false;
+  const readyListeners = new Set<(id: string) => void>();
+  const hostAway = () => { h.disconnectBridge(); away = true; };
+  const hostBack = (reconnect = true) => {
+    away = false;
+    if (reconnect) h.reconnectController();
+    for (const listener of [...readyListeners]) listener("fixture");
+  };
   const boot = () => {
   const router = h.makeRouter();
   const orch = h.makeOrchestrator(router, {
@@ -37,6 +47,10 @@ async function parkThenSave(source: "message" | "wake" | "schedule",
   const watcher = createRuntimeDispatchWatcher({ runtime: orch, attempts: h.store.turnAttempts,
     dataDir: h.root, logger: pino({ level: "silent" }), pollMs: 1_000_000 });
   orch.setDispatchWatcher(watcher);
+  orch.setBridgeHub({ isBridgeReady: () => !away, muxFor: () => h.mux, markSessionBridge: () => {},
+    onBridgeReady: (listener: (id: string) => void) => { readyListeners.add(listener); return () => readyListeners.delete(listener); } } as any);
+  (orch as any).config.bridgePresets = new Map([["fixture", {}]]);
+  (orch as any).config.SEAM_TURN_RESUME_ENABLED = autoResume;
   return { router, orch, watcher };
   };
   let { router, orch, watcher } = boot();
@@ -92,19 +106,48 @@ async function parkThenSave(source: "message" | "wake" | "schedule",
   if (apply) await router.applySavedRuntimeSelection(h.store.get(record.id)!, before, true);
   // So that the process kept across the restart is one with the saved settings.
   if (apply && restart) await router.getOrStartRuntime(h.store.get(record.id)!);
-  // A restart keeps the agent process and drops the change that was queued for it.
-  if (restart) {
+  // As a release does: the agent process stays, the change queued for it is dropped.
+  let scheduler: ScheduledPromptManager | undefined;
+  const reboot = async (opts: { rolled?: boolean; away?: boolean } = {}) => {
     watcher.stop();
+    scheduler?.stop();
+    readyListeners.clear();
     await router.disposeAll();
     h.reconnectController(true);
-    if (restart.startsWith("rolled")) await h.restartBridge();
-    // Both boots are this process, so record the first one as exited.
+    away = false;
+    if (opts.rolled) await h.restartBridge();
+    if (opts.away) hostAway();
+    // Every boot is this process, so record the earlier ones as exited.
     const db = (h.store as unknown as { db: import("better-sqlite3").Database }).db;
     for (const row of db.prepare("SELECT id, process_json FROM turn_attempt_owners").all() as Array<{ id: string; process_json: string }>) {
       db.prepare("UPDATE turn_attempt_owners SET process_json=? WHERE id=?")
         .run(JSON.stringify({ ...JSON.parse(row.process_json), start: "0" }), row.id);
     }
     ({ router, orch, watcher } = boot());
+  };
+  // In the order index.ts starts them. Boot recovery waits for an absent host, so don't block on it.
+  let closed = false;
+  const start = async () => {
+    const booted = orch;
+    const started = watcher.start();
+    const scheduled = () => {
+      scheduler = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }),
+        resolveExecution: row => orch.scheduleExecution(row),
+        reconcileOverlap: (pending, next, row) => orch.reconcileScheduledOverlap(pending, next, row),
+        onFire: (scheduleId, occurrence) => orch.runScheduledPrompt(scheduleId, occurrence) });
+      orch.setScheduledManager(scheduler);
+      scheduler.start();
+    };
+    return { started: started.then(async () => {
+      // A replaced boot is a dead process; it must not act when its wait settles late.
+      if (closed || orch !== booted) return;
+      await booted.reconcileRemoteRecoveries();
+      if (source === "schedule") scheduled();
+    }) };
+  };
+  // A restart keeps the agent process and drops the change that was queued for it.
+  if (restart) {
+    await reboot({ rolled: restart.startsWith("rolled") });
     await watcher.start();
     await orch.reconcileRemoteRecoveries();
     // 90s after the bridge is ready.
@@ -112,7 +155,7 @@ async function parkThenSave(source: "message" | "wake" | "schedule",
   }
   await fs.rm(path.join(h.root, "auth.failure"), { force: true });
   if (broken === "load") await fs.writeFile(path.join(h.root, "load.failure"), "fixture outage");
-  if (broken === "host") h.disconnectBridge();
+  if (broken === "host") hostAway();
   const sent = (await h.requests()).length;
   const parkedCards = cards.length;
 
@@ -131,8 +174,9 @@ async function parkThenSave(source: "message" | "wake" | "schedule",
   const rows = (await h.requests()).slice(sent);
   const prompts = rows.filter(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"));
   return { h, orch, sweep, sent, watcher, id, moved, rows, prompts, replies, newCards: cards.slice(parkedCards),
+    hostBack, reboot, start, now: () => ({ orch, router, watcher }),
     attempt: h.store.turnAttempts.get(id)!,
-    async close() { watcher.stop(); await h.close(); } };
+    async close() { closed = true; watcher.stop(); scheduler?.stop(); await h.close(); } };
 }
 
 describe("a setting saved while a turn waits for sign-in", () => {
@@ -279,8 +323,8 @@ describe("a setting saved while a turn waits for sign-in", () => {
         expect(replies).toEqual([expect.stringMatching(/^Cannot resume /)]);
         expect(card()?.id).toBe(parkedCard);
 
-        if (back === "reconnected") t.h.reconnectController();
-        else await t.h.restartBridge();
+        if (back === "reconnected") t.hostBack();
+        else { await t.h.restartBridge(); t.hostBack(false); }
         if (back === "restarted-swept") await t.sweep();
         await press(parkedCard);
         expect(replies[1]).toContain("Continuation requested");
@@ -295,6 +339,138 @@ describe("a setting saved while a turn waits for sign-in", () => {
         expect(loaded.params.cwd).toBe(t.moved);
       } finally { await t.close(); }
     }, 60_000);
+
+  // The host is away at the click, so nothing can swap the kept process yet.
+  it.each((["message", "wake", "schedule"] as const).flatMap(source =>
+    (["by the restart", "after the restart", "after two restarts"] as const).map(back => ({ source, back }))))(
+    "goes on by itself, once, with the parked $source's saved folder after a restart (host back $back)",
+    async ({ source, back }) => {
+      const t = await parkThenSave(source, "folder", false, "restarted", "host");
+      try {
+        expect(t.prompts).toEqual([]);
+        expect(t.attempt).toMatchObject({ state: "suspended",
+          stalledReason: expect.stringMatching(/^reauth-completed:/) });
+        expect(t.replies).toEqual([expect.stringMatching(
+          /^Authentication was recorded\. The parked turn did not continue: .*Remote bridge is offline.*Your sign-in is kept/s)]);
+        const sinceClick = async () => (await t.h.requests()).slice(t.sent)
+          .filter(row => row.method === "session/prompt" && JSON.stringify(row).includes("ORIGINAL-SIGNIN"));
+        const settle = async () => {
+          await t.now().watcher.tick();
+          await t.now().watcher.drain();
+          await (t.now().orch as any).settleTrackedContinuations();
+        };
+
+        await t.reboot({ away: back !== "by the restart" });
+        let { started } = await t.start();
+        if (back !== "by the restart") {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          expect(await sinceClick()).toEqual([]);
+          if (back === "after two restarts") {
+            await t.reboot({ away: true });
+            ({ started } = await t.start());
+            await new Promise(resolve => setTimeout(resolve, 500));
+            expect(await sinceClick()).toEqual([]);
+          }
+          t.hostBack();
+        }
+        await started;
+        await vi.waitFor(async () => {
+          await settle();
+          expect(t.h.store.turnAttempts.get(t.id)).toMatchObject({ state: "completed" });
+        }, { timeout: 20_000 });
+        const prompts = await sinceClick();
+        expect(prompts).toHaveLength(1);
+        expect((await t.h.requests()).find(row => row.pid === prompts[0].pid && row.method === "session/load")!
+          .params.cwd).toBe(t.moved);
+
+        await t.reboot();
+        await (await t.start()).started;
+        await settle();
+        expect(await sinceClick()).toHaveLength(1);
+      } finally { await t.close(); }
+    }, 60_000);
+
+  it("logs a cancel at info while the restarted turn waits for its host", async () => {
+    const t = await parkThenSave("message", "folder", false, "restarted", "host");
+    try {
+      await t.reboot({ away: true });
+      const errors = vi.spyOn((t.now().orch as any).logger, "error");
+      const info = vi.spyOn((t.now().orch as any).logger, "info");
+      const { started } = await t.start();
+      await vi.waitFor(() => expect(info.mock.calls.map(call => call[1]))
+        .toContain("turn: waiting for bound bridge to reconnect"));
+      // What /seam cancel runs.
+      await t.now().orch.cancelChannel({ platform: "discord", id: t.h.record.channelRef });
+      await started;
+      await vi.waitFor(() => expect(info.mock.calls.map(call => call[1])
+        .concat(errors.mock.calls.map(call => call[1]))).toContainEqual(expect.stringMatching(/^recovered inbound turn/)));
+      expect(errors.mock.calls.map(call => call[1])).not.toContain("recovered inbound turn failed");
+      expect(t.h.store.turnAttempts.get(t.id)!.state).toBe("cancelled");
+    } finally { vi.restoreAllMocks(); await t.close(); }
+  }, 60_000);
+
+  // Sign-in lost after a tool ran: boot continues a started prompt only with auto-resume on.
+  it.each((["message", "wake", "schedule"] as const).flatMap(source =>
+    [true, false].map(autoResume => ({ source, autoResume }))))(
+    "promises a started $source a restart only if one will run it (auto-resume $autoResume)", async ({ source, autoResume }) => {
+      const t = await parkThenSave(source, "folder", false, "restarted", "host", false, true, autoResume);
+      try {
+        expect(t.attempt).toMatchObject({ state: "suspended", promptStarted: true });
+        const continues = autoResume || source === "schedule";
+        expect(t.replies[0]!.includes("continues by itself after Seam's next restart")).toBe(continues);
+        expect(t.replies[0]).toContain(`/seam workflows resume:${t.id}`);
+        if (!continues) return;
+        await t.reboot();
+        (t.now().orch as any).config.SEAM_TURN_RESUME_ENABLED = autoResume;
+        await (await t.start()).started;
+        await vi.waitFor(async () => {
+          await t.now().watcher.tick();
+          await t.now().watcher.drain();
+          await (t.now().orch as any).settleTrackedContinuations();
+          expect(t.h.store.turnAttempts.get(t.id)).toMatchObject({ state: "completed" });
+        }, { timeout: 20_000 });
+        const requests = await t.h.requests();
+        const prompts = requests.slice(t.sent).filter(row => row.method === "session/prompt");
+        expect(prompts).toHaveLength(1);
+        expect(requests.find(row => row.pid === prompts[0].pid && row.method === "session/load")!.params.cwd).toBe(t.moved);
+      } finally { await t.close(); }
+    }, 60_000);
+
+  // Nothing retries it in this process, so a newer message must not wait behind it.
+  it("lets a newer message run while the parked message waits for a restart", async () => {
+    const t = await parkThenSave("message", "folder", false, "restarted", "host");
+    try {
+      t.hostBack();
+      (t.orch as any).router.lastStartFailure.clear();
+      // The default: a message queues behind work that will finish by itself.
+      (t.orch as any).config.SEAM_MIDTURN_REPLY_MODE = "queue";
+      await (t.orch as any).handleIncomingMessage({ messageId: "newer-message",
+        channel: { platform: "discord", id: t.h.record.channelRef },
+        authorId: "fixture-user", authorIsBot: false, text: "NEWER-REQUEST" });
+      await vi.waitFor(async () => expect((await t.h.requests()).filter(row =>
+        row.method === "session/prompt" && JSON.stringify(row).includes("NEWER-REQUEST"))).toHaveLength(1),
+      { timeout: 10_000 });
+      expect(t.h.store.turnAttempts.get(t.id)!.state).toBe("cancelled");
+    } finally { await t.close(); }
+  }, 60_000);
+
+  // The host can come back before any restart; the next tick must not use the old process.
+  it("runs the saved folder when a schedule tick retries after the host returns", async () => {
+    const t = await parkThenSave("schedule", "folder", false, "restarted", "host");
+    try {
+      t.hostBack();
+      (t.orch as any).router.lastStartFailure.clear();
+      await t.sweep();
+      await t.orch.runScheduledPrompt("signin-schedule", t.h.store.scheduledOccurrences.pending()[0]!);
+      await (t.orch as any).settleTrackedContinuations();
+      expect(t.h.store.turnAttempts.get(t.id)).toMatchObject({ state: "completed" });
+      const requests = await t.h.requests();
+      const prompts = requests.slice(t.sent).filter(row => row.method === "session/prompt"
+        && JSON.stringify(row).includes("ORIGINAL-SIGNIN"));
+      expect(prompts).toHaveLength(1);
+      expect(requests.find(row => row.pid === prompts[0].pid && row.method === "session/load")!.params.cwd).toBe(t.moved);
+    } finally { await t.close(); }
+  }, 60_000);
 
   it.each(["message", "wake"] as const)(
     "has already said so when the saved change cancelled the parked %s", async source => {

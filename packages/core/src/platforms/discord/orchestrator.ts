@@ -2210,6 +2210,9 @@ export class Orchestrator {
       });
   }
 
+  /** Accepted sign-ins whose host was away at the click. This process won't run them; the next boot does. */
+  private readonly signInsAwaitingHost = new Set<string>();
+
   /** Work that is running, or that Seam will finish by itself. Anything else unfinished waits for a person. */
   private hasWorkInProgress(channel: ChannelRef): boolean {
     if (this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform))
@@ -2231,6 +2234,7 @@ export class Orchestrator {
     if (isAwaitingReauth(attempt.stalledReason)) return false;
     // The bridge still holds it, even while disconnected or silent.
     if (attempt.remoteRecovery) return true;
+    if (this.signInsAwaitingHost?.has(attempt.id)) return false;
     const lookup = attempt.resumeLookupFailure;
     if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < 15 * 60_000;
     return !reason || reason.startsWith(REAUTH_COMPLETED_PREFIX);
@@ -3330,7 +3334,8 @@ export class Orchestrator {
       }
     };
     return (queueFence ? run(queueFence) : this.queueOnChannel(this.queueChannelRef(row.channelRef, row.platform), run, undefined, undefined, row.messageId)).catch((err) => {
-      if (err instanceof DispatchSuspendedError && err.suspension === "shutdown") {
+      // Superseded covers a person's cancel: the work is not owed to an operator.
+      if (err instanceof DispatchSuspendedError && (err.suspension === "shutdown" || err.suspension === "superseded")) {
         this.logger.info(
           { err, channelRef: row.channelRef, messageId: row.messageId, suspension: err.suspension, reason: err.reason },
           "recovered inbound turn suspended"
@@ -7504,10 +7509,20 @@ export class Orchestrator {
     for (let attempt = 1; ; attempt++) {
       assertCurrent();
       try {
-        const runtime = await (resumeSessionId
+        const acquire = () => resumeSessionId
           ? this.router.getOrStartRuntime(record, { resumeSessionId }, assertCurrent)
-          : this.router.getOrStartRuntime(record, undefined, assertCurrent));
+          : this.router.getOrStartRuntime(record, undefined, assertCurrent);
+        let runtime = await acquire();
         assertCurrent();
+        // Reattaching the process a sign-in park kept queues what was saved since, and a strict
+        // resume doesn't apply it. An ordinary acquisition does.
+        if (resumeSessionId && this.store.turnAttempts.keptItsProcess(attemptId)
+          && this.router.hasPendingRuntimeTransition(record.id)) {
+          await this.router.getOrStartRuntime(record, undefined, assertCurrent);
+          assertCurrent();
+          runtime = await acquire();
+          assertCurrent();
+        }
         return runtime;
       } catch (err) {
         assertCurrent();
@@ -22157,6 +22172,7 @@ export class Orchestrator {
    * resumed turn keeps what its process has. An ordinary acquisition applies the change that
    * the reattach, here or in the boot sweep, queues. Returns why the turn can't go on. */
   private async replaceProcessWithOldSettings(attempt: TurnAttempt): Promise<string | null> {
+    this.signInsAwaitingHost?.delete(attempt.id);
     const record = attempt.acpSessionId ? this.store.findByAcpSessionId(attempt.acpSessionId)
       .find(candidate => candidate.channelRef === attempt.spec.target) : undefined;
     if (!record) return null;
@@ -22171,11 +22187,20 @@ export class Orchestrator {
     } catch (err) {
       this.logger.warn({ err, attemptId: attempt.id }, "saved settings could not be loaded for a parked turn");
       const reason = err instanceof Error ? err.message : String(err);
-      this.store.turnAttempts.markStalled(attempt.id, reason);
+      // An absent host says nothing against the turn, so its sign-in stays accepted.
+      const hostAway = this.bridgeHub?.isBridgeReady(saved.location.value) === false;
+      if (!hostAway) this.store.turnAttempts.markStalled(attempt.id, reason);
       // Not parked when the change cancelled it before the new process failed.
       if (this.store.turnAttempts.get(attempt.id)?.state === "suspended") {
-        return `${reason.replace(/\.$/, "")}. It is still parked; someone who can change this thread's settings ` +
-          `can run it with \`/seam workflows resume:${attempt.id}\``;
+        if (hostAway) this.signInsAwaitingHost?.add(attempt.id);
+        const resume = `\`/seam workflows resume:${attempt.id}\``;
+        // Boot leaves a started prompt for a person when auto-resume is off; a schedule tick still runs it.
+        const byItself = hostAway && (!attempt.promptStarted || attempt.source === "schedule"
+          || this.config.SEAM_TURN_RESUME_ENABLED === true);
+        return `${reason.replace(/\.$/, "")}. ` + (byItself
+          ? "Your sign-in is kept: the turn continues by itself after Seam's next restart. Once the host is back, " +
+            `someone who can change this thread's settings can run it sooner with ${resume}`
+          : `It is still parked; someone who can change this thread's settings can run it with ${resume}`);
       }
     }
     const now = this.store.turnAttempts.get(attempt.id);

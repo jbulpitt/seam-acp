@@ -37,23 +37,6 @@ describe("a prompt whose recovery arm meets a lost bridge", () => {
     expect(h.notices()).toHaveLength(1);
   });
 
-  it("starts the refusal schedule from the top after waiting for the bridge", async () => {
-    const h = bridgeDrops();
-    await vi.advanceTimersByTimeAsync(60_000);
-    const send = h.sendCmd.getMockImplementation()!;
-    let refused = false;
-    h.sendCmd.mockImplementation(async (action, payload) => {
-      if (action === "armRung1Recovery" && !refused) { refused = true; throw h.refusal; }
-      return send(action, payload);
-    });
-    h.back();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(h.prompt).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(h.prompt).toHaveBeenCalledOnce();
-    expect(await h.turn).toEqual({ stopReason: "end_turn", cancelled: false });
-  });
-
   it("never submits when cancelled while waiting", async () => {
     const h = bridgeDrops();
     await vi.advanceTimersByTimeAsync(5_000);

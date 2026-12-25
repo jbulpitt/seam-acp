@@ -4747,6 +4747,8 @@ export class Orchestrator {
             // A corrected window can clear an earlier conservative estimate.
             agyAutoCompactNeeded =
               this.config.AGY_AUTO_COMPACT_THRESHOLD > 0 &&
+              // agy-acp has no transcript to compact from.
+              described.agent.value !== "agy-acp" &&
               (described.agent.value.startsWith("agy") || this.router.getProfile(described.agent.value, described.location.value)?.harness === "agy") &&
               used / size >= this.config.AGY_AUTO_COMPACT_THRESHOLD;
             void refresh();

@@ -98,7 +98,7 @@ async function host(dies: (arm: number) => boolean,
     return cwd;
   }
   const sent = async (method: string) => (await h.requests()).filter(row => row.method === method);
-  async function start(kind: Kind) {
+  async function start(kind: Kind, own: { cwd?: string; model?: string } = {}) {
     if (kind === "typed") {
       void (orch.handleIncomingMessage({ messageId: "1480-typed", channel, authorId: "fixture-user",
         authorName: "Fixture", authorIsBot: false, text: "ORIGINAL-WORK" } as any) as Promise<void>).catch(() => {});
@@ -106,7 +106,7 @@ async function host(dies: (arm: number) => boolean,
     }
     await enqueueDispatchSpec(h.root, { id: "1480-dispatch", target: h.record.channelRef, prompt: "ORIGINAL-WORK",
       session: kind === "isolated" ? "isolated" : "live", kind: "handoff", stream: false,
-      createdUtc: new Date().toISOString() }, h.store.turnAttempts);
+      createdUtc: new Date().toISOString(), ...own }, h.store.turnAttempts);
     await watcher.start({ waitForInitialDispatches: false });
     return "1480-dispatch";
   }
@@ -262,3 +262,16 @@ describe("a schedule whose agent dies", () => {
     expect(t.attempt(id)?.spec).toMatchObject({ cwd, model: "fast" });
   }, 60_000);
 });
+
+it("continues an isolated dispatch in its own folder and on its own model", async () => {
+  const t = await host(() => false);
+  const cwd = await t.ownFolder();
+  const id = await t.start("isolated", { cwd, model: "fast" });
+  await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
+  await t.killAgent();
+  await t.h.releasePrompt();
+  await t.completed(id);
+  expect((await t.prompts())[1]).toMatch(/^continue\b/);
+  expect((await t.sent("session/load")).map(row => row.params.cwd)).toEqual([cwd]);
+  expect(t.attempt(id)?.spec).toMatchObject({ cwd, model: "fast" });
+}, 60_000);

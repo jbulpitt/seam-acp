@@ -18341,7 +18341,8 @@ export class Orchestrator {
 
   /** Operator-initiated resume from `/seam workflows` — bypasses max-age
    *  and the auto-resume flag (the operator clicked Resume).
-   *  `continuing` is Seam continuing a run by itself: a schedule then keeps its own settings. */
+   *  `continuing` is Seam continuing a run by itself: a schedule or isolated dispatch then keeps
+   *  its own settings. */
   async resumeTurnManually(id: string, queueFence?: ChannelQueueFence, continuing = false): Promise<string> {
     const delegated = this.store.turnAttempts.get(id);
     if (delegated?.state === "suspended" && delegated.remoteRecovery) {
@@ -18381,15 +18382,17 @@ export class Orchestrator {
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
     const spec = stale.find((s) => s.id === id);
     if (spec) {
+      // A live dispatch runs under the thread's settings either way.
+      const asOperator = !continuing || (spec.session === "live" && !spec.preset && !spec.agentId);
       if (queueFence) {
         const refusal = await this.dispatchContinuationRefusal(spec);
         if (refusal) return `Cannot resume \`${id}\` — ${refusal}.`;
-        const admitted = await this.dispatchWatcher?.requeueStale(id, true,
+        const admitted = await this.dispatchWatcher?.requeueStale(id, asOperator,
           (spec, operatorResume) => this.dispatchInjectTurn(spec, operatorResume, queueFence));
         return admitted ? `Continuation requested for dispatch \`${id}\`; ownership and session/load checks still apply.`
           : `Cannot resume \`${id}\` — the suspended execution could not be authorized for continuation.`;
       }
-      const refusal = await this.requestDispatchContinuation(spec, true);
+      const refusal = await this.requestDispatchContinuation(spec, asOperator);
       return refusal
         ? `Cannot resume \`${id}\` — ${refusal}.`
         : `▶️ Continuation requested for dispatch \`${id}\`; ownership and session/load checks still apply.`;

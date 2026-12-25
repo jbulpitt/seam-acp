@@ -2545,7 +2545,7 @@ export class Orchestrator {
     const requester = [spec.returnTo, spec.originThreadRef].find(ref =>
       ref && (this.recordForChannel(ref) || isDiscordSnowflake(ref))) ?? spec.target;
     await this.notifyParkedTurn(stalled, requester,
-      `⚠️ Dispatch \`${spec.id}\` to <#${spec.target}> is parked: ${reason}.`
+      `⚠️ Dispatch \`${spec.id}\` to <#${spec.target}> is parked: ${reason.replace(/\.$/, "")}.`
     );
     this.logger.warn(
       { id: spec.id, target: spec.target, requester, reason },
@@ -21903,7 +21903,7 @@ export class Orchestrator {
   }
 
   private async notifyParkedTurn(attempt: TurnAttempt, channelRef = attempt.spec.target,
-    body = `⚠️ Turn \`${attempt.id}\` is parked: ${attempt.stalledReason}.`): Promise<void> {
+    body = `⚠️ Turn \`${attempt.id}\` is parked: ${attempt.stalledReason?.replace(/\.$/, "")}.`): Promise<void> {
     if (attempt.state !== "suspended" || !attempt.stalledUtc || isAwaitingReauth(attempt.stalledReason)) return;
     try {
       await this.postParkedTurnNotice(channelRef, attempt, body);
@@ -21932,11 +21932,11 @@ export class Orchestrator {
     const notices = this.store.listOpenChoiceCards(platform, channelRef).filter(card =>
       card.options.some(option => parkedTurnAction(option.payload)?.attemptId === attempt.id));
     if (current?.resumeRefusal && actions.includes("resume")) {
-      body += `\nResume is temporarily unavailable: ${current.resumeRefusal}. Try Resume again after the platform recovers.`;
+      body += `\nResume is temporarily unavailable: ${current.resumeRefusal.replace(/\.$/, "")}. Try Resume again after the platform recovers.`;
     }
     if (actions.length === 1 && actions[0] === "cancel" && !isAwaitingReauth(attempt.stalledReason)) {
       const cause = [attempt.stalledReason, current?.resumeRefusal].filter((value, index, values) => value && values.indexOf(value) === index).join("; ");
-      const message = `🚫 Cancelled ${attempt.source === "dispatch" ? "dispatch" : "turn"} \`${attempt.id}\`: ${cause}.${attempt.promptStarted ? "" : " The prompt was never sent."}`;
+      const message = `🚫 Cancelled ${attempt.source === "dispatch" ? "dispatch" : "turn"} \`${attempt.id}\`: ${cause.replace(/\.$/, "")}.${attempt.promptStarted ? "" : " The prompt was never sent."}`;
       if (!this.store.turnAttempts.cancel(attempt.id, message, attempt.source !== "dispatch")) return;
       await this.retireParkedTurnCards(attempt.id);
       if (attempt.source === "dispatch") {

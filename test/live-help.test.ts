@@ -70,7 +70,7 @@ describe("live-help setup shape (D10)", () => {
     expect(setupHasRootResponseModalities(msg)).toBe(false);
     const gen = msg.setup.generationConfig as Record<string, unknown>;
     expect(gen.responseModalities).toEqual(["AUDIO"]);
-    expect(msg.setup.model).toBe("models/gemini-3.1-flash-live-preview");
+    expect(msg.setup.model).toBe("models/gemini-4-live");
     expect(msg.setup.realtimeInputConfig).toEqual({
       automaticActivityDetection: { disabled: true },
     });

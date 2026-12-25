@@ -146,7 +146,7 @@ describe("production Live Help socket contract", () => {
       "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=fixture-key",
     ]);
     expect(frames[0]).toMatchObject({ setup: {
-      model: "models/gemini-3.1-flash-live-preview",
+      model: "models/gemini-4-live",
       generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } } },
       systemInstruction: { parts: [{ text: "synthetic tutor" }] },
       historyConfig: { initialHistoryInClientContent: true },

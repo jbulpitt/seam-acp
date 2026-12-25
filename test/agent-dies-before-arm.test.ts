@@ -35,7 +35,7 @@ async function host(dies: (arm: number) => boolean,
   cleanups.push(() => h.close());
   simulateRetiredOwnerProcess();
   // The thread's first message: its session does not exist yet.
-  if (options.unsaved) h.store.upsert({ ...h.record, acpSessionId: null });
+  if (options.unsaved) h.store.upsert({ ...h.record, acpSessionId: "" }, { source: "test", cause: "no session yet" });
 
   const killAgent = async () => {
     const pid = Number((await fs.readFile(`${h.root}/agent.pids`, "utf8")).trim().split("\n").at(-1));
@@ -66,7 +66,8 @@ async function host(dies: (arm: number) => boolean,
   });
   (orch as any).config.SEAM_TURN_RESUME_ENABLED = true;
   orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
-    markSessionBridge: () => {} } as any);
+    markSessionBridge: () => {}, defaultCwdForLocation: () => h.root,
+    get: () => ({ mux: h.mux, host: { workspaceRoot: h.root } }), mcpServersForBridgeSpawn: () => undefined } as any);
   await orch.loadPlugins();
   const watcher = createRuntimeDispatchWatcher({ attempts: h.store.turnAttempts, dataDir: h.root,
     logger: pino({ level: "silent" }) as any, resumeEnabled: true, pollMs: 200, runtime: orch as any });
@@ -116,7 +117,8 @@ async function host(dies: (arm: number) => boolean,
   const attempt = (id: string) => h.store.turnAttempts.get(id);
   const completed = (id: string) => vi.waitFor(
     () => expect(attempt(id)?.outcome).toMatchObject({ status: "completed" }), { timeout: 40_000 });
-  return { h, orch, channel, start, schedule, ownFolder, queueMessage, sent, prompts, notices, attempt,
+  const watch = () => watcher.start({ waitForInitialDispatches: false });
+  return { h, orch, channel, start, watch, schedule, ownFolder, queueMessage, sent, prompts, notices, attempt,
     completed, killAgent, arms: () => arms, slept: () => slept };
 }
 
@@ -220,6 +222,8 @@ it("continues, and does not resend, when an earlier send had arrived", async () 
 it.each(["typed", "dispatch"] as const)("runs the restarted %s turn before a queued message", async kind => {
   const t = await host(arm => arm === 1, { beforeDeath: () => t.queueMessage("SECOND-WORK") });
   await t.h.releasePrompt();
+  // A queued message is delivered by the watcher; `start` runs it only for a dispatch.
+  if (kind === "typed") await t.watch();
   const id = await t.start(kind);
   await t.completed(id);
   await vi.waitFor(async () => expect(await t.prompts()).toEqual([

@@ -608,7 +608,7 @@ describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () 
     transport.prompt.mockResolvedValue({ stopReason: "end_turn" });
     const run = vi.spyOn(fresh, "runScheduledPrompt");
     expect(await fresh.resumeTurnManually(first.id)).toContain("Continuation requested");
-    expect(run).toHaveBeenCalledWith(h.row.id, expect.objectContaining({ id: first.id }), true, undefined);
+    expect(run).toHaveBeenCalledWith(h.row.id, expect.objectContaining({ id: first.id }), true, undefined, undefined, false);
     await run.mock.results[0]!.value;
     expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 2,
       spec: { cwd: "/synthetic", model: "test" } });

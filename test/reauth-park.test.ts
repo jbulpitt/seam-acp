@@ -18,7 +18,7 @@ import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import { pino } from "pino";
 import { SnowflakeUtil } from "discord.js";
-import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { enqueueDispatchSpec, type DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { acceptReauthWait, REAUTH_WAITING_TEXT } from "../packages/core/src/core/reauth-negotiation.js";
 import { DispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { makeChoiceCustomId } from "../packages/core/src/core/choice/types.js";
@@ -885,6 +885,82 @@ describe("#1452 text written just before a sign-in stop", () => {
     await settleContinuations(h);
     expect(h.messages.filter(text => text.includes("failed"))).toEqual([]);
     expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    h.store.close();
+  });
+
+  async function parkHandoff(h: ReturnType<typeof harness>, stream?: false) {
+    const reports: string[] = [];
+    vi.spyOn(h.orch as unknown as { claimAndEnqueueReportBack(c: string, spec: DispatchSpec): Promise<boolean> },
+      "claimAndEnqueueReportBack").mockImplementation(async (_correlation, spec) => { reports.push(spec.prompt); return true; });
+    const spec: DispatchSpec = { id: "stop-handoff", target: h.record.channelRef, prompt: "ORIGINAL-ONCE",
+      session: "live", kind: "handoff", returnTo: "caller-thread", createdUtc: h.record.createdUtc,
+      ...(stream === false ? { stream } : {}) };
+    const run = async () => {
+      await h.watcher.tick();
+      await h.watcher.drain();
+      await settleContinuations(h);
+    };
+    await h.watcher.start();
+    await enqueueDispatchSpec(h.dir, spec, h.store.turnAttempts);
+    await run();
+    return { id: spec.id, reports, resume: async () => { await clickReauth(h); await run(); } };
+  }
+
+  it("posts a handoff's text before the card, and reports the result back once", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    stopAfterText(h);
+    const { id, reports, resume } = await parkHandoff(h);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("suspended");
+    expect(h.messages.filter(text => text === PARTIAL)).toHaveLength(1);
+    expect(h.messages.indexOf(PARTIAL)).toBeLessThan(h.messages.findIndex(card));
+    expect(reports).toEqual([]);
+    resumeOutcome(h, false);
+    await resume();
+    expect(h.messages.filter(isText)).toEqual([PARTIAL, "RESUMED-ONCE"]);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.split("RESUMED-ONCE")).toHaveLength(2);
+    h.store.close();
+  });
+
+  it("still parks a handoff when that send fails", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    stopAfterText(h);
+    // The handoff's renderer logs through a child logger.
+    const warn = vi.fn();
+    const logger = (h.orch as unknown as { logger: { child(...args: unknown[]): object } }).logger;
+    const child = logger.child.bind(logger);
+    vi.spyOn(logger, "child").mockImplementation((...args) => Object.assign(child(...args), { warn }));
+    const adapter = adapterOf(h);
+    const send = adapter.sendMessage.bind(adapter);
+    adapter.sendMessage = async (channel, text) => {
+      if (text === PARTIAL) throw new Error("fixture send failure");
+      return send(channel, text);
+    };
+    const { id, reports, resume } = await parkHandoff(h);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("suspended");
+    expect(h.messages.some(card)).toBe(true);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.objectContaining({ message: "fixture send failure" }) }),
+      "assistant text send failed");
+    resumeOutcome(h, false);
+    await resume();
+    expect(h.messages.filter(isText)).toEqual(["RESUMED-ONCE"]);
+    expect(h.store.turnAttempts.get(id)?.state).toBe("completed");
+    expect(reports).toHaveLength(1);
+    h.store.close();
+  });
+
+  it("posts nothing early for a quiet handoff", async () => {
+    const h = harness(() => ({ refreshTokenExpiresAt: 1 }), true);
+    stopAfterText(h);
+    const { reports, resume } = await parkHandoff(h, false);
+    expect(h.messages.some(card)).toBe(true);
+    expect(h.messages.filter(isText)).toEqual([]);
+    resumeOutcome(h, false);
+    await resume();
+    expect(h.messages.filter(text => text.includes(PARTIAL))).toEqual([]);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.split("RESUMED-ONCE")).toHaveLength(2);
     h.store.close();
   });
 });

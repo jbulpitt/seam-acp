@@ -11366,6 +11366,8 @@ export class Orchestrator {
         this.assertQueueFence(queueFence);
       } catch (err) {
         if (err instanceof ReauthParked && attempt && lifecycle && !outcomeOwned) {
+          // Buffered text goes above the card. flush() cancels the idle timer and only logs a failed send.
+          await msgRenderer?.flush();
           const parked = parkReauthAttempt(this.store.turnAttempts, spec.id, err.park, previousAttempt?.promptStarted === true);
           if (parked) {
             await this.postReauthCard(spec.target, spec.id, err.park, err.message);

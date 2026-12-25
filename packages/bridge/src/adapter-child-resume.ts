@@ -84,7 +84,6 @@ export function createResumeRecorder(file: string | undefined, bootstrap: Adapte
           ...(session._meta !== undefined ? { _meta: session._meta } : {}) },
         ...(settings.size ? { settings: [...settings.values()] } : {}),
         ...(modeId ? { modeId } : {}),
-        ...(bootstrap.resume?.recovery.submissionId === recovery.submissionId ? { continued: true } : {}),
         recovery,
       };
       const line = adapterChildLine({ ...bootstrap, v: ADAPTER_CHILD_PROTOCOL_VERSION, resume });

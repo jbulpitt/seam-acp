@@ -1,8 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { createResumeRecorder } from "../packages/bridge/src/adapter-child-resume.js";
 import type {
   AdapterErrorKind,
   RemoteRecoveryResult,
@@ -616,68 +612,99 @@ describe("a resumed turn's text after session/load", () => {
     update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }, sessionId);
   const user = (text: string) => update({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
   const toolCall = update({ sessionUpdate: "tool_call", toolCallId: "t", title: "Bash" });
+  const text = (value: string) => ({ type: "text", text: value });
+  const image = { type: "image", mimeType: "image/png", data: "aGk=" };
+  const prompt = (blocks: unknown[]) =>
+    line({ id: 7, method: "session/prompt", params: { sessionId: "resumed", prompt: blocks } });
+  const turn = { submissionId: "s", acpSessionId: "resumed", continuation: "continue" };
 
-  function resumed(replay: string[], options: { continued?: boolean; codex?: boolean; reply?: string } = {}) {
+  /** What the first child leaves in the resume record for a turn started with `blocks`. */
+  function recorded(blocks: unknown[]) {
+    const h = harness();
+    h.recovery.arm(4, turn);
+    h.recovery.observeInput(4, prompt(blocks));
+    return h.recovery.resumable(4)!;
+  }
+
+  function resumed(replay: string[], options: { record?: typeof turn; codex?: boolean; reply?: string } = {}) {
     const h = harness({ codex: options.codex });
-    h.recovery.arm(4, { submissionId: "s", acpSessionId: "resumed", continuation: "continue" }, true);
-    for (const frame of replay) h.recovery.observeReplay(4, frame, options.continued);
-    h.recovery.observeInput(4, line({ id: 7, method: "session/prompt", params: { sessionId: "resumed" } }));
+    h.recovery.arm(4, options.record ?? recorded([text("job")]), true);
+    for (const frame of replay) h.recovery.observeReplay(4, frame);
+    h.recovery.observeInput(4, prompt([text("continue")]));
     h.recovery.observeOutput(4, agent(options.reply ?? "Done."));
     h.recovery.observeOutput(4, line({ id: 7, result: { stopReason: "end_turn" } }));
     return h.results[0]!;
   }
 
   it("keeps what the interrupted turn had said and drops earlier turns", () => {
-    expect(resumed([user("first"), agent("Old."), user("second"), agent("Half."), toolCall]).text)
+    expect(resumed([user("first"), agent("Old."), user("job"), agent("Half."), toolCall]).text)
       .toBe("Half.\n\nDone.");
+  });
+
+  it.each([
+    "continue",
+    "This session is being continued from a previous conversation that ran out of context.",
+    "[Request interrupted by user for tool use]",
+  ])("keeps the turn's text on both sides of a later user message: %s", later => {
+    expect(resumed([user("first"), agent("Old."), user("job"), agent("A. "), user(later), agent("B. ")]).text)
+      .toBe("A. B. Done.");
+  });
+
+  it("keeps the text from before a provider retry when the host then restarts", async () => {
+    vi.useFakeTimers();
+    const first = harness();
+    first.recovery.arm(4, turn);
+    first.recovery.observeInput(4, prompt([text("job")]));
+    first.recovery.observeOutput(4, agent("Before the error. "));
+    first.recovery.observeOutput(4, line({ id: 7, error: { code: -32603, message: "provider timeout" } }));
+    await vi.advanceTimersByTimeAsync(25);
+    const retry = JSON.parse(first.writes[0]!).params.prompt[0].text as string;
+    const replay = [user("job"), agent("Before the error. "), user(retry), agent("After it. ")];
+    expect(resumed(replay, { record: first.recovery.resumable(4)! }).text)
+      .toBe("Before the error. After it. Done.");
+  });
+
+  it("starts at the last copy of a prompt that was sent twice", () => {
+    expect(resumed([user("job"), agent("Old."), user("job"), agent("New. ")]).text).toBe("New. Done.");
+  });
+
+  it("finds a prompt of several blocks, whatever surrounds its text", () => {
+    const record = recorded([text("job  \n"), image]);
+    const replayedImage = update({ sessionUpdate: "user_message_chunk", content: image });
+    expect(resumed([user("first"), agent("Old."), user("job"), replayedImage, agent("Half. "), user("continue")],
+      { record }).text).toBe("Half. Done.");
+  });
+
+  it.each([
+    { name: "the replayed text differs", record: undefined },
+    { name: "the record predates the hash", record: turn },
+  ])("keeps only what follows the last prompt when $name", ({ record }) => {
+    const replay = [user("first"), agent("Old."), user("job, rewritten"), agent("Half. ")];
+    expect(resumed(replay, { record }).text).toBe("Half. Done.");
+  });
+
+  it("carries the prompt's hash over to a second restart", () => {
+    const record = recorded([text("job")]);
+    const h = harness();
+    h.recovery.arm(4, record, true);
+    h.recovery.observeInput(4, prompt([text("continue")]));
+    expect(record).toHaveProperty("promptHash");
+    expect(h.recovery.resumable(4)).toEqual(record);
   });
 
   it("keeps nothing when the replay shows no prompt, or belongs to another session", () => {
     expect(resumed([agent("Old.")]).text).toBe("Done.");
-    expect(resumed([user("mine"), agent("Child.", "child-session")]).text).toBe("Done.");
+    expect(resumed([user("job"), agent("Child.", "child-session")]).text).toBe("Done.");
   });
 
   it("does not let earlier turns reach the result limit", () => {
-    const result = resumed([user("first"), agent("x".repeat(3 * 1024 * 1024)), user("second")]);
+    const result = resumed([user("first"), agent("x".repeat(3 * 1024 * 1024)), user("job")]);
     expect(result).toMatchObject({ status: "completed", text: "Done." });
-  });
-
-  it("treats an earlier restart's continuation as part of the turn", () => {
-    const replay = [user("first"), agent("Old."), user("job"), agent("One. "), user("continue"), agent("Two. ")];
-    expect(resumed(replay, { continued: true }).text).toBe("One. Two. Done.");
-    expect(resumed(replay).text).toBe("Two. Done.");
-  });
-
-  it("keeps the turn's text from before a compaction in the middle of it", () => {
-    const summary = user("This session is being continued from a previous conversation that ran out of context.");
-    expect(resumed([user("first"), agent("Old."), user("job"), agent("Before."), toolCall, summary, agent("After.")]).text)
-      .toBe("Before.\n\nAfter.Done.");
-    // A replay that starts at the summary still keeps what followed it.
-    expect(resumed([summary, agent("After. ")]).text).toBe("After. Done.");
-  });
-
-  it("marks the resume record of a turn that was already continued", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "seam-continued-"));
-    try {
-      const file = path.join(dir, "4.json");
-      const turn = { submissionId: "s", acpSessionId: "resumed", continuation: "continue", originalRequestId: 7 };
-      const recorder = createResumeRecorder(file, { slot: 4, config: {}, resume: {
-        initialize: {}, load: { sessionId: "resumed", cwd: dir, mcpServers: [] }, recovery: turn,
-      } } as never);
-      const saved = () => JSON.parse(Buffer.from(
-        JSON.parse(readFileSync(file, "utf8")).initialStdinBase64, "base64").toString()).resume.continued;
-      recorder.record(turn);
-      expect(saved()).toBe(true);
-      recorder.record({ ...turn, submissionId: "next" });
-      expect(saved()).toBeUndefined();
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   it("still sees a Codex failure sent as reply text", () => {
     const capacity = "Selected model is at capacity. Please try a different model.";
-    const result = resumed([user("first"), agent("Old."), user("second")], { codex: true, reply: capacity });
+    const result = resumed([user("first"), agent("Old."), user("job")], { codex: true, reply: capacity });
     expect(result.status).toBe("failed");
   });
 });

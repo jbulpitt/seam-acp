@@ -237,7 +237,7 @@ function start(config: AdapterChildBootstrap): void {
     } catch {
       return false;
     }
-    recovery.observeReplay(config.slot, line, resuming.resume.continued);
+    recovery.observeReplay(config.slot, line);
     return true;
   };
 
@@ -388,6 +388,7 @@ function start(config: AdapterChildBootstrap): void {
       submissionId: config.resume.recovery.submissionId,
       acpSessionId: config.resume.recovery.acpSessionId,
       continuation: config.resume.recovery.continuation,
+      promptHash: config.resume.recovery.promptHash,
     }, true);
     const { sessionId } = config.resume.load;
     resuming = { resume: config.resume, phase: "initialize", pending: [

@@ -285,7 +285,8 @@ describe("#631 host restart mid-turn", () => {
     expect(existsSync(`${reject}.hit`)).toBe(true);
   }, 60_000);
 
-  it("keeps only the interrupted turn's text from a replay longer than a result may be", async () => {
+  // A record written by the release before has no hash of the prompt.
+  it.each([false, true])("keeps only the interrupted turn's text from a long replay; older record=%s", async older => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-history-"));
     roots.push(root);
     await fs.chmod(root, 0o700);
@@ -317,7 +318,22 @@ describe("#631 host restart mid-turn", () => {
       chunk("user_message_chunk", "long job"),
       chunk("agent_message_chunk", "half done"),
       { sessionUpdate: "tool_call", toolCallId: "t1", title: "Fixture tool" },
+      // A provider retry and Claude's interrupt marker; only the prompt's hash sees past them.
+      ...(older ? [] : [
+        chunk("user_message_chunk", "continue"),
+        chunk("agent_message_chunk", "after the retry. "),
+        chunk("user_message_chunk", "[Request interrupted by user for tool use]"),
+      ]),
     ]));
+    const record = path.join(root, "resume", "5.json");
+    const saved = JSON.parse(await fs.readFile(record, "utf8"));
+    const bootstrap = JSON.parse(Buffer.from(saved.initialStdinBase64, "base64").toString());
+    expect(bootstrap.resume.recovery.promptHash).toEqual(expect.any(String));
+    if (older) {
+      delete bootstrap.resume.recovery.promptHash;
+      saved.initialStdinBase64 = Buffer.from(`${JSON.stringify(bootstrap)}\n`).toString("base64");
+      await fs.writeFile(record, JSON.stringify(saved));
+    }
 
     const second = await host(root);
     await second.slots.rebind();
@@ -325,7 +341,8 @@ describe("#631 host restart mid-turn", () => {
     replay.activate();
     const seen = () => [...replay.result.frames, ...second.frames];
     const result = await until(() => seen().find((f) => f.type === "recovery_result"), "the recovery result");
-    expect(result.recoveryResult).toMatchObject({ status: "completed", text: "half done\n\nresumed ok" });
+    expect(result.recoveryResult).toMatchObject({ status: "completed",
+      text: `half done\n\n${older ? "" : "after the retry. "}resumed ok` });
     expect(seen().some((f) => f.data?.includes("an earlier prompt"))).toBe(false);
   }, 60_000);
 

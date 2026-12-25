@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   remoteRung1KindBackoff,
   remoteRung1Budget,
@@ -19,8 +19,6 @@ import {
 } from "@seam/adapters";
 
 const MAX_RESULT_CHARS = 2 * 1024 * 1024;
-/** How Claude Code opens the summary it leaves in the transcript when it compacts. */
-const CLAUDE_COMPACT_SUMMARY = "This session is being continued from a previous conversation";
 
 interface JsonRpcRecord extends Record<string, unknown> {
   id?: string | number | null;
@@ -47,8 +45,12 @@ interface ArmedRecovery {
   terminal: boolean;
   resultLimitExceeded: boolean;
   inputObserved: boolean;
-  /** The load replay has shown a prompt, so text after it can be placed. */
-  replayedPrompt?: boolean;
+  /** A hash of the first text block of the prompt that started this turn. */
+  promptHash?: string;
+  /** An earlier agent process had this turn; what it is sent now is the continuation. */
+  resumed: boolean;
+  /** The load replay has shown a prompt, or the interrupted one itself. */
+  replayed?: "prompt" | "interrupted";
   /** A prompt may have gone to the agent. */
   promptMayBeWritten: boolean;
   replyGate?: CodexReplyGate;
@@ -98,6 +100,16 @@ function textChunk(message: JsonRpcRecord, sessionId: string): string | undefine
   return content?.type === "text" && typeof content.text === "string"
     ? content.text
     : undefined;
+}
+
+/** Recognises a prompt in a replay without keeping its text. */
+function hashPrompt(text: string): string {
+  return createHash("sha256").update(text.trim()).digest("hex");
+}
+
+function firstTextHash(blocks: unknown): string | undefined {
+  const text = Array.isArray(blocks) ? record(blocks.find(block => record(block)?.type === "text"))?.text : undefined;
+  return typeof text === "string" ? hashPrompt(text) : undefined;
 }
 
 /** Copilot marks what a subagent sends in its parent's session. */
@@ -313,6 +325,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       submissionId: unknown;
       acpSessionId: unknown;
       continuation: unknown;
+      /** From the resume record; older records have none. */
+      promptHash?: string;
     }, resumed = false): RemoteRecoverySnapshot {
       const policy = hooks.policyFor(slot);
       if (!policy) throw new Error("rung-1 recovery is not configured for this slot");
@@ -353,6 +367,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         resultLimitExceeded: false,
         inputObserved: false,
         promptMayBeWritten: resumed,
+        resumed,
+        ...(input.promptHash ? { promptHash: input.promptHash } : {}),
         ...(hooks.agentId === "codex" && !typedFailures.has(slot) ? { replyGate: new CodexReplyGate() } : {}),
         snapshot,
       };
@@ -387,6 +403,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         || (typeof message.id !== "string" && typeof message.id !== "number")) return;
       state.originalRequestId = message.id;
       state.activeRequestId = message.id;
+      if (!state.resumed) state.promptHash = firstTextHash(params.prompt);
       publish(slot, state, { phase: "executing", disposition: "none" });
     },
 
@@ -489,11 +506,10 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
     },
 
     /**
-     * `session/load` replays the whole conversation. Only what followed the
-     * interrupted prompt is part of the turn being resumed.
-     * `continued`: an earlier restart already sent this turn the continuation.
+     * `session/load` replays the whole conversation. The turn being resumed starts
+     * at its own prompt; a continuation or compaction summary after it is inside it.
      */
-    observeReplay(slot: number, line: string, continued = false): void {
+    observeReplay(slot: number, line: string): void {
       const state = armed.get(slot);
       const message = parseLine(line);
       if (!state || state.terminal || !message) return;
@@ -501,22 +517,20 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       if (message.method !== "session/update" || params?.sessionId !== state.acpSessionId) return;
       const update = record(params.update);
       if (update?.sessionUpdate === "user_message_chunk") {
-        const prompt = record(update.content)?.text;
-        // That earlier continuation is a prompt inside this turn, not the start of another.
-        if (continued && prompt === state.continuation) return;
-        // A compaction summary replays as a user message; the turn around it goes on.
-        if (typeof prompt === "string" && prompt.startsWith(CLAUDE_COMPACT_SUMMARY)) {
-          state.replayedPrompt = true;
-          return;
+        const text = record(update.content)?.text;
+        const interrupted = typeof text === "string" && hashPrompt(text) === state.promptHash;
+        // The last match wins. Unless the prompt is found, only what follows the last
+        // prompt is kept, so earlier turns cannot get in.
+        if (interrupted || state.replayed !== "interrupted") {
+          state.text = "";
+          state.toolCalled = false;
+          state.resultLimitExceeded = false;
+          state.replayed = interrupted ? "interrupted" : "prompt";
         }
-        state.text = "";
-        state.toolCalled = false;
-        state.resultLimitExceeded = false;
-        state.replayedPrompt = true;
         return;
       }
       // With no prompt replayed there is no telling whose text this is.
-      if (!state.replayedPrompt || subagentText(message)) return;
+      if (!state.replayed || subagentText(message)) return;
       const chunk = textChunk(message, state.acpSessionId);
       if (chunk !== undefined) appendReply(state, chunk);
       else noteToolCall(state, update);
@@ -547,6 +561,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       acpSessionId: string;
       continuation: string;
       originalRequestId: string | number;
+      promptHash?: string;
     } | undefined {
       const state = armed.get(slot);
       if (!state || state.terminal || state.originalRequestId === undefined) return undefined;
@@ -555,6 +570,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         acpSessionId: state.acpSessionId,
         continuation: state.continuation,
         originalRequestId: state.originalRequestId,
+        ...(state.promptHash ? { promptHash: state.promptHash } : {}),
       };
     },
 

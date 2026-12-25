@@ -219,6 +219,25 @@ describe("finished turn card (#437)", () => {
     expect(states()).not.toContain("Monitoring");
   });
 
+  it("keeps a finished card's action when a tool from the turn ends late (#1445)", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const h = setup();
+    await h.run();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const action = () => h.panels.at(-1)!.fields?.find(field => field.name === "Action")?.value;
+    expect(h.label(h.panels.at(-1)!)).toBe("Done");
+    const finished = action();
+    const writes = h.writes.length;
+
+    await h.emit({ kind: "tool-update", toolCallId: "t1", status: "completed" } as never);
+    await h.emit({ kind: "tool-update", toolCallId: "t1", title: "Monitor the build, still" } as never);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(h.writes).toHaveLength(writes);
+    expect(action()).toBe(finished);
+    expect(action()).not.toBe("Working…");
+  });
+
   it("projects a durable cancellation onto the card that owned the interrupted turn (#576)", async () => {
     const h = setup();
     let release!: () => void;

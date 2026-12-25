@@ -215,12 +215,18 @@ const POSTED_CLOCK_SLACK_MS = 2_000;
 /** Discord renames some uploads, spaces to underscores for one. */
 const plainFileName = (name: string): string => name.replace(/[^A-Za-z0-9.-]/g, "");
 
-/** Discord trims what it stores, and cuts a custom emoji the bot can't use down to `:name:`. */
+/** Discord trims what it stores, and cuts a custom emoji the bot can't use down to `:name:`.
+ *  No pattern over the whole text: a long code block is past what one may hold. */
 function sameContent(stored: string, posted: string): boolean {
-  const pattern = posted.trim().split(/(<a?:\w+:\d+>)/).map((piece, index) => index % 2
-    ? `(?:${piece}|:${piece.split(":")[1]}:)`
-    : piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
-  return new RegExp(`^${pattern}$`).test(stored.trim());
+  const text = stored.trim();
+  let at = 0;
+  // Odd pieces are custom emoji. The two forms start differently, so the first that fits is the only one.
+  return posted.trim().split(/(<a?:\w+:\d+>)/).every((piece, index) => {
+    const forms = index % 2 ? [piece, `:${piece.split(":")[1]}:`] : [piece];
+    const form = forms.find(form => text.startsWith(form, at));
+    at += form?.length ?? 0;
+    return form !== undefined;
+  }) && at === text.length;
 }
 
 function looksPosted(message: Message, posted: PostedForm): boolean {

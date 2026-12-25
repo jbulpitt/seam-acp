@@ -318,3 +318,44 @@ describe("#1461 names and emoji Discord stores differently", () => {
     expect(f.sends()).toBe(1);
   });
 });
+
+describe("#1461 a code block too long for a regular expression", () => {
+  // Over the 32,767 characters a pattern may have; it goes out as a file, so nothing caps it.
+  const body = Array(2_300).fill("const line = 1;").join("\n");
+  const block = `\`\`\`ts\n${body}\n\`\`\``;
+  const snippet = { name: "snippet-1.ts", size: Buffer.byteLength(body) };
+
+  it("sends only the last line when the rest had arrived", async () => {
+    const f = await fixture();
+    f.stream(["Intro.", block, "That is it."]);
+    f.arrived({ content: "Intro." });
+    f.arrived({ files: [snippet] }, 400);
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.sends()).toBe(1);
+    expect(f.history.messages.at(-1)!.content).toBe("That is it.");
+  });
+
+  it("completes delivery when everything had arrived", async () => {
+    const f = await fixture();
+    f.stream(["Intro.", block, "That is it."]);
+    f.arrived({ content: "Intro." });
+    f.arrived({ files: [snippet] }, 400);
+    f.arrived({ content: "That is it." }, 600);
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.sends()).toBe(0);
+  });
+
+  it("sends a code-only reply that never arrived, past a later message of Seam's", async () => {
+    const f = await fixture();
+    f.record({ kind: "message", text: block });
+    f.arrived({ content: "Something said later." });
+
+    expect(await f.recover()).toBe("delivered");
+
+    expect(f.files()).toEqual([[], ["snippet-1.ts"]]);
+  });
+});

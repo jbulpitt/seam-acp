@@ -519,7 +519,7 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     expect(h.store.turnAttempts.get(spec.id)).toMatchObject({ state: "completed", acpSessionId: "acp-replacement" });
   });
 
-  it("reloads a parked isolated ingest job's session and sends the request", async () => {
+  it("sends a parked isolated ingest job's request once, in a fresh session, after sign-in", async () => {
     const h = harness("local", "claude-prompt-auth");
     h.connectHub();
     const spec = { id: "parked-ingest", target: "ingest:fixture", kind: "ingest" as const,
@@ -530,8 +530,9 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
     h.calls.authRequired = false;
     expect(acceptReauthWait(h.store.turnAttempts, spec.id)).not.toBeNull();
     await h.orch.dispatchInjectTurn(spec);
-    expect(h.calls.news).toBe(1);
-    expect(h.calls.loads).toEqual(["acp-replacement"]);
+    // Nothing was done in the first session, so there is no conversation to load.
+    expect(h.calls.news).toBe(2);
+    expect(h.calls.loads).toEqual([]);
     expect(h.calls.prompts).toHaveLength(1);
     expect(h.calls.prompts[0]).toContain(ORIGINAL);
     expect(h.store.turnAttempts.get(spec.id)?.state).toBe("completed");

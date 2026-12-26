@@ -30,7 +30,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { AGY_EXECUTABLE_LABELS, type AdapterRuntimeDescriptor } from "@seam/adapters";
-import { PresetsFileSchema, threadPresetKey } from "../config.js";
+import { PresetsFileSchema, threadPresetKey, presetMaps } from "../config.js";
 import { renderCatalogEvidenceLines } from "./catalog-evidence-render.js";
 import { uniqueBridgeId } from "./bridge-pairing.js";
 import type { Logger } from "../lib/logger.js";
@@ -268,6 +268,11 @@ export interface SessionResetDecision {
   resetReason?: "agent-switch" | "location-switch" | "model-switch" | "fast-mode-switch";
 }
 
+/** Native AGY keeps its conversation key across fresh process spawns. */
+export function keepsConversationAcrossProcesses(agentId: string, harness: string | undefined): boolean {
+  return agentId === "agy" || harness === "agy";
+}
+
 /** Backend reset semantics for cross-thread session control (#129). */
 export function detectSessionReset(input: {
   previousAgentId: string;
@@ -309,6 +314,10 @@ export interface ConfigProposal {
   /** True when applying invalidates the runtime (model/agent/cwd/effort/Tier-C);
    *  the platform restarts the session so the change takes effect (Trap 3). */
   restartsSession: boolean;
+  /** What would be saved, to work out what applying it does. */
+  preview?: { record?: SessionRecord; presets?: ReturnType<typeof presetMaps> };
+  /** The card warns about this before Apply. */
+  startsNewConversation?: boolean;
   apply: (actor: MutationActor) => ConfigApplyResult;
 }
 
@@ -1325,6 +1334,7 @@ export class ConfigMutationService {
       warnings: verification === "unverified"
         ? [...warnings, "Model verification: unverified; the typed id is passed unchanged to the provider."] : warnings,
       restartsSession,
+      preview: { record: { ...record, agentId: nextAgentId, repoPath: nextRepoPath, configJson: this.deps.store.writeConfig(nextCfg) } },
       apply: (actor) => {
         const updated: SessionRecord = {
           ...record,
@@ -1820,6 +1830,7 @@ export class ConfigMutationService {
         ...(verification === "unverified" ? ["Model verification: unverified; the typed id is passed unchanged to the provider."] : []),
       ],
       restartsSession: true,
+      preview: { presets: presetMaps(parsed.data) },
       apply: (actor) => {
         const persisted = this.persistPresetsCandidate({
           file,
@@ -2197,6 +2208,7 @@ export class ConfigMutationService {
       restartsSession: !fields.every((f) =>
         ["detached", "tts", "ttsVoice", "ttsPace", "ttsStyle"].includes(f.label)
       ),
+      preview: { presets: presetMaps(parsed.data) },
       // location changes pin the session to a different host (D2) — restart.
       apply: (actor) => {
         const persisted = this.persistPresetsCandidate({

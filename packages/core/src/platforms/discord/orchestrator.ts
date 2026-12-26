@@ -1356,7 +1356,7 @@ export class Orchestrator {
         // Restarts after a running reply, resetting what `/seam agent` would. It compares with
         // what is saved by then, so a later change is covered too.
         if (record && row.proposal.restartsSession) await this.getRuntimeTransition()
-          .applySavedSelection(record, before, { restart: true, keepSessionOnCwdChange: true });
+          .applySavedSelection(record, before, { restart: true });
         await this.identityEffects.flush(row.sessionId);
         if (row.detail === changeWaits) return;
         const fresh = record?.acpSessionId && !this.store.get(row.sessionId)?.acpSessionId

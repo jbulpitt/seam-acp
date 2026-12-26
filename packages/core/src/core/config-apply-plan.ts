@@ -167,6 +167,11 @@ export class ConfigApplyPlan {
       runtimeTouched: proposal.restartsSession || input.session?.permission !== undefined || input.session?.mode !== undefined,
       rebuild: intent.rebuild,
     });
+    if (proposal.preview && proposal.restartsSession && record.acpSessionId) {
+      const { record: saved = record, presets } = proposal.preview;
+      proposal.startsNewConversation = this.router.startsNewConversation(before, this.router.describeConfig(saved, { presets }));
+    }
+    delete proposal.preview;
     return { ok: true, plan: {
       diff: proposal.fields,
       target: { kind: proposal.tier, id: proposal.scope },

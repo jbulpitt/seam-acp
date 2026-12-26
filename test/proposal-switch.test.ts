@@ -1,5 +1,5 @@
-/** A config proposal that needs a fresh conversation (#1527). */
-import { writeFileSync } from "node:fs";
+/** A config proposal that starts a new conversation (#1527). */
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
@@ -17,15 +17,20 @@ afterEach(async () => {
 });
 
 /** An idle Codex thread on a model of its own, and a person who clicks Apply. */
-async function idleThread() {
+async function idleThread({ inheritsFolder = false } = {}) {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, models: ["new", "other"], otherAgent: true,
     promptGate: true });
   cleanups.push(() => h.close());
   // The fixture agent finishes a turn only once its gate is open.
   await h.releasePrompt();
-  h.store.upsert({ ...h.store.get(h.record.id)!, configJson: JSON.stringify({ model: "new" }) });
+  h.store.upsert({ ...h.store.get(h.record.id)!, configJson: JSON.stringify({ model: "new" }),
+    // A folder of the thread's own outranks a preset's.
+    ...(inheritsFolder ? { repoPath: null } : {}) });
   const presets = path.join(h.root, "presets.json");
   writeFileSync(presets, JSON.stringify({ channels: {}, threads: { [THREAD]: { location: "fixture" } } }));
+
+  const otherFolder = path.join(h.root, "other-folder");
+  mkdirSync(otherFolder);
 
   const posted: string[] = [];
   let card: any;
@@ -57,24 +62,25 @@ async function idleThread() {
   };
   await say("first-message");
 
-  /** Apply the proposal, then send another message. Returns what the agents were sent for it. */
+  /** Apply the proposal, then send another message. Returns the card's warning and what the agents were sent. */
   const approveThenSay = async (change: Record<string, unknown>) => {
     const seen = (await h.requests()).length;
     expect(await orch.proposeConfig(record(), change)).toMatchObject({ ok: true });
+    const warned = card.panel.description.includes("This starts a new conversation.");
     await orch.actionCards.handleProposal({ customId: card.buttons[0].customId, messageId: "proposal-card",
       channel: { platform: "discord", id: THREAD }, userId: "fixture-user", userName: "Fixture", kind: "button",
       replyEphemeral: async () => {}, followUpEphemeral: async () => {}, deferUpdate: async () => {} });
     await say("next-message");
     const sent = (await h.requests()).slice(seen).filter(row => /^session\/(new|load|prompt)$/.test(row.method));
-    return { loaded: sent.filter(row => row.method === "session/load").map(row => row.params.sessionId),
+    return { warned, loaded: sent.filter(row => row.method === "session/load").map(row => row.params.sessionId),
       opened: sent.filter(row => row.method === "session/new").length,
       prompted: sent.filter(row => row.method === "session/prompt").map(row => row.params.sessionId),
       spawn: h.commands.findLast(row => row.method === "spawn")!.params };
   };
-  return { h, posted, record, approveThenSay };
+  return { h, posted, record, approveThenSay, otherFolder };
 }
 
-const fresh = { loaded: [], opened: 1, prompted: ["replacement-conversation"] };
+const fresh = { warned: true, loaded: [], opened: 1, prompted: ["replacement-conversation"] };
 const said = "The next message starts a fresh conversation.";
 
 it.each([
@@ -95,9 +101,16 @@ it.each([
   expect(t.posted.join("\n")).toContain(said);
 }, 60_000);
 
+it.each(["session", "threadPreset"])("a new folder (%s) starts a fresh conversation", async tier => {
+  const t = await idleThread({ inheritsFolder: tier === "threadPreset" });
+  const sent = await t.approveThenSay({ [tier]: { cwd: t.otherFolder } });
+  expect(sent).toMatchObject(fresh);
+  expect(sent.spawn).toMatchObject({ cwd: t.otherFolder });
+}, 60_000);
+
 it("a change that keeps the conversation still loads it", async () => {
   const t = await idleThread();
   const sent = await t.approveThenSay({ session: { role: "proof", mode: "agent" } });
-  expect(sent).toMatchObject({ loaded: [SAVED_SESSION], opened: 0, prompted: [SAVED_SESSION] });
+  expect(sent).toMatchObject({ warned: false, loaded: [SAVED_SESSION], opened: 0, prompted: [SAVED_SESSION] });
   expect(t.posted.join("\n")).not.toContain(said);
 }, 60_000);

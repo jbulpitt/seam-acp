@@ -163,6 +163,19 @@ describe("whoami through the real readers", () => {
     await expect(profile.whoami!()).resolves.toMatchObject({ login: expect.stringContaining("test-user") });
   });
 
+  it.each([
+    ["copilot", copilot, "config.json", (who: string) => signedIn.replaceAll("test-user", who)],
+    ["claude", claude, ".credentials.json", (who: string) => JSON.stringify({ email: `${who}@example.invalid` })],
+  ])("shows the %s account as it is now, not the one it read before", async (_agent, make, file, account) => {
+    const profile = make();
+    write(file, account("first-user"));
+    await expect(profile.whoami!()).resolves.toMatchObject({ login: expect.stringContaining("first-user") });
+    write(file, account("second-user"));
+    await expect(profile.whoami!()).resolves.toMatchObject({ login: expect.stringContaining("second-user") });
+    fs.rmSync(path.join(home, file));
+    await expect(profile.whoami!()).resolves.toBeNull();
+  });
+
   it("says a token host signs in with a token, with no login hint and no value", async () => {
     write(".credentials.json", JSON.stringify({ email: "stored@example.invalid" }));
     vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "not-a-real-token");

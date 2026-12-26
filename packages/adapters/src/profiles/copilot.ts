@@ -584,7 +584,6 @@ export function makeCopilotProfile(opts: {
   const credentialProfile = opts.credentialProfile?.trim() || configDir || "default";
 
   const catalogIdentity = { provider: "github-copilot", credentialProfile };
-  let identityCache: AgentIdentity | null = null;
 
   const probeEnvironment = (): NodeJS.ProcessEnv => {
     const env: NodeJS.ProcessEnv = { ...(opts.environment ?? process.env) };
@@ -698,9 +697,7 @@ export function makeCopilotProfile(opts: {
       });
     },
     async whoami() {
-      // Only a found account is kept: someone can sign in at any time.
-      identityCache ??= await readCopilotIdentity(configDir);
-      return identityCache;
+      return readCopilotIdentity(configDir);
     },
     sessionManager: {
       async listSessions(cwd: string): Promise<SessionSummary[]> {

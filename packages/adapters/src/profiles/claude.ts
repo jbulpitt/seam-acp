@@ -241,7 +241,6 @@ export function makeClaudeProfile(opts: {
   const maxThinkingTokens = opts.maxThinkingTokens;
   const thinkingDisplay = opts.thinkingDisplay;
 
-  let identityCache: AgentIdentity | null = null;
   const catalogModels = opts.staticModels
     ?? [{ modelId: opts.defaultModel, name: opts.defaultModel }];
   const catalogEffort = opts.effort ?? {
@@ -471,9 +470,7 @@ export function makeClaudeProfile(opts: {
       if (env.CLAUDE_CODE_OAUTH_TOKEN && env.CLAUDE_CODE_USE_VERTEX !== "1") {
         throw new Error(`Agent \`${profileId}\` signs in with a token on this host (\`CLAUDE_CODE_OAUTH_TOKEN\` is set).`);
       }
-      // Only a found account is kept: someone can sign in at any time.
-      identityCache ??= await readClaudeIdentity(configDir);
-      return identityCache;
+      return readClaudeIdentity(configDir);
     },
     sessionManager: {
       async listSessions(cwd: string): Promise<SessionSummary[]> {

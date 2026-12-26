@@ -76,15 +76,15 @@ describe("a force-kill while the bridge is away", () => {
     // Hold the kill open so the next start finds the old slot still alive.
     let exited = false;
     const kill = t.h.slots.kill.bind(t.h.slots);
-    vi.spyOn(t.h.slots, "kill").mockImplementationOnce(async slot => {
+    vi.spyOn(t.h.slots, "kill").mockImplementationOnce(async (slot, forceAfterGrace) => {
       await pause(1_500);
-      await kill(slot);
+      await kill(slot, forceAfterGrace);
       exited = true;
     });
     t.h.reconnectController();
     await t.router.getOrStartRuntime(t.h.store.get(t.h.record.id)!);
     expect(exited).toBe(true);
-    expect(t.kills()).toEqual([{ slot: t.slot, type: "kill" }]);
+    expect(t.kills()).toEqual([{ slot: t.slot, type: "kill", forceAfterGrace: true }]);
     await vi.waitFor(async () => {
       const slots = await t.alive();
       expect(slots).toHaveLength(1);

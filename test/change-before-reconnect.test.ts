@@ -1,6 +1,7 @@
 /** Changes saved while a running turn's host is disconnected (#1518, #1537). */
 import { writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { MessageFlags } from "discord.js";
 import { pino } from "pino";
@@ -11,6 +12,7 @@ import { CONFIG_SET_FIELD_NAMES, type ConfigSetRequest } from "../packages/core/
 import { makeCustomId, snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
+import { readSessiondProcessIdentity } from "../packages/bridge/src/sessiond-server.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 
 const THREAD = "111111111111111111";
@@ -26,8 +28,8 @@ afterEach(async () => {
 
 /** A real sessiond slot loses its bridge, with or without a controller restart. */
 async function withDisconnectedHost(work: "message" | "handoff" = "message",
-  controller: "restart" | "live" | "connected" = "restart", heldOpening = false) {
-  const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true,
+  controller: "restart" | "live" | "connected" = "restart", heldOpening = false, agentFixture?: string) {
+  const h = await savedSessionHost({ ...executables, agentFixture, threadRef: THREAD, promptGate: true,
     finalText: "HELD-REPLY", models: ["new"], otherAgent: true });
   cleanups.push(() => h.close());
   cleanups.push(() => h.releasePrompt());
@@ -430,17 +432,21 @@ it.each((["message", "handoff"] as const).flatMap(work =>
   }, 90_000);
 
 it.each(["live", "restart"] as const)("reconnecting after a move reaps the still-running agent (%s controller)", async controller => {
-  const t = await withDisconnectedHost("message", controller);
+  const stubbornAgent = fileURLToPath(new URL("./fixtures/ignore-term-acp-agent.mjs", import.meta.url));
+  const t = await withDisconnectedHost("message", controller, false, stubbornAgent);
   const [{ pid }] = await t.prompted();
+  const owner = readSessiondProcessIdentity(pid)!;
+  cleanups.unshift(() => {
+    if (readSessiondProcessIdentity(pid)?.started === owner.started) process.kill(pid, "SIGKILL");
+  });
   expect(await moves.configure_thread(t)).toMatchObject({ ok: true });
   expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
   expect(await t.alive()).toBe(true);
-  expect(() => process.kill(pid, 0)).not.toThrow();
+  expect(readSessiondProcessIdentity(pid)).toEqual(owner);
 
   const beforeReconnect = t.h.commands.length;
   t.connect();
-  // A live controller sends its held kill as the mux reconnects. The cold
-  // controller still uses the sweep registered on bridge readiness.
+  // A live controller sends its held kill. A fresh controller reads the recorded replacement.
   if (controller === "restart") {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
@@ -450,13 +456,14 @@ it.each(["live", "restart"] as const)("reconnecting after a move reaps the still
       vi.useRealTimers();
     }
   } else {
-    expect(t.h.commands[beforeReconnect]).toEqual({ type: "kill", slot: t.slot });
+    expect(t.h.commands[beforeReconnect]).toEqual({ type: "kill", slot: t.slot, forceAfterGrace: true });
   }
   await vi.waitFor(async () => {
-    expect(await t.alive()).toBe(false);
-    expect(() => process.kill(pid, 0)).toThrow("ESRCH");
-  }, { timeout: 10_000 });
-  expect(t.h.commands).toContainEqual({ type: "kill", slot: t.slot });
+    expect((await t.h.client.listSlots()).health.find(row => row.slot === t.slot))
+      .toMatchObject({ alive: false, signal: "SIGKILL" });
+    expect(readSessiondProcessIdentity(pid)).toBeUndefined();
+  }, { timeout: 12_000 });
+  expect(t.h.commands).toContainEqual({ type: "kill", slot: t.slot, forceAfterGrace: true });
   expect(t.posted.join("\n")).not.toContain("HELD-REPLY");
 }, 60_000);
 

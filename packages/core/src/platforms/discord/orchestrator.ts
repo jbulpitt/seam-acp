@@ -17478,7 +17478,12 @@ export class Orchestrator {
           }
           this.logger.warn({ location, slot: row.slot, cause: "no session record matches this slot's ACP, agent and host identity" },
             "stopping an orphaned slot");
-          mux.sendFrame({ slot: row.slot, type: "kill" });
+          // A replacement committed while this host was away survives the controller.
+          const recovery = row.recovery;
+          const attempt = recovery && this.store.turnAttempts.findByRemoteSlot(location, row.slot,
+            recovery.acpSessionId, recovery.submissionId);
+          const replaced = attempt?.state === "cancelled" && attempt.outcome?.error === OPERATOR_SESSION_REPLACED_REASON;
+          mux.sendFrame({ slot: row.slot, type: "kill", ...(replaced ? { forceAfterGrace: true } : {}) });
         }
         await this.retireReconciledDeadSlots(location, reply.health ?? []);
       })().catch((err) => this.logger.warn({ err, location }, "retained-session reconciliation failed"));

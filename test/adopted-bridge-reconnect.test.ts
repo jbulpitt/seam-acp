@@ -583,7 +583,7 @@ describe("adoption preserves recorded stream delivery", () => {
       await next;
       expect(kills()).toEqual([]);
       await h.reconnect();
-      expect(kills()).toEqual([{ slot: 6, type: "kill" }]);
+      expect(kills()).toEqual([{ slot: 6, type: "kill", forceAfterGrace: true }]);
     });
 
     it("leaves the text to the next re-attach when the controller stops", async () => {

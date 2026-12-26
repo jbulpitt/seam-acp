@@ -771,7 +771,11 @@ export class RuntimeTransition {
       });
     }
 
-    await this.applyWaiting(target);
+    // Only a Claude Fast change can restore a conversation from the hold. Other requests
+    // leave a waiting change alone: applying it can fail them or cancel a parked reply.
+    const restartsForFast = fastModeChanged && fastModeNeedsFreshSession(
+      { descriptor: profile.fastMode, nextFastMode, fastModeChanged });
+    if (restartsForFast) await this.applyWaiting(target);
     const selectionBefore = locationChanged ? this.captureSelection(target, {
       platform: target.platform, id: target.channelRef, ...(target.parentRef ? { parentId: target.parentRef } : {}),
     }, before, "agent") : undefined;
@@ -946,7 +950,14 @@ export class RuntimeTransition {
       }
     } catch (error) {
       if (cutByRestart()) return savedForRestart();
-      throw putBack(error, ["model", "effort", "fastMode"]);
+      const failure = putBack(error, ["model", "effort", "fastMode"]);
+      // With no conversation to put back, Fast would stay on and bill the next message.
+      const saved = this.deps.store.get(target.id) ?? target;
+      if (restartsForFast && nextFastMode && this.deps.router.describeConfig(saved).fastMode.value) {
+        const off = this.applyTargetIdentity(saved, { fastMode: false }, actor);
+        if (!off.ok && failure instanceof Error) failure.message += `; Fast could not be turned off: ${off.error}`;
+      }
+      throw failure;
     }
 
     if (replacedMissing) warnings.push(missingNotice);

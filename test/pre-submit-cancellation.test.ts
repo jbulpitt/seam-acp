@@ -10,7 +10,7 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-type Boundary = "lookup" | "acknowledged arm" | "durable bind" | "RPC evidence";
+type Boundary = "exit check" | "lookup" | "acknowledged arm" | "durable bind" | "RPC evidence";
 async function paused(boundary: Boundary) {
   vi.useFakeTimers();
   const h = recoveryArmFixture({ fail: "refused" });
@@ -21,9 +21,11 @@ async function paused(boundary: Boundary) {
   const detach = vi.fn(), kill = vi.fn();
   Object.assign(h.child, { detach, kill });
   const send = h.sendCmd.getMockImplementation()!;
+  let listed = 0;
   h.sendCmd.mockImplementation(async (action, payload) => {
     const reply = await send(action, payload);
-    if ((boundary === "lookup" && action === "listSlots")
+    // The first list asks whether the refused slot's agent exited; the next one is the retry's lookup.
+    if ((action === "listSlots" && ++listed === (boundary === "exit check" ? 1 : boundary === "lookup" ? 2 : 0))
       || (boundary === "acknowledged arm" && action === "armRung1Recovery")) await hold();
     return reply;
   });
@@ -59,7 +61,7 @@ describe("pre-submit cancellation across reattachment", () => {
     expect(finalReceipt(h)).toMatchObject({ phase: "intent", outcome: "not_sent" });
   });
 
-  it.each<Boundary>(["lookup", "acknowledged arm", "durable bind", "RPC evidence"])(
+  it.each<Boundary>(["exit check", "lookup", "acknowledged arm", "durable bind", "RPC evidence"])(
     "never submits after user cancellation while %s is pending", async boundary => {
       const h = await paused(boundary);
       await h.runtime.cancel();
@@ -79,16 +81,17 @@ describe("pre-submit cancellation across reattachment", () => {
       const submissionId = finalReceipt(h).id;
       expect(h.sendCmd.mock.calls.filter(([action]) => action === "disarmRung1Recovery")
         .every(([, payload]) => payload.slot === h.slot && payload.submissionId === submissionId)).toBe(true);
-      if (boundary === "lookup") expect(h.sendCmd.mock.calls.filter(([action]) => action === "armRung1Recovery")).toHaveLength(1);
+      if (boundary === "exit check" || boundary === "lookup") expect(h.sendCmd.mock.calls.filter(([action]) => action === "armRung1Recovery")).toHaveLength(1);
       expect((h.runtime as any).justResumed).toBe(true);
       expect(h.runtime.getSlot()).toBe(h.slot);
       expect(h.runtime.busy).toBe(false);
       expect(h.detach).not.toHaveBeenCalled();
       expect(h.kill).not.toHaveBeenCalled();
-      expect(h.evidence.filter(event => event.kind === "recovery").map(event => event.message).join("\n")).toContain(h.refusal.message);
+      // The refusal is reported when its retry is scheduled, which a stop during the exit check comes before.
+      if (boundary !== "exit check") expect(h.evidence.filter(event => event.kind === "recovery").map(event => event.message).join("\n")).toContain(h.refusal.message);
     });
 
-  it.each<Boundary>(["lookup", "acknowledged arm", "durable bind", "RPC evidence"])(
+  it.each<Boundary>(["exit check", "lookup", "acknowledged arm", "durable bind", "RPC evidence"])(
     "detach during %s retains the child owner without sending cancellation", async boundary => {
       const h = await paused(boundary);
       const owner = h.owner.snapshot(h.slot);

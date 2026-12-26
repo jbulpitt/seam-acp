@@ -214,7 +214,6 @@ export class PresetRepository {
         disableThreadPrefix:
           p.disableThreadPrefix === null ? null : p.disableThreadPrefix ? 1 : 0,
         permission: p.permission,
-        toolsJson,
         instructions: p.instructions,
         statusCardStyle: p.statusCardStyle ?? null,
         createdBy: p.createdBy,

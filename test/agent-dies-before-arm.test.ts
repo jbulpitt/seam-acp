@@ -401,8 +401,11 @@ describe("an isolated dispatch whose old run is still shutting down when it is l
     expect(said()).not.toContain("could not continue on its own");
   }, 120_000);
 
-  it("stays cancelled when cancelled during the wait", async () => {
+  // `running` is cancelled from the ledger row. A run lost before its session was bound still reads
+  // `dispatched`, and only the wait itself makes it cancellable.
+  it.each(["running", "dispatched"] as const)("stays cancelled when cancelled during the wait (row %s)", async status => {
     const { t, id, finishTeardown } = await lostDuringTeardown();
+    t.h.store.updateDelegationStatus(id, status);
     expect(await t.orch.cancelTurnManually(id)).toContain("Cancelled");
     finishTeardown();
     await new Promise(resolve => setTimeout(resolve, 2_000));

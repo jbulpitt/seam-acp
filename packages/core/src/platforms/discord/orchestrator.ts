@@ -17289,7 +17289,9 @@ export class Orchestrator {
     this.lostDispatches.add(attempt.id);
     const message = await this.resumeTurnManually(attempt.id, queueFence, true);
     this.logger.info({ attempt: attempt.id, message }, "lost remote turn continuation requested");
-    if (/^(Cannot resume|No interrupted)/.test(message) && attempt.spec?.target) {
+    // A cancel or another continuation may have taken it while the request was in flight.
+    if (/^(Cannot resume|No interrupted)/.test(message) && attempt.spec?.target
+      && this.store.turnAttempts.get(attempt.id)?.state === "suspended") {
       await this.postResumeNotice(attempt.spec.target,
         `⚠️ An interrupted turn could not continue on its own: ${message}`);
     }

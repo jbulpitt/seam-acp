@@ -1,6 +1,7 @@
 import { REPLACED_BY_NEWER_MESSAGE_REASON, type TurnAttempt } from "./dispatch/attempt-store.js";
 import type { TurnState } from "./types.js";
 import { deliveredReports, isStatelessHandoffWorker } from "./dispatch/types.js";
+import { redactedError } from "./service-status/thread-error.js";
 
 export interface AttemptCardProjection {
   state: TurnState;
@@ -10,7 +11,7 @@ export interface AttemptCardProjection {
 const ACTION_MAX = 120;
 
 function action(prefix: string, detail?: string): string {
-  const clean = detail?.replace(/\s+/g, " ").trim();
+  const clean = detail && redactedError(detail).replace(/\s+/g, " ").trim();
   const rendered = clean ? `${prefix} — ${clean}` : prefix;
   return rendered.length <= ACTION_MAX ? rendered : `${rendered.slice(0, ACTION_MAX - 1)}…`;
 }

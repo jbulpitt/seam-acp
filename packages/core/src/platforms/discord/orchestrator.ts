@@ -29,7 +29,8 @@ import {
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
-import { sanitizeErrorMessage } from "../../core/service-status/http.js";
+import { redactSecrets } from "../../core/service-status/http.js";
+import { threadErrorDetail, threadErrorText } from "../../core/service-status/thread-error.js";
 import { BootAcquisitionExhaustedError, DispatchAcquisitionPhase, isRetryableBootAcquisitionError, bootRecoveryBackoff, bootErrorClassification } from "../../core/dispatch/acquisition-phase.js";
 import { BridgeUnreachableError, PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
 import { compareExecutionIdentity, executionIdentity, onlySelectionChanged, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
@@ -631,13 +632,13 @@ const RETAINED_WITHOUT_REASON =
 /** The thread's notice for a failed turn: the provider's own words, and what to do if it is too long. */
 export function turnFailedMessage(err: unknown, platform: string): string {
   const message = err instanceof Error ? err.message : String(err);
-  // Discord suppresses pings when sending; Google Chat would act on `<users/all>`.
-  const detail = sanitizeErrorMessage(message).replace(/<(?=users\/)/g, "‹");
-  const tooLong = readErrorClassification(err)?.errorKind === "context_length" || /prompt is too long/i.test(message);
-  const next = !tooLong ? "" : platform === "google-chat"
-    ? "\nThis conversation is too long for the model. `/new` starts a fresh one."
-    : "\nThis conversation is too long for the model. `/seam config reset` starts this thread over without its history.";
-  return `The turn failed before its response was delivered. ${detail}${next}`;
+  return `The turn failed before its response was delivered. ${
+    threadErrorText(message, platform, readErrorClassification(err)?.errorKind)}`;
+}
+
+/** What a dispatch's thread shows for its error. Only a live thread can be reset. */
+function dispatchErrorText(spec: DispatchSpec, platform: string, error: string, errorKind?: string): string {
+  return spec.session === "live" ? threadErrorText(error, platform, errorKind) : threadErrorDetail(error);
 }
 
 /** Stable bounded HTTP-facing failure text; never retain an Error/cause chain. */
@@ -11523,7 +11524,7 @@ export class Orchestrator {
             const finalCard = await this.publishStatelessHandoffCard(target, spec, panelRef, header, startedAt, result!);
             if (finalCard) await this.deliverReplyAudio(spec.id, target, finalCard);
           } else {
-            await this.postDispatchOutput(target, spec, result!.text, result!.error);
+            await this.postDispatchOutput(target, spec, result!.text, result!.error, result!.cause);
           }
         }
       ).then(
@@ -11543,7 +11544,7 @@ export class Orchestrator {
         const finalAction = result.timedOut
           ? `Timed out after ${this.config.TURN_TIMEOUT_SECONDS}s`
           : result.error
-            ? result.error.slice(0, 200)
+            ? threadErrorDetail(result.error, 200)
             : outputPresentation.status === "failed"
               ? `Output delivery failed; turn completed: ${String(outputPresentation.err).slice(0, 200)}`
               : deliveredReports(batched ?? spec, result.stopReason) ?? (result.stopReason || "Completed");
@@ -12084,7 +12085,7 @@ export class Orchestrator {
       if (!outcomeOwned) lifecycle?.onOutcome(result);
       if (!result) throw new Error("ingest: injectTurn returned no result");
       if (outputTo) {
-        await this.postDispatchOutput(outputTo, spec, result.text, result.error).catch((err) =>
+        await this.postDispatchOutput(outputTo, spec, result.text, result.error, result.cause).catch((err) =>
           this.logger.warn({ err, dispatch: spec.id }, "ingest: notify post failed")
         );
       }
@@ -12363,7 +12364,7 @@ export class Orchestrator {
     if (!returnTo || spec.reportBack === false || (returnTo === spec.target && spec.returnToPlatform === spec.targetPlatform)) return;
     const correlation = spec.correlationId ?? spec.id;
     const body = error
-      ? `The worker did not complete cleanly: ${error}\n\n--- partial output ---\n${output}`
+      ? `The worker did not complete cleanly: ${redactSecrets(error)}\n\n--- partial output ---\n${output}`
       : output;
     const wrapped = [
       `<seam-report-back correlation="${correlation}" ${spec.targetPlatform === "google-chat" ? "from-space" : "from-thread"}="${spec.targetPlatform === "google-chat" ? spaceTarget(spec.target) : spec.target}">`,
@@ -12658,7 +12659,7 @@ export class Orchestrator {
     }
 
     const body = error
-      ? `The chain broke at a hop: ${error}\n\n--- partial output ---\n${output}`
+      ? `The chain broke at a hop: ${redactSecrets(error)}\n\n--- partial output ---\n${output}`
       : output;
     await this.enqueueChainDelivery(plan.originRef, chainId, body, plan.dispatchId, spec.restricted);
     this.store.completeChain(chainId, error ? "failed" : "completed");
@@ -12719,13 +12720,14 @@ export class Orchestrator {
     channel: ChannelRef,
     spec: DispatchSpec,
     text: string,
-    error?: string
+    error?: string,
+    cause?: unknown,
   ): Promise<void> {
     if (!error && this.preparedReplyAudio(spec.id)) {
       await this.sendTerminalAttemptDelivery(spec.id, channel, { kind: "message", text });
       return;
     }
-    if (error) await this.postDispatchProse(channel, spec, "", error);
+    if (error) await this.postDispatchProse(channel, spec, "", error, readErrorClassification(cause)?.errorKind);
     await this.renderCapturedAgentText(channel, text,
       (prose) => prose.trim() || !error
         ? this.postDispatchProse(channel, spec, prose) : Promise.resolve(), spec);
@@ -12735,7 +12737,8 @@ export class Orchestrator {
     channel: ChannelRef,
     spec: DispatchSpec,
     text: string,
-    error?: string
+    error?: string,
+    errorKind?: string,
   ): Promise<void> {
     const label = spec.correlationId ? `${spec.id} · ${spec.correlationId}` : spec.id;
     const style = this.config.SEAM_DISPATCH_OUTPUT_STYLE ?? "messages";
@@ -12744,7 +12747,7 @@ export class Orchestrator {
         // Default: traditional plain assistant messages — like talking to the
         // bot directly. Errors stay a short visible plain line, not a big embed.
         if (error) {
-          await this.adapter.sendMessage(channel, `❌ ${error.slice(0, 1500)}`);
+          await this.adapter.sendMessage(channel, `❌ ${dispatchErrorText(spec, channel.platform, error, errorKind)}`);
         }
         const body = text.trim();
         if (!body) {
@@ -12766,7 +12769,7 @@ export class Orchestrator {
         await this.sendResultCard(
           channel,
           "📨 Dispatch failed",
-          `❌ ${error.slice(0, 1500)}`,
+          `❌ ${dispatchErrorText(spec, channel.platform, error, errorKind)}`,
           0xe74c3c
         );
       }
@@ -13203,7 +13206,8 @@ export class Orchestrator {
     // own visible plain line — same UX the quiet postDispatchOutput path gives.
     if (result.error) {
       try {
-        await this.adapter.sendMessage(target, `❌ ${result.error.slice(0, 1500)}`);
+        await this.adapter.sendMessage(target, `❌ ${dispatchErrorText(spec, target.platform, result.error,
+          readErrorClassification(result.cause)?.errorKind)}`);
       } catch (err) {
         this.logger.warn({ err, dispatch: spec.id }, "dispatch: stream error line failed");
       }
@@ -13400,7 +13404,8 @@ export class Orchestrator {
     result: InjectTurnResult
   ): Promise<void> {
     const body = (result.text ?? "").trim();
-    if (result.error) streamState.error = result.error;
+    if (result.error) streamState.error = dispatchErrorText(spec, target.platform, result.error,
+      readErrorClassification(result.cause)?.errorKind);
     streamState.fullText = body;
     const label = spec.correlationId ? `${spec.id} · ${spec.correlationId}` : spec.id;
 
@@ -13435,7 +13440,8 @@ export class Orchestrator {
       text,
       done: true,
       elapsedMs: Date.now() - startedAt,
-      ...(result.error ? { error: result.error } : {}),
+      ...(result.error ? { error: dispatchErrorText(spec, target.platform, result.error,
+        readErrorClassification(result.cause)?.errorKind) } : {}),
       rollingMaxChars: DISPATCH_CARD_WINDOW_CHARS,
     });
     try {
@@ -16892,7 +16898,7 @@ export class Orchestrator {
       if (adoptedRenderer) {
         const texts = [...adoptedChunks];
         if (failed) {
-          const text = `❌ ${error}`;
+          const text = `❌ ${dispatchErrorText(current.spec, target.platform, error!, result.errorKind)}`;
           this.store.turnAttempts.prepareStreamDelivery(current,
             this.deliveryForChannel(target, current.source === "inbound" ? current.id.slice("inbound-".length) : undefined).channel.id, text);
           texts.push(text);
@@ -17177,7 +17183,8 @@ export class Orchestrator {
       const target: ChannelRef = { platform: this.platformForAttempt(prior), id: prior.spec.target };
       const output = outcome.output ?? "";
       const body = outcome.status === "failed"
-        ? `❌ ${outcome.error ?? "remote recovery failed"}${output.trim() ? `\n\n${output}` : ""}`
+        ? `❌ ${dispatchErrorText(prior.spec, target.platform, outcome.error ?? "remote recovery failed")}${
+          output.trim() ? `\n\n${output}` : ""}`
         : (output.trim() || "✅ Done — no output.");
       try {
         if (delivery !== null) {

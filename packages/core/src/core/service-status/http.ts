@@ -14,15 +14,20 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 
 export const REDACTED = "[redacted]";
 
-/** Strip secrets and bound the length of any operator-visible message. */
-export function sanitizeErrorMessage(message: string, maxLength = 300): string {
+/** Strip secrets and nothing else. */
+export function redactSecrets(message: string): string {
   let clean = message;
   for (const pattern of SECRET_PATTERNS) {
     clean = clean.replace(pattern, (match, prefix?: string) =>
       typeof prefix === "string" ? `${prefix}${REDACTED}` : REDACTED
     );
   }
-  clean = clean.replace(/\s+/g, " ").trim();
+  return clean;
+}
+
+/** Strip secrets and bound the length of any operator-visible message. */
+export function sanitizeErrorMessage(message: string, maxLength = 300): string {
+  const clean = redactSecrets(message).replace(/\s+/g, " ").trim();
   return clean.length > maxLength ? `${clean.slice(0, maxLength - 1)}…` : clean;
 }
 

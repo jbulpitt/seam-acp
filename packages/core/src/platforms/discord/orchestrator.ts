@@ -1344,9 +1344,13 @@ export class Orchestrator {
         return { auditId: result.auditId, message: result.message };
       },
       afterApply: async row => {
-        if (row.proposal.restartsSession) await this.getRuntimeTransition().retire(row.sessionId);
+        // As other saved settings do, the restart waits for a running reply.
+        if (row.proposal.restartsSession) await this.router.transitionWhenIdle(row.sessionId,
+          () => this.getRuntimeTransition().retire(row.sessionId), { reload: true });
         await this.identityEffects.flush(row.sessionId);
-        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}`);
+        const waits = this.router.hasPendingRuntimeTransition(row.sessionId)
+          ? " The restart waits for the current reply to finish." : "";
+        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}${waits}`);
       },
     });
     this.store.turnAttempts.onSettled(id => {

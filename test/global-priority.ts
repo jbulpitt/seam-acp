@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
 import type { TestProject } from "vitest/node";
 
 declare module "vitest" {
@@ -32,9 +33,14 @@ export default async function setup(project: TestProject) {
   } catch {
     // Priority is an optimisation, never a test precondition.
   }
-  // Some fire-and-forget fixture writes finish after the file's own hooks.
-  // Remove this run's directory again after the workers are gone.
   const directory = await mkdtemp(path.join(os.tmpdir(), "seam-vitest-"));
   project.provide("temporaryFiles", directory);
-  return () => rm(directory, { recursive: true, force: true });
+  const cleanup = () => rmSync(directory, { recursive: true, force: true });
+  // Vitest exits immediately on interrupt, skipping global teardown.
+  process.once("exit", cleanup);
+  return () => {
+    // Include files recreated after per-file teardown.
+    cleanup();
+    process.off("exit", cleanup);
+  };
 }

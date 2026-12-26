@@ -405,23 +405,58 @@ it.each((["message", "handoff"] as const).flatMap(work =>
     expect(t.posted.join("\n")).not.toContain("HELD-REPLY");
   }, 90_000);
 
-it.each(["message", "handoff"] as const)("a brief drop and a same-host change keep a running %s", async work => {
-  const t = await withDisconnectedHost(work, "live");
-  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
-  expect(await paths.configure_thread(t, { model: "new" })).toMatchObject({
-    ok: true, resetPending: true, warnings: expect.arrayContaining([expect.stringContaining("`fixture` is offline")]),
-  });
-  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
-  expect(t.record().acpSessionId).toBe(SAVED_SESSION);
+it.each(["live", "restart"] as const)("reconnecting after a move reaps the still-running agent (%s controller)", async controller => {
+  const t = await withDisconnectedHost("message", controller);
+  const [{ pid }] = await t.prompted();
+  expect(await moves.configure_thread(t)).toMatchObject({ ok: true });
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+  expect(await t.alive()).toBe(true);
+  expect(() => process.kill(pid, 0)).not.toThrow();
 
   t.connect();
-  expect(t.router.getRuntime(t.h.record.id)?.getSlot()).toBe(t.slot);
-  await t.h.releasePrompt();
-  await t.completed(t.attemptId);
-  await vi.waitFor(() => expect(t.posted.join("\n")).toContain("HELD-REPLY"), { timeout: 10_000 });
+  // The controller runs this sweep on bridge readiness.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    t.orch.sweepUnownedSlots("fixture");
+    await vi.advanceTimersByTimeAsync(90_000);
+  } finally {
+    vi.useRealTimers();
+  }
+  await vi.waitFor(async () => {
+    expect(await t.alive()).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow("ESRCH");
+  }, { timeout: 10_000 });
+  expect(t.h.commands).toContainEqual({ type: "kill", slot: t.slot });
+  expect(t.posted.join("\n")).not.toContain("HELD-REPLY");
+}, 60_000);
 
-  await t.orch.submitUserMessage(t.message("1537-same-host", "NEXT-WORK"));
-  await t.completed("inbound-1537-same-host");
-  expect(t.h.commands.findLast(row => row.method === "spawn")?.params).toMatchObject({ model: "new" });
-  expect(await t.onOther()).toEqual([]);
-}, 90_000);
+it.each((["message", "handoff"] as const).flatMap(work =>
+  [false, true].map(change => ({ work, change }))))(
+  "a brief drop preserves a running $work (same-host change: $change)", async ({ work, change }) => {
+    const t = await withDisconnectedHost(work, "live");
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
+    if (change) {
+      expect(await paths.configure_thread(t, { model: "new" })).toMatchObject({
+        ok: true, resetPending: true, warnings: expect.arrayContaining([expect.stringContaining("`fixture` is offline")]),
+      });
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+    }
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
+    expect(t.record().acpSessionId).toBe(SAVED_SESSION);
+
+    t.connect();
+    expect(t.router.getRuntime(t.h.record.id)?.getSlot()).toBe(t.slot);
+    await t.h.releasePrompt();
+    await t.completed(t.attemptId);
+    await vi.waitFor(() => expect(t.posted.join("\n")).toContain("HELD-REPLY"), { timeout: 10_000 });
+    expect(await t.prompted()).toHaveLength(1);
+    expect(t.h.commands.filter(row => row.type === "kill" && row.slot === t.slot)).toEqual([]);
+
+    if (change) {
+      await t.orch.submitUserMessage(t.message("1537-same-host", "NEXT-WORK"));
+      await t.completed("inbound-1537-same-host");
+      expect(t.h.commands.findLast(row => row.method === "spawn")?.params).toMatchObject({ model: "new" });
+    }
+    expect(await t.onOther()).toEqual([]);
+  }, 90_000);

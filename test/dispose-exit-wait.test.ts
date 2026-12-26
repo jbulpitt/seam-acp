@@ -51,19 +51,21 @@ describe("disposing a bridge-hosted runtime", () => {
     const { h, runtime, child } = await running({ agentFixture: ignoreTermAgent });
     const pidFile = path.join(h.root, "agent.pids");
     const pid = Number((await fs.readFile(pidFile, "utf8")).trim());
+    const owner = readSessiondProcessIdentity(pid);
     try {
       const started = Date.now();
       const outcome = await runtime.disposeWithOutcome();
+      const stopMs = Date.now() - started;
       const replacement = await h.makeRouter().getOrStartRuntime(h.record);
       const rows = (await h.client.listSlots()).health;
       expect(await fs.readFile(pidFile + ".term", "utf8")).toContain(String(pid));
       expect({ oldAlive: rows.find(row => row.slot === child.slot)?.alive, reattached: replacement.getSlot() === child.slot })
         .toEqual({ oldAlive: false, reattached: false });
       expect(outcome).toBe("sigkill");
-      expect(Date.now() - started).toBeLessThan(12_000);
+      expect(stopMs).toBeLessThan(12_000);
       expect(readSessiondProcessIdentity(pid)).toBeUndefined();
     } finally {
-      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+      if (owner && readSessiondProcessIdentity(pid)?.started === owner.started) process.kill(pid, "SIGKILL");
     }
   }, 25_000);
 

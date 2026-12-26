@@ -173,8 +173,8 @@ export interface ThreadSessionControlDeps {
     compareAndSwapAcpSession: SessionStore["compareAndSwapAcpSession"];
   };
   router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
-    "applySavedRuntimeSelection" | "hasPendingRuntimeTransition" | "holdRuntimeTransition" | "planRuntimeSpawn" |
-    "bindRecordLocation"> & {
+    "applySavedRuntimeSelection" | "reattachBusy" | "hasPendingRuntimeTransition" | "holdRuntimeTransition" | "planRuntimeSpawn" |
+    "bindRecordLocation" | "detaching"> & {
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
@@ -224,6 +224,9 @@ export interface RuntimeSettingsDeps {
 }
 
 
+const SAVED_FOR_RESTART =
+  "Saved. The controller is restarting, so the agent gets this before its next message.";
+
 /**
  * Immediate session control behind seam-MCP's same-channel addressing gate.
  * The mutation engine receives only the already-resolved target record, so its
@@ -244,17 +247,26 @@ export class RuntimeTransition {
   }
 
   async applyPermissionMode(record: SessionRecord): Promise<void> {
-    await this.settings!.router.applyPermissionMode(record);
+    await this.unlessRestarting(this.settings!.router.applyPermissionMode(record));
+  }
+
+  /** A write cut off by this controller's shutdown is no refusal: the change stays saved
+   * and goes to the re-attached agent before its next prompt. */
+  private async unlessRestarting(write: Promise<void>): Promise<void> {
+    try { await write; }
+    catch (error) { if (!this.deps.router.detaching) throw error; }
   }
 
   /** Revert a failed live Fast change without discarding the conversation. */
   async applyLiveFastMode(record: SessionRecord, requested: boolean, previous: boolean, actor: MutationActor,
     runtime?: SessionControlRuntime): Promise<void> {
+    if (this.deps.router.detaching) return;
     let live = runtime;
     try {
       live ??= await this.deps.router.getOrStartRuntime(record);
       await live.setFastMode!(requested);
     } catch (error) {
+      if (this.deps.router.detaching) return;
       let rollbackError: string | undefined;
       // A session that was never reached has nothing to put back.
       try { await live?.setFastMode!(previous); }
@@ -278,10 +290,10 @@ export class RuntimeTransition {
   async applySavedSelection(record: SessionRecord, before: ConfigDescription, opts?: { reload?: boolean; keepSessionOnCwdChange?: boolean }): Promise<void> {
     // D10: Save never aborts a live turn. Transition before its next acquisition.
     const cwdChanged = before.cwd.value !== this.router.describeConfig(record).cwd.value;
-    await this.router.transitionWhenIdle(record.id, keepSessionOnCwdChange =>
+    await this.unlessRestarting(this.router.transitionWhenIdle(record.id, keepSessionOnCwdChange =>
       this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before, keepSessionOnCwdChange),
       { ...opts, cwdChanged }
-    );
+    ));
   }
 
   /** Reload commits join the existing transition queue before the next turn. */
@@ -300,6 +312,8 @@ export class RuntimeTransition {
       agent: selection.agent, model: selection.model, effort: selection.effort || null,
     }, actor);
     if (!applied.ok) throw new Error(applied.error);
+    // While the thread still names the old conversation, so its running turn is found.
+    await this.router.reattachBusy?.(target.id);
     const current = this.deps.store.get(target.id) ?? target;
     this.deps.store.upsert({ ...current, acpSessionId: selection.acpSessionId, updatedUtc: new Date().toISOString() }, {
       source: "RuntimeTransition.adoptMigratedSession", cause: "attach migrated provider session",
@@ -308,7 +322,8 @@ export class RuntimeTransition {
     const migrated = this.deps.router.describeConfig(target);
     // D10: retire the source only after its prompt; load the seeded target next.
     await this.router.transitionWhenIdle(target.id, async keepSessionOnCwdChange => {
-      await this.retire(target.id, { clearAcpSession: false, clearStartFailure: true });
+      await this.retire(target.id, { clearAcpSession: false, clearStartFailure: true,
+        outgoingSessionId: current.acpSessionId });
       await this.router.applySavedRuntimeSelection(this.deps.store.get(target.id) ?? target, migrated, keepSessionOnCwdChange);
     }, { replacePending: true });
     await this.deps.identityCommitted?.(target.id);
@@ -793,7 +808,8 @@ export class RuntimeTransition {
     }
     held.saved();
     const currentSelection = this.deps.store.get(target.id) ?? target;
-    if (this.router.getRuntime(target.id)?.busy && (
+    const running = await this.router.reattachBusy?.(target.id);
+    if ((running || this.router.getRuntime(target.id)?.busy) && (
       reset.sessionReset ||
       (modelChanged && (catalogModel?.applicationMode ?? "reload") === "reload") ||
       (plannedChanges.effort.changed && (!catalogModel || effortMechanism === "meta" ||
@@ -810,7 +826,7 @@ export class RuntimeTransition {
     const cwdChanged = before.cwd.value !== this.deps.router.describeConfig(currentSelection).cwd.value;
     if (input.cwd !== undefined && !agentChanged && !locationChanged && !fastModeChanged
       && (cwdChanged || (!modelChanged && !plannedChanges.effort.changed))) {
-      const wasBusy = this.router.getRuntime(target.id)?.busy === true;
+      const wasBusy = running === true || this.router.getRuntime(target.id)?.busy === true;
       await this.applySavedSelection(currentSelection, before);
       const current = this.deps.store.get(target.id) ?? currentSelection;
       const sessionReset = cwdChanged && Boolean(target.acpSessionId) && !current.acpSessionId;
@@ -876,6 +892,17 @@ export class RuntimeTransition {
       if (unsaved && error instanceof Error) error.message += unsaved;
       return error;
     };
+    // Cut off by our own shutdown, the change stays saved. One that replaces the
+    // conversation is still put back, so the conversation is not lost.
+    const cutByRestart = () => this.deps.router.detaching && !reset.sessionReset;
+    const savedForRestart = async () => {
+      const current = this.deps.store.get(target.id) ?? target;
+      const threadIdentityUpdated = await this.applyNaming(current);
+      const applied = identityFromDescription(this.deps.router.describeConfig(current));
+      return withBinding({ ok: true as const, verification: selection.verification,
+        applied, changes: diffIdentity(beforeIdentity, applied), sessionReset: false,
+        runtimeReloaded: false, threadIdentityUpdated, warnings: [...warnings, SAVED_FOR_RESTART] });
+    };
 
     try {
       if (reset.sessionReset) {
@@ -916,6 +943,7 @@ export class RuntimeTransition {
         }
       }
     } catch (error) {
+      if (cutByRestart()) return savedForRestart();
       throw putBack(error, ["model", "effort", "fastMode"]);
     }
 
@@ -932,6 +960,7 @@ export class RuntimeTransition {
           + restoreUnsent(["effort", "fastMode"]) };
       }
       if (nextFastMode) warnings.push(fastModeCostWarning(profile.fastMode));
+      if (cutByRestart()) return savedForRestart();
     }
 
     // Config-option agents may advertise a model-dependent subset. Validate
@@ -952,11 +981,14 @@ export class RuntimeTransition {
       if (!rawEffort || !liveValues.length || liveValues.includes(rawEffort)) {
         if (!reset.sessionReset || plannedChanges.effort.changed) {
           if (rawEffort) {
-            await runtime.setConfigOption(configId, rawEffort).catch((error: Error) => {
+            try {
+              await runtime.setConfigOption(configId, rawEffort);
+            } catch (error) {
+              if (cutByRestart()) return savedForRestart();
               // A fresh session already runs the saved model, so only a live one is put back.
               if (!reset.sessionReset) putBack(error, ["effort"]);
-              return rethrow(error);
-            });
+              rethrow(error as Error);
+            }
           }
         }
       } else {

@@ -86,6 +86,7 @@ const profiles = ["claude", "codex", "ollama-cloud", "copilot", "agy", "native-a
     : { mechanism: "meta", levels: ["low", "high"] },
   ...(id === "agy" || id === "native-agy" ? { harness: "agy" } : {}),
   ...(id === "codex" ? { fastMode: { configId: "fast-mode", onValue: "on", offValue: "off", applicationMode: "live" } } : {}),
+  ...(id === "claude" ? { fastMode: { configId: "fast", onValue: "on", offValue: "off" } } : {}),
 })) as unknown as AgentAdapter[];
 let dir: string;
 let store: SessionStore;

@@ -5856,8 +5856,6 @@ export class Orchestrator {
           return this.cmdMode(interaction);
         case "repo":
           return this.cmdRepo(interaction);
-        case "tools":
-          return this.cmdTools(interaction);
         case "approve":
           return this.cmdApprove(interaction);
         case "reset":
@@ -19993,26 +19991,6 @@ export class Orchestrator {
       load: async () => (await import("../../plugins/session-browser/index.js")).sessionBrowserPlugin(facade) }]);
   }
 
-  private async cmdTools(i: ChatInputCommandInteraction): Promise<void> {
-    const record = this.recordFromInteraction(i);
-    if (!record) {
-      await replyToInteraction(i, { content: "Use inside a thread.", flags: MessageFlags.Ephemeral });
-      return;
-    }
-    const action = i.options.getString("action", true);
-    const list = parseCsv(i.options.getString("list") ?? "");
-    const cfg = this.store.readConfig(record);
-    if (action === "allow") cfg.availableTools = list;
-    else if (action === "exclude") cfg.excludedTools = list;
-    this.persistConfig(record, cfg);
-    await this.router.invalidate(record.id);
-    await this.identityEffects.flush(record.id);
-    await replyToInteraction(i, {
-      content: `Tool ${action} list: ${list.length === 0 ? "(cleared)" : "`" + list.join(", ") + "`"}. Next turn starts a fresh runtime.`,
-      flags: MessageFlags.Ephemeral,
-    });
-  }
-
   /** Rebuild this thread from Discord after a successful `/seam config set`. */
   private async configSetRebuildNote(record: SessionRecord, channel: ChannelRef): Promise<string> {
     try {
@@ -23311,13 +23289,6 @@ async function raceWithTimeout<T>(
       return typeof at === "number" && Number.isFinite(at) ? Math.max(started, at) : started;
     },
   });
-}
-
-function parseCsv(s: string): string[] {
-  return s
-    .split(",")
-    .map((x) => x.trim())
-    .filter((x) => x.length > 0);
 }
 
 function voiceConsoleEmbed(panel: VoiceConsolePanelSpec): EmbedBuilder {

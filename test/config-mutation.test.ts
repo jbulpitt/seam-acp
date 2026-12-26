@@ -409,7 +409,7 @@ describe("preset mutation (Tier B)", () => {
     expect(store.listConfigMutations()[0]!.afterJson).toContain("Be terse and adversarial.");
   });
 
-  it("sets repoPath and tool filters on a preset, and clears them with empty values", () => {
+  it("sets repoPath on a preset, and clears it with an empty value", () => {
     const record = makeRecord();
     store.upsert(record);
     const svc = makeService();
@@ -418,8 +418,6 @@ describe("preset mutation (Tier B)", () => {
         name: "specialist",
         agent: "claude",
         repoPath: "/srv/proj",
-        toolsAllow: ["Read", "Grep"],
-        toolsExclude: ["Bash"],
       },
     });
     expect(created.ok).toBe(true);
@@ -428,20 +426,15 @@ describe("preset mutation (Tier B)", () => {
 
     const p = store.getPresetByNameScoped("specialist", record.parentRef)!;
     expect(p.repoPath).toBe(path.resolve("/srv/proj"));
-    expect(p.toolsAllow).toEqual(["Read", "Grep"]);
-    expect(p.toolsExclude).toEqual(["Bash"]);
 
-    // Clear repoPath (empty string) and toolsAllow (empty array).
     const clear = svc.buildProposal(record, {
-      preset: { name: "specialist", repoPath: "", toolsAllow: [] },
+      preset: { name: "specialist", repoPath: "" },
     });
     expect(clear.ok).toBe(true);
     if (!clear.ok) return;
     clear.proposal.apply({ id: "u", name: "U" });
     const p2 = store.getPresetByNameScoped("specialist", record.parentRef)!;
     expect(p2.repoPath).toBeNull();
-    expect(p2.toolsAllow).toBeNull();
-    expect(p2.toolsExclude).toEqual(["Bash"]); // untouched field preserved
   });
 
   it("deletes a preset through a confirm card, recording the full removed object in before_json (#72)", () => {
@@ -497,44 +490,50 @@ describe("preset mutation (Tier B)", () => {
 });
 
 // -------------------------------------------------------------------------
-// Tier A — new field coverage (#72): mode + tool allow/exclude lists
+// Tier A — new field coverage (#72): mode
 // -------------------------------------------------------------------------
 
 describe("session config new fields (Tier A, #72)", () => {
-  it("sets mode and tool lists, restarts the session, and clears them", () => {
+  it("sets mode, restarts the session, and clears it", () => {
     const record = makeRecord();
     store.upsert(record);
     const svc = makeService();
 
-    const set = svc.buildProposal(record, {
-      session: { mode: "acp:plan", availableTools: ["Read"], excludedTools: ["Bash"] },
-    });
+    const set = svc.buildProposal(record, { session: { mode: "acp:plan" } });
     expect(set.ok).toBe(true);
     if (!set.ok) return;
     expect(set.proposal.restartsSession).toBe(true);
-    expect(set.proposal.fields.map((f) => f.label).sort()).toEqual([
-      "availableTools",
-      "excludedTools",
-      "mode",
-    ]);
+    expect(set.proposal.fields.map((f) => f.label)).toEqual(["mode"]);
     set.proposal.apply({ id: "u", name: "U" });
+    expect(store.readConfig(store.get(record.id)!).mode).toBe("acp:plan");
 
-    const cfg = store.readConfig(store.get(record.id)!);
-    expect(cfg.mode).toBe("acp:plan");
-    expect(cfg.availableTools).toEqual(["Read"]);
-    expect(cfg.excludedTools).toEqual(["Bash"]);
-
-    // Clearing: empty string / empty array. Re-fetch the record so its configJson
-    // reflects the first apply (a real turn always reads a fresh record).
-    const fresh = store.get(record.id)!;
-    const clear = svc.buildProposal(fresh, { session: { mode: "", availableTools: [] } });
+    const clear = svc.buildProposal(store.get(record.id)!, { session: { mode: "" } });
     expect(clear.ok).toBe(true);
     if (!clear.ok) return;
     clear.proposal.apply({ id: "u", name: "U" });
-    const cfg2 = store.readConfig(store.get(record.id)!);
-    expect(cfg2.mode).toBeUndefined();
-    expect(cfg2.availableTools).toBeUndefined();
-    expect(cfg2.excludedTools).toEqual(["Bash"]); // untouched field preserved
+    expect(store.readConfig(store.get(record.id)!).mode).toBeUndefined();
+  });
+});
+
+describe("removed tool lists (#1498)", () => {
+  it.each([
+    ["session", "availableTools"],
+    ["session", "excludedTools"],
+    ["preset", "toolsAllow"],
+    ["preset", "toolsExclude"],
+  ])("refuses %s.%s instead of dropping it", (tier, field) => {
+    const record = makeRecord();
+    store.upsert(record);
+    const built = makeService().buildProposal(record, {
+      [tier]: { ...(tier === "preset" ? { name: "specialist" } : { mode: "acp:plan" }), [field]: [] },
+    } as never);
+    expect(built).toMatchObject({ ok: false, error: expect.stringContaining(`\`${field}\` is no longer supported`) });
+  });
+
+  it("ignores lists already saved on a session", () => {
+    const record = makeRecord({ configJson: '{"model":"gpt-5.4","availableTools":["Read"],"excludedTools":["Bash"]}' });
+    store.upsert(record);
+    expect(store.readConfig(store.get(record.id)!)).toEqual({ model: "gpt-5.4" });
   });
 });
 

@@ -405,8 +405,6 @@ describe("#206 repo-selection/setup paths do not derive the thread base from a r
       role: null,
       disableThreadPrefix: null,
       permission: null,
-      toolsAllow: null,
-      toolsExclude: null,
       instructions: null,
       statusCardStyle: null,
       createdBy: ADMIN,

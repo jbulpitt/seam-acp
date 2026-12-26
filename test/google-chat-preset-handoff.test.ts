@@ -128,7 +128,7 @@ async function fixture(parentRef: string | null = null) {
     const row: Preset = { id: `preset-${projectRef ?? "global"}-${name}`, name, projectRef, description: "Synthetic specialist",
       agentId: "specialist", model: "worker-model", effort: "high", repoPath: repo,
       instructions: "PRESET_INSTRUCTION_MARKER", role: null, disableThreadPrefix: null, permission: null,
-      toolsAllow: null, toolsExclude: null, statusCardStyle: null, createdBy: "fixture-owner",
+      statusCardStyle: null, createdBy: "fixture-owner",
       createdUtc: "2026-12-01T00:00:00Z", updatedUtc: "2026-12-01T00:00:00Z", ...overrides };
     store.upsertPreset(row); return row;
   }

@@ -1380,16 +1380,6 @@ const TOOLS = [
               type: "string",
               description: "ACP mode id (what `/seam mode` sets). Empty string clears it.",
             },
-            availableTools: {
-              type: "array",
-              items: { type: "string" },
-              description: "Tool allowlist (`/seam tools allow`). Empty array = all tools allowed.",
-            },
-            excludedTools: {
-              type: "array",
-              items: { type: "string" },
-              description: "Tool blocklist (`/seam tools exclude`). Empty array = none excluded.",
-            },
             statusCardStyle: {
               type: "string",
               enum: ["full", "simple"],
@@ -1428,16 +1418,6 @@ const TOOLS = [
             repoPath: {
               type: "string",
               description: "Working directory for this preset worker. Empty string clears it.",
-            },
-            toolsAllow: {
-              type: "array",
-              items: { type: "string" },
-              description: "Tool allowlist for the preset worker. Empty array clears it.",
-            },
-            toolsExclude: {
-              type: "array",
-              items: { type: "string" },
-              description: "Tool blocklist for the preset worker. Empty array clears it.",
             },
             instructions: {
               type: "string",

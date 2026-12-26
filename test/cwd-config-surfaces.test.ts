@@ -219,8 +219,6 @@ describe("DB preset repoPath applies as cwd", () => {
       effort: null,
       repoPath: path.join(dir, "special"),
       permission: null,
-      toolsAllow: null,
-      toolsExclude: null,
       instructions: null,
       statusCardStyle: null,
       createdBy: ADMIN,

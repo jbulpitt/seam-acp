@@ -1666,7 +1666,10 @@ export class SessionStore {
   readConfig(record: SessionRecord): SessionConfigState {
     if (!record.configJson) return {};
     try {
-      const parsed = JSON.parse(record.configJson) as SessionConfigState;
+      const parsed = JSON.parse(record.configJson) as SessionConfigState & Record<string, unknown>;
+      // Removed settings that saved sessions may still carry.
+      delete parsed?.availableTools;
+      delete parsed?.excludedTools;
       return parsed ?? {};
     } catch {
       return {};

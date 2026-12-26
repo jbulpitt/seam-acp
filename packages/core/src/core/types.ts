@@ -48,10 +48,6 @@ export interface SessionConfigState {
   reasoningEffort?: string;
   /** The unavailable-effort note already posted, so it is said once. */
   effortNoteSent?: string;
-  /** Allowlist of tool names; empty = all allowed. */
-  availableTools?: string[];
-  /** Blocklist of tool names. */
-  excludedTools?: string[];
   /** Vendor-specific MCP server configuration (passed via ACP `_meta`). */
   mcpServers?: unknown;
   /**
@@ -144,8 +140,6 @@ export interface Preset {
   /** Optional naming opt-out copied into session config on apply. */
   disableThreadPrefix: boolean | null;
   permission: PermissionPolicyMode | null;
-  toolsAllow: string[] | null;
-  toolsExclude: string[] | null;
   /** The preset worker's identity/personality. Injected at run time: the
    *  orchestrator prepends it as a `<seam-worker-identity name="…">…</seam-worker-identity>`
    *  block when the preset runs as a handoff/dispatch worker (#23), so a stateless

@@ -82,16 +82,16 @@ export interface SessionConfigChanges {
   /** ACP mode id (what `/seam mode` sets, e.g. an agent/plan/autopilot URI).
    *  `null` clears the session-level mode override. */
   mode?: string | null;
-  /** Tool allowlist (`/seam tools allow`). Empty array or `null` clears it back
-   *  to "all tools allowed". */
-  availableTools?: string[] | null;
-  /** Tool blocklist (`/seam tools exclude`). Empty array or `null` clears it. */
-  excludedTools?: string[] | null;
   /** Status-card layout (#96). `null` clears back to default `"full"`. */
   statusCardStyle?: StatusCardStyle | null;
   /** Random GIF on the simple status card. `null` clears back to inherit. */
   simpleCardGif?: boolean | null;
 }
+
+/** Tool lists were saved but never applied. A caller still sending one is told so. */
+export const REMOVED_TOOL_LIST_FIELDS = ["availableTools", "excludedTools", "toolsAllow", "toolsExclude"] as const;
+export const toolListRemoved = (field: string): string =>
+  `\`${field}\` is no longer supported: tool lists were never applied, so they were removed. Nothing was saved.`;
 
 /** Tier B — a preset in the calling thread's project scope.
  *
@@ -114,10 +114,6 @@ export interface PresetChanges {
   /** A preset worker's working directory — essential for a specialist that must
    *  run in a particular repo. `null` clears it (falls back to the caller's cwd). */
   repoPath?: string | null;
-  /** Tool allowlist for the preset worker. `null`/empty clears it. */
-  toolsAllow?: string[] | null;
-  /** Tool blocklist for the preset worker. `null`/empty clears it. */
-  toolsExclude?: string[] | null;
   /** The preset worker's identity/personality. IS injected: orchestrator prepends
    *  it as `<seam-worker-identity name="…">…</seam-worker-identity>` when the
    *  preset runs as a handoff/dispatch worker (#23). `null` clears it. */
@@ -474,6 +470,10 @@ export class ConfigMutationService {
           "`preset`, `channelPreset`, `threadPreset`, `schedule`, or `models` so the confirmation is unambiguous.",
       };
     }
+
+    const toolList = REMOVED_TOOL_LIST_FIELDS.find((key) =>
+      key in (input.session ?? {}) || key in (input.preset ?? {}));
+    if (toolList) return { ok: false, error: toolListRemoved(toolList) };
 
     const tier = tiers[0];
     if (tier === "model-hide") return this.buildModelHideProposal(input.models!);
@@ -1242,33 +1242,6 @@ export class ConfigMutationService {
       }
     }
 
-    // tool allow/exclude lists (`/seam tools`). `null`/[] clears the list.
-    const toolListField = (
-      label: string,
-      current: string[] | undefined,
-      change: string[] | null | undefined
-    ): string[] | undefined => {
-      if (change === undefined) return current;
-      const next = change === null ? [] : change.map((t) => t.trim()).filter(Boolean);
-      const norm = (l: string[] | undefined) => (l && l.length ? [...l].sort() : []);
-      const b = norm(current);
-      const a = norm(next);
-      if (b.join(",") !== a.join(",")) {
-        fields.push({
-          label,
-          before: b.length ? b.join(", ") : "(all allowed)",
-          after: a.length ? a.join(", ") : "(all allowed)",
-        });
-      }
-      return next.length ? next : undefined;
-    };
-    if (changes.availableTools !== undefined) {
-      nextCfg.availableTools = toolListField("availableTools", cfg.availableTools, changes.availableTools);
-    }
-    if (changes.excludedTools !== undefined) {
-      nextCfg.excludedTools = toolListField("excludedTools", cfg.excludedTools, changes.excludedTools);
-    }
-
     if (changes.statusCardStyle !== undefined) {
       const rawStyle = changes.statusCardStyle as unknown;
       if (rawStyle === null || rawStyle === "") {
@@ -1324,8 +1297,6 @@ export class ConfigMutationService {
       changes.model !== undefined ||
       changes.cwd !== undefined ||
       changes.mode !== undefined ||
-      changes.availableTools !== undefined ||
-      changes.excludedTools !== undefined ||
       (changes.effort !== undefined && "reasoningEffort" in nextCfg) ||
       changes.effort === null;
 
@@ -1360,15 +1331,11 @@ export class ConfigMutationService {
           before: {
             ...this.effectiveSnapshot(before),
             mode: cfg.mode ?? null,
-            availableTools: cfg.availableTools ?? null,
-            excludedTools: cfg.excludedTools ?? null,
           },
           after: {
             ...this.effectiveSnapshot(effective),
             verification,
             mode: nextCfg.mode ?? null,
-            availableTools: nextCfg.availableTools ?? null,
-            excludedTools: nextCfg.excludedTools ?? null,
           },
         });
         const eff =
@@ -1462,19 +1429,6 @@ export class ConfigMutationService {
         : changes.repoPath !== undefined
           ? (changes.repoPath.trim() ? path.resolve(changes.repoPath.trim()) : null)
           : (existing?.repoPath ?? null);
-    // Tool lists: `null`/[] clears; otherwise trim + drop blanks. `undefined`
-    // leaves the existing list untouched.
-    const resolveToolList = (
-      change: string[] | null | undefined,
-      prev: string[] | null
-    ): string[] | null => {
-      if (change === undefined) return prev;
-      if (change === null) return null;
-      const cleaned = change.map((t) => t.trim()).filter(Boolean);
-      return cleaned.length ? cleaned : null;
-    };
-    const nextToolsAllow = resolveToolList(changes.toolsAllow, existing?.toolsAllow ?? null);
-    const nextToolsExclude = resolveToolList(changes.toolsExclude, existing?.toolsExclude ?? null);
     const nextInstructions =
       changes.instructions === null
         ? null
@@ -1529,15 +1483,12 @@ export class ConfigMutationService {
         fields.push({ label, before: b ?? "(unset)", after: a ?? "(unset)" });
       }
     };
-    const listStr = (l: string[] | null) => (l && l.length ? l.join(", ") : null);
     field("agent", existing?.agentId ?? null, nextAgentId);
     field("model", existing?.model ?? null, nextModel);
     field("effort", existing?.effort ?? null, nextEffort);
     field("permission", existing?.permission ?? null, nextPermission);
     field("description", existing?.description ?? null, nextDescription);
     field("repoPath", existing?.repoPath ?? null, nextRepoPath);
-    field("toolsAllow", listStr(existing?.toolsAllow ?? null), listStr(nextToolsAllow));
-    field("toolsExclude", listStr(existing?.toolsExclude ?? null), listStr(nextToolsExclude));
     field("statusCardStyle", existing?.statusCardStyle ?? null, nextStatusCardStyle);
     field("role", existing?.role ?? null, nextRole);
     field(
@@ -1585,8 +1536,6 @@ export class ConfigMutationService {
           effort: nextEffort,
           repoPath: nextRepoPath,
           permission: nextPermission,
-          toolsAllow: nextToolsAllow,
-          toolsExclude: nextToolsExclude,
           instructions: nextInstructions,
           statusCardStyle: nextStatusCardStyle,
           role: nextRole,
@@ -2714,8 +2663,6 @@ export class ConfigMutationService {
       permission: p.permission,
       description: p.description,
       repoPath: p.repoPath,
-      toolsAllow: p.toolsAllow,
-      toolsExclude: p.toolsExclude,
       instructions: p.instructions,
       statusCardStyle: p.statusCardStyle ?? null,
     };

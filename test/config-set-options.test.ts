@@ -178,7 +178,6 @@ function makeHarness(opts?: { channelPreset?: ChannelPreset; remote?: { root?: s
     permissionPolicy: "ask",
     statusCardStyle: "full",
     simpleCardGif: false,
-    availableTools: ["read"],
     lastContextUsage: {
       used: 10,
       size: 100,
@@ -449,7 +448,6 @@ describe("/seam config set named parameters", () => {
       permissionPolicy: "always",
       statusCardStyle: "simple",
       simpleCardGif: true,
-      availableTools: ["read"],
     });
     expect(cfg.lastContextUsage).toBeUndefined();
     expect(router.describeConfig(record).agent.value).toBe("codex");
@@ -480,7 +478,6 @@ describe("/seam config set named parameters", () => {
     expect(cfg.permissionPolicy).toBe("deny");
     expect(cfg.statusCardStyle).toBeUndefined();
     expect(cfg.simpleCardGif).toBeUndefined();
-    expect(cfg.availableTools).toEqual(["read"]);
     expect(invalidate).not.toHaveBeenCalled();
     expect(applyPermissions).toHaveBeenCalledWith(record);
     expect(edits.at(-1)).toContain("Updated `role`, `permissions`, `card`, `gif`");
@@ -555,7 +552,6 @@ describe("/seam config set named parameters", () => {
     await router.applyPermissionMode(record);
     expect(connection.setSessionMode).toHaveBeenLastCalledWith({ sessionId: "s1", modeId: "agent" });
     expect(read(store).cfg.codexModes?.currentModeId).toBe("agent");
-    expect(read(store).cfg.availableTools).toEqual(["read"]);
     adopted.releaseRecovery();
     child.stdout.end();
     child.stdin.end();
@@ -1030,6 +1026,15 @@ describe("configured /seam new (#294)", () => {
     expect(invalid.edits.at(-1)).toBe(invalidSet.edits.at(-1));
     expect(created).toEqual([]);
     expect(store.get(`discord:${NEW_THREAD}`)).toBeNull();
+    store.close();
+  });
+
+  it("says tool lists are gone when config JSON still sends one (#1498)", async () => {
+    const { orch, store, created } = makeHarness();
+    const call = interaction({ json: '{"availableTools":["Read"]}' });
+    await acknowledgedHandler(call.i, () => (orch as any).cmdConfigSet(call.i));
+    expect(call.edits.at(-1)).toContain("`availableTools` is no longer supported");
+    expect(created).toEqual([]);
     store.close();
   });
 

@@ -49,8 +49,6 @@ export class PresetUi {
     if (p.disableThreadPrefix) parts.push("Auto-name: disabled");
     if (p.permission) parts.push(`Policy: ${p.permission}`);
     if (p.statusCardStyle) parts.push(`Card: ${p.statusCardStyle}`);
-    if (p.toolsAllow?.length) parts.push(`Allow: ${p.toolsAllow.join(", ")}`);
-    if (p.toolsExclude?.length) parts.push(`Exclude: ${p.toolsExclude.join(", ")}`);
     if (p.instructions) parts.push("📝 Has instructions");
     const scope = p.projectRef ? "📁" : "🌐";
     const desc = p.description ? ` — ${p.description}` : "";
@@ -265,8 +263,6 @@ export class PresetUi {
       effort: string | null;
       repoPath: string | null;
       permission: PermissionPolicyMode | null;
-      toolsAllow: string[] | null;
-      toolsExclude: string[] | null;
       instructions: string | null;
       statusCardStyle: StatusCardStyle | null;
       role: string | null;
@@ -279,8 +275,6 @@ export class PresetUi {
       effort: existing?.effort ?? null,
       repoPath: existing?.repoPath ?? null,
       permission: existing?.permission ?? null,
-      toolsAllow: existing?.toolsAllow ?? null,
-      toolsExclude: existing?.toolsExclude ?? null,
       instructions: existing?.instructions ?? null,
       statusCardStyle: existing?.statusCardStyle ?? null,
       role: existing?.role ?? (seedRole?.trim() || null),
@@ -313,12 +307,6 @@ export class PresetUi {
         : "*(default)*";
       const permDisplay = state.permission ?? "*(default)*";
       const cardDisplay = state.statusCardStyle ? `\`${state.statusCardStyle}\`` : "*(default)*";
-      const toolsDisplay = (() => {
-        const parts: string[] = [];
-        if (state.toolsAllow?.length) parts.push(`Allow: ${state.toolsAllow.join(", ")}`);
-        if (state.toolsExclude?.length) parts.push(`Exclude: ${state.toolsExclude.join(", ")}`);
-        return parts.length > 0 ? parts.join("\n") : "*(default)*";
-      })();
       const instrDisplay = state.instructions
         ? "```\n" + state.instructions.slice(0, 500) + "\n```"
         : "*(none)*";
@@ -342,7 +330,6 @@ export class PresetUi {
           { name: "🏷️ Auto-name", value: state.disableThreadPrefix ? "disabled" : "enabled", inline: true },
           { name: "🔒 Permission", value: permDisplay, inline: true },
           { name: "🃏 Status card", value: cardDisplay, inline: true },
-          { name: "🔧 Tools", value: toolsDisplay },
           { name: "📋 Instructions", value: instrDisplay }
         );
 
@@ -445,10 +432,6 @@ export class PresetUi {
           .setLabel("✏️ Name & details")
           .setStyle(ButtonStyle.Primary),
         new ButtonBuilder()
-          .setCustomId("preset:tools")
-          .setLabel("🔧 Tools")
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
           .setCustomId("preset:card")
           .setLabel(state.statusCardStyle ? `🃏 ${state.statusCardStyle}` : "🃏 Card")
           .setStyle(ButtonStyle.Secondary),
@@ -515,14 +498,6 @@ export class PresetUi {
             : rawDisable === "no" || rawDisable === "false" || rawDisable === ""
               ? null
               : state.disableThreadPrefix;
-          await i.reply(render());
-          return;
-        }
-        if (c.isModalSubmit() && c.customId === "preset:tools-modal") {
-          const allow = parseCsv(c.fields.getTextInputValue("allow"));
-          const exclude = parseCsv(c.fields.getTextInputValue("exclude"));
-          state.toolsAllow = allow.length > 0 ? allow : null;
-          state.toolsExclude = exclude.length > 0 ? exclude : null;
           await i.reply(render());
           return;
         }
@@ -685,31 +660,6 @@ export class PresetUi {
             )
           );
           await showModal(c, modal);
-        } else if (c.isButton() && c.customId === "preset:tools") {
-          const modal = new ModalBuilder()
-            .setCustomId("preset:tools-modal")
-            .setTitle("Tool lists");
-          modal.addComponents(
-            new ActionRowBuilder<TextInputBuilder>().addComponents(
-              new TextInputBuilder()
-                .setCustomId("allow")
-                .setLabel("Allow list (comma-separated, blank = all)")
-                .setStyle(TextInputStyle.Paragraph)
-                .setMaxLength(1000)
-                .setValue(state.toolsAllow?.join(", ") ?? "")
-                .setRequired(false)
-            ),
-            new ActionRowBuilder<TextInputBuilder>().addComponents(
-              new TextInputBuilder()
-                .setCustomId("exclude")
-                .setLabel("Exclude list (comma-separated)")
-                .setStyle(TextInputStyle.Paragraph)
-                .setMaxLength(1000)
-                .setValue(state.toolsExclude?.join(", ") ?? "")
-                .setRequired(false)
-            )
-          );
-          await showModal(c, modal);
         } else if (c.isButton() && c.customId === "preset:instr") {
           const modal = new ModalBuilder()
             .setCustomId("preset:instr-modal")
@@ -758,8 +708,6 @@ export class PresetUi {
             effort: state.effort,
             repoPath: state.repoPath,
             permission: state.permission,
-            toolsAllow: state.toolsAllow,
-            toolsExclude: state.toolsExclude,
             instructions: state.instructions,
             statusCardStyle: state.statusCardStyle,
             role: state.role,
@@ -917,8 +865,6 @@ export class PresetUi {
         { name: "🏷️ Auto-name", value: preset.disableThreadPrefix ? "disabled" : "enabled", inline: true },
         { name: "🔒 Permission", value: preset.permission ?? "*(default)*", inline: true },
         { name: "🃏 Status card", value: preset.statusCardStyle ?? "*(default)*", inline: true },
-        { name: "🔧 Tools allow", value: preset.toolsAllow?.join(", ") || "*(all)*" },
-        { name: "🔧 Tools exclude", value: preset.toolsExclude?.join(", ") || "*(none)*" },
         {
           name: "📋 Instructions",
           value: preset.instructions
@@ -947,5 +893,3 @@ export class PresetUi {
   }
 
 }
-
-function parseCsv(s: string): string[] { return s.split(",").map(x => x.trim()).filter(x => x.length > 0); }

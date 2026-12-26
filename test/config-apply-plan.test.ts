@@ -98,11 +98,9 @@ describe("configuration apply boundary", () => {
     expect(propose({ fastMode: false, role: "worker" })).toMatchObject({ ok: true });
   });
 
-  it("proposes Fast on where a live session or a fresh one applies it", () => {
-    const claude = fixture("claude", fastAgents, true);
-    expect(claude.plan.prepare(claude.record, { threadPreset: { agent: "codex", fastMode: true } }, actor)).toMatchObject({ ok: true });
-    const codex = fixture("codex", fastAgents, true);
-    expect(codex.plan.prepare(codex.record, { threadPreset: { agent: "claude", fastMode: true } }, actor)).toMatchObject({ ok: true });
+  it.each([["claude", "codex"], ["codex", "claude"]])("proposes Fast on with a switch from %s to %s", (from, to) => {
+    const { plan, record } = fixture(from, fastAgents, true);
+    expect(plan.prepare(record, { threadPreset: { agent: to, fastMode: true } }, actor)).toMatchObject({ ok: true });
   });
 
   it("accepts Fast that is already on as no change", () => {

@@ -1153,7 +1153,9 @@ export class ConfigApplyPlan {
   > {
     const channel: ChannelRef = { platform: "discord", id: draft.threadId,
       ...(!draft.channelOnly && draft.parentRef ? { parentId: draft.parentRef } : {}) };
+    const fastNeedsFreshSession = fastModeWillResetSession(draft);
     const bound = draft.channelOnly ? null : this.settings!.store.getByChannel("discord", draft.threadId);
+    if (fastNeedsFreshSession && bound) await this.runtime.applyWaiting(bound);
     const before = bound ? this.router.describeConfig(bound) : undefined;
     // Compare touched fields with the latest save, so a revert cancels a pending selection.
     const plan = buildSavePlan(before ? { ...draft, snapshot: {
@@ -1161,6 +1163,7 @@ export class ConfigApplyPlan {
       threadOverrides: this.threadOverrideFields(bound!),
     } } : draft);
     const hasPreset = Object.keys(plan.threadPreset).length > 0;
+    const held = bound ? this.runtime.holdSaved(bound) : undefined;
     if (hasPreset) {
       const original = bound ? { ...bound } : undefined;
       const overlayBefore = this.readThreadPresetEntry(draft.threadId);
@@ -1187,6 +1190,7 @@ export class ConfigApplyPlan {
         }` };
       }
     }
+    held?.saved();
     if (plan.channelPreset && Object.keys(plan.channelPreset).length > 0) {
       if (!draft.parentRef) {
         return { ok: false as const, error: "Could not save: this thread has no parent channel to pin a channel-wide setting on." };
@@ -1251,7 +1255,6 @@ export class ConfigApplyPlan {
     // Set when a possibly-Fast session could NOT be discarded — the card must
     // not read like an ordinary successful save.
     let fastRetireFailed = false;
-    const fastNeedsFreshSession = fastModeWillResetSession(draft);
     // After a restart a running turn may not be attached yet, and would look idle.
     const running = fastNeedsFreshSession && bound ? await this.router.reattachBusy?.(bound.id) : false;
     if (fastNeedsFreshSession && bound && before && (running || this.router.getRuntime(bound.id)?.busy)) {
@@ -1269,9 +1272,11 @@ export class ConfigApplyPlan {
             this.logger.warn({ err, threadId: draft.threadId }, "fast-mode session reset failed")
           );
         if (willVerifyFastMode(draft)) {
+          let started = false;
           try {
             const fresh = this.store.get(bound.id) ?? bound;
             const runtime = await this.router.getOrStartRuntime(fresh);
+            started = true;
             const described = this.router.describeConfig(fresh);
             const settled = settleFastMode({
               outcome: runtime.getFastModeOutcome(),
@@ -1290,39 +1295,54 @@ export class ConfigApplyPlan {
             this.logger.warn({ err, threadId: draft.threadId }, "fast-mode verification failed");
           }
           if (fastRefusal) {
-            // Roll back both the saved flag and the card draft.
-            const reverted = this.configMutation.applyThreadOverlay({
-              threadId: draft.threadId,
-              ...(draft.parentRef ? { parentRef: draft.parentRef } : {}),
-              changes: { fastMode: false },
-              actor,
-            });
-            if (!reverted.ok) {
-              this.logger.error(
-                { err: reverted.error, threadId: draft.threadId },
-                "fast-mode rollback failed; persisted flag may be stale"
-              );
-            }
-            draft = { ...draft, overlay: { ...draft.overlay, fastMode: false } };
+            const now = this.router.describeConfig(this.store.get(bound.id) ?? bound);
+            const sameBinding = (["agent", "location", "cwd"] as const)
+              .every(field => now[field].value === before![field].value);
+            let discarded = false;
             if (retireUnverifiedSession) {
               // Retire the fresh session if its Fast state is unconfirmed.
               try {
                 await this.runtime.retire(bound.id, {
                   clearAcpSession: true,
-                  bindingChange: { source: "ConfigApplyPlan.saveEditor", cause: fastRefusal ?? "provider did not confirm Fast-mode state" },
+                  bindingChange: { source: "ConfigApplyPlan.saveEditor", cause: fastRefusal },
                   clearStartFailure: true,
                 });
+                discarded = true;
               } catch (err) {
-                // Report failed retirement in the saved card.
-                this.logger.error(
-                  { err, threadId: draft.threadId },
-                  "could not retire unverified fast-mode session"
-                );
-                fastRefusal = fastModeRetirementFailure(
-                  err instanceof Error ? err.message : String(err)
-                );
+                this.logger.error({ err, threadId: draft.threadId }, "could not discard the fresh fast-mode session");
+                // It may be serving Fast, so report it in the saved card.
+                fastRefusal = fastModeRetirementFailure(err instanceof Error ? err.message : String(err));
                 fastRetireFailed = true;
               }
+            }
+            // As configure_thread does: if no fresh session took over, the change goes
+            // back, conversation included. A new agent, host or folder stays saved.
+            let kept = false;
+            if ((!started || discarded) && sameBinding) {
+              const unsaved = held!.restore(["model", "effort", "fastMode"], true);
+              if (unsaved) fastRefusal += `; the saved settings could not be restored: ${unsaved}`;
+              kept = Boolean(held!.sessionId) && this.store.get(bound.id)?.acpSessionId === held!.sessionId;
+            }
+            if (kept) {
+              fastRefusal += "\nModel, effort and Fast are unchanged, and the conversation is kept.";
+              const { model: _model, effort: _effort, fastMode: _fast, ...overlay } = draft.overlay;
+              draft = { ...draft, overlay };
+            } else {
+              // Roll back both the saved flag and the card draft.
+              const reverted = this.configMutation.applyThreadOverlay({
+                threadId: draft.threadId,
+                ...(draft.parentRef ? { parentRef: draft.parentRef } : {}),
+                changes: { fastMode: false },
+                actor,
+              });
+              if (!reverted.ok) {
+                this.logger.error(
+                  { err: reverted.error, threadId: draft.threadId },
+                  "fast-mode rollback failed; persisted flag may be stale"
+                );
+              }
+              draft = { ...draft, overlay: { ...draft.overlay, fastMode: false } };
+              if (discarded) fastRefusal += " The next turn starts a clean session with Fast off.";
             }
           }
         }

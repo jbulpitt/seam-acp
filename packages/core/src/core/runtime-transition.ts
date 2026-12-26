@@ -174,7 +174,7 @@ export interface ThreadSessionControlDeps {
   };
   router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
     "applySavedRuntimeSelection" | "reattachBusy" | "hasPendingRuntimeTransition" | "holdRuntimeTransition" | "planRuntimeSpawn" |
-    "bindRecordLocation" | "detaching"> & {
+    "applyPendingRuntimeTransition" | "bindRecordLocation" | "detaching"> & {
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
@@ -771,6 +771,11 @@ export class RuntimeTransition {
       });
     }
 
+    // Only a Claude Fast change can restore a conversation from the hold. Other requests
+    // leave a waiting change alone: applying it can fail them or cancel a parked reply.
+    const restartsForFast = fastModeChanged && fastModeNeedsFreshSession(
+      { descriptor: profile.fastMode, nextFastMode, fastModeChanged });
+    if (restartsForFast) await this.applyWaiting(target);
     const selectionBefore = locationChanged ? this.captureSelection(target, {
       platform: target.platform, id: target.channelRef, ...(target.parentRef ? { parentId: target.parentRef } : {}),
     }, before, "agent") : undefined;
@@ -864,9 +869,10 @@ export class RuntimeTransition {
     let runtime: SessionControlRuntime;
     let runtimeReloaded = false;
     let newSessionId: string | undefined;
-    // Set when an unverifiable Fast enable forced us to throw the replacement
+    // Set when a Fast enable that did not take made us throw the replacement
     // session away — the reported session id would otherwise be a dead id.
-    let retiredUnverifiedSession = false;
+    let discardedSession = false;
+    let keptConversation = false;
     let replacedMissing = false;
     const missingNotice = "The saved conversation was missing, so a fresh conversation was started without the earlier context.";
     // A later failure must still say the conversation was replaced.
@@ -944,7 +950,14 @@ export class RuntimeTransition {
       }
     } catch (error) {
       if (cutByRestart()) return savedForRestart();
-      throw putBack(error, ["model", "effort", "fastMode"]);
+      const failure = putBack(error, ["model", "effort", "fastMode"]);
+      // With no conversation to put back, Fast would stay on and bill the next message.
+      const saved = this.deps.store.get(target.id) ?? target;
+      if (restartsForFast && nextFastMode && this.deps.router.describeConfig(saved).fastMode.value) {
+        const off = this.applyTargetIdentity(saved, { fastMode: false }, actor);
+        if (!off.ok && failure instanceof Error) failure.message += `; Fast could not be turned off: ${off.error}`;
+      }
+      throw failure;
     }
 
     if (replacedMissing) warnings.push(missingNotice);
@@ -1009,28 +1022,39 @@ export class RuntimeTransition {
       });
       if (!settled.ok) {
         warnings.push(settled.refusal);
-        const reverted = this.applyTargetIdentity(
-          this.deps.store.get(target.id) ?? target,
-          { fastMode: false },
-          actor
-        );
-        if (!reverted.ok) return reverted;
-        nextFastMode = false;
+        let retireFailure: string | undefined;
+        const sameBinding = !agentChanged && !locationChanged && !cwdChanged;
         if (settled.retireSession) {
           // Discard a fresh session whose Fast state could not be confirmed.
           try {
             await this.retire(target.id, { clearAcpSession: true,
               bindingChange: { source: "RuntimeTransition.configure", cause: settled.refusal } });
-            retiredUnverifiedSession = true;
+            discardedSession = true;
           } catch (err) {
-            // A failed retirement must not confirm Fast is off.
-            return {
-              ok: false,
-              error: fastModeRetirementFailure(
-                err instanceof Error ? err.message : String(err)
-              ),
-            };
+            retireFailure = err instanceof Error ? err.message : String(err);
           }
+        }
+        // The discarded session never took over, so the change goes back.
+        // A new agent, location or folder stays saved.
+        if (discardedSession && sameBinding) {
+          const unsaved = held.restore(["model", "effort", "fastMode"], true);
+          if (unsaved) warnings.push(`The saved settings could not be restored: ${unsaved}`);
+          keptConversation = Boolean(held.sessionId)
+            && this.deps.store.get(target.id)?.acpSessionId === held.sessionId;
+        }
+        if (keptConversation) {
+          warnings.push("Model, effort and Fast are unchanged, and the conversation is kept.");
+        } else {
+          const reverted = this.applyTargetIdentity(
+            this.deps.store.get(target.id) ?? target,
+            { fastMode: false },
+            actor
+          );
+          // A failed retirement must not confirm Fast is off.
+          if (retireFailure !== undefined) return { ok: false, error: fastModeRetirementFailure(retireFailure) };
+          if (!reverted.ok) return reverted;
+          nextFastMode = false;
+          if (discardedSession) warnings.push("The next turn starts a clean session with Fast off.");
         }
       } else {
         warnings.push(fastModeCostWarning(profile.fastMode));
@@ -1048,10 +1072,10 @@ export class RuntimeTransition {
       verification: selection.verification,
       applied: effectiveIdentity,
       changes,
-      sessionReset,
-      ...(reset.resetReason ? { resetReason: reset.resetReason } : {}),
+      sessionReset: sessionReset && !keptConversation,
+      ...(reset.resetReason && !keptConversation ? { resetReason: reset.resetReason } : {}),
       ...(sessionReset &&
-      !retiredUnverifiedSession &&
+      !discardedSession &&
       (newSessionId ?? runtime.getSessionInfo()?.sessionId)
         ? { newSessionId: newSessionId ?? runtime.getSessionInfo()!.sessionId }
         : {}),
@@ -1074,8 +1098,16 @@ export class RuntimeTransition {
     return new ConfigApplyPlan({ mutation: this.deps.mutation, store: this.deps.store }).applyTargetIdentity(target, changes, actor);
   }
 
+  /** Apply a change left waiting by a finished reply, so a hold records the
+   * conversation of the agent and host now saved. A running reply still finishes first. */
+  async applyWaiting(target: SessionRecord): Promise<void> {
+    if (this.router.getRuntime(target.id)?.busy) return;
+    await this.router.applyPendingRuntimeTransition(target.id);
+    Object.assign(target, this.deps.store.get(target.id) ?? target);
+  }
+
   /** The saved model, effort and Fast around one change, so one the agent never got does not stay saved. */
-  private holdSaved(target: SessionRecord) {
+  holdSaved(target: SessionRecord) {
     const key = threadPresetKey(target.platform, target.channelRef);
     const row = () => this.deps.store.get(target.id) ?? target;
     const read = () => ({
@@ -1087,6 +1119,8 @@ export class RuntimeTransition {
     const before = read();
     let written = before;
     return {
+      /** The conversation the thread had before the change. */
+      sessionId,
       saved: () => { written = read(); },
       /** Returns why the settings could not be put back, if they could not. */
       restore: (settings: readonly SavedSetting[], sessionCleared: boolean): string | undefined => {
@@ -1103,7 +1137,7 @@ export class RuntimeTransition {
         const restored = this.deps.router.describeConfig(row());
         if (sessionCleared && (["agent", "model", "location"] as const).every(field => restored[field].value === described[field].value)) {
           this.deps.store.compareAndSwapAcpSession(target.id, "", sessionId,
-            { source: "RuntimeTransition.configure", cause: "change did not reach the agent" });
+            { source: "RuntimeTransition.holdSaved", cause: "change did not reach the agent" });
         }
         return undefined;
       },

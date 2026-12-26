@@ -59,6 +59,8 @@ export async function savedSessionHost(options: {
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
   runtimeIdleTtlMs?: number;
+  /** Claude-style Fast: changing it needs a fresh session. */
+  fastMode?: boolean;
   /** Claude-style effort: sent with the session, so changing it reloads. */
   metaEffort?: boolean;
   /** Levels the catalog lists for `metaEffort`; a test may change the array mid-run. */
@@ -202,6 +204,7 @@ export async function savedSessionHost(options: {
     ? (error: unknown) => classifyClaudeError(error, "codex")
     : agentId === "copilot" ? (error: unknown) => classifyCopilotError(error) : classifyCodexError;
   const profile = { id: agentId, defaultModel: "default", classifyError,
+    ...(options.fastMode ? { fastMode: { configId: "fast", onValue: "on", offValue: "off" } } : {}),
     ...(options.models ? { staticModels: ["default", ...options.models].map(id => ({ modelId: id, name: id })) } : {}),
     ...(options.metaEffort ? { effort: { mechanism: "meta", levels: options.effortLevels ?? ["low", "high"] },
       newSessionMeta: (_model?: string, effort?: string) => ({ claudeCode: { options: { effort } } }) } : {}),

@@ -893,16 +893,24 @@ function ctrlHarness(opts: {
       readConfig: (v) => JSON.parse(v.configJson || "{}") as SessionConfigState,
       writeConfig: (v) => JSON.stringify(v),
       upsert: (v) => { records.set(v.id, v); },
+      compareAndSwapAcpSession: (id, expected, next) => {
+        const current = records.get(id);
+        if (!current || current.acpSessionId !== expected) return false;
+        records.set(id, { ...current, acpSessionId: next });
+        return true;
+      },
     }),
     router: testSessionRouter({
       describeConfig,
       getProfile: (id) => byId.get(id),
       assertAgentAllowedForRecord: () => {},
-      invalidate: async (id) => {
+      invalidate: async (id, o) => {
         invalidated.push(id);
         if (opts.failRetire && invalidated.length > 1) {
           throw new Error("runtime stuck");
         }
+        const current = records.get(id);
+        if (o?.clearAcpSession && current) records.set(id, { ...current, acpSessionId: "" });
       },
       getOrStartRuntime: async (value) => {
         const current = records.get(value.id) ?? value;
@@ -935,8 +943,11 @@ function ctrlHarness(opts: {
       },
     }),
     mutation: {
-      readThreadPresetEntry: () => undefined,
-      restoreThreadPresetEntry: () => ({ ok: true }),
+      readThreadPresetEntry: () => ({ fastMode: fastPreset }),
+      restoreThreadPresetEntry: (_key: string, value?: { fastMode?: boolean }) => {
+        fastPreset = value?.fastMode === true;
+        return { ok: true as const };
+      },
       applyThreadOverlay: ({ changes }) => {
         overlays.push(changes);
         if (changes.fastMode !== undefined) fastPreset = changes.fastMode === true;
@@ -1146,6 +1157,11 @@ function saveHarness(opts: {
       readConfig: () => ({}),
       writeConfig: (value: SessionConfigState) => JSON.stringify(value),
       upsert: (value: SessionRecord) => { Object.assign(rec, value); },
+      compareAndSwapAcpSession: (_id: string, expected: string, next: string) => {
+        if (rec.acpSessionId !== expected) return false;
+        rec.acpSessionId = next;
+        return true;
+      },
     }),
     modelCatalog: fixtureModelCatalog([{
       id: "claude", defaultModel: "claude-opus-5",
@@ -1194,8 +1210,12 @@ function saveHarness(opts: {
       },
       applyChannelOverlay: () => ({ ok: true, message: "ok", auditId: "a2" }),
       // Save snapshots the overlay so a failed write can be undone.
-      readThreadPresetEntry: () => undefined,
-      restoreThreadPresetEntry: () => ({ ok: true }),
+      readThreadPresetEntry: () => ({ fastMode: fastPreset, model }),
+      restoreThreadPresetEntry: (_key: string, value?: { fastMode?: boolean; model?: string }) => {
+        fastPreset = value?.fastMode === true;
+        model = value?.model ?? model;
+        return { ok: true };
+      },
     },
     configEditor: { delete: () => {} },
     identityEffects: { flush: async () => {} },
@@ -1230,6 +1250,8 @@ function saveHarness(opts: {
     ephemerals,
     started,
     fastPresetNow: () => fastPreset,
+    modelNow: () => model,
+    sessionNow: () => rec.acpSessionId,
     run: (d: ThreadConfigDraft) => orch.saveConfigEditorDraft.call(orch, d, evt),
   };
 }
@@ -1261,12 +1283,28 @@ describe("#37 — /seam config edit Save transaction", () => {
     expect(card.fields.find((f: any) => f.name === "Fast").value).toMatch(/`off`/);
   });
 
-  it("a replacement session that fails to start refuses instead of silently succeeding", async () => {
+  it("a replacement session that fails to start puts Fast and the conversation back", async () => {
     const h = saveHarness({ failFreshStart: true });
     await h.run(applyPickerValue(draft(), "fast", FAST_MODE_ON, caps));
-    expect(h.ephemerals.join(" ")).toMatch(/could not be verified/i);
-    expect(h.overlays).toContainEqual({ fastMode: false });
+    expect(h.ephemerals.join(" ")).toMatch(/failed to start: replacement unavailable/);
+    expect(h.ephemerals.join(" ")).toMatch(/conversation is kept/);
     expect(h.fastPresetNow()).toBe(false);
+    expect(h.sessionNow()).toBe("acp-old");
+    expect(h.editedPanels.at(-1)!.panel.footer).not.toMatch(/will reset/);
+  });
+
+  it("a model change with Fast on that fails to start puts the model and conversation back", async () => {
+    const h = saveHarness({ fastMode: true, failFreshStart: true });
+    const started = draft({
+      snapshot: snapshot({
+        fastMode: setting(true, "thread preset"),
+        model: setting("claude-opus-5", "session config"),
+      }),
+    });
+    await h.run({ ...started, overlay: { model: "claude-sonnet-5" } });
+    expect(h.modelNow()).toBe("claude-opus-5");
+    expect(h.fastPresetNow()).toBe(true);
+    expect(h.sessionNow()).toBe("acp-old");
   });
 
   it("BLOCKER regression: a model-only change with Fast already on re-verifies and rolls back", async () => {
@@ -1355,7 +1393,7 @@ describe("#37 — an unverifiable enable retires the session it may have enabled
     }
   });
 
-  it("configure_thread rolls back AND discards the unverified session", async () => {
+  it("configure_thread discards the unverified session and keeps the conversation", async () => {
     const h = ctrlHarness({ appliedOverride: null });
     const res = await h.service.configure(h.caller, h.target, { fastMode: true });
     expect(res.ok).toBe(true);
@@ -1367,6 +1405,9 @@ describe("#37 — an unverifiable enable retires the session it may have enabled
     // A discarded session id must not be advertised back to the caller.
     expect(res.newSessionId).toBeUndefined();
     expect(res.warnings.join(" ")).toMatch(/discarded because it could not be confirmed Fast-free/);
+    expect(res.warnings.join(" ")).toMatch(/conversation is kept/);
+    expect(res.sessionReset).toBe(false);
+    expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
   });
 
   it("configure_thread keeps the session when `off` was actually observed", async () => {
@@ -1381,10 +1422,10 @@ describe("#37 — an unverifiable enable retires the session it may have enabled
     expect(res.warnings.join(" ")).not.toMatch(/discarded/);
   });
 
-  it("the config-edit Save path rolls back AND discards it too", async () => {
+  it("the config-edit Save path discards it too and keeps the conversation", async () => {
     const h = saveHarness({ appliedOverride: null });
     await h.run(applyPickerValue(draft(), "fast", FAST_MODE_ON, caps));
-    expect(h.overlays).toContainEqual({ fastMode: false });
+    expect(h.sessionNow()).toBe("acp-old");
     expect(h.fastPresetNow()).toBe(false);
     expect(h.invalidated).toHaveLength(2);
     expect(h.invalidated[1]).toMatchObject({ opts: { clearAcpSession: true } });

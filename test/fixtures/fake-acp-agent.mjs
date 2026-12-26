@@ -156,6 +156,15 @@ process.stdin.on("data", (chunk) => {
         : { id: message.id, result: { configOptions: [] } });
     } else if (message.method === "session/prompt") {
       const text = message.params.prompt.map((part) => part.text ?? "").join("");
+      // A scripted turn: these reply chunks, then end_turn. A chunk without `messageId` is the CLI's own line.
+      if (process.env.FAKE_AGENT_PROMPT_CHUNKS) {
+        for (const { text, messageId } of JSON.parse(process.env.FAKE_AGENT_PROMPT_CHUNKS)) {
+          send({ method: "session/update", params: { sessionId: message.params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, ...(messageId ? { messageId } : {}) } } });
+        }
+        send({ id: message.id, result: { stopReason: "end_turn" } });
+        continue;
+      }
       if (process.env.FAKE_AGENT_CONNECTION_FAILURE && fs.existsSync(process.env.FAKE_AGENT_CONNECTION_FAILURE)) {
         fs.unlinkSync(process.env.FAKE_AGENT_CONNECTION_FAILURE);
         const cause = 'Error running remote compact task: unexpected status 503 Service Unavailable: {"detail":"Unable to verify Daybreak Blue access. Please try again."}';

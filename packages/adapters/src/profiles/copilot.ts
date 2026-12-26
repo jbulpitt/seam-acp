@@ -53,6 +53,10 @@ function matchCopilotError(ctx: ClassifyContext): AdapterErrorClassification | A
   if (/\bcopilot acp (?:initialize|catalog probe) timed out\b/.test(haystack)) {
     return classified(agentId, "timeout", { details: message });
   }
+  // The CLI's own error line, never a reply. It carries no status for this one.
+  if (ctx.data?.copilotCliError && haystack.includes("rejected the prompt as too long")) {
+    return classified(agentId, "context_length", { details: message });
+  }
   return null;
 }
 

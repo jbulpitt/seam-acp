@@ -38,7 +38,9 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
     watchdogSeconds?: number; hangProbe?: () => unknown; kind?: "handoff"; restricted?: boolean; responderUserId?: string;
     /** Update types the previous controller had already read. */
     observed?: string[];
-    stream?: { texts: string[]; delivered: number; visible?: number } } = {}) {
+    stream?: { texts: string[]; delivered: number; visible?: number };
+    /** Each is a change holding the thread until it resolves. */
+    holds?: Promise<void>[] } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-adopt-reconnect-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   let store = new SessionStore(path.join(dir, "test.db"));
@@ -167,7 +169,10 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   socket.deliver({ type: "hello", instanceId: "first", capabilities: { durableSlots: true } });
   let runtime!: AgentRuntime;
   let adoptionUnavailable = options.adoptionUnavailable ?? false;
+  const holding = [...(options.holds ?? [])];
+  for (const hold of holding) void hold.then(() => { holding.splice(holding.indexOf(hold), 1); });
   const router = testSessionRouter({
+    retired: () => holding[0],
     getProfile: () => ({ id: "codex", displayName: "Codex", defaultModel: "test",
       harness: "codex", provider: "openai", account: { provenance: "configured-context" } }) as AgentAdapter,
     isBusy: () => runtime?.busy ?? false,
@@ -176,6 +181,7 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
       location: { value: "remote" }, cwd: { value: "/synthetic" } }),
     adoptRecoveryRuntime: (_record: unknown, child: any, session: string) => {
       if (adoptionUnavailable) throw new Error("fixture bridge catalog not ready");
+      if (holding.length) throw new Error("thread runtime is already owned by this controller");
       runtime = new AgentRuntime({ profile: { id: "codex" } as AgentAdapter,
         logger: pino({ level: "silent" }) as any, spawnFn: () => { throw new Error("must not spawn"); },
         ...(options.hangProbe ? { bridgeHealth: { sendCmd: mux.sendCmd }, hangSilenceMs: 20 } : {}),
@@ -279,6 +285,23 @@ it("cleans a handoff's error when it failed after a restart (#1510)", async () =
   await h.run;
   expect(h.visible).toEqual(["❌ bad key [redacted] ‹users/all>\nThis conversation is too long for the model. "
     + "`/seam config reset` starts this thread over without its history."]);
+});
+
+it("waits for every change holding the thread, then re-attaches its running turn (#1492)", async () => {
+  const releases: Array<() => void> = [];
+  const holds = [1, 2].map(() => new Promise<void>(resolve => { releases.push(resolve); }));
+  const h = await setup("inbound", "full", { holds });
+  await drain();
+  expect(h.runtime()).toBeUndefined();
+  releases[0]!();
+  await drain();
+  expect(h.runtime()).toBeUndefined();
+  releases[1]!();
+  await drain();
+  expect(h.runtime()?.busy).toBe(true);
+  h.complete("final");
+  await h.run;
+  expect(h.visible).toEqual(["final"]);
 });
 
 describe("adoption preserves recorded stream delivery", () => {

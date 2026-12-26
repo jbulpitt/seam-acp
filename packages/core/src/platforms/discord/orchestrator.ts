@@ -4601,7 +4601,7 @@ export class Orchestrator {
               postedRetryNotice = false; // allow future retries to notify again
             }
             // Runaway-loop check (cheap; runs before buffering).
-            const stuck = runaway.feed(event.text);
+            const stuck = event.fromCli ? undefined : runaway.feed(event.text);
             if (stuck) {
               this.logger.warn({ session: record.id, ...stuck.detail },
                 "runaway agent output detected; cancelling turn");
@@ -6015,11 +6015,12 @@ export class Orchestrator {
       ...(described.effort.value ? { effort: described.effort.value } : {}),
       summary: built.seed,
     });
+    const acOldId = record.acpSessionId;
     record.acpSessionId = acNewId; // keep the in-memory record in sync (see getOrStartRuntime)
     this.store.upsert({ ...record, updatedUtc: new Date().toISOString() }, {
       source: "Orchestrator.runAgyAutoCompact", cause: "attach auto-compacted provider session",
     });
-    await this.router.invalidate(record.id, { clearAcpSession: false });
+    await this.router.invalidate(record.id, { clearAcpSession: false, outgoingSessionId: acOldId });
 
     const elapsedSec = Math.round((Date.now() - compactStartedAt) / 1000);
     const summaryText = built.seed;
@@ -7336,6 +7337,10 @@ export class Orchestrator {
 
   setBridgeHub(hub: BridgeHub): void {
     this.bridgeHub = hub;
+    this.router.onUnattachedSlots?.({
+      retire: (record, stopBusy) => this.retireUnattachedSlots(record, stopBusy),
+      reattachBusy: (record, beforeAttach) => this.reattachBusySlot(record, beforeAttach),
+    });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
   }
 
@@ -15947,10 +15952,21 @@ export class Orchestrator {
     );
     const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
+    for (let held; (held = this.router.retired?.(record.id));) await held;
     if (!this.router.hasRuntime(record.id)) {
+      // A message sent meanwhile must not attach to the agent being stopped.
+      const left = await this.router.holdStarts(record.id, () => this.retireUnattachedSlots(record, true));
+      const unchecked = left.unreadable[0] ?? this.disconnectedHost(record);
+      const stoppedNote = left.stopped.length
+        ? `🛑 Stopped this thread's agent on \`${left.stopped.join("`, `")}\`, which was still running with nothing attached to it.`
+        : left.unconfirmed.length ? `⚠️ Couldn't confirm that the agent stopped on \`${left.unconfirmed[0]}\`.`
+          : unchecked ? `⚠️ Couldn't reach \`${unchecked}\`, so an agent may still be running there.`
+            : "";
       const queue = this.inspectChannelQueue(record.channelRef);
       await replyToInteraction(i, {
-        content: cancelled.cancelled
+        content: stoppedNote
+          ? `${stoppedNote}${cancelled.cancelled ? " Turn cancelled." : ""}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
+          : cancelled.cancelled
           ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
           : parked
           ? this.parkedCancelMessage(parked)
@@ -16554,6 +16570,8 @@ export class Orchestrator {
       if (attempt.spec.session === "live") {
         recoveryRecord = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt)) ?? undefined;
         if (!recoveryRecord) throw new Error("the recovered thread session no longer exists");
+        // A change may be holding the thread while it asks the hosts about a leftover slot.
+        for (let held; (held = this.router.retired?.(recoveryRecord.id));) await held;
         const cached = this.router.getRuntime(recoveryRecord.id);
         if (cached?.getSlot() === binding.slot && cached.getSessionInfo()?.sessionId === binding.acpSessionId) {
           // Transfer this controller's failed invocation, not the bridge's work.
@@ -17402,7 +17420,8 @@ export class Orchestrator {
           if (this.slotHasTurnOwner(location, row.slot)) continue;
           const record = this.router.retainedSlotSession(location, row);
           if (record) {
-            this.router.rebindRetainedSlot(record, row, location);
+            try { this.router.rebindRetainedSlot(record, row, location); }
+            catch (err) { this.logger.warn({ err, location, slot: row.slot }, "could not re-attach a retained slot"); }
             continue;
           }
           if (record === undefined) {
@@ -17473,6 +17492,75 @@ export class Orchestrator {
         throw error;
       }
     }
+  }
+
+  /** Live slots running this thread's saved conversation with nothing attached to them. */
+  private async unattachedSlots(record: SessionRecord, unreadable: string[] = []):
+    Promise<Array<{ location: string; row: BridgeSlotHealth }>> {
+    const sessionId = record.acpSessionId;
+    if (!sessionId) return [];
+    const found = await Promise.all([...this.bridgeHub?.connectedIds?.() ?? []].map(async (location) => {
+      const mux = this.bridgeHub!.muxFor(location);
+      if (!mux) return [];
+      try {
+        const reply = await mux.sendCmd("listSlots", {}) as { health?: BridgeSlotHealth[] };
+        return (reply.health ?? []).filter((row) => {
+          const running = row.session?.acpSessionId
+            ?? (isRemoteRecoverySnapshot(row.recovery) ? row.recovery.acpSessionId : undefined);
+          // A slot already being stopped, or attached to something, is not ours to take.
+          if (row.alive !== true || running !== sessionId || mux.isBound(row.slot) || mux.killHeld?.(row.slot)) return false;
+          const thread = row.session?.threadId;
+          if (thread ? thread === record.channelRef
+            : this.store.findByAcpSessionId(sessionId).every((other) => other.id === record.id)) return true;
+          this.logger.warn({ location, slot: row.slot, sessionId: record.id, thread },
+            "leaving a slot that may belong to another thread");
+          return false;
+        }).map((row) => ({ location, row }));
+      } catch (err) {
+        this.logger.warn({ err, location, sessionId: record.id }, "could not list slots for this thread");
+        unreadable.push(location);
+        return [];
+      }
+    }));
+    return found.flat();
+  }
+
+  /** The thread's host, when it has a conversation and the host can't be asked about it. */
+  private disconnectedHost(record: SessionRecord): string | undefined {
+    const host = resolveThreadLocation(this.config, record.channelRef);
+    const connected = this.bridgeHub?.connectedIds?.();
+    return record.acpSessionId && connected && !connected.has(host) ? host : undefined;
+  }
+
+  /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it.
+   * True while a turn runs, including one that recovery has still to attach. */
+  private async reattachBusySlot(record: SessionRecord, beforeAttach?: () => void): Promise<boolean> {
+    for (const { location, row } of await this.unattachedSlots(record)) {
+      if (!this.router.retainedBusy(record, row)) continue;
+      if (this.slotHasTurnOwner(location, row.slot)) return true;
+      beforeAttach?.();
+      return !!this.router.rebindRetainedSlot(record, row, location)?.busy;
+    }
+    return false;
+  }
+
+  /** What an attached runtime's disposal would have done, for the slots that have none. */
+  private async retireUnattachedSlots(record: SessionRecord, stopBusy: boolean):
+    Promise<{ stopped: string[]; unconfirmed: string[]; unreadable: string[]; busy: boolean }> {
+    const stopped: string[] = [];
+    const unconfirmed: string[] = [];
+    const unreadable: string[] = [];
+    let busy = false;
+    for (const { location, row } of await this.unattachedSlots(record, unreadable)) {
+      // A turn another owner is about to re-attach counts as running.
+      if (!stopBusy && (this.router.retainedBusy(record, row) || this.slotHasTurnOwner(location, row.slot))) {
+        busy = true;
+        continue;
+      }
+      this.logger.info({ location, slot: row.slot, sessionId: record.id }, "stopping this thread's unattached slot");
+      (await this.stopLingeringSlot(location, row.slot) ? stopped : unconfirmed).push(location);
+    }
+    return { stopped, unconfirmed, unreadable, busy };
   }
 
   /** Stop a slot this controller no longer owns, and wait until it is gone. */
@@ -18676,10 +18764,12 @@ export class Orchestrator {
       });
       return;
     }
+    const unreachable = this.disconnectedHost(record);
     await this.resetChannel({ platform: record.platform, id: record.channelRef }, "Orchestrator.cmdReset");
     await replyToInteraction(i, {
       content:
-        "Session reset. Your next message will start a fresh ACP session (history is gone, but config is kept).",
+        "Session reset. Your next message will start a fresh ACP session (history is gone, but config is kept)."
+        + (unreachable ? `\n\n⚠️ \`${unreachable}\` isn't connected. An agent still running there is stopped about 90 seconds after it reconnects.` : ""),
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -21066,7 +21156,7 @@ export class Orchestrator {
         waitForQuiet();
         // Cancelled as stuck: the rest of the same burst is the same loop.
         if (stuck) return;
-        const loop = runaway.feed(event.text);
+        const loop = event.fromCli ? undefined : runaway.feed(event.text);
         if (loop) {
           stuck = true;
           logger.warn(loop.detail, "runaway agent output detected between turns; cancelling");
@@ -22800,7 +22890,7 @@ export class Orchestrator {
       cwd: this.config.REPOS_ROOT,
     });
     const pinned = this.persistSessionCwd(record, resolved);
-    await this.router.invalidate(record.id);
+    await this.router.invalidate(record.id, { stopUnattached: true });
     return { ok: true, record: pinned };
   }
 

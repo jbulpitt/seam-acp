@@ -664,6 +664,15 @@ describe("a change the agent does not take (#1490)", () => {
     expect(h.saved()).toEqual(before);
   });
 
+  it("puts a change that replaces the conversation back, even during shutdown", async () => {
+    const h = harness({ failFreshStart: true,
+      target: record({ agentId: "codex", configJson: JSON.stringify({ model: "gpt-old", reasoningEffort: "low" }) }) });
+    Object.assign(h.deps.router, { detaching: true });
+    await expect(h.service.configure(h.caller, h.target, { model: "gpt-new" })).rejects.toThrow("replacement unavailable");
+    expect(JSON.parse(h.records.get(h.target.id)!.configJson).model).toBe("gpt-old");
+    expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
+  });
+
   // Starting the agent for the change puts it on the saved effort before anything is refused.
   it.each([
     ["Fast", { setFastMode: refusesOn }, { effort: "high", fastMode: true }],

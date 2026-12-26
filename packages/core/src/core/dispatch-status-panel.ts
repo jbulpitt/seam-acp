@@ -195,6 +195,9 @@ export class DispatchStatusPanel<TRef = unknown> {
       case "model-changed":
         s.setModel(event.modelId);
         break;
+      case "effort-changed":
+        s.setEffort(event.effort);
+        break;
       case "agent-thought":
         s.pushThinkingChunk(event.text);
         break;

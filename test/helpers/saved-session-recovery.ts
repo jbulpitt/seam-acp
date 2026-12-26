@@ -59,6 +59,10 @@ export async function savedSessionHost(options: {
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
   runtimeIdleTtlMs?: number;
+  /** Copilot-style effort: a config option on the running agent. */
+  configEffort?: boolean;
+  /** A file under `root` naming the config option the agent refuses, as `reject.config`. */
+  rejectConfig?: boolean;
   /** Claude-style effort: sent with the session, so changing it reloads. */
   metaEffort?: boolean;
   /** Levels the catalog lists for `metaEffort`; a test may change the array mid-run. */
@@ -166,6 +170,7 @@ export async function savedSessionHost(options: {
       ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
       ...(options.finalText ? { FAKE_AGENT_FINAL_TEXT: options.finalText } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
+      ...(options.rejectConfig ? { FAKE_AGENT_REJECT_CONFIG: path.join(root, "reject.config") } : {}),
       ...(options.promptChunks ? { FAKE_AGENT_PROMPT_CHUNKS: JSON.stringify(options.promptChunks) } : {}),
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",
@@ -205,6 +210,8 @@ export async function savedSessionHost(options: {
     ...(options.models ? { staticModels: ["default", ...options.models].map(id => ({ modelId: id, name: id })) } : {}),
     ...(options.metaEffort ? { effort: { mechanism: "meta", levels: options.effortLevels ?? ["low", "high"] },
       newSessionMeta: (_model?: string, effort?: string) => ({ claudeCode: { options: { effort } } }) } : {}),
+    ...(options.configEffort ? { effort: { mechanism: "configOption", configId: "reasoning_effort",
+      levels: ["low", "high"] } } : {}),
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
   const profiles = options.otherAgent ? [profile, { ...profile, id: "claude" } as AgentAdapter] : [profile];
   const catalog = fixtureModelCatalog(profiles);

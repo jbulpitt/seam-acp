@@ -63,7 +63,7 @@ async function fixture(agent: "claude" | "codex") {
   if (agent === "codex") {
     (h.router as any).runtimes.set(row.id, { busy: false, lastActivityAtMs: Date.now(),
       getSessionInfo: () => ({ sessionId: "existing-context" }),
-      setConfigOption: transition, dispose: async () => {}, detach: async () => {} });
+      setConfigOption: transition, applyEffort: transition, dispose: async () => {}, detach: async () => {} });
   } else h.router.invalidate = transition;
   return { ...h, clock, ctx, slash, ports, panels, installPicker, transition };
 }

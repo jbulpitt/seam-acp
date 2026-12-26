@@ -95,16 +95,28 @@ describe("Copilot catalog effort through ordinary session startup", () => {
     expect(connection.prompts).toBe(1);
   });
 
-  it("preserves native rejection for an explicit effort without sending a prompt", async () => {
-    const { runtime, connection, input } = await harness("claude-sonnet-5.5", "medium");
-    const original = unsupportedEffort();
-    connection.error = original;
-    const error = await runtime.newSession(input).catch(error => error);
-    expect(error).toBe(original);
-    expect(error.code).toBe(-32603);
-    expect(error.message).toContain("This model does not support reasoning_effort configuration.");
-    expect(error.data.fixtureCause).toBe("native-effort-rejection");
+  it.each(["newSession", "loadSession"] as const)("runs the prompt when %s has its effort refused, with the agent's reason", async method => {
+    const { runtime, connection, input } = await harness("claude-sonnet-5.5", "high");
+    connection.error = unsupportedEffort();
+    const events: Array<{ kind: string; message?: string; effort?: string }> = [];
+    runtime.onEvent(event => { events.push(event as never); });
+    if (method === "newSession") await runtime.newSession(input);
+    else await runtime.loadSession({ ...input, sessionId: "own-retained-session" });
+    await runtime.prompt("ordinary first prompt");
+    await runtime.prompt("ordinary second prompt");
+    const notices = events.filter(event => event.kind === "recovery").map(event => event.message);
+    expect(notices).toEqual([expect.stringContaining("This model does not support reasoning_effort configuration.")]);
+    expect(notices[0]).toContain("Continuing with `medium`.");
+    expect(events.filter(event => event.kind === "effort-changed").map(event => event.effort)).toEqual(["medium", "medium"]);
     expect(connection.calls).toHaveLength(1);
+    expect(connection.prompts).toBe(2);
+  });
+
+  it("still fails the start when the effort write gets no answer from the agent", async () => {
+    const { runtime, connection, input } = await harness("claude-sonnet-5.5", "high");
+    const lost = new Error("ACP connection closed");
+    connection.error = lost as RequestError;
+    await expect(runtime.newSession(input)).rejects.toBe(lost);
     expect(connection.prompts).toBe(0);
   });
 

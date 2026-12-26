@@ -9,7 +9,11 @@ let buffer = "";
 let clientReply;
 let formReplyPending = false;
 let currentModeId = "agent";
-const modes = () => process.env.FAKE_AGENT_REQUIRE_MODE ? { modes: { currentModeId, availableModes: [
+// As `claude-agent-acp` does, a loaded session is back in its last prompt's mode.
+const modeFile = () => `${process.env.FAKE_AGENT_REQUESTS}.mode`;
+const modes = () => process.env.FAKE_AGENT_CLAUDE_MODES ? { modes: { currentModeId,
+  availableModes: ["default", "acceptEdits", "plan", "auto", "bypassPermissions"].map(id => ({ id, name: id })) } }
+  : process.env.FAKE_AGENT_REQUIRE_MODE ? { modes: { currentModeId, availableModes: [
   { id: "agent", name: "Auto review" }, { id: "agent-full-access", name: "Full access" },
 ] } } : {};
 process.stdin.on("data", (chunk) => {
@@ -47,7 +51,7 @@ process.stdin.on("data", (chunk) => {
         send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
         continue;
       }
-      currentModeId = "agent";
+      currentModeId = process.env.FAKE_AGENT_CLAUDE_MODES ? "default" : "agent";
       // A UUID, as Claude's classifier reads no other id.
       const sessionId = process.env.FAKE_AGENT_FORGETS_UNPROMPTED
         ? `00000000-0000-4000-8000-${String(process.pid).padStart(12, "0")}`
@@ -126,7 +130,8 @@ process.stdin.on("data", (chunk) => {
           error: { code: -32603, message: "Internal error", data: { trace: "fixture-resume" } } }), 20);
         continue;
       }
-      currentModeId = "agent";
+      currentModeId = !process.env.FAKE_AGENT_CLAUDE_MODES ? "agent"
+        : fs.existsSync(modeFile()) ? fs.readFileSync(modeFile(), "utf8") : "default";
       // A file, so a test can write the history after the first agent has gone.
       const history = process.env.FAKE_AGENT_HISTORY;
       if (history && fs.existsSync(history)) for (const entry of JSON.parse(fs.readFileSync(history, "utf8"))) {
@@ -156,6 +161,15 @@ process.stdin.on("data", (chunk) => {
         : { id: message.id, result: { configOptions: [] } });
     } else if (message.method === "session/prompt") {
       const text = message.params.prompt.map((part) => part.text ?? "").join("");
+      if (process.env.FAKE_AGENT_CLAUDE_MODES) {
+        // As when the user approves a plan.
+        if (text.includes("LEAVE-PLAN")) {
+          currentModeId = "default";
+          send({ method: "session/update", params: { sessionId: message.params.sessionId,
+            update: { sessionUpdate: "current_mode_update", currentModeId } } });
+        }
+        fs.writeFileSync(modeFile(), currentModeId);
+      }
       // A scripted turn: these reply chunks, then end_turn. A chunk without `messageId` is the CLI's own line.
       if (process.env.FAKE_AGENT_PROMPT_CHUNKS) {
         for (const { text, messageId } of JSON.parse(process.env.FAKE_AGENT_PROMPT_CHUNKS)) {

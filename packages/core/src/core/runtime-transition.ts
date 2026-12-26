@@ -343,6 +343,7 @@ export class RuntimeTransition {
   async setMode(record: SessionRecord, id: string): Promise<void> {
     const cfg = this.store.readConfig(record);
     cfg.mode = id;
+    if (cfg.modeCarried) cfg.modeCarried = { ...cfg.modeCarried, modeId: "" }; // send it even if picked before
     this.persistConfig(record, cfg);
     if (this.settings!.router.hasRuntime(record.id)) {
       try {

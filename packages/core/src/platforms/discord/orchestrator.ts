@@ -1357,6 +1357,9 @@ export class Orchestrator {
         // what is saved by then, so a later change is covered too.
         if (record && row.proposal.restartsSession) await this.getRuntimeTransition()
           .applySavedSelection(record, before, { restart: true });
+        // A mode is set on the running agent, as `/seam mode` sets it.
+        else if (record && row.input.session?.mode !== undefined) await this.getRuntimeTransition()
+          .applyPermissionMode(record);
         await this.identityEffects.flush(row.sessionId);
         if (row.detail === changeWaits) return;
         const fresh = record?.acpSessionId && !this.store.get(row.sessionId)?.acpSessionId

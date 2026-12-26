@@ -56,13 +56,16 @@ export function installConfigUi(deps: ConfigUiDependencies) {
       const eligible = checkFastModeEligibility({ requested: true, agentId: binding.agentId, descriptor });
       if (!eligible.ok) return { descriptor, available: false, reason: eligible.error };
       const record = deps.store.getByChannel(channel.platform, channel.id);
-      const described = record && deps.router.describeConfig(record);
       const runtime = record && deps.router.getRuntime(record.id);
-      if (!runtime) return { descriptor, available: false, reason: `No live ${binding.agentId}@${binding.location} session has advertised Fast mode yet.` };
-      if (described!.agent.value !== binding.agentId || described!.location.value !== binding.location || described!.model.value !== model) {
+      // An idle thread has no runtime after a restart. Save attaches a live-Fast agent, which answers then.
+      if (!record || (!runtime && descriptor?.applicationMode !== "live")) {
+        return { descriptor, available: false, reason: `No live ${binding.agentId}@${binding.location} session has advertised Fast mode yet.` };
+      }
+      const described = deps.router.describeConfig(record);
+      if (described.agent.value !== binding.agentId || described.location.value !== binding.location || described.model.value !== model) {
         return { descriptor, available: false, reason: "Save the agent/model selection first; Fast availability comes from that live session." };
       }
-      return { descriptor, ...runtime.getFastModeAvailability() };
+      return { descriptor, ...(runtime ? runtime.getFastModeAvailability() : { available: true }) };
     },
     agentChoices: deps.agentChoices, promptRepoPath: deps.promptRepoPath,
     saveEditor: (draft, actor) => deps.plan().saveEditor(draft, actor, parent => deps.canEditChannelPreset(actor.id!, parent)),

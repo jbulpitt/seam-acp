@@ -51,6 +51,11 @@ describe("reauthChoiceSpec", () => {
     ]);
   });
 
+  it("says how to sign Copilot in again", () => {
+    const spec = reauthChoiceSpec("attempt-1", { errorKind: "auth_required" }, { agentId: "copilot", host: "worker-host" });
+    expect(spec.body).toContain("copilot on worker-host needs to sign in again (`copilot login`)");
+  });
+
   it("offers one accept route plus Cancel, keeping the device code out of the payload", () => {
     const decision = negotiateReauth({
       errorKind: "auth_expired",

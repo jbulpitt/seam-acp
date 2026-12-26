@@ -241,7 +241,6 @@ export function makeClaudeProfile(opts: {
   const maxThinkingTokens = opts.maxThinkingTokens;
   const thinkingDisplay = opts.thinkingDisplay;
 
-  let identityCache: AgentIdentity | null | undefined;
   const catalogModels = opts.staticModels
     ?? [{ modelId: opts.defaultModel, name: opts.defaultModel }];
   const catalogEffort = opts.effort ?? {
@@ -465,9 +464,13 @@ export function makeClaudeProfile(opts: {
       return claudeSessionMetadata(opts, modelId, effort);
     },
     async whoami() {
-      if (identityCache !== undefined) return identityCache;
-      identityCache = await readClaudeIdentity(configDir);
-      return identityCache;
+      // The token outranks a stored login, so neither a stored account nor
+      // `claude /login` says anything about this host. Vertex uses neither.
+      const env = buildClaudeSpawnEnv();
+      if (env.CLAUDE_CODE_OAUTH_TOKEN && env.CLAUDE_CODE_USE_VERTEX !== "1") {
+        throw new Error(`Agent \`${profileId}\` signs in with a token on this host (\`CLAUDE_CODE_OAUTH_TOKEN\` is set).`);
+      }
+      return readClaudeIdentity(configDir);
     },
     sessionManager: {
       async listSessions(cwd: string): Promise<SessionSummary[]> {

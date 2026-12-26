@@ -20831,12 +20831,13 @@ export class Orchestrator {
       return;
     }
     if (!id) {
+      // By id: Claude on Vertex shares Claude's harness but does not sign in this way.
+      const signIn = profile.id === "copilot" ? "copilot login" : profile.id === "claude" ? "claude /login" : undefined;
       await replyToInteraction(i, {
         content: ["codex", "agy", "grok"].includes(profile.harness) || ["codex", "agy", "grok"].includes(profile.id)
           ? `Agent \`${profile.id}\` (${profile.displayName}) does not expose account info.`
-          :
-          `Agent \`${profile.id}\` (${profile.displayName}) — no logged-in account found. ` +
-          `Run \`copilot login\` (set \`COPILOT_HOME\` for non-default profiles) on the host.`,
+          : `Agent \`${profile.id}\` (${profile.displayName}) — no logged-in account found.` +
+            (signIn ? ` Run \`${signIn}\` on the host.` : ""),
       });
       return;
     }

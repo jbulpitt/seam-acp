@@ -10,23 +10,16 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /AIza[0-9A-Za-z_-]{20,}/g,
   /\b(?:bearer|token|api[_-]?key)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /([?&](?:key|token|api_key|apikey|access_token)=)[^&\s"']+/gi,
-  // Long, with a digit, so words and slugs starting "sk-" are left alone.
-  /\bsk-(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{20,}/g,
-  // JSON, also when the JSON is itself quoted inside a string.
-  /(\\?"(?:api_key|apiKey)\\?"\s*:\s*\\?")[^"\\]+/g,
 ];
 
 export const REDACTED = "[redacted]";
-
-// "token authentication" is prose: no secret is one ordinary word after a space.
-const PROSE = /\s[A-Z]?[a-z]+\.?$/;
 
 /** Strip secrets and nothing else. */
 export function redactSecrets(message: string): string {
   let clean = message;
   for (const pattern of SECRET_PATTERNS) {
     clean = clean.replace(pattern, (match, prefix?: string) =>
-      typeof prefix === "string" ? `${prefix}${REDACTED}` : PROSE.test(match) ? match : REDACTED
+      typeof prefix === "string" ? `${prefix}${REDACTED}` : REDACTED
     );
   }
   return clean;

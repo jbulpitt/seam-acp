@@ -1017,18 +1017,18 @@ describe("dispatch stream delivery ownership", () => {
 });
 
 describe("a failed dispatch's error (#1510)", () => {
-  const KEY = "sk-proj-FixtureKey0123456789abcdef";
-  const RAW = `API Error: 400 {"api_key":"fixture-secret-value"} ${KEY} <users/all>\nPrompt is too long ${"x".repeat(400)} END`;
-  const REDACTED = `API Error: 400 {"api_key":"[redacted]"} [redacted]`;
+  const KEY = "AIzaFixtureKey0123456789abcdef";
+  const RAW = `API Error: 400 /v1?key=fixture-secret-value ${KEY} <users/all>\nPrompt is too long ${"x".repeat(400)} END`;
+  const REDACTED = "API Error: 400 /v1?key=[redacted] [redacted]";
   const HINT = "This conversation is too long for the model. `/seam config reset`";
 
-  async function failing(style: "messages" | "card", over: Partial<DispatchSpec> = {}) {
+  async function failing(style: "messages" | "card", over: Partial<DispatchSpec> = {}, raw = RAW) {
     const log: string[] = [];
     const rt = fakeRuntime([], log);
-    rt.prompt = async () => { throw new Error(RAW); };
+    rt.prompt = async () => { throw new Error(raw); };
     const { adapter, calls } = spyAdapter(log);
     const orch = makeOrch({ dataDir, rt, adapter, style });
-    await expect(orch.dispatchInjectTurn(baseSpec({ returnTo: "thread-caller", ...over }))).rejects.toThrow("Prompt is too long");
+    await expect(orch.dispatchInjectTurn(baseSpec({ returnTo: "thread-caller", ...over }))).rejects.toThrow(raw);
     const shown = JSON.stringify([calls.sendMessage, calls.editMessage, calls.sendPanel, calls.editPanel]);
     const pending = dispatchDirs(dataDir).pending;
     const [file] = (await readdir(pending)).filter((f) => f.endsWith(".json"));
@@ -1049,6 +1049,13 @@ describe("a failed dispatch's error (#1510)", () => {
     const { reportBack } = await failing("messages");
     expect(reportBack).toContain(`${REDACTED} <users/all>\nPrompt is too long ${"x".repeat(400)} END`);
     expect(reportBack).not.toContain(KEY);
+  });
+
+  it.each(["messages", "card"] as const)("leaves a branch and path starting sk- unchanged (%s)", async (style) => {
+    const raw = "cannot switch to fix/sk-redaction-patterns-1510: /repo/packages/sk-translation-bundle-v2/index.ts";
+    const { shown, reportBack } = await failing(style, {}, raw);
+    expect(shown).toContain(raw);
+    expect(reportBack).toContain(raw);
   });
 
   it("offers no reset for an isolated worker, whose conversation is not the thread's", async () => {

@@ -281,7 +281,7 @@ it("logs a slot exit that is handled after the store closed (#1462)", async () =
 it("cleans a handoff's error when it failed after a restart (#1510)", async () => {
   const h = await setup("dispatch");
   await drain();
-  h.complete("", { error: `bad key sk-FixtureKey0123456789abcdef <users/all>`, errorKind: "context_length" });
+  h.complete("", { error: `bad key AIzaFixtureKey0123456789abcdef <users/all>`, errorKind: "context_length" });
   await h.run;
   expect(h.visible).toEqual(["❌ bad key [redacted] ‹users/all>\nThis conversation is too long for the model. "
     + "`/seam config reset` starts this thread over without its history."]);

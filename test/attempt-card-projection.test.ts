@@ -113,7 +113,7 @@ describe("durable attempt status-card projection (#576)", () => {
 
   it("redacts the error it puts on the card (#1510)", () => {
     const card = projectAttemptCard({ ...base(), state: "completed", outcome: { id: "inbound-1", target: "worker",
-      status: "failed", error: "rejected sk-FixtureKey0123456789abcdef <users/all>" } as TurnAttempt["outcome"] }, base());
+      status: "failed", error: "rejected AIzaFixtureKey0123456789abcdef <users/all>" } as TurnAttempt["outcome"] }, base());
     expect(card?.action).toBe("Failed — rejected [redacted] ‹users/all>");
   });
 });

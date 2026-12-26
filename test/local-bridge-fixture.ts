@@ -124,6 +124,8 @@ export function localBridgeHub(
   };
   return {
     connectedIds: () => new Set(["local"]),
+    // Its spawns keep no slots to list.
+    muxFor: () => undefined,
     installedAgentsByHost: () => new Map([["local", new Set(profiles.map((profile) => profile.id))]]),
     isBridgeReady: (location: string) => location === "local",
     listWorkspaces: async (location: string) => location === "local"

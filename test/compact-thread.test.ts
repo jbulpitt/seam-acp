@@ -178,7 +178,7 @@ describe("Orchestrator.compactThread", () => {
     expect(t.bound.value).toBe("sess-new");
     expect(t.upserts).toHaveLength(0);
     expect(t.invalidated).toHaveLength(1);
-    expect(t.invalidated[0]).toEqual({ id: "discord:thread-c", opts: { clearAcpSession: false } });
+    expect(t.invalidated[0]).toEqual({ id: "discord:thread-c", opts: { clearAcpSession: false, outgoingSessionId: "acp-active" } });
 
     // Non-destructive: the original session was never deleted, and its id is
     // returned so it stays recoverable.

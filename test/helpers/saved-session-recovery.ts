@@ -62,6 +62,10 @@ export async function savedSessionHost(options: {
   writerLock?: boolean;
   recoverySleep?: (ms: number) => Promise<void>;
   runtimeIdleTtlMs?: number;
+  /** Copilot-style effort: a config option on the running agent. */
+  configEffort?: boolean;
+  /** A file under `root` naming the config option the agent refuses, as `reject.config`. */
+  rejectConfig?: boolean;
   /** Claude-style Fast: changing it needs a fresh session. */
   fastMode?: boolean;
   /** Claude-style effort: sent with the session, so changing it reloads. */
@@ -173,6 +177,7 @@ export async function savedSessionHost(options: {
       ...(options.flaky ? { FAKE_AGENT_FLAKY: JSON.stringify({ ...options.flaky, gate: path.join(root, "retry.release") }) } : {}),
       ...(options.retry ? { FAKE_AGENT_RETRY: JSON.stringify({ ...options.retry, gate: path.join(root, "retry.release") }) } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
+      ...(options.rejectConfig ? { FAKE_AGENT_REJECT_CONFIG: path.join(root, "reject.config") } : {}),
       ...(options.promptChunks ? { FAKE_AGENT_PROMPT_CHUNKS: JSON.stringify(options.promptChunks) } : {}),
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",
@@ -213,6 +218,8 @@ export async function savedSessionHost(options: {
     ...(options.models ? { staticModels: ["default", ...options.models].map(id => ({ modelId: id, name: id })) } : {}),
     ...(options.metaEffort ? { effort: { mechanism: "meta", levels: options.effortLevels ?? ["low", "high"] },
       newSessionMeta: (_model?: string, effort?: string) => ({ claudeCode: { options: { effort } } }) } : {}),
+    ...(options.configEffort ? { effort: { mechanism: "configOption", configId: "reasoning_effort",
+      levels: ["low", "high"] } } : {}),
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
   const profiles = options.otherAgent ? [profile, { ...profile, id: "claude" } as AgentAdapter] : [profile];
   const catalog = fixtureModelCatalog(profiles);
@@ -252,6 +259,12 @@ export async function savedSessionHost(options: {
     promptStillToDrop: () => dropAtPrompt !== undefined,
     /** The bridge socket drops and stays down until `reconnectController`. */
     disconnectBridge: () => socket.close(),
+    /** A partial update on the slot stream, without opening the agent's prompt gate. */
+    deliverPromptText(slot: number, text: string) {
+      socket.deliver({ slot, type: "data", data: JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+        params: { sessionId: SAVED_SESSION, update: { sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text } } } }) + "\n" });
+    },
     reconnectController(cold = false) {
       socket.close();
       if (cold) mux = makeMux({ id: "fixture" });

@@ -61,6 +61,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     }
     async setModel(model: string) { this.modelOverride = model; }
     async setConfigOption(_id: string, value: string) { this.effortOverride = value; }
+    async applyEffort(id: string, value: string) { await this.setConfigOption(id, value); }
     fast = false;
     getFastModeOutcome() { return { requested: this.fast, applied: this.fast }; }
     getLastModelFallbackNotice() { return undefined; }

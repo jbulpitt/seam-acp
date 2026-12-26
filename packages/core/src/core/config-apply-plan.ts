@@ -12,7 +12,7 @@ import { RuntimeTransition, normalizeStoredEffort, type RuntimeSettingsDeps } fr
 import { type ConfigMutationService, type ConfigMutationInput, type ConfigProposal, type MutationActor, type ConfigMutationTier, type ProposedField, type ChannelPresetChanges, type ThreadPresetChanges, REMOVED_TOOL_LIST_FIELDS, toolListRemoved } from "./config-mutation.js";
 import { configTarget, configOverrideFields, CONFIG_DEFAULT_FIELDS, type ConfigDefaultField, type OverrideCounts } from "./config-target.js";
 import { parseStatusCardStyle, parseSimpleCardGif, type SessionRecord, type SessionConfigState, type PermissionPolicyMode, type StatusCardStyle, type Preset } from "./types.js";
-import { parseAgentAtLocation } from "./location.js";
+import { normalizeLocation, parseAgentAtLocation } from "./location.js";
 import { isWithinRoot, resolveRepoPath } from "./path-utils.js";
 import path from "node:path";
 import { buildSavePlan, snapshotFromDescribe, fastModeWillResetSession, willVerifyFastMode, type ThreadConfigDraft } from "../platforms/discord/config-editor.js";
@@ -39,6 +39,7 @@ export interface ValidatedConfigPlan {
   audit: { actor: MutationActor; scope: string; correlationId: string; tier: ConfigMutationTier };
   consequence: RuntimeConsequence;
   proposal: ConfigProposal;
+  retryLocation?: string;
 }
 
 interface ConfigApplyDeps {
@@ -138,7 +139,10 @@ export class ConfigApplyPlan {
   }
 
   prepare(record: SessionRecord, input: ConfigMutationInput, actor: MutationActor, intent: { rebuild?: boolean } = {}): { ok: true; plan: ValidatedConfigPlan } | { ok: false; error: string } {
-    const built = this.configMutation.buildProposal(record, input);
+    const requestedLocation = input.threadPreset?.location;
+    const retryLocation = requestedLocation === undefined ? undefined : normalizeLocation(requestedLocation);
+    const from = retryLocation === undefined ? undefined : this.router.waitingOfflineMoveSource(record, retryLocation);
+    const built = this.configMutation.buildProposal(record, input, from);
     if (!built.ok) return built;
     const proposal = built.proposal;
     const changes = input.session ?? input.threadPreset ?? input.channelPreset;
@@ -175,13 +179,18 @@ export class ConfigApplyPlan {
         this.leavePinnedSelection(record, proposal, input.threadPreset);
       }
     }
+    if (from) {
+      proposal.restartsSession = true;
+      proposal.startsNewConversation = true;
+    }
     delete proposal.preview;
     return { ok: true, plan: {
       diff: proposal.fields,
       target: { kind: proposal.tier, id: proposal.scope },
       audit: { actor, scope: proposal.scope, correlationId: proposal.id, tier: proposal.tier },
-      consequence,
+      consequence: from ? "reset" : consequence,
       proposal,
+      ...(from ? { retryLocation } : {}),
     } };
   }
 
@@ -867,10 +876,13 @@ export class ConfigApplyPlan {
           if (refusal) throw new Error(refusal);
         }
         if (prepared.permission) await this.runtime.applyPermissionMode(current);
-        await this.runtime.applySavedSelection(current, before, { keepSessionOnCwdChange: true });
+        const requested = parseAgentAtLocation(request.values.agent ?? "");
+        const retried = opts.retireRuntime && requested.explicit && requested.location === before.location.value
+          && changes.location === requested.location && await this.runtime.retrySavedMove(current, requested.location);
+        if (!retried) await this.runtime.applySavedSelection(current, before, { keepSessionOnCwdChange: true });
         if (opts.applyName) await this.identityEffects.flush(record.id);
         const committed = this.store.get(record.id) ?? current;
-        return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false,
+        return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: retried,
           pending: this.selectionPending(committed, before), offlineNote: this.router.offlineWaitNote(committed) };
       } catch (err) {
         const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
@@ -987,8 +999,13 @@ export class ConfigApplyPlan {
         restartRequested = (["agent", "model", "effort", "cwd", "location"] as const)
           .some(field => before[field].value !== effective[field].value);
       }
-      if (opts.retireRuntime && restartRequested) await this.runtime.applySavedSelection(committed, before,
-        { reload: prepared.kind === "json", keepSessionOnCwdChange: true });
+      if (opts.retireRuntime) {
+        const retried = prepared.kind === "named" && prepared.parsedAgent?.explicit === true
+          && before.location.value === prepared.nextLocation && await this.runtime.retrySavedMove(committed, prepared.nextLocation);
+        if (!retried && restartRequested) await this.runtime.applySavedSelection(committed, before,
+          { reload: prepared.kind === "json", keepSessionOnCwdChange: true });
+        restartRequested ||= retried;
+      }
       mutationStarted = false;
       if (opts.applyName) await this.identityEffects.flush(committed.id);
       const hiddenNote = prepared.kind === "json"
@@ -1191,6 +1208,7 @@ export class ConfigApplyPlan {
     const bound = draft.channelOnly ? null : this.settings!.store.getByChannel("discord", draft.threadId);
     if (fastNeedsFreshSession && bound) await this.runtime.applyWaiting(bound);
     const before = bound ? this.router.describeConfig(bound) : undefined;
+    const requestedLocation = draft.overlay.location === undefined ? undefined : normalizeLocation(draft.overlay.location);
     // Compare touched fields with the latest save, so a revert cancels a pending selection.
     const plan = buildSavePlan(before ? { ...draft, snapshot: {
       ...snapshotFromDescribe(before, draft.snapshot.withoutThread), channelPins: draft.snapshot.channelPins,
@@ -1309,7 +1327,7 @@ export class ConfigApplyPlan {
           let started = false;
           try {
             const fresh = this.store.get(bound.id) ?? bound;
-            const runtime = await this.router.getOrStartRuntime(fresh);
+            const runtime = await this.router.getOrStartRuntime(fresh, undefined, undefined, true);
             started = true;
             const described = this.router.describeConfig(fresh);
             const settled = settleFastMode({
@@ -1382,7 +1400,9 @@ export class ConfigApplyPlan {
         }
       }
     } else if (bound && before) {
-      await this.runtime.applySavedSelection(this.store.get(bound.id) ?? bound, before);
+      const saved = this.store.get(bound.id) ?? bound;
+      const retried = requestedLocation === before.location.value && await this.runtime.retrySavedMove(saved, requestedLocation);
+      if (!retried) await this.runtime.applySavedSelection(saved, before);
       const current = this.store.get(bound.id) ?? bound;
       const after = this.router.describeConfig(current);
       if (after.fastModeDescriptor?.applicationMode === "live" && before.fastMode.value !== after.fastMode.value) {

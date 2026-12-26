@@ -1313,7 +1313,7 @@ export class Orchestrator {
     this.threadReconfigureReady = this.plugins.loadBuiltins([{ id: "thread-reconfigure", load: async () => createThreadReconfigurePlugin(threadReconfigure) }]);
 
     // Settings as they were before each applied card, by card id.
-    const prior = new Map<string, ReturnType<SessionRouter["describeConfig"]>>();
+    const prior = new Map<string, { before: ReturnType<SessionRouter["describeConfig"]>; retryLocation?: string }>();
     const changeWaits = "✅ Saved. The change starts after the current reply.";
     this.actionCards = new ActionCardManager({
       store: this.store.actionCards, adapter: this.adapter, logger: this.logger,
@@ -1346,20 +1346,26 @@ export class Orchestrator {
         if (!built.ok) throw new Error(built.error);
         const before = this.router.describeConfig(record);
         const result = service.apply(built.plan);
-        prior.set(row.id, before);
+        const { retryLocation } = built.plan;
+        prior.set(row.id, { before, retryLocation });
         const restarts = result.ok && row.proposal.restartsSession;
-        const offline = restarts ? this.router.offlineWaitNote(this.store.get(record.id) ?? record) : undefined;
-        const waits = restarts && this.router.getRuntime(record.id)?.busy;
+        const saved = this.store.get(record.id) ?? record;
+        const immediate = restarts && (retryLocation !== undefined || this.router.isLeavingOfflineReply?.(saved, before.location.value));
+        const offline = restarts && !immediate ? this.router.offlineWaitNote(saved) : undefined;
+        const waits = restarts && !immediate && this.router.getRuntime(record.id)?.busy;
         return { auditId: result.auditId, message: offline ? `✅ ${offline}` : waits ? changeWaits : result.message };
       },
       afterApply: async row => {
-        const before = prior.get(row.id)!;
+        const { before, retryLocation } = prior.get(row.id)!;
         prior.delete(row.id);
         const record = this.store.get(row.sessionId);
         // Restarts after a running reply, resetting what `/seam agent` would. It compares with
         // what is saved by then, so a later change is covered too.
-        if (record && row.proposal.restartsSession) await this.getRuntimeTransition()
-          .applySavedSelection(record, before, { restart: true });
+        if (record && row.proposal.restartsSession) {
+          const runtime = this.getRuntimeTransition();
+          if (retryLocation !== undefined) await runtime.retrySavedMove(record, retryLocation);
+          else await runtime.applySavedSelection(record, before, { restart: true });
+        }
         await this.identityEffects.flush(row.sessionId);
         // The card already says it is waiting.
         if (row.detail?.startsWith("✅ ")) return;
@@ -4741,6 +4747,10 @@ export class Orchestrator {
             status.setModel(event.modelId);
             await refresh();
             return;
+          case "effort-changed":
+            status.setEffort(event.effort);
+            await refresh();
+            return;
           case "agent-file": {
             // Flush pending text first so the file shows up after the
             // assistant's narration in the thread.
@@ -7364,7 +7374,7 @@ export class Orchestrator {
     this.router.onUnattachedSlots?.({
       retire: (record, stopBusy) => this.retireUnattachedSlots(record, stopBusy),
       reattachBusy: (record, beforeAttach) => this.reattachBusySlot(record, beforeAttach),
-      offlineReplyHost: record => this.offlineReplyHost(record),
+      offlineReplyHost: (record, location) => this.offlineReplyHost(record, location),
     });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
   }
@@ -16773,6 +16783,7 @@ export class Orchestrator {
           case "agent-thought":
           case "agent-state":
           case "model-changed":
+          case "effort-changed":
           case "mode-changed":
           case "usage-update":
           case "config-options":
@@ -16797,7 +16808,7 @@ export class Orchestrator {
     const hangAbort = new AbortController();
     let unsubscribeSettled = () => {};
     const completion = new Promise<void>((resolve) => { settle = resolve; });
-    const finishAdoption = (retainChild = false): void => {
+    const finishAdoption = (retainChild = false, leftBehind = false): void => {
       if (settled) return;
       settled = true;
       hangAbort.abort();
@@ -16818,7 +16829,7 @@ export class Orchestrator {
       this.remoteAdoptionFinishers.delete(attempt.id);
       if (!retained) child.detach();
       // No result will bring this text back. A stopping controller leaves it to the next re-attach.
-      const heldSettlement = heldText.trim() && !this.restartCutoff
+      const heldSettlement = heldText.trim() && !this.restartCutoff && !leftBehind
         ? this.awaitBoundedDispatchSettlement(attempt.id, "held-text", this.sendDeliveryPayload(target,
             { kind: "message", text: heldText }, deliveryNonce(`held-${binding.submissionId}`), attempt.spec).then(() => {}))
         : undefined;
@@ -16827,12 +16838,12 @@ export class Orchestrator {
       } else settle();
     };
     this.remoteAdoptionFinishers.set(attempt.id, finishAdoption);
-    unsubscribeSettled = this.store.turnAttempts.onSettled(id => {
+    unsubscribeSettled = this.store.turnAttempts.onSettled((id, settlement) => {
       const current = id === attempt.id ? this.store.turnAttempts.get(id) : undefined;
       if (current?.state !== "cancelled" || current.generation !== attempt.generation) return;
       // Explicit cancellation ends the owned slot and releases this FIFO waiter.
       mux.holdKill?.(binding.slot);
-      void this.stopLingeringSlot(binding.location, binding.slot).finally(() => finishAdoption());
+      void this.stopLingeringSlot(binding.location, binding.slot).finally(() => finishAdoption(false, settlement?.leaveOfflineReply));
     });
 
     const finalize = async (result: RemoteRecoveryResult): Promise<void> => {
@@ -17562,8 +17573,7 @@ export class Orchestrator {
   }
 
   /** The thread's host, when it has a conversation and the host can't be asked about it. */
-  private disconnectedHost(record: SessionRecord): string | undefined {
-    const host = resolveThreadLocation(this.config, record.channelRef);
+  private disconnectedHost(record: SessionRecord, host = resolveThreadLocation(this.config, record.channelRef)): string | undefined {
     const connected = this.bridgeHub?.connectedIds?.();
     return record.acpSessionId && connected && !connected.has(host) ? host : undefined;
   }
@@ -17581,10 +17591,9 @@ export class Orchestrator {
     return false;
   }
 
-  /** A disconnected host can't list its slots; the turn's attempt says a reply is still due.
-   * Only for the host the thread is on: a thread moved off it no longer waits. */
-  private offlineReplyHost(record: SessionRecord): string | undefined {
-    const host = this.disconnectedHost(record);
+  /** Use the recorded attempt when the host cannot list its slots. */
+  private offlineReplyHost(record: SessionRecord, location?: string): string | undefined {
+    const host = this.disconnectedHost(record, location);
     return host && (["active", "suspended"] as const).some(state => this.store.turnAttempts.list(state).some(attempt =>
       !attempt.stalledReason && attempt.spec.target === record.channelRef
       && attempt.remoteRecovery?.acpSessionId === record.acpSessionId
@@ -18882,6 +18891,8 @@ export class Orchestrator {
     );
 
     if (!id) {
+      const waiting = this.router.hasPendingRuntimeTransition(record.id) ? this.router.offlineWaitNote(record) : undefined;
+      const note = waiting ? `\n${waiting}` : "";
       const choices = agentLocationPickerChoices(profiles, {
         bridges: this.config.bridgePresets.values(),
         connected: this.bridgeHub?.connectedIds(),
@@ -18893,13 +18904,13 @@ export class Orchestrator {
           .map((c) => `\`${c.value}\` — ${c.label}`)
           .join(", ");
         await replyToInteraction(i, {
-          content: `Current agent: \`${currentAt}\`\nAvailable: ${listing || "(none)"}`,
+          content: `Current agent: \`${currentAt}\`\nAvailable: ${listing || "(none)"}${note}`,
           flags: MessageFlags.Ephemeral,
         });
         return;
       }
       await replyToInteraction(i, {
-        content: `Current agent: \`${currentAt}\`. Posting picker…`,
+        content: `Current agent: \`${currentAt}\`. Posting picker…${note}`,
         flags: MessageFlags.Ephemeral,
       });
       await this.adapter.sendChoicePicker(channel, {

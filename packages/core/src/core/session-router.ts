@@ -14,10 +14,11 @@ import {
 } from "@seam/adapters";
 import type { Logger } from "../lib/logger.js";
 import type { SessionStore, SessionBindingChange } from "./session-store.js";
-import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCardStyle } from "./types.js";
+import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCardStyle, KeptSettings } from "./types.js";
 import { defaultMessagesWhileBusy, defaultSessionConfig, resolvePermissionMode } from "./types.js";
 import { makeSessionId } from "./session-store.js";
 import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
+import { formatAgentAtLocation } from "./location.js";
 import type { ChannelPreset, ThreadPreset } from "../config.js";
 import { retiredAgentMessage } from "./retired-agents.js";
 import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "./parked-agents.js";
@@ -137,7 +138,7 @@ export type UnattachedSlots = {
   /** `beforeAttach` runs right before attaching, with nothing awaited in between. */
   reattachBusy(record: SessionRecord, beforeAttach?: () => void): Promise<boolean>;
   /** The thread's host, when it is disconnected and a reply is still due from it. */
-  offlineReplyHost(record: SessionRecord): string | undefined;
+  offlineReplyHost(record: SessionRecord, location?: string): string | undefined;
 };
 
 export type SessionInvalidationOptions = {
@@ -146,6 +147,8 @@ export type SessionInvalidationOptions = {
    * being replaced. Omitting it keeps timeout/finalizer/eviction work eligible
    * for recovery and warning; `clearAcpSession` alone is not this evidence. */
   operatorIntent?: "replace-session";
+  /** Release the controller side of an explicitly replaced reply on an absent host. */
+  leaveOfflineReply?: boolean;
   /** A person's switch or folder change: stop a slot nothing is attached to even mid-turn. */
   stopUnattached?: boolean;
   /** The conversation being left, when the thread already names the new one. */
@@ -537,8 +540,30 @@ export class SessionRouter {
 
   /** What to say about a change that waits for a reply on a disconnected host. */
   offlineWaitNote(record: SessionRecord): string | undefined {
+    const saved = this.describeConfig(record);
+    const destination = saved.location.value;
+    const movingFrom = this.waitingOfflineMoveSource(record, destination);
+    if (movingFrom) {
+      const agent = formatAgentAtLocation(saved.agent.value, destination);
+      return `\`${movingFrom}\` is offline, so the move to \`${destination}\` is waiting for the reply still running there. To move now and give up that reply, choose \`${agent}\` again.`;
+    }
     const host = this.unattached?.offlineReplyHost(record);
     return host && `Saved. \`${host}\` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.`;
+  }
+
+  /** An explicit move supersedes a reply still attached to this controller on the old host. */
+  isLeavingOfflineReply(record: SessionRecord, previousLocation: string): boolean {
+    if (!this.runtimes.get(record.id)?.busy) return false;
+    const next = this.describeConfig(record).location.value;
+    const host = this.runtimeLocation(record.id) ?? previousLocation;
+    return next !== previousLocation && next !== host && this.unattached?.offlineReplyHost(record, host) === host;
+  }
+
+  waitingOfflineMoveSource(record: SessionRecord, destination: string): string | undefined {
+    const host = this.runtimeLocation(record.id);
+    if (host && this.hasPendingRuntimeTransition(record.id) && this.describeConfig(record).location.value === destination
+      && this.isLeavingOfflineReply(record, host)) return host;
+    return undefined;
   }
 
   private sessionReplaced?: (channel: { platform: string; id: string }, settled: string[]) => void;
@@ -946,6 +971,8 @@ export class SessionRouter {
     record: SessionRecord,
     recovery?: { resumeSessionId: string },
     beforeCache?: () => void,
+    /** A change waits on this start: a refused effort fails it, as it fails on a live agent. */
+    requireEffort?: boolean,
   ): Promise<AgentRuntime> {
     // Strict recovery still belongs to the original turn, not the next selection.
     if (!recovery && this.pendingRuntimeTransitions.has(record.id) && !this.runtimes.get(record.id)?.busy) {
@@ -980,7 +1007,7 @@ export class SessionRouter {
     const retiring = this.retirements.get(record.id);
     if (retiring) {
       await retiring;
-      return this.getOrStartRuntime(record, recovery, beforeCache);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
     }
 
     const cached = this.runtimes.get(record.id);
@@ -997,7 +1024,7 @@ export class SessionRouter {
     const inflight = this.creationLocks.get(record.id);
     if (inflight) {
       await inflight;
-      return this.getOrStartRuntime(record, recovery, beforeCache);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
     }
 
     const lastFail = this.lastStartFailure.get(record.id);
@@ -1010,7 +1037,7 @@ export class SessionRouter {
       );
     }
 
-    const promise = this.startRuntime(record, recovery).then(
+    const promise = this.startRuntime(record, recovery, requireEffort).then(
       async (rt) => {
         try {
           // A cancelled acquisition may finish loading, but must not become a warm runtime.
@@ -1040,19 +1067,20 @@ export class SessionRouter {
     if (!recovery && this.pendingRuntimeTransitions.has(record.id) && !runtime.busy) {
       await this.applyPendingRuntimeTransition(record.id);
       Object.assign(record, this.store.get(record.id) ?? record);
-      return this.getOrStartRuntime(record, recovery, beforeCache);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
     }
     return runtime;
   }
 
   hasPendingRuntimeTransition(sessionId: string): boolean { return this.pendingRuntimeTransitions.has(sessionId); }
 
-  /** Keep a busy runtime's selection until its prompt ends; apply before reuse. */
-  async transitionWhenIdle(sessionId: string, apply: (keepSessionOnCwdChange?: boolean) => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean; cwdChanged?: boolean; keepSessionOnCwdChange?: boolean }): Promise<void> {
+  /** Apply before reuse, normally after a busy runtime finishes its prompt. */
+  async transitionWhenIdle(sessionId: string, apply: (keepSessionOnCwdChange?: boolean) => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean; cwdChanged?: boolean; keepSessionOnCwdChange?: boolean; leaveOfflineReply?: boolean }): Promise<void> {
     const applying = this.pendingRuntimeTransitions.get(sessionId)?.applying;
     if (applying) await applying;
-    this.queueRuntimeTransition(sessionId, apply, opts);
-    if (!this.runtimes.get(sessionId)?.busy) await this.applyPendingRuntimeTransition(sessionId);
+    // The move resets the conversation and takes any earlier saved settings with it.
+    this.queueRuntimeTransition(sessionId, apply, opts?.leaveOfflineReply ? { ...opts, replacePending: true } : opts);
+    if (opts?.leaveOfflineReply || !this.runtimes.get(sessionId)?.busy) await this.applyPendingRuntimeTransition(sessionId);
   }
 
   /** Register a committed selection without touching its current execution. */
@@ -1138,7 +1166,9 @@ export class SessionRouter {
   }
 
   /** The shared idle transition for a saved selection, including retained adoption. */
-  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false): Promise<void> {
+  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false, leaveOfflineReply = false,
+    /** After a restart, a refusal of what was already saved then is reported instead of thrown. */
+    report?: { model: string; effort: string | null }): Promise<void> {
     const after = this.describeConfig(record);
     const cwdChanged = before.cwd?.value !== after.cwd?.value;
     const agentChanged = before.agent.value !== after.agent.value;
@@ -1147,6 +1177,7 @@ export class SessionRouter {
     const effortChanged = before.effort.value !== after.effort.value;
     const fastModeChanged = before.fastMode.value !== after.fastMode.value;
     if (!cwdChanged && !agentChanged && !locationChanged && !modelChanged && !effortChanged && !fastModeChanged) return;
+    if (effortChanged) this.forgetEffortRefusal(record);
 
     const binding = { agentId: after.agent.value, location: after.location.value };
     const model = this.modelCatalog.model(binding, after.model.value);
@@ -1157,6 +1188,7 @@ export class SessionRouter {
         bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}` },
         clearStartFailure: true,
         operatorIntent: "replace-session",
+        ...(locationChanged && leaveOfflineReply ? { leaveOfflineReply: true } : {}),
       });
       const current = this.store.get(record.id) ?? record;
       this.store.upsert({ ...current, acpSessionId: "", updatedUtc: new Date().toISOString() }, {
@@ -1191,9 +1223,20 @@ export class SessionRouter {
         model: after.model.value,
         effort: after.effort.value ?? undefined,
       });
-      if (modelChanged) await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
+      if (modelChanged) {
+        if (after.model.value === report?.model) {
+          await runtime.applySavedModel(selection.raw.model, { effort: selection.raw.effort },
+            { model: before.model.value, effort: before.effort.value ?? undefined });
+        } else await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
+      }
       if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
-        await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
+        const configId = model!.effort.configId!;
+        if (!report || after.effort.value !== report.effort) {
+          await runtime.setConfigOption(configId, selection.raw.effort);
+        } else if (!runtime.refusesModel(selection.raw.model)) {
+          // An effort saved with a refused model is not sent to the one still running.
+          await runtime.applyEffort(configId, selection.raw.effort, before.effort.value ?? undefined);
+        }
       }
     }
   }
@@ -1235,7 +1278,8 @@ export class SessionRouter {
     if (opts?.operatorIntent === "replace-session" && outgoing?.acpSessionId) {
       settled = this.store.turnAttempts.settleOperatorSessionReplacement(
         outgoing.channelRef,
-        outgoing.acpSessionId
+        outgoing.acpSessionId,
+        opts.leaveOfflineReply ? { leaveOfflineReply: true } : undefined,
       );
       if (settled.length > 0) {
         this.logger.info(
@@ -1255,14 +1299,17 @@ export class SessionRouter {
       this.queueRuntimeTransition(sessionId, reloadOnly, { reload: true });
     } else if (rt) {
       const record = this.store.get(sessionId);
+      const acpSessionId = rt.getSessionInfo()?.sessionId ?? "";
+      // Drop the old connection before waiting on card cleanup; it may reconnect.
+      const detached = opts?.leaveOfflineReply ? this.retireRuntime(sessionId, rt, "offline_move") : undefined;
       if (record) {
         await this.cancelElicitations?.(
-          { ...record, acpSessionId: rt.getSessionInfo()?.sessionId ?? "" },
+          { ...record, acpSessionId },
           "interrupted",
           "The agent session was replaced before this request completed."
         ).catch(() => {});
       }
-      await this.retireRuntime(sessionId, rt, "invalidate");
+      await (detached ?? this.retireRuntime(sessionId, rt, "invalidate"));
     } else if (outgoing && this.unattached) {
       const leaving = opts?.outgoingSessionId ?? outgoing.acpSessionId;
       if (leaving) await this.retireUnattached(this.unattached, { ...outgoing, acpSessionId: leaving }, stopBusy);
@@ -1719,7 +1766,8 @@ export class SessionRouter {
         // A newer saved session (Migrate) is already the replacement: retire only the old process.
         if (saved.acpSessionId && saved.acpSessionId !== acpSessionId) {
           await this.invalidate(record.id, { clearAcpSession: false });
-        } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange);
+        } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange, false,
+          { model: current.model.value, effort: current.effort.value });
         await waiting?.apply(waiting.keepSessionOnCwdChange);
       // The attempt does not say whether a folder save kept the conversation, so keep it.
       }, { replacePending: true, reload: waiting?.reload, cwdChanged, keepSessionOnCwdChange: true });
@@ -1987,7 +2035,7 @@ export class SessionRouter {
     };
   }
 
-  private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }): Promise<AgentRuntime> {
+  private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }, requireEffort?: boolean): Promise<AgentRuntime> {
     const plan = this.planRuntimeSpawn(record);
     const mux = this.executionBridge?.muxForLocation(plan.location);
     if (record.acpSessionId && mux?.adopt && plan.bridgeHealth?.sendCmd) {
@@ -2053,7 +2101,7 @@ export class SessionRouter {
         this.store.upsert(updated, { source: "SessionRouter.startRuntime", cause: `model acquisition ${state.phase}` });
         Object.assign(record, updated);
       },
-      acquire: (model, effort) => this.startRuntimeCandidate(record, recovery, plan, model, effort),
+      acquire: (model, effort) => this.startRuntimeCandidate(record, recovery, plan, model, effort, requireEffort),
       sessionId: result => result.sessionId,
       notice: (result, notice) => result.runtime.queueModelFallbackNotice(notice),
       discard: result => result.runtime.dispose(),
@@ -2099,6 +2147,26 @@ export class SessionRouter {
       });
   }
 
+  private patchConfig(record: SessionRecord, patch: Partial<SessionConfigState>): void {
+    const live = this.store.get(record.id);
+    if (!live) return;
+    const configJson = this.store.writeConfig({ ...this.store.readConfig(live), ...patch });
+    this.store.upsert({ ...live, configJson });
+    record.configJson = configJson;
+  }
+
+  private keptSettings(record: SessionRecord): KeptSettings {
+    return this.store.readConfig(this.store.get(record.id) ?? record).keptSettings ?? {};
+  }
+
+  /** Back on the default, so a refusal of the same level later is news again. */
+  private forgetEffortRefusal(record: SessionRecord): void {
+    const live = this.store.get(record.id) ?? record;
+    const saved = this.describeConfig(live).effort.value;
+    if (saved && saved !== "default") return;
+    if (this.store.readConfig(live).effortRefusalTold) this.patchConfig(record, { effortRefusalTold: undefined });
+  }
+
   private makeRuntime(
     record: SessionRecord,
     plan: RuntimeSpawnPlan,
@@ -2107,6 +2175,7 @@ export class SessionRouter {
     executionLocation = plan.location,
   ): AgentRuntime {
     const { agentId, location, profile, effortDescriptor, mcpServers } = plan;
+    this.forgetEffortRefusal(record);
     const betweenTurns = this.betweenTurnsOutput?.(record);
     const runtime = new AgentRuntime({
       profile,
@@ -2142,6 +2211,16 @@ export class SessionRouter {
       },
       ...this.clientOptions(record),
       chosenMode: () => this.store.readConfig(this.store.get(record.id) ?? record).mode,
+      refusals: {
+        model: () => this.describeConfig(this.store.get(record.id) ?? record).model.value,
+        get: () => this.store.readConfig(this.store.get(record.id) ?? record).effortRefusalTold,
+        set: key => this.patchConfig(record, { effortRefusalTold: key }),
+        kept: () => this.keptSettings(record),
+        keep: change => {
+          const kept = { ...this.keptSettings(record), ...change };
+          this.patchConfig(record, { keptSettings: Object.values(kept).some(Boolean) ? kept : undefined });
+        },
+      },
       onSessionModes: info => {
         if (profile.id !== "codex") return;
         const live = this.store.get(record.id) ?? record;
@@ -2169,7 +2248,7 @@ export class SessionRouter {
   }
 
   private async startRuntimeCandidate(record: SessionRecord, recovery: { resumeSessionId: string } | undefined,
-    plan: RuntimeSpawnPlan, model: string, effort: string | undefined): Promise<{ runtime: AgentRuntime; sessionId: string }> {
+    plan: RuntimeSpawnPlan, model: string, effort: string | undefined, requireEffort?: boolean): Promise<{ runtime: AgentRuntime; sessionId: string }> {
     // Channel/thread presets are the source of truth for locked-down
     // channels: re-resolved on every runtime start (not just session
     // creation) so a stored record can never drift from the config file —
@@ -2177,6 +2256,10 @@ export class SessionRouter {
     // DB. See resolveChannelPreset in config.ts.
     const { fastMode, cwd } = plan;
 
+    // A new process runs what it is started with.
+    if (Object.keys(this.keptSettings(record)).length > 0) {
+      this.patchConfig(record, { keptSettings: undefined });
+    }
     const runtime = this.makeRuntime(record, plan, model, effort);
     const preserveSession = recovery || (model !== plan.model && record.acpSessionId
       ? { resumeSessionId: record.acpSessionId } : undefined);
@@ -2195,6 +2278,7 @@ export class SessionRouter {
           model,
           acquisitionModelFallback: true,
           ...(effort ? { effort } : {}),
+          ...(requireEffort ? {} : { reportRefusedEffort: true }),
           // #37: the persisted REQUEST, for reporting only. loadSession
           // never applies Fast — re-enabling it on a session that already
           // has history is the repricing case the design forbids.
@@ -2225,6 +2309,7 @@ export class SessionRouter {
         // then prompt whichever default the provider happened to retain.
         ...(model !== plan.model ? { strictModel: true } : {}),
         ...(effort ? { effort } : {}),
+        ...(requireEffort ? {} : { reportRefusedEffort: true }),
         // #37: Fast is a session-start dimension, so it is passed HERE only.
         // The resume branch above deliberately omits it — re-enabling Fast on a
         // loaded session is the repricing case the design forbids.
@@ -2249,7 +2334,7 @@ export class SessionRouter {
   private retireRuntime(
     sessionId: string,
     rt: AgentRuntime,
-    reason: "idle_ttl" | "invalidate" | "shutdown"
+    reason: "idle_ttl" | "invalidate" | "shutdown" | "offline_move"
   ): Promise<void> {
     const existing = this.retirements.get(sessionId);
     if (existing) return existing;
@@ -2258,10 +2343,10 @@ export class SessionRouter {
     // Claim retirement synchronously before dispose yields. getOrStartRuntime
     // sees the barrier and cannot overlap a new process with the old one.
     this.runtimes.delete(sessionId);
-    const detach = reason === "shutdown";
-    if (detach) this.logger.info({ sessionId }, "shutdown: detaching the retained session from this controller");
+    const detach = reason === "shutdown" || reason === "offline_move";
+    if (reason === "shutdown") this.logger.info({ sessionId }, "shutdown: detaching the retained session from this controller");
     let retirement!: Promise<void>;
-    retirement = (detach ? rt.detach() : rt.dispose())
+    retirement = (detach ? rt.detach(reason === "offline_move" ? { stopWhenReachable: true } : undefined) : rt.dispose())
       .catch((err) => {
         this.logger.warn({ err, sessionId, reason }, "runtime retirement failed");
       })

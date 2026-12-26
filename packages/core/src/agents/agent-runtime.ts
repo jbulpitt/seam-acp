@@ -388,6 +388,13 @@ export const slashCommandName = (text: string): string | undefined => /^\/(\S+)/
 /** Claude Code's permission modes, as the ACP wrapper names them. */
 const CLAUDE_MODES: ReadonlySet<string> = new Set(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]);
 
+/** What a re-attached agent should be running; an absent field is left alone. */
+export interface SavedSettings {
+  model?: string;
+  effort?: { configId: string; value: string };
+  fast?: boolean;
+}
+
 export class AgentRuntime {
   private readonly profile: AgentAdapter;
   private readonly logger: Logger;
@@ -456,6 +463,8 @@ export class AgentRuntime {
    *  tell whether a graceful cancel actually ended the turn before escalating. */
   private promptInFlight = false;
   private retainedPromptCompletion?: Promise<void>;
+  /** Saved settings a re-attached agent has not been sent yet. */
+  private unsentSettings?: () => SavedSettings;
   private providerReplyGate?: CodexReplyGate;
   private sessionFailuresSupported = false;
   /** The bridge owns this in-flight turn's result (#467); set while it runs. */
@@ -709,6 +718,11 @@ export class AgentRuntime {
     this.connectClient(child, true, true);
     // A retained Claude session can be in Auto, including mid-turn. Not awaited: the prompt path retries.
     if (this.profile.harness === "claude") void this.applyPermissionMode();
+  }
+
+  /** A save made while the bridge was away may never have reached this agent. */
+  sendBeforeNextPrompt(settings: () => SavedSettings): void {
+    this.unsentSettings = settings;
   }
 
   /** A person stopped this turn: its kill waits for an absent bridge. */
@@ -1598,6 +1612,7 @@ export class AgentRuntime {
     const conn = this.requireConnection();
     const sid = this.requireSessionId();
     await this.applyPermissionMode();
+    await this.applyUnsentSettings();
 
     if (this.cwdFallbackPending && this.cwdFallback) {
       this.cwdFallbackPending = false;
@@ -2277,6 +2292,37 @@ export class AgentRuntime {
       this.sessionInfo = { ...this.sessionInfo, currentModeId: modeId };
       this.onSessionModes?.(this.sessionInfo);
     }
+  }
+
+  /** A re-attached agent has listed nothing, so the first write's reply is what says what it has. */
+  private async applyUnsentSettings(): Promise<void> {
+    if (!this.unsentSettings) return;
+    const { fast, model, effort } = this.unsentSettings();
+    // Throws: the message must not run on Fast when Fast is saved off.
+    const fastWrite = (on: boolean) =>
+      this.withClassifiedErrors("session/set_config_option:fast-mode", () => this.setFastMode(on));
+    if (fast === false) await fastWrite(false).catch(error => {
+      if (error instanceof Error) error.message =
+        `Fast is saved off but could not be turned off, so this message was not sent: ${error.message}`;
+      throw error;
+    });
+    const send = async (name: string, configId: string, value: string, write: () => Promise<void>) => {
+      if (this.getConfigCurrentValue(configId) === value) return;
+      try { await write(); }
+      catch (error) { await this.reportUnapplied(name, value, error); }
+    };
+    if (model) await send("model", "model", model, () => this.setModel(model, { allowFallback: false }));
+    if (effort) await send("effort", effort.configId, effort.value,
+      () => this.withClassifiedErrors("session/set_config_option:effort",
+        () => this.setConfigOption(effort.configId, effort.value)));
+    if (fast) await fastWrite(true).catch(error => this.reportUnapplied("Fast mode", "on", error));
+    this.unsentSettings = undefined;
+  }
+
+  private async reportUnapplied(name: string, value: string, error: unknown): Promise<void> {
+    this.logger.warn({ err: error, name, value }, "saved setting could not be applied after re-attach");
+    await this.emit({ kind: "recovery",
+      message: `⚠️ Could not apply the saved ${name} \`${value}\` after reconnecting: ${errorMessage(error) || String(error)}` });
   }
 
   async setConfigOption(

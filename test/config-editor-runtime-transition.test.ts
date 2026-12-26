@@ -40,6 +40,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     releaseRecovery() {}
     attachRecovery(_child: unknown, sessionId: string) { this.sessionId = sessionId; }
     getSlot() { return undefined; }
+    sendBeforeNextPrompt() {}
     getPromptCapabilities() { return undefined; }
     markActivity() { this.lastActivityAtMs = Date.now(); }
     async loadSession(input: { sessionId: string; cwd: string }) { this.sessionId = input.sessionId; this.sessionCwd = input.cwd; }

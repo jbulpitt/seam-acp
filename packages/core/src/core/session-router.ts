@@ -1,7 +1,7 @@
 import path from "node:path";
 import { detectSessionReset } from "./config-mutation.js";
 import { fastModeNeedsFreshSession } from "./fast-mode.js";
-import { AgentRuntime, type BetweenTurnsOutput, type BridgeHealthSource } from "../agents/agent-runtime.js";
+import { AgentRuntime, type SavedSettings, type BetweenTurnsOutput, type BridgeHealthSource } from "../agents/agent-runtime.js";
 import {
   UNKNOWN_AGENT_IDENTITY,
   asRemoteCatalogAdapter,
@@ -1587,6 +1587,7 @@ export class SessionRouter {
       retained && { ...retained, timedOut: /^(turn )?timed out/.test(ended ?? "") },
       capabilities?.sessionId === acpSessionId ? capabilities.capabilities ?? undefined : undefined,
       cfg.advertisedCommands?.sessionId === acpSessionId ? cfg.advertisedCommands.names : undefined);
+    runtime.sendBeforeNextPrompt(() => this.liveSettings(record, { agentId: plan.agentId, location }));
     const current = this.describeConfig(record);
     // A changed default is nobody's choice, so only a set model, effort or folder is compared.
     const differs = (field: "model" | "effort" | "cwd", was: string) =>
@@ -1618,6 +1619,24 @@ export class SessionRouter {
         "retained session has no recorded prompt capabilities; attachments use the existing file fallback");
     }
     return runtime;
+  }
+
+  /** Saved settings a running process can take without being replaced. */
+  private liveSettings(record: SessionRecord, binding: { agentId: string; location: string }): SavedSettings {
+    const saved = this.describeConfig(this.store.get(record.id) ?? record);
+    // A saved switch of agent replaces the process instead.
+    if (saved.agent.value !== binding.agentId) return {};
+    const { model, raw } = resolveForStart(this.modelCatalog, binding,
+      { model: saved.model.value, effort: saved.effort.value ?? undefined });
+    const fast = this.getProfile(binding.agentId, binding.location)?.fastMode;
+    const configId = model?.effort.mechanism === "configOption" ? model.effort.configId : undefined;
+    return {
+      // As above, a default is nobody's choice.
+      ...(model?.applicationMode === "live" && saved.model.source !== "default" ? { model: raw.model } : {}),
+      ...(configId && raw.effort && saved.effort.value && saved.effort.source !== "default"
+        ? { effort: { configId, value: raw.effort } } : {}),
+      ...(fast?.applicationMode === "live" ? { fast: saved.fastMode.value === true } : {}),
+    };
   }
 
   releaseRecoveryRuntime(recordId: string, runtime: AgentRuntime, retainChild = false): boolean {

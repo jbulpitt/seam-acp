@@ -948,7 +948,8 @@ export class RuntimeTransition {
         { model: nextModel, effort: desiredEffort }
       ).raw.effort;
       const liveValues = runtime.getConfigSelectValues(configId);
-      if (!rawEffort || liveValues.includes(rawEffort)) {
+      // A re-attached agent has listed nothing yet, so send it and let the agent answer.
+      if (!rawEffort || !liveValues.length || liveValues.includes(rawEffort)) {
         if (!reset.sessionReset || plannedChanges.effort.changed) {
           if (rawEffort) {
             await runtime.setConfigOption(configId, rawEffort).catch((error: Error) => {
@@ -961,8 +962,7 @@ export class RuntimeTransition {
       } else {
         return refuse(
           `Runtime/catalog drift: effort "${desiredEffort}" is not advertised by the live ` +
-          `${nextAgentId}/${nextModel} session. Valid runtime values: ` +
-          `${liveValues.length ? liveValues.join(", ") : "none"}.`);
+          `${nextAgentId}/${nextModel} session. Valid runtime values: ${liveValues.join(", ")}.`);
       }
     }
 

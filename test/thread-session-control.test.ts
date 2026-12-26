@@ -650,6 +650,14 @@ describe("a change the agent does not take (#1490)", () => {
     expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
   });
 
+  it("sends an effort to a re-attached agent that has listed no options", async () => {
+    const setConfigOption = vi.fn(async () => {});
+    const h = await thread({ setConfigOption }, []);
+    expect(await outcome(h, { effort: "high" })).toBe("ok");
+    expect(setConfigOption).toHaveBeenCalledWith("reasoning_effort", "high");
+    expect(h.saved()).toEqual({ ...before, reasoningEffort: "high" });
+  });
+
   it("puts an effort the live session does not offer back", async () => {
     const h = await thread({}, ["low"]);
     expect(await outcome(h, { effort: "high" })).toContain("is not advertised");

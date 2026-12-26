@@ -289,4 +289,5 @@ process.stdin.on("data", (chunk) => {
     }
   }
 });
-setInterval(() => {}, 1000);
+// If a test kills the adapter parent, no one can release its fixture gates.
+process.stdin.once("end", () => process.exit(0));

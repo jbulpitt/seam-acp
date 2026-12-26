@@ -1,4 +1,14 @@
 import os from "node:os";
+import path from "node:path";
+import { rmSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
+import type { TestProject } from "vitest/node";
+
+declare module "vitest" {
+  interface ProvidedContext {
+    temporaryFiles: string;
+  }
+}
 
 /**
  * Deprioritise the vitest MAIN process, not only its pool workers.
@@ -17,10 +27,20 @@ import os from "node:os";
  *
  * Setting it explicitly makes the guarantee unconditional instead of lucky.
  */
-export default function setup(): void {
+export default async function setup(project: TestProject) {
   try {
     os.setPriority(0, 15);
   } catch {
     // Priority is an optimisation, never a test precondition.
   }
+  const directory = await mkdtemp(path.join(os.tmpdir(), "seam-vitest-"));
+  project.provide("temporaryFiles", directory);
+  const cleanup = () => rmSync(directory, { recursive: true, force: true });
+  // Vitest exits immediately on interrupt, skipping global teardown.
+  process.once("exit", cleanup);
+  return () => {
+    // Include files recreated after per-file teardown.
+    cleanup();
+    process.off("exit", cleanup);
+  };
 }

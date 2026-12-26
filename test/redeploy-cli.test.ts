@@ -3,10 +3,21 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+
+import { bundleTestExecutables } from "./helpers/saved-session-executables.js";
 
 const execute = promisify(execFile);
-const cli = path.resolve(import.meta.dirname, "../packages/core/src/redeploy-cli.ts");
+
+let executables: Awaited<ReturnType<typeof bundleTestExecutables>>;
+let cli: string;
+beforeAll(async () => {
+  executables = await bundleTestExecutables({
+    "redeploy-cli.mjs": 'await import("./packages/core/src/redeploy-cli.ts");',
+  });
+  cli = path.join(executables.directory, "redeploy-cli.mjs");
+}, 20_000);
+afterAll(async () => { await executables?.close(); });
 const fixture = path.resolve(import.meta.dirname, "fixtures/redeploy-health.mjs");
 const directories: string[] = [];
 afterEach(async () => {
@@ -22,10 +33,9 @@ async function run(mode: "recover" | "timeout" | "http503" | "healthy", staging 
   const dataDir = path.join(cwd, "data");
   let code = 0, stdout = "", stderr = "";
   try {
-    ({ stdout, stderr } = await execute(process.execPath, ["--import", fixture, "--import", import.meta.resolve("tsx"), cli], {
+    ({ stdout, stderr } = await execute(process.execPath, ["--import", fixture, cli], {
       cwd, encoding: "utf8", timeout: 30_000,
       env: { ...process.env, DATA_DIR: dataDir, REDEPLOY_HEALTH_CASE: mode, LOG_LEVEL: "silent",
-        TSX_TSCONFIG_PATH: path.resolve(import.meta.dirname, "../tsconfig.json"),
         SEAM_TEST_DRIVER_ACTOR_ID: staging ? "fixture-actor" : "", DISCORD_BOT_TOKEN: "fixture-token",
         SEAM_CANARY_SELF_CHANNEL_ID: "1553555541710741585" },
     }));
@@ -41,7 +51,7 @@ async function run(mode: "recover" | "timeout" | "http503" | "healthy", staging 
   return { code, stdout, stderr, events, dataDir, read };
 }
 
-describe("redeploy CLI pre-sentinel health observation", () => {
+describe("redeploy CLI pre-sentinel health observation", { timeout: 15_000 }, () => {
   it("recovers from the first five-second timeout, then requests exactly one verified restart", async () => {
     const result = await run("recover");
     expect(result.code, result.stderr).toBe(0);

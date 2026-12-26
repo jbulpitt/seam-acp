@@ -11,35 +11,50 @@ export interface SessionExecutables {
   adapterChildPath: string;
 }
 
-// Compile current source before native startup deadlines begin; no dist is read.
-export async function prepareSessionExecutables() {
+export const testHolderSource = `
+  import { ownTestHolder } from "./test/helpers/test-slot-holders.mjs";
+  ownTestHolder();
+  await import("./packages/bridge/src/slot-holder.ts");
+`;
+
+// Bundle current source before the tests start their process deadlines.
+export async function bundleTestExecutables(entries: Record<string, string>) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const cache = path.join(root, "cache");
   await fs.mkdir(cache, { recursive: true });
-  const directory = await fs.mkdtemp(path.join(cache, "saved-session-executables-"));
-  const holderPath = path.join(directory, "slot-holder-source.mjs");
-  const adapterChildPath = path.join(directory, "adapter-child-source.mjs");
-  const legacyAdapterChildPath = path.join(directory, "adapter-child-legacy.mjs");
-  const entries = [
-    { outfile: holderPath, contents: `
-      import { ownTestHolder } from "./test/helpers/test-slot-holders.mjs";
-      ownTestHolder();
-      await import("./packages/bridge/src/slot-holder.ts");` },
-    { outfile: adapterChildPath, contents: 'await import("./packages/bridge/src/adapter-child.ts");' },
-    { outfile: legacyAdapterChildPath, contents: String.raw`
+  // Node resolves the bundled entries' external packages from the checkout.
+  const directory = await fs.mkdtemp(path.join(cache, "test-executables-"));
+  const close = () => fs.rm(directory, { recursive: true, force: true });
+  const results = await Promise.allSettled(Object.entries(entries).map(([name, contents]) => build({
+    stdin: { contents, resolveDir: root, sourcefile: name, loader: "js" },
+    outfile: path.join(directory, name), bundle: true, platform: "node", format: "esm", target: "node22",
+    packages: "external", alias: { "@seam/adapters": path.join(root, "packages/adapters/src") },
+    sourcemap: "inline", logLevel: "silent",
+  })));
+  const failures = results.filter(result => result.status === "rejected");
+  if (failures.length) {
+    await close();
+    throw new AggregateError(failures.map(result => result.reason), "could not bundle test executables");
+  }
+  return { directory, close };
+}
+
+export async function prepareSessionExecutables() {
+  const { directory, close } = await bundleTestExecutables({
+    "slot-holder-source.mjs": testHolderSource,
+    "adapter-child-source.mjs": 'await import("./packages/bridge/src/adapter-child.ts");',
+    "adapter-child-legacy.mjs": String.raw`
       const write = process.stdout.write.bind(process.stdout);
       process.stdout.write = (chunk, ...args) => {
         const text = String(chunk).replace(/,"reconcileSupported":true/g, "");
         return write(text, ...args);
       };
-      await import("./packages/bridge/src/adapter-child.ts");` },
-  ];
-  await Promise.all(entries.map(({ outfile, contents }) => build({
-    stdin: { contents, resolveDir: root, sourcefile: path.basename(outfile), loader: "js" },
-    outfile, bundle: true, platform: "node", format: "esm", target: "node22",
-    packages: "external", alias: { "@seam/adapters": path.join(root, "packages/adapters/src") },
-    sourcemap: "inline", logLevel: "silent",
-  })));
-  return { holderPath, adapterChildPath, legacyAdapterChildPath,
-    close: () => fs.rm(directory, { recursive: true, force: true }) };
+      await import("./packages/bridge/src/adapter-child.ts");`,
+  });
+  return {
+    holderPath: path.join(directory, "slot-holder-source.mjs"),
+    adapterChildPath: path.join(directory, "adapter-child-source.mjs"),
+    legacyAdapterChildPath: path.join(directory, "adapter-child-legacy.mjs"),
+    close,
+  };
 }

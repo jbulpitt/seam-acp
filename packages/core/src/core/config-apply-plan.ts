@@ -167,6 +167,15 @@ export class ConfigApplyPlan {
       runtimeTouched: proposal.restartsSession || input.session?.permission !== undefined || input.session?.mode !== undefined,
       rebuild: intent.rebuild,
     });
+    if (proposal.preview && proposal.restartsSession) {
+      const { record: saved = record, presets } = proposal.preview;
+      const after = this.router.describeConfig(saved, { presets });
+      if (record.acpSessionId) proposal.startsNewConversation = this.router.startsNewConversation(before, after);
+      if ((input.session || input.threadPreset) && after.agent.value !== before.agent.value) {
+        this.leavePinnedSelection(record, proposal, input.threadPreset);
+      }
+    }
+    delete proposal.preview;
     return { ok: true, plan: {
       diff: proposal.fields,
       target: { kind: proposal.tier, id: proposal.scope },
@@ -174,6 +183,28 @@ export class ConfigApplyPlan {
       consequence,
       proposal,
     } };
+  }
+
+  /** Another agent's pinned model and effort don't follow the thread, as in `configure_thread`. */
+  private leavePinnedSelection(record: SessionRecord, proposal: ConfigProposal, pinned?: ThreadPresetChanges): void {
+    // A session card saves what it names in the session config; a thread-preset card pins it.
+    const pins = this.configMutation.readThreadPresetEntry(threadPresetKey(record.platform, record.channelRef)) as
+      { model?: unknown; effort?: unknown } | undefined;
+    if (!pinned && !pins?.model && !pins?.effort) return;
+    const write = proposal.apply;
+    const clear = (actor: MutationActor) => this.applyTargetIdentity(this.store.get(record.id) ?? record,
+      { inheritSelection: true, ...(pinned?.model ? { model: pinned.model } : {}),
+        ...(pinned?.effort ? { effort: pinned.effort } : {}) }, actor);
+    proposal.apply = actor => {
+      // Before a session write, so the reply names what takes effect.
+      if (!pinned) {
+        const cleared = clear(actor);
+        return cleared.ok ? write(actor) : { ok: false, message: cleared.error, auditId: "" };
+      }
+      const result = write(actor);
+      const cleared = result.ok ? clear(actor) : undefined;
+      return cleared && !cleared.ok ? { ok: false, message: cleared.error, auditId: "" } : result;
+    };
   }
 
   buildProposal(record: SessionRecord, input: ConfigMutationInput) {

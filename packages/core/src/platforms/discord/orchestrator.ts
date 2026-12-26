@@ -1311,6 +1311,9 @@ export class Orchestrator {
     });
     this.threadReconfigureReady = this.plugins.loadBuiltins([{ id: "thread-reconfigure", load: async () => createThreadReconfigurePlugin(threadReconfigure) }]);
 
+    // Settings as they were before each applied card, by card id.
+    const prior = new Map<string, ReturnType<SessionRouter["describeConfig"]>>();
+    const changeWaits = "✅ Saved. The change starts after the current reply.";
     this.actionCards = new ActionCardManager({
       store: this.store.actionCards, adapter: this.adapter, logger: this.logger,
       binding: (record, acpSessionId) => {
@@ -1340,19 +1343,30 @@ export class Orchestrator {
         const service = this.getConfigApplyPlan();
         const built = service.prepare(record, row.input, actor);
         if (!built.ok) throw new Error(built.error);
+        const before = this.router.describeConfig(record);
         const result = service.apply(built.plan);
-        const offline = result.ok && row.proposal.restartsSession
-          ? this.router.offlineWaitNote(this.store.get(record.id) ?? record) : undefined;
-        return { auditId: result.auditId, message: offline ? `✅ ${offline}` : result.message };
+        prior.set(row.id, before);
+        const restarts = result.ok && row.proposal.restartsSession;
+        const offline = restarts ? this.router.offlineWaitNote(this.store.get(record.id) ?? record) : undefined;
+        const waits = restarts && this.router.getRuntime(record.id)?.busy;
+        return { auditId: result.auditId, message: offline ? `✅ ${offline}` : waits ? changeWaits : result.message };
       },
       afterApply: async row => {
-        if (row.proposal.restartsSession) await this.getRuntimeTransition().retire(row.sessionId);
-        // A host move applies now: the next message may be waiting behind the reply left there.
-        if (!this.router.getRuntime(row.sessionId)?.busy) await this.router.applyPendingRuntimeTransition(row.sessionId);
+        const before = prior.get(row.id)!;
+        prior.delete(row.id);
+        const record = this.store.get(row.sessionId);
+        // Restarts after a running reply, resetting what `/seam agent` would. It compares with
+        // what is saved by then, so a later change is covered too.
+        if (record && row.proposal.restartsSession) await this.getRuntimeTransition()
+          .applySavedSelection(record, before, { restart: true });
         await this.identityEffects.flush(row.sessionId);
         // The card already says it is waiting.
         if (row.detail?.startsWith("✅ ")) return;
-        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}`);
+        const fresh = record?.acpSessionId && !this.store.get(row.sessionId)?.acpSessionId
+          ? " The next message starts a fresh conversation." : "";
+        // Approved before the running turn was re-attached: the card already reads as applied.
+        const waiting = row.proposal.restartsSession && this.router.hasPendingRuntimeTransition(row.sessionId);
+        await this.adapter.sendMessage(row.channel, waiting ? changeWaits : `✅ ${row.detail}${fresh}`);
       },
     });
     this.store.turnAttempts.onSettled(id => {

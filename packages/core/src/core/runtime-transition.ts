@@ -287,13 +287,15 @@ export class RuntimeTransition {
   async publishIdentity(record: SessionRecord): Promise<void> { await this.deps.identityCommitted?.(record.id); }
 
   /** Apply an editor's already-audited selection to the retained runtime. */
-  async applySavedSelection(record: SessionRecord, before: ConfigDescription, opts?: { reload?: boolean; keepSessionOnCwdChange?: boolean }): Promise<void> {
+  async applySavedSelection(record: SessionRecord, before: ConfigDescription, opts?: { reload?: boolean; keepSessionOnCwdChange?: boolean; restart?: boolean }): Promise<void> {
     // D10: Save never aborts a live turn. Transition before its next acquisition.
     const cwdChanged = before.cwd.value !== this.router.describeConfig(record).cwd.value;
-    await this.unlessRestarting(this.router.transitionWhenIdle(record.id, keepSessionOnCwdChange =>
-      this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before, keepSessionOnCwdChange),
-      { ...opts, cwdChanged }
-    ));
+    await this.unlessRestarting(this.router.transitionWhenIdle(record.id, async keepSessionOnCwdChange => {
+      // A proposal replaces the process, so nothing is set live on the outgoing one.
+      if (opts?.restart) await this.retire(record.id);
+      await this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before, keepSessionOnCwdChange);
+      // `reload` restarts even when a change queued earlier takes this one's place.
+    }, { ...opts, reload: opts?.restart || opts?.reload, cwdChanged }));
   }
 
   /** Reload commits join the existing transition queue before the next turn. */

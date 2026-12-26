@@ -1525,18 +1525,26 @@ export function buildChannelPresetMaps(
       .join("\n");
     throw new Error(`Invalid CHANNEL_PRESETS_FILE (${abs}):\n${issues}`);
   }
-  for (const [channelId, preset] of Object.entries(result.data.channels)) {
+  return presetMaps(result.data);
+}
+
+/** The maps a validated presets document loads as. */
+export function presetMaps(data: z.infer<typeof PresetsFileSchema>) {
+  const channelPresets = new Map<string, ChannelPreset>();
+  const threadPresets = new Map<string, ThreadPreset>();
+  const bridgePresets = new Map<string, BridgeHostConfig>();
+  for (const [channelId, preset] of Object.entries(data.channels)) {
     const normalized: ChannelPreset = { ...preset };
     if (preset.cwd) normalized.cwd = { value: path.resolve(preset.cwd.value) };
     channelPresets.set(channelId, normalized);
   }
-  for (const [threadId, preset] of Object.entries(result.data.threads)) {
+  for (const [threadId, preset] of Object.entries(data.threads)) {
     const normalized: ThreadPreset = { ...preset };
     if (preset.cwd) normalized.cwd = { value: path.resolve(preset.cwd.value) };
     // Runtime refs remain space.thread; the persisted prefix identifies the platform.
     threadPresets.set(threadId.startsWith("google-chat:") ? threadId.slice("google-chat:".length) : threadId, normalized);
   }
-  for (const [id, host] of Object.entries(result.data.bridges)) {
+  for (const [id, host] of Object.entries(data.bridges)) {
     const normalized: BridgeHostConfig = { ...host, id };
     if (host.workspaceRoot) {
       normalized.workspaceRoot = path.resolve(host.workspaceRoot);

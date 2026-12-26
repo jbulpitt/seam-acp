@@ -152,10 +152,11 @@ const paths = {
     const request = { json: null, rebuild: false,
       values: { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(key => [key, null])), ...change },
       supplied: CONFIG_SET_FIELD_NAMES.filter(key => change[key as keyof Change] != null) } as ConfigSetRequest;
-    const plan = t.orch.getConfigApplyPlan();
-    const prepared = await plan.prepareConfigSet(t.record(), channel, request);
+    // The ports the command itself uses, so a field they drop shows here.
+    const ports = t.orch.configUi.ui.ports;
+    const prepared = await ports.prepareSet(channel, request);
     if (!prepared.ok) throw new Error(prepared.message);
-    return plan.applyPreparedConfigSet(t.record(), channel, request, prepared.prepared, actor,
+    return ports.applySet(channel, request, prepared.prepared, actor,
       { retireRuntime: true, applyName: false });
   },
 };

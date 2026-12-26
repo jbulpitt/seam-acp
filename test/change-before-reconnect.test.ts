@@ -175,7 +175,7 @@ it.each(cases)("$name through $via leaves the running reply to finish (host back
     const saved = await paths[via](t, change);
     expect(saved).toMatchObject({ ok: true });
     // Away, the person is told which host and how to move on.
-    const waits = "Saved. `fixture` is offline. The change starts after its current reply finishes. To move on now, use `/seam reset`.";
+    const waits = "Saved. `fixture` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.";
     if (back) expect(JSON.stringify([saved, t.posted])).not.toContain("is offline");
     else expect(JSON.stringify([saved, t.posted])).toContain(waits);
     // Still waiting on the running turn, on its own conversation.
@@ -260,7 +260,7 @@ it.each(Object.keys(moves) as Array<keyof typeof moves>)(
 it("a proposal card on the same host says the host is offline, and waits", async () => {
   const t = await restartedBeforeItsBridge();
   await t.approve({ session: { model: "new" } });
-  const waits = "Saved. `fixture` is offline. The change starts after its current reply finishes. To move on now, use `/seam reset`.";
+  const waits = "Saved. `fixture` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.";
   expect(t.footer).toBe(`✅ ${waits}`);
   expect(t.posted).not.toContain(`✅ ${waits}`);
   expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("suspended");

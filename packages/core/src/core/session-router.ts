@@ -533,8 +533,7 @@ export class SessionRouter {
   /** What to say about a change that waits for a reply on a disconnected host. */
   offlineWaitNote(record: SessionRecord): string | undefined {
     const host = this.unattached?.offlineReplyHost(record);
-    const move = record.platform === "google-chat" ? "/new" : "/seam reset";
-    return host && `Saved. \`${host}\` is offline. The change starts after its current reply finishes. To move on now, use \`${move}\`.`;
+    return host && `Saved. \`${host}\` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.`;
   }
 
   private sessionReplaced?: (channel: { platform: string; id: string }, settled: string[]) => void;

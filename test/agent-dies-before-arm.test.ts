@@ -6,6 +6,7 @@ import { pino } from "pino";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { scheduledOccurrenceKey } from "../packages/core/src/core/scheduled-prompts/occurrence-store.js";
@@ -361,4 +362,51 @@ describe("an isolated dispatch that loses its agent after the thread's model cha
     expect((await t.models()).at(-1)).toBe(model ?? "slow");
     expect(parked).not.toHaveBeenCalled();
   }, 60_000);
+});
+
+describe("an isolated dispatch whose old run is still shutting down when it is lost (#1503)", () => {
+  /** The bridge stops mid-turn, the agent dies, and the old run's teardown hangs until `finishTeardown`. */
+  async function lostDuringTeardown() {
+    const t = await host(() => false);
+    const dispose = AgentRuntime.prototype.disposeWithOutcome;
+    let finishTeardown!: () => void;
+    const teardownHeld = new Promise<void>(resolve => { finishTeardown = resolve; });
+    vi.spyOn(AgentRuntime.prototype, "disposeWithOutcome").mockImplementation(async function (this: AgentRuntime) {
+      await teardownHeld;
+      return dispose.call(this);
+    });
+    const asked = vi.spyOn(t.orch as any, "requestLostRemoteContinuation");
+    const id = await t.start("isolated");
+    await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
+    t.h.disconnectBridge();
+    await t.killAgent();
+    await t.h.releasePrompt();
+    await t.h.restartBridge();
+    await vi.waitFor(() => expect(asked).toHaveBeenCalled(), { timeout: 30_000 });
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    const said = () => t.h.notices.map(notice => notice.text).join("\n");
+    return { t, id, finishTeardown, said };
+  }
+
+  it("continues once the old run has let go, and says so if that takes long", async () => {
+    const { t, id, finishTeardown, said } = await lostDuringTeardown();
+    expect(said()).not.toContain("could not continue on its own");
+    expect(t.attempt(id)?.state).toBe("suspended");
+    expect(await t.prompts()).toHaveLength(1);
+    expect(await t.orch.resumeTurnManually(id)).toContain("waiting for its previous run to shut down");
+    await vi.waitFor(() => expect(said()).toContain("It continues on its own"), { timeout: 40_000 });
+    finishTeardown();
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK"), expect.stringMatching(/^continue\b/)]);
+    expect(said()).not.toContain("could not continue on its own");
+  }, 120_000);
+
+  it("stays cancelled when cancelled during the wait", async () => {
+    const { t, id, finishTeardown } = await lostDuringTeardown();
+    expect(await t.orch.cancelTurnManually(id)).toContain("Cancelled");
+    finishTeardown();
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    expect(t.attempt(id)?.state).toBe("cancelled");
+    expect(await t.prompts()).toHaveLength(1);
+  }, 90_000);
 });

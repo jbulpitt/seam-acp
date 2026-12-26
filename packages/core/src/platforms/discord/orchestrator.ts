@@ -602,6 +602,8 @@ const STATUS_EDIT_DEBOUNCE_MS = 2500;
 const STATUS_HEARTBEAT_MS = 5000;
 const BETWEEN_TURNS_QUIET_MS = 60_000;
 export const DISPATCH_SETTLEMENT_WARN_MS = 5_000;
+/** A lost run's teardown is usually seconds; past this its thread is told. */
+const SLOW_TEARDOWN_NOTICE_MS = 30_000;
 const PLATFORM = "discord";
 /** Delay before each restart of an agent that keeps dying without doing work; one more death ends the turn. */
 const AGENT_RESTART_DELAYS_MS = [0, ...providerRetryBackoff("unclassified")!];
@@ -1044,6 +1046,8 @@ export class Orchestrator {
   private readonly restartWaits = new Map<string, () => void>();
   /** Dispatches continued after a lost agent or bridge: they may take a new model or effort. */
   private readonly lostDispatches = new Set<string>();
+  /** Lost dispatches to be continued once the old run releases its claim. */
+  private readonly awaitingClaim = new Set<string>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
   private resumeLookupRetries?: Map<string, { generation: number; nextCheck: number; expiresAt: number; running?: boolean }>;
@@ -17279,6 +17283,8 @@ export class Orchestrator {
     // Asked again: the turn can be cancelled while it unwinds, after a wait of no length.
     if (hold && !(await hold && this.store.turnAttempts.get(attempt.id)?.state === "suspended")) return;
     if (this.restartCutoff) return;
+    // A fenced caller holds the thread's queue position, which the old run has already left.
+    if (!queueFence && attempt.source === "dispatch" && !await this.awaitDispatchClaim(attempt)) return;
     this.assertQueueFence(queueFence);
     this.lostDispatches.add(attempt.id);
     const message = await this.resumeTurnManually(attempt.id, queueFence, true);
@@ -17287,6 +17293,22 @@ export class Orchestrator {
       await this.postResumeNotice(attempt.spec.target,
         `⚠️ An interrupted turn could not continue on its own: ${message}`);
     }
+  }
+
+  /** The run that lost this dispatch may still be unwinding, and its claim hides it from a resume.
+   *  False when there is nothing left to continue by then. */
+  private async awaitDispatchClaim(attempt: TurnAttempt): Promise<boolean> {
+    const parked = () => this.store.turnAttempts.get(attempt.id)?.state === "suspended";
+    const slow = setTimeout(() => {
+      if (parked()) void this.postResumeNotice(attempt.spec.target,
+        "⏳ An interrupted turn is waiting for its previous run to shut down. It continues on its own when " +
+        "that finishes; `/seam workflows` can cancel it.");
+    }, SLOW_TEARDOWN_NOTICE_MS);
+    slow.unref?.();
+    this.awaitingClaim.add(attempt.id);
+    try { await this.dispatchWatcher?.claimReleased(attempt.id); }
+    finally { clearTimeout(slow); this.awaitingClaim.delete(attempt.id); }
+    return !this.restartCutoff && parked();
   }
 
   /** Counts this exit and says how long to wait; no `delayMs` means stop. */
@@ -18413,6 +18435,9 @@ export class Orchestrator {
       return `Cannot resume \`${id}\` — this legacy turn has no recorded execution, so Seam can't tell whether its prompt was sent.`;
     }
     if (this.restartHolds.has(id)) return `\`${id}\` is waiting to restart its agent and will run on its own.`;
+    if (this.awaitingClaim.has(id)) {
+      return `\`${id}\` is waiting for its previous run to shut down and will continue on its own.`;
+    }
     return `No interrupted/cancelled turn \`${id}\`.`;
   }
 
@@ -18436,7 +18461,9 @@ export class Orchestrator {
     }
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
     assertCurrent?.();
-    const spec = stale.find((s) => s.id === id);
+    // A dispatch waiting on its old run's claim is parked too, though the watcher does not list it yet.
+    const spec = stale.find((s) => s.id === id)
+      ?? (completed?.state === "suspended" && this.awaitingClaim.has(id) ? completed.spec : undefined);
     if (spec) {
       await this.abandonDispatchSpec(spec, "cancelled by operator");
       await this.retireParkedTurnCards(id);

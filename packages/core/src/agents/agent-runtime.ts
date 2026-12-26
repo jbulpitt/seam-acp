@@ -2602,12 +2602,10 @@ export class AgentRuntime {
   }
 
   /**
-   * Release this controller's side and leave the agent running. Used at
-   * controller shutdown: the bridge keeps the session and any turn going
-   * and captures its result, and the next controller adopts it (#631). No
-   * cancel and no kill reach the agent.
+   * Release this controller's side. On shutdown the bridge keeps the session for
+   * adoption. An explicit move can queue a stop for the slot when it reconnects.
    */
-  async detach(): Promise<void> {
+  async detach(opts?: { stopWhenReachable?: boolean }): Promise<void> {
     this.detached = true;
     this.abortRecovery("connection_closed", "controller detached before prompt submission");
     const child = this.child as
@@ -2615,6 +2613,11 @@ export class AgentRuntime {
     // With no turn to rebuild, what was read is posted here, and acked only once it is:
     // the next controller is sent it again after a failed send, and not otherwise.
     const between = this.betweenTurns !== undefined && this.turnEnded && !this.turn;
+    // Keep the operator's kill in the mux and remove the binding now.
+    if (opts?.stopWhenReachable) {
+      this.holdKill();
+      this.child?.kill();
+    }
     const acknowledge = child?.detach?.(between ? { holdAck: true } : undefined);
     if (between && await this.flushBetweenTurns()) acknowledge?.();
     this.transportConnection?.close();

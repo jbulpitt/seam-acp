@@ -176,6 +176,7 @@ export interface ThreadSessionControlDeps {
     "applySavedRuntimeSelection" | "reattachBusy" | "hasPendingRuntimeTransition" | "offlineWaitNote" | "holdRuntimeTransition" | "planRuntimeSpawn" |
     "applyPendingRuntimeTransition" | "bindRecordLocation" | "detaching"> & {
     isLeavingOfflineReply?(record: SessionRecord, previousLocation: string): boolean;
+    waitingOfflineMoveSource?(record: SessionRecord, destination: string): string | undefined;
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
@@ -298,6 +299,16 @@ export class RuntimeTransition {
         keepSessionOnCwdChange, leaveOfflineReply);
       // `reload` restarts even when a change queued earlier takes this one's place.
     }, { ...opts, reload: opts?.restart || opts?.reload, cwdChanged, leaveOfflineReply }));
+  }
+
+  /** Repeat an explicitly selected host that is still waiting for the old reply. */
+  async retrySavedMove(record: SessionRecord, destination: string): Promise<boolean> {
+    record = this.deps.store.get(record.id) ?? record;
+    const source = this.router.waitingOfflineMoveSource?.(record, destination);
+    if (!source) return false;
+    const saved = this.router.describeConfig(record);
+    await this.applySavedSelection(record, { ...saved, location: { ...saved.location, value: source } });
+    return true;
   }
 
   /** Reload commits join the existing transition queue before the next turn. */
@@ -762,13 +773,15 @@ export class RuntimeTransition {
       !plannedChanges.disableThreadPrefix.changed &&
       !plannedChanges.fastMode.changed && !locationChanged && cwd === undefined
     ) {
+      const moved = parsedAgent?.explicit === true && await this.retrySavedMove(target, location);
       const threadIdentityUpdated = await this.applyNaming(target);
       return withBinding({
         ok: true,
         verification: selection.verification,
         applied: beforeIdentity,
         changes: plannedChanges,
-        sessionReset: false,
+        sessionReset: moved,
+        ...(moved ? { resetReason: "location-switch" as const } : {}),
         runtimeReloaded: false,
         threadIdentityUpdated,
         warnings,
@@ -1311,8 +1324,11 @@ export class RuntimeTransition {
     const sameAgent = describedBefore.agent.value === parsed.agentId;
     const sameLocation = currentLocation === nextLocation;
     if (sameAgent && sameLocation) {
+      const moved = parsed.explicit && await this.retrySavedMove(record, nextLocation);
       await this.identityEffects.flush(record.id);
-      const msg = `Agent is already \`${formatAgentAtLocation(parsed.agentId, nextLocation)}\`.`;
+      const msg = moved
+        ? `🤖 Agent switched to \`${formatAgentAtLocation(parsed.agentId, nextLocation)}\`. Next message will start a fresh session.`
+        : `Agent is already \`${formatAgentAtLocation(parsed.agentId, nextLocation)}\`.`;
       await respond(msg);
       return { ok: true, message: msg };
     }

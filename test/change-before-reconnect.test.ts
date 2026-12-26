@@ -4,10 +4,11 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { MessageFlags } from "discord.js";
 import { pino } from "pino";
+import { buildChannelPresetMaps } from "../packages/core/src/config.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { CONFIG_SET_FIELD_NAMES, type ConfigSetRequest } from "../packages/core/src/core/config-apply-plan.js";
-import { snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
+import { makeCustomId, snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
@@ -24,7 +25,8 @@ afterEach(async () => {
 });
 
 /** A real sessiond slot loses its bridge, with or without a controller restart. */
-async function withDisconnectedHost(work: "message" | "handoff" = "message", controller: "restart" | "live" = "restart") {
+async function withDisconnectedHost(work: "message" | "handoff" = "message",
+  controller: "restart" | "live" | "connected" = "restart", heldOpening = false) {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true,
     finalText: "HELD-REPLY", models: ["new"], otherAgent: true });
   cleanups.push(() => h.close());
@@ -36,12 +38,16 @@ async function withDisconnectedHost(work: "message" | "handoff" = "message", con
   // Both controllers run in this process; the first must count as exited.
   if (controller === "restart") simulateRetiredOwnerProcess();
   const presets = path.join(h.root, "presets.json");
-  writeFileSync(presets, JSON.stringify({ channels: {}, threads: { [THREAD]: { location: "fixture" } } }));
+  writeFileSync(presets, JSON.stringify({
+    channels: {}, threads: { [THREAD]: { location: "fixture" } },
+    bridges: { fixture: { tokenHash: "0".repeat(64) }, other: { tokenHash: "1".repeat(64) } },
+  }));
 
   const posted: string[] = [];
   let card: any;
   let cards = 0;
   let footer = "";
+  let editorPanel: any;
   const post = async (channel: unknown, content: unknown) => {
     posted.push(typeof content === "string" ? content : JSON.stringify(content));
     return { channel, id: `posted-${posted.length}` };
@@ -49,8 +55,10 @@ async function withDisconnectedHost(work: "message" | "handoff" = "message", con
   let connected = true;
   const ready = new Set<(location: string) => void>();
   const up = (location: string) => location === "other" || connected;
-  const hub = { isBridgeReady: up, muxFor: (location: string) => location === "other" ? other.mux : connected ? h.mux : undefined,
-    connectedIds: () => new Set(["other", ...(connected ? ["fixture"] : [])]), slotHealthFor: () => [], markSessionBridge: () => {},
+  const hub = { isBridgeReady: up, muxFor: (location: string) => location === "other" ? other.mux : h.mux,
+    connectedIds: () => new Set(["other", ...(connected ? ["fixture"] : [])]),
+    installedAgentsByHost: () => new Map([...hub.connectedIds()].map(location => [location, new Set(["codex", "claude"])])),
+    slotHealthFor: () => [], markSessionBridge: () => {},
     get: (location: string) => ({ host: { workspaceRoot: location === "other" ? other.root : h.root } }),
     listWorkspaces: async () => [], hostExec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
     onBridgeReady: (listener: (location: string) => void) => { ready.add(listener); return () => ready.delete(listener); } };
@@ -62,12 +70,23 @@ async function withDisconnectedHost(work: "message" | "handoff" = "message", con
       wiring.muxForLocation = (location: string) => location === "other" ? other.mux : h.mux;
     }
     const orch = h.makeOrchestrator(router, {
-      sendMessage: post, sendPanel: post,
+      sendMessage: post, sendPanel: async (channel: unknown, panel: { title?: string }) => {
+        if (panel.title?.includes("Thread config")) editorPanel = panel;
+        return post(channel, panel);
+      },
+      editPanel: async (_message: unknown, panel: { title?: string }) => {
+        if (panel.title?.includes("Thread config")) editorPanel = panel;
+      },
+      sendChoicePicker: async (_channel: unknown, picker: { choices: Array<{ value: string }> }) => {
+        expect(picker.choices).toContainEqual(expect.objectContaining({ value: "codex@other" }));
+        return { value: "codex@other", userId: "fixture-user" };
+      },
       editMessage: async (ref: unknown, content: unknown) => { await post(ref, content); },
       findMessageByNonce: async () => ({ status: "absent" }),
       sendElicitationCard: async (channel: unknown, value: unknown) => { card = value; return { channel, id: `proposal-card-${++cards}` }; },
       editElicitationCard: async (_ref: unknown, value: any) => { footer = value.panel.footer; },
     }, { CHANNEL_PRESETS_FILE: presets, SEAM_TURN_RESUME_ENABLED: true,
+      bridgePresets: buildChannelPresetMaps(presets).bridgePresets,
       SEAM_CONFIG_MUTATION_TIER_C_ENABLED: true,
       // Production's default. A shorter one fires for a lost turn after its test has closed the store.
       TURN_TIMEOUT_SECONDS: 900 }) as any;
@@ -104,16 +123,20 @@ async function withDisconnectedHost(work: "message" | "handoff" = "message", con
   let next = first;
   if (controller === "restart") {
     // As `index.ts` does on SIGTERM. The next controller starts before the bridge has dialled it.
+    if (heldOpening) await vi.waitFor(() => expect(h.store.turnAttempts.get(attemptId)?.submissions?.at(-1)?.observedUpdateTypes)
+      .toContain("agent_message_chunk"), { timeout: 5_000 });
     first.watcher.stop();
     first.orch.suspendForRestart();
     await first.router.disposeAll();
+    // Model a controller that read the opening update without saving its text.
+    if (heldOpening) h.store.turnAttempts.dropStreamText(attemptId);
     // A real restart ends the process, so nothing it registered hears what follows.
     (h.store.turnAttempts as any).settledListeners.clear();
     expect(h.store.turnAttempts.get(attemptId)).toMatchObject({ state: "suspended", remoteRecovery: { slot } });
     h.reconnectController(true);
   }
-  connected = false;
-  h.disconnectBridge();
+  const drop = () => { connected = false; h.disconnectBridge(); };
+  if (controller !== "connected") drop();
   if (controller === "restart") {
     next = await boot();
     await next.orch.recoverInterruptedTurns();
@@ -140,7 +163,8 @@ async function withDisconnectedHost(work: "message" | "handoff" = "message", con
       channel: { platform: "discord", id: THREAD }, userId: "fixture-user", userName: "Fixture", kind: "button",
       replyEphemeral: async () => {}, followUpEphemeral: async () => {}, deferUpdate: async () => {} });
   };
-  return { approve, get footer() { return footer; }, h, other, ...next, attemptId, slot, posted, message, prompted, connect, alive, record, handoff, completed, onOther };
+  return { approve, get footer() { return footer; }, get editorPanel() { return editorPanel; },
+    h, other, ...next, attemptId, slot, posted, message, prompted, connect, drop, alive, record, handoff, completed, onOther };
 }
 
 type Disconnected = Awaited<ReturnType<typeof withDisconnectedHost>>;
@@ -413,14 +437,20 @@ it.each(["live", "restart"] as const)("reconnecting after a move reaps the still
   expect(await t.alive()).toBe(true);
   expect(() => process.kill(pid, 0)).not.toThrow();
 
+  const beforeReconnect = t.h.commands.length;
   t.connect();
-  // The controller runs this sweep on bridge readiness.
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  try {
-    t.orch.sweepUnownedSlots("fixture");
-    await vi.advanceTimersByTimeAsync(90_000);
-  } finally {
-    vi.useRealTimers();
+  // A live controller sends its held kill as the mux reconnects. The cold
+  // controller still uses the sweep registered on bridge readiness.
+  if (controller === "restart") {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      t.orch.sweepUnownedSlots("fixture");
+      await vi.advanceTimersByTimeAsync(90_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  } else {
+    expect(t.h.commands[beforeReconnect]).toEqual({ type: "kill", slot: t.slot });
   }
   await vi.waitFor(async () => {
     expect(await t.alive()).toBe(false);
@@ -460,3 +490,108 @@ it.each((["message", "handoff"] as const).flatMap(work =>
     }
     expect(await t.onOther()).toEqual([]);
   }, 90_000);
+
+
+async function pickMoveOnSettings(t: Disconnected) {
+  const ui = t.orch.configUi.ui;
+  const editorChannel = { ...channel, parentId: "222222222222222222" };
+  const draft = await ui.openConfigEditorCard(editorChannel, actor.id);
+  const click = (action: string) => ui.handleConfigEditorComponent({
+    customId: makeCustomId(draft.id, action), messageId: draft.messageId, channel: editorChannel,
+    userId: actor.id, userName: actor.name, kind: "button", replyEphemeral: async () => {},
+    followUpEphemeral: async () => {}, deferUpdate: async () => {},
+  });
+  await click("agent");
+  expect(t.editorPanel.actions.flat().find((button: { label: string }) => button.label === "Save").disabled).toBe(false);
+  await click("save");
+}
+
+it.each(Object.keys(moves) as Array<keyof typeof moves>)(
+  "repeating a move by %s after the source disconnects applies it", async via => {
+    const t = await withDisconnectedHost("message", "connected");
+    t.orch.setMessagesWhileBusy(channel, "queue");
+    await t.orch.submitUserMessage(t.message("1537-repeat-waiting", "WAITING-WORK"));
+    if (via === "the settings card") await pickMoveOnSettings(t);
+    else expect(await moves[via](t)).toMatchObject({ ok: true });
+    expect(t.router.describeConfig(t.record()).location.value).toBe("other");
+    expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(true);
+
+    t.drop();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
+    expect(await t.onOther()).toEqual([]);
+
+    if (via === "the settings card") {
+      await pickMoveOnSettings(t);
+    } else {
+      const repeated = await moves[via](t);
+      expect(repeated).toMatchObject({ ok: true });
+      if (via === "configure_thread") expect(repeated).toMatchObject({ sessionReset: true, resetReason: "location-switch" });
+      if (via === "the slash command") expect(repeated).toMatchObject({ message: expect.stringContaining("Agent switched") });
+      if (via === "config set") expect(repeated).toMatchObject({ restartRequested: true, pending: false });
+    }
+    expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(false);
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+    await vi.waitFor(() => expect(t.posted).toContain(movedNotice), { timeout: 10_000 });
+    await vi.waitFor(async () => expect(await t.onOther()).toEqual([expect.stringContaining("WAITING-WORK")]),
+      { timeout: 30_000 });
+  }, 60_000);
+
+it("a short drop after saving a move keeps the old reply until it finishes", async () => {
+  const t = await withDisconnectedHost("message", "connected");
+  expect(await moves.configure_thread(t)).toMatchObject({ ok: true, resetPending: true });
+  t.drop();
+  await new Promise(resolve => setTimeout(resolve, 1_000));
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
+  expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(true);
+  t.connect();
+  await t.h.releasePrompt();
+  await t.completed(t.attemptId);
+  await vi.waitFor(() => expect(t.posted.join("\n")).toContain("HELD-REPLY"), { timeout: 10_000 });
+  expect(t.h.commands.filter(row => row.type === "kill" && row.slot === t.slot)).toEqual([]);
+  await t.orch.submitUserMessage(t.message("1537-after-brief-drop", "NEXT-WORK"));
+  await t.completed("inbound-1537-after-brief-drop");
+  expect(await t.onOther()).toEqual([expect.stringContaining("NEXT-WORK")]);
+}, 60_000);
+
+it.each(["offline move", "connected move then reset"] as const)(
+  "settles a held opening correctly on %s", async operation => {
+    const t = await withDisconnectedHost("message", "restart", true);
+    t.connect();
+    await vi.waitFor(() => expect(t.orch.remoteAdoptionFinishers.has(t.attemptId)).toBe(true), { timeout: 10_000 });
+    const runtime = t.router.getRuntime(t.h.record.id)!;
+    const pending = t.orch.channelQueues.get(THREAD);
+    t.h.deliverPromptText(t.slot, "HELD-OPENING");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await runtime.idle();
+    expect(t.posted.join("\n")).not.toContain("HELD-OPENING");
+
+    if (operation === "offline move") {
+      t.drop();
+      expect(await moves.configure_thread(t)).toMatchObject({ ok: true, sessionReset: true });
+    } else {
+      expect(await moves.configure_thread(t)).toMatchObject({ ok: true, resetPending: true });
+      const reply = async () => {};
+      vi.spyOn(t.orch, "recordFromInteraction").mockImplementation(() => t.record());
+      await t.orch.cmdReset({ deferred: true, replied: false, ephemeral: true,
+        flags: MessageFlags.Ephemeral, editReply: reply, followUp: reply });
+    }
+    await pending;
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+    const held = t.posted.filter(line => line.includes("HELD-OPENING"));
+    expect(held).toHaveLength(operation === "offline move" ? 0 : 1);
+  }, 60_000);
+
+
+it("agent status explains how to repeat an offline waiting move", async () => {
+  const t = await withDisconnectedHost("message", "connected");
+  expect(await moves.configure_thread(t)).toMatchObject({ ok: true, resetPending: true });
+  t.drop();
+  const editReply = vi.fn(async (_reply: unknown) => {});
+  vi.spyOn(t.orch, "tryScopedConfigField").mockResolvedValue(false);
+  vi.spyOn(t.orch, "channelRefFromInteraction").mockReturnValue(channel);
+  await t.orch.cmdAgent({ deferred: true, replied: false, ephemeral: true, editReply,
+    options: { getString: () => null }, user: { id: actor.id } });
+  expect(editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Choose `other` again") }));
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
+}, 60_000);

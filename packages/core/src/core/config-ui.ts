@@ -50,6 +50,14 @@ export function installConfigUi(deps: ConfigUiDependencies) {
     bind: channel => { if (channel.parentId) ensure(channel); },
     readConfig: channel => channel.parentId ? deps.store.readConfig(ensure(channel)) : deps.plan().describeTarget(channel),
     snapshot: channel => deps.plan().snapshot(channel),
+    waitingOfflineMove: channel => {
+      const record = deps.store.getByChannel(channel.platform, channel.id);
+      if (!record) return undefined;
+      const destination = deps.router.describeConfig(record).location.value;
+      if (!deps.router.waitingOfflineMoveSource(record, destination)) return undefined;
+      const note = deps.router.offlineWaitNote(record);
+      return note ? { destination, note } : undefined;
+    },
     canEditChannelPreset: deps.canEditChannelPreset,
     fastModeStatus: (channel, binding, model) => {
       const descriptor = deps.router.getProfile(binding.agentId, binding.location)?.fastMode;

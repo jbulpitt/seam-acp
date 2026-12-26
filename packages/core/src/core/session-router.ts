@@ -539,6 +539,9 @@ export class SessionRouter {
 
   /** What to say about a change that waits for a reply on a disconnected host. */
   offlineWaitNote(record: SessionRecord): string | undefined {
+    const destination = this.describeConfig(record).location.value;
+    const movingFrom = this.waitingOfflineMoveSource(record, destination);
+    if (movingFrom) return `Saved. \`${movingFrom}\` is offline. The move to \`${destination}\` is waiting for its current reply. Choose \`${destination}\` again to move now.`;
     const host = this.unattached?.offlineReplyHost(record);
     return host && `Saved. \`${host}\` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.`;
   }
@@ -549,6 +552,13 @@ export class SessionRouter {
     const next = this.describeConfig(record).location.value;
     const host = this.runtimeLocation(record.id) ?? previousLocation;
     return next !== previousLocation && next !== host && this.unattached?.offlineReplyHost(record, host) === host;
+  }
+
+  waitingOfflineMoveSource(record: SessionRecord, destination: string): string | undefined {
+    const host = this.runtimeLocation(record.id);
+    if (host && this.hasPendingRuntimeTransition(record.id) && this.describeConfig(record).location.value === destination
+      && this.isLeavingOfflineReply(record, host)) return host;
+    return undefined;
   }
 
   private sessionReplaced?: (channel: { platform: string; id: string }, settled: string[]) => void;
@@ -1247,7 +1257,8 @@ export class SessionRouter {
     if (opts?.operatorIntent === "replace-session" && outgoing?.acpSessionId) {
       settled = this.store.turnAttempts.settleOperatorSessionReplacement(
         outgoing.channelRef,
-        outgoing.acpSessionId
+        outgoing.acpSessionId,
+        opts.leaveOfflineReply ? { leaveOfflineReply: true } : undefined,
       );
       if (settled.length > 0) {
         this.logger.info(
@@ -2276,7 +2287,7 @@ export class SessionRouter {
     const detach = reason === "shutdown" || reason === "offline_move";
     if (reason === "shutdown") this.logger.info({ sessionId }, "shutdown: detaching the retained session from this controller");
     let retirement!: Promise<void>;
-    retirement = (detach ? rt.detach() : rt.dispose())
+    retirement = (detach ? rt.detach(reason === "offline_move" ? { stopWhenReachable: true } : undefined) : rt.dispose())
       .catch((err) => {
         this.logger.warn({ err, sessionId, reason }, "runtime retirement failed");
       })

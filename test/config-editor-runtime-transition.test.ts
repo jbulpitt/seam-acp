@@ -17,6 +17,7 @@ import { snapshotFromDescribe, type DraftOverlay, type ThreadConfigDraft } from 
 import { saveConfigEditorCard } from "../packages/core/src/plugins/config-ui/view.js";
 import { attachCompactedSession } from "../packages/core/src/core/session-actions.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
+import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
 
 // Only the provider boundary is synthetic; Save, overlays, audits and runtime
@@ -903,6 +904,106 @@ describe("saved settings during an active reply", () => {
       expect((h.warm as any).disposeCalls).toBe(1);
       expect(store.get(h.record.id)?.acpSessionId).toBe("");
     } finally { acquire.mockRestore(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
+  });
+
+  it("keeps the conversation when the card's fresh Fast session cannot start", async () => {
+    const h = await fixture();
+    const acquire = vi.spyOn(h.router, "getOrStartRuntime").mockRejectedValue(new Error("Remote bridge is offline."));
+    try {
+      const saved = await h.save({ fastMode: true });
+      expect(saved).toMatchObject({ ok: true, fastRefusal: expect.stringContaining("Remote bridge is offline.") });
+      expect(store.get(h.record.id)!.acpSessionId).toBe("existing-context");
+      expect(h.router.describeConfig(store.get(h.record.id)!).fastMode.value).toBe(false);
+    } finally { acquire.mockRestore(); await h.router.disposeAll(); }
+  });
+
+  // The card as opened now, after any earlier save.
+  const saveFresh = (h: Awaited<ReturnType<typeof fixture>>, overlay: DraftOverlay) => {
+    const d = h.router.describeConfig(store.get(h.record.id)!);
+    return h.plan.saveEditor({ ...h.draft, overlay, snapshot: snapshotFromDescribe(d, h.draft.snapshot.withoutThread) },
+      actor, () => true);
+  };
+
+  it.each(["card", "configure"].flatMap(entry => ["agent", "host"].flatMap(waiting =>
+    ["cannot start", "unverified"].map(failure => ({ entry, waiting, failure })))))(
+    "$entry: a Fast session that is $failure does not restore the conversation a waiting $waiting switch left",
+    async ({ entry, waiting, failure }) => {
+      const h = await fixture(waiting === "host" ? "claude" : "codex", waiting === "host");
+      const running = h.warm.prompt("original request");
+      void running.catch(() => {});
+      try {
+        const agent = waiting === "host" ? "claude@other" : "claude";
+        expect((await h.runtime.configure(h.record, store.get(h.record.id)!, { agent }, actor)).ok).toBe(true);
+        expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+        (h.warm as any).finishPrompt(); await running;
+        if (failure === "cannot start") {
+          vi.spyOn(AgentRuntime.prototype, "newSession").mockRejectedValue(new Error("fixture start failure"));
+        } else {
+          vi.spyOn(AgentRuntime.prototype as any, "getFastModeOutcome")
+            .mockReturnValue({ requested: true, applied: null });
+        }
+        if (entry === "card") await saveFresh(h, { fastMode: true });
+        // configure_thread reports a failed start by throwing.
+        else await h.runtime.configure(h.record, store.get(h.record.id)!, { fastMode: true }, actor).catch(() => {});
+        const after = store.get(h.record.id)!;
+        expect(h.router.describeConfig(after)).toMatchObject({
+          agent: { value: "claude" }, location: { value: waiting === "host" ? "other" : "local" } });
+        expect(after.acpSessionId).not.toBe("existing-context");
+        expect(h.router.describeConfig(after).fastMode.value).toBe(false);
+      } finally { vi.restoreAllMocks(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+    });
+
+  it.each([{ role: "qa" }, { model: "new" }])("configure_thread %o leaves a refused waiting change alone", async request => {
+    const h = await fixture("copilot"), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    try {
+      expect(await h.save({ effort: "high" })).toMatchObject({ ok: true, selectionPending: true });
+      (h.warm as any).finishPrompt(); await running;
+      vi.spyOn(h.warm, "setConfigOption").mockRejectedValue(new Error("effort refused"));
+      expect(await h.runtime.configure(h.record, store.get(h.record.id)!, request, actor)).toMatchObject({ ok: true });
+      expect(h.router.describeConfig(store.get(h.record.id)!)).toMatchObject(
+        Object.fromEntries(Object.entries(request).map(([field, value]) => [field, { value }])));
+    } finally { vi.restoreAllMocks(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it("configure_thread role-only keeps a reply that is parked behind a waiting switch", async () => {
+    const h = await fixture("codex"), running = h.warm.prompt("original request");
+    void running.catch(() => {});
+    try {
+      expect((await h.runtime.configure(h.record, store.get(h.record.id)!, { agent: "claude" }, actor)).ok).toBe(true);
+      (h.warm as any).finishPrompt(); await running;
+      const parked = store.turnAttempts.claim({ id: "parked-reply", target: threadId, targetPlatform: "discord",
+        prompt: "synthetic", session: "live", kind: "parked" }, "identity", "controller");
+      store.turnAttempts.bind(parked, "existing-context");
+      store.turnAttempts.suspend(parked.id, "controller");
+      expect(await h.runtime.configure(h.record, store.get(h.record.id)!, { role: "qa" }, actor)).toMatchObject({ ok: true });
+      expect(store.turnAttempts.get(parked.id)?.state).toBe("suspended");
+      expect(h.router.hasPendingRuntimeTransition(h.record.id)).toBe(true);
+    } finally { (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.close(); }
+  });
+
+  it("configure_thread leaves Fast off when a thread's first Fast session cannot start", async () => {
+    const h = await fixture();
+    try {
+      await h.router.invalidate(h.record.id, { clearAcpSession: true, operatorIntent: "replace-session",
+        bindingChange: { source: "test", cause: "no conversation yet" } });
+      vi.spyOn(AgentRuntime.prototype, "newSession").mockRejectedValue(new Error("fixture start failure"));
+      await expect(h.runtime.configure(h.record, store.get(h.record.id)!, { fastMode: true }, actor))
+        .rejects.toThrow("fixture start failure");
+      expect(h.router.describeConfig(store.get(h.record.id)!).fastMode.value).toBe(false);
+    } finally { vi.restoreAllMocks(); await h.close(); }
+  });
+
+  it.each(["card", "configure"])("%s: an effort saved with a refused Fast is kept", async entry => {
+    const h = await fixture();
+    try {
+      if (entry === "card") await h.save({ effort: "high", fastMode: true });
+      else await h.runtime.configure(h.record, store.get(h.record.id)!, { effort: "high", fastMode: true }, actor);
+      const now = h.router.describeConfig(store.get(h.record.id)!);
+      expect(now.fastMode.value).toBe(false);
+      expect(now.effort.value).toBe("high");
+      expect(store.get(h.record.id)!.acpSessionId).toBe("fresh-claude");
+    } finally { await h.close(); }
   });
 
   it("keeps strict original-session recovery separate from applying a saved selection", async () => {

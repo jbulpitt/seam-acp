@@ -8,6 +8,7 @@ import { CONFIG_SET_FIELD_NAMES, type ConfigSetRequest } from "../packages/core/
 import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import type { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { attachCompactedSession } from "../packages/core/src/core/session-actions.js";
+import { snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 
@@ -40,11 +41,11 @@ function ownTurn(h: Awaited<ReturnType<typeof savedSessionHost>>, router: Sessio
 /** A thread whose agent is running, then a new controller with nothing attached to it.
  * `replacement` also leaves an agent running on the conversation about to replace it. */
 async function restarted(options: { busy?: boolean; offline?: boolean; replacement?: boolean;
-  metaEffort?: boolean; config?: (root: string) => Record<string, unknown>;
+  metaEffort?: boolean; fastMode?: boolean; config?: (root: string, router: SessionRouter) => Record<string, unknown>;
   /** The running turn belongs to an attempt, so the next controller's recovery attaches it. */
   owned?: boolean; agentId?: "codex" | "copilot"; models?: string[] } = {}) {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true,
-    metaEffort: options.metaEffort, agentId: options.agentId, models: options.models });
+    metaEffort: options.metaEffort, agentId: options.agentId, models: options.models, fastMode: options.fastMode });
   const previous = h.makeRouter();
   const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
   const slot = runtime.getSlot()!;
@@ -73,7 +74,7 @@ async function restarted(options: { busy?: boolean; offline?: boolean; replaceme
   }
   h.reconnectController(true);
   const router = h.makeRouter();
-  const orch = h.makeOrchestrator(router, {}, options.config?.(h.root)) as any;
+  const orch = h.makeOrchestrator(router, {}, options.config?.(h.root, router)) as any;
   orch.config.threadPresets.set(THREAD, { location: "fixture" });
   orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
     connectedIds: () => new Set(options.offline ? [] : ["fixture"]) });
@@ -454,5 +455,30 @@ it("a change waiting for the re-attach does not hide what the running process st
     const { spawn } = await nextStart(f, running);
     expect(later).toHaveBeenCalled();
     expect(spawn.model).toBe("new");
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a card Fast change before a running reply is re-attached waits for that reply (#1516)", async () => {
+  const f = await restarted({ busy: true, owned: true, agentId: "copilot", fastMode: true,
+    // The card saves Fast only in the thread preset, so the router must see the reload.
+    config: (root, router) => ({ ...presets(root), threadPresets: (router as any).threadPresets }) });
+  try {
+    const d = f.router.describeConfig(f.h.store.get(f.h.record.id)!);
+    const saved = await f.orch.getConfigApplyPlan().saveEditor({ id: "card", threadId: THREAD,
+      userId: "fixture-user", createdAt: Date.now(), updatedAt: Date.now(), warnings: [],
+      overlay: { fastMode: true },
+      snapshot: snapshotFromDescribe(d, { location: d.location.value, agent: d.agent.value,
+        model: d.model.value, effort: d.effort.value, cwd: d.cwd.value, permission: d.permission.value,
+        detached: false, fastMode: false, statusCardStyle: "full", simpleCardGif: false, role: null,
+        disableThreadPrefix: false }) }, { id: "fixture-user", name: "Fixture" }, () => true);
+    expect(saved).toMatchObject({ ok: true, selectionPending: true });
+    expect(f.kills()).toBe(0);
+    expect(f.h.store.get(f.h.record.id)!.acpSessionId).toBe(SAVED_SESSION);
+    const running = await recovery(f)();
+    expect(running.getSlot()).toBe(f.slot);
+    expect(running.busy).toBe(true);
+    const { next } = await nextStart(f, running);
+    expect(next.getSessionInfo()?.sessionId).not.toBe(SAVED_SESSION);
+    expect(f.router.describeConfig(f.h.store.get(f.h.record.id)!).fastMode.value).toBe(true);
   } finally { await f.close(); }
 }, 35_000);

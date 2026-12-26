@@ -175,6 +175,7 @@ export interface ThreadSessionControlDeps {
   router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
     "applySavedRuntimeSelection" | "reattachBusy" | "hasPendingRuntimeTransition" | "offlineWaitNote" | "holdRuntimeTransition" | "planRuntimeSpawn" |
     "applyPendingRuntimeTransition" | "bindRecordLocation" | "detaching"> & {
+    isLeavingOfflineReply?(record: SessionRecord, previousLocation: string): boolean;
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
@@ -288,14 +289,15 @@ export class RuntimeTransition {
 
   /** Apply an editor's already-audited selection to the retained runtime. */
   async applySavedSelection(record: SessionRecord, before: ConfigDescription, opts?: { reload?: boolean; keepSessionOnCwdChange?: boolean; restart?: boolean }): Promise<void> {
-    // D10: Save never aborts a live turn. Transition before its next acquisition.
     const cwdChanged = before.cwd.value !== this.router.describeConfig(record).cwd.value;
+    const leaveOfflineReply = this.router.isLeavingOfflineReply?.(record, before.location.value) ?? false;
     await this.unlessRestarting(this.router.transitionWhenIdle(record.id, async keepSessionOnCwdChange => {
-      // A proposal replaces the process, so nothing is set live on the outgoing one.
-      if (opts?.restart) await this.retire(record.id);
-      await this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before, keepSessionOnCwdChange);
+      // The move itself settles the attempt before detaching the outgoing process.
+      if (opts?.restart && !leaveOfflineReply) await this.retire(record.id);
+      await this.router.applySavedRuntimeSelection(this.deps.store.get(record.id) ?? record, before,
+        keepSessionOnCwdChange, leaveOfflineReply);
       // `reload` restarts even when a change queued earlier takes this one's place.
-    }, { ...opts, reload: opts?.restart || opts?.reload, cwdChanged }));
+    }, { ...opts, reload: opts?.restart || opts?.reload, cwdChanged, leaveOfflineReply }));
   }
 
   /** Reload commits join the existing transition queue before the next turn. */
@@ -823,11 +825,14 @@ export class RuntimeTransition {
         effortMechanism === "spawnArgs" || desiredEffort === undefined))
     )) {
       await this.applySavedSelection(currentSelection, before);
-      const threadIdentityUpdated = await this.applyNaming(currentSelection);
-      warnings.push(this.router.offlineWaitNote(currentSelection) ?? "Settings saved; applies when the current reply finishes.");
+      const current = this.deps.store.get(target.id) ?? currentSelection;
+      const moveApplied = locationChanged && !this.router.hasPendingRuntimeTransition(target.id);
+      const threadIdentityUpdated = await this.applyNaming(current);
+      if (!moveApplied) warnings.push(this.router.offlineWaitNote(current) ?? "Settings saved; applies when the current reply finishes.");
       return withBinding({ ok: true, verification: selection.verification,
-        applied: identityFromDescription(this.deps.router.describeConfig(currentSelection)),
-        changes: plannedChanges, sessionReset: false, resetPending: true,
+        applied: identityFromDescription(this.deps.router.describeConfig(current)),
+        changes: plannedChanges, sessionReset: moveApplied,
+        ...(moveApplied ? { resetReason: reset.resetReason } : { resetPending: true }),
         runtimeReloaded: false, threadIdentityUpdated, warnings });
     }
     const cwdChanged = before.cwd.value !== this.deps.router.describeConfig(currentSelection).cwd.value;

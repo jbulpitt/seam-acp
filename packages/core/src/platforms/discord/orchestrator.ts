@@ -1348,8 +1348,10 @@ export class Orchestrator {
         const result = service.apply(built.plan);
         prior.set(row.id, before);
         const restarts = result.ok && row.proposal.restartsSession;
-        const offline = restarts ? this.router.offlineWaitNote(this.store.get(record.id) ?? record) : undefined;
-        const waits = restarts && this.router.getRuntime(record.id)?.busy;
+        const saved = this.store.get(record.id) ?? record;
+        const offline = restarts ? this.router.offlineWaitNote(saved) : undefined;
+        const waits = restarts && this.router.getRuntime(record.id)?.busy
+          && !this.router.isLeavingOfflineReply?.(saved, before.location.value);
         return { auditId: result.auditId, message: offline ? `✅ ${offline}` : waits ? changeWaits : result.message };
       },
       afterApply: async row => {
@@ -7364,7 +7366,7 @@ export class Orchestrator {
     this.router.onUnattachedSlots?.({
       retire: (record, stopBusy) => this.retireUnattachedSlots(record, stopBusy),
       reattachBusy: (record, beforeAttach) => this.reattachBusySlot(record, beforeAttach),
-      offlineReplyHost: record => this.offlineReplyHost(record),
+      offlineReplyHost: (record, location) => this.offlineReplyHost(record, location),
     });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
   }
@@ -16818,7 +16820,9 @@ export class Orchestrator {
       this.remoteAdoptionFinishers.delete(attempt.id);
       if (!retained) child.detach();
       // No result will bring this text back. A stopping controller leaves it to the next re-attach.
-      const heldSettlement = heldText.trim() && !this.restartCutoff
+      const leftBehind = latest?.outcome?.error === OPERATOR_SESSION_REPLACED_REASON
+        && resolveThreadLocation(this.config, target.id) !== normalizeLocation(binding.location);
+      const heldSettlement = heldText.trim() && !this.restartCutoff && !leftBehind
         ? this.awaitBoundedDispatchSettlement(attempt.id, "held-text", this.sendDeliveryPayload(target,
             { kind: "message", text: heldText }, deliveryNonce(`held-${binding.submissionId}`), attempt.spec).then(() => {}))
         : undefined;
@@ -17562,8 +17566,7 @@ export class Orchestrator {
   }
 
   /** The thread's host, when it has a conversation and the host can't be asked about it. */
-  private disconnectedHost(record: SessionRecord): string | undefined {
-    const host = resolveThreadLocation(this.config, record.channelRef);
+  private disconnectedHost(record: SessionRecord, host = resolveThreadLocation(this.config, record.channelRef)): string | undefined {
     const connected = this.bridgeHub?.connectedIds?.();
     return record.acpSessionId && connected && !connected.has(host) ? host : undefined;
   }
@@ -17581,10 +17584,9 @@ export class Orchestrator {
     return false;
   }
 
-  /** A disconnected host can't list its slots; the turn's attempt says a reply is still due.
-   * Only for the host the thread is on: a thread moved off it no longer waits. */
-  private offlineReplyHost(record: SessionRecord): string | undefined {
-    const host = this.disconnectedHost(record);
+  /** Use the recorded attempt when the host cannot list its slots. */
+  private offlineReplyHost(record: SessionRecord, location?: string): string | undefined {
+    const host = this.disconnectedHost(record, location);
     return host && (["active", "suspended"] as const).some(state => this.store.turnAttempts.list(state).some(attempt =>
       !attempt.stalledReason && attempt.spec.target === record.channelRef
       && attempt.remoteRecovery?.acpSessionId === record.acpSessionId

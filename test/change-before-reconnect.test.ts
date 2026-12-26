@@ -1,4 +1,4 @@
-/** A change saved after a restart, before the host of a running turn is back (#1518). */
+/** Changes saved while a running turn's host is disconnected (#1518, #1537). */
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -23,8 +23,8 @@ afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 
-/** A turn runs on a real sessiond slot, then the controller restarts. `other` is a healthy second host. */
-async function restartedBeforeItsBridge(work: "message" | "handoff" = "message") {
+/** A real sessiond slot loses its bridge, with or without a controller restart. */
+async function withDisconnectedHost(work: "message" | "handoff" = "message", controller: "restart" | "live" = "restart") {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true,
     finalText: "HELD-REPLY", models: ["new"], otherAgent: true });
   cleanups.push(() => h.close());
@@ -34,7 +34,7 @@ async function restartedBeforeItsBridge(work: "message" | "handoff" = "message")
   // The fixture agent finishes a turn only once its gate is open.
   await other.releasePrompt();
   // Both controllers run in this process; the first must count as exited.
-  simulateRetiredOwnerProcess();
+  if (controller === "restart") simulateRetiredOwnerProcess();
   const presets = path.join(h.root, "presets.json");
   writeFileSync(presets, JSON.stringify({ channels: {}, threads: { [THREAD]: { location: "fixture" } } }));
 
@@ -101,18 +101,23 @@ async function restartedBeforeItsBridge(work: "message" | "handoff" = "message")
   await vi.waitFor(() => expect(h.store.turnAttempts.get(attemptId)?.remoteRecovery).toBeTruthy());
   const slot = first.router.getRuntime(h.record.id)!.getSlot()!;
 
-  // As `index.ts` does on SIGTERM. The next controller starts before the bridge has dialled it.
-  first.watcher.stop();
-  first.orch.suspendForRestart();
-  await first.router.disposeAll();
-  // A real restart ends the process, so nothing it registered hears what follows.
-  (h.store.turnAttempts as any).settledListeners.clear();
-  expect(h.store.turnAttempts.get(attemptId)).toMatchObject({ state: "suspended", remoteRecovery: { slot } });
+  let next = first;
+  if (controller === "restart") {
+    // As `index.ts` does on SIGTERM. The next controller starts before the bridge has dialled it.
+    first.watcher.stop();
+    first.orch.suspendForRestart();
+    await first.router.disposeAll();
+    // A real restart ends the process, so nothing it registered hears what follows.
+    (h.store.turnAttempts as any).settledListeners.clear();
+    expect(h.store.turnAttempts.get(attemptId)).toMatchObject({ state: "suspended", remoteRecovery: { slot } });
+    h.reconnectController(true);
+  }
   connected = false;
-  h.reconnectController(true);
   h.disconnectBridge();
-  const next = await boot();
-  await next.orch.recoverInterruptedTurns();
+  if (controller === "restart") {
+    next = await boot();
+    await next.orch.recoverInterruptedTurns();
+  }
   cleanups.push(() => next.router.disposeAll());
 
   const connect = () => {
@@ -138,17 +143,17 @@ async function restartedBeforeItsBridge(work: "message" | "handoff" = "message")
   return { approve, get footer() { return footer; }, h, other, ...next, attemptId, slot, posted, message, prompted, connect, alive, record, handoff, completed, onOther };
 }
 
-type Restarted = Awaited<ReturnType<typeof restartedBeforeItsBridge>>;
+type Disconnected = Awaited<ReturnType<typeof withDisconnectedHost>>;
 const actor = { id: "fixture-user", name: "Fixture" };
 const channel = { platform: "discord", id: THREAD };
 
 /** The ways a person or an agent saves these two changes. */
 const paths = {
-  "configure_thread": (t: Restarted, change: Change) =>
+  "configure_thread": (t: Disconnected, change: Change) =>
     t.orch.getRuntimeTransition().configure(t.record(), t.record(), change),
-  "the slash command": (t: Restarted, change: Change) => t.orch.getRuntimeTransition()[change.agent
+  "the slash command": (t: Disconnected, change: Change) => t.orch.getRuntimeTransition()[change.agent
     ? "applyAgentChange" : "applyModelChange"](channel, t.record(), change.agent ?? change.model, actor, async () => {}),
-  "config set": async (t: Restarted, change: Change) => {
+  "config set": async (t: Disconnected, change: Change) => {
     const request = { json: null, rebuild: false,
       values: { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(key => [key, null])), ...change },
       supplied: CONFIG_SET_FIELD_NAMES.filter(key => change[key as keyof Change] != null) } as ConfigSetRequest;
@@ -172,7 +177,7 @@ const cases = changes.flatMap(row => [
 
 it.each(cases)("$name through $via leaves the running reply to finish (host back first: $back)",
   async ({ change, runs, via, back }) => {
-    const t = await restartedBeforeItsBridge();
+    const t = await withDisconnectedHost();
     if (back) {
       t.connect();
       await vi.waitFor(() => expect(t.router.getRuntime(t.h.record.id)?.busy).toBe(true), { timeout: 15_000 });
@@ -206,7 +211,7 @@ it.each(cases)("$name through $via leaves the running reply to finish (host back
 
 // A host may never come back, so the person's own stop must still end the wait.
 it.each(["cmdAbort", "cmdReset"] as const)("%s ends the wait when the host has not come back", async name => {
-  const t = await restartedBeforeItsBridge();
+  const t = await withDisconnectedHost();
   expect(await paths.configure_thread(t, { agent: "claude" })).toMatchObject({ ok: true, resetPending: true });
   const replies: string[] = [];
   const reply = async (message: { content: string }) => { replies.push(message.content); };
@@ -229,16 +234,16 @@ it.each(["cmdAbort", "cmdReset"] as const)("%s ends the wait when the host has n
 
 /** The ways a thread is moved to another host, keeping the agent it has. */
 const moves = {
-  "configure_thread": (t: Restarted, agent = "codex") =>
+  "configure_thread": (t: Disconnected, agent = "codex") =>
     t.orch.getRuntimeTransition().configure(t.record(), t.record(), { agent: `${agent}@other` }),
-  "the slash command": (t: Restarted, agent = "codex") => t.orch.getRuntimeTransition()
+  "the slash command": (t: Disconnected, agent = "codex") => t.orch.getRuntimeTransition()
     .applyAgentChange(channel, t.record(), `${agent}@other`, actor, async () => {}),
-  "config set": (t: Restarted, agent = "codex") => paths["config set"](t, { agent: `${agent}@other` }),
-  "a proposal card": async (t: Restarted) => {
+  "config set": (t: Disconnected, agent = "codex") => paths["config set"](t, { agent: `${agent}@other` }),
+  "a proposal card": async (t: Disconnected) => {
     await t.approve({ threadPreset: { location: "other" } });
     return { ok: true };
   },
-  "the settings card": (t: Restarted) => {
+  "the settings card": (t: Disconnected) => {
     const d = t.router.describeConfig(t.record());
     return t.orch.getConfigApplyPlan().saveEditor({ id: "1518-settings", threadId: THREAD, userId: actor.id,
       createdAt: Date.now(), updatedAt: Date.now(), warnings: [], overlay: { location: "other" },
@@ -248,13 +253,13 @@ const moves = {
     }, actor, () => true);
   },
 };
-const agentSwitchElsewhere = (t: Restarted) =>
+const agentSwitchElsewhere = (t: Disconnected) =>
   t.orch.getRuntimeTransition().configure(t.record(), t.record(), { agent: "claude@other" });
 const movedNotice = "Moved to `other`. The reply still running on `fixture` won't be posted.";
 
 it.each([...Object.keys(moves) as Array<keyof typeof moves>, "an agent switch to the other host" as const])(
   "moving off a host that never returns through %s applies at once", async via => {
-    const t = await restartedBeforeItsBridge();
+    const t = await withDisconnectedHost();
     expect(await (via === "an agent switch to the other host" ? agentSwitchElsewhere : moves[via])(t))
       .toMatchObject({ ok: true });
     await vi.waitFor(() => expect(t.posted).toContain(movedNotice), { timeout: 10_000 });
@@ -274,7 +279,7 @@ it.each([...Object.keys(moves) as Array<keyof typeof moves>, "an agent switch to
   }, 60_000);
 
 it("a proposal card on the same host says the host is offline, and waits", async () => {
-  const t = await restartedBeforeItsBridge();
+  const t = await withDisconnectedHost();
   await t.approve({ session: { model: "new" } });
   const waits = "Saved. `fixture` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.";
   expect(t.footer).toBe(`✅ ${waits}`);
@@ -288,7 +293,7 @@ it.each([
   { work: "handoff" as const, queue: true, via: "configure_thread" as const },
   { work: "handoff" as const, queue: false, via: "a proposal card" as const },
 ])("work waiting behind a lost $work runs after a move by $via (queue mode: $queue)", async ({ work, queue, via }) => {
-  const t = await restartedBeforeItsBridge(work);
+  const t = await withDisconnectedHost(work);
   if (queue) t.orch.setMessagesWhileBusy(channel, "queue");
   const waiting = t.orch.submitUserMessage(t.message("1518-waiting", "WAITING-WORK"));
   // Long enough to have run, if nothing held it.
@@ -323,7 +328,7 @@ const sameHostCards = [
 it.each(sameHostCards.flatMap(row => (["handoff", "message"] as const).flatMap(work =>
   (Object.keys(moves) as Array<keyof typeof moves>).map(via => ({ ...row, work, via })))))(
   "$card card, then a move by $via, with a $work running", async ({ change, agent, runs, work, via }) => {
-    const t = await restartedBeforeItsBridge(work);
+    const t = await withDisconnectedHost(work);
     await t.approve(change);
     expect(t.footer).toContain("`fixture` is offline");
     expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(true);
@@ -349,7 +354,7 @@ it.each(sameHostCards.flatMap(row => (["handoff", "message"] as const).flatMap(w
 // Any restart that finds the reply still running queues an empty step. A later move must take its place.
 it.each(["the slash command", "config set", "the settings card"] as const)(
   "a restart left waiting does not swallow a move by %s", async via => {
-    const t = await restartedBeforeItsBridge("handoff");
+    const t = await withDisconnectedHost("handoff");
     await t.router.invalidate(t.h.record.id, { clearAcpSession: false });
     expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(true);
 
@@ -360,3 +365,63 @@ it.each(["the slash command", "config set", "the settings card"] as const)(
     const prompt = (await t.other.requests()).filter(row => row.method === "session/prompt").at(-1)!;
     expect(prompt.params.sessionId).not.toBe(SAVED_SESSION);
   }, 90_000);
+
+it.each((["message", "handoff"] as const).flatMap(work =>
+  (Object.keys(moves) as Array<keyof typeof moves>).map(via => ({ work, via }))))(
+  "moving by $via with a $work still attached to the controller releases the queue", async ({ work, via }) => {
+    const t = await withDisconnectedHost(work, "live");
+    t.orch.setMessagesWhileBusy(channel, "queue");
+    await t.orch.submitUserMessage(t.message("1537-waiting", "WAITING-WORK"));
+    expect(t.h.store.getParkedByChannel("discord", THREAD)).toMatchObject({ kind: "user_queue" });
+    expect(t.h.store.turnAttempts.get(t.attemptId)).toMatchObject({ state: "active", remoteRecovery: { slot: t.slot } });
+    expect(t.router.getRuntime(t.h.record.id)?.busy).toBe(true);
+    expect(await t.onOther()).toEqual([]);
+
+    const moved = await moves[via](t);
+    expect(moved).toMatchObject({ ok: true });
+    if (via === "configure_thread") expect(moved).toMatchObject({ sessionReset: true, resetReason: "location-switch" });
+    if (via === "config set") expect(moved).toMatchObject({ pending: false });
+    if (via === "the settings card") expect(moved).toMatchObject({ selectionPending: false });
+    expect(JSON.stringify(moved)).not.toContain("applies when the current reply finishes");
+    expect(t.footer).not.toContain("starts after the current reply");
+    expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(false);
+    expect(t.record().acpSessionId).not.toBe(SAVED_SESSION);
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+    await vi.waitFor(() => expect(t.posted).toContain(movedNotice), { timeout: 10_000 });
+    await vi.waitFor(() => expect(t.posted.join("\n")).toContain("MOVED-REPLY"), { timeout: 30_000 });
+    await vi.waitFor(() => expect(t.orch.isChannelBusy(channel)).toBe(false), { timeout: 10_000 });
+    expect(await t.onOther()).toEqual([expect.stringContaining("WAITING-WORK")]);
+    expect(await t.prompted()).toHaveLength(1);
+
+    // Finish the old turn while disconnected so the bridge has a reply to replay.
+    await t.h.releasePrompt();
+    await vi.waitFor(async () => expect((await t.h.slots.listSlots()).health
+      .find(row => row.slot === t.slot)?.recovery?.phase).toBe("succeeded"), { timeout: 10_000 });
+    t.connect();
+    await t.orch.submitUserMessage(t.message("1537-next", "NEXT-WORK"));
+    await t.completed("inbound-1537-next");
+    expect((await t.onOther()).at(-1)).toContain("NEXT-WORK");
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+    expect(t.posted.join("\n")).not.toContain("HELD-REPLY");
+  }, 90_000);
+
+it.each(["message", "handoff"] as const)("a brief drop and a same-host change keep a running %s", async work => {
+  const t = await withDisconnectedHost(work, "live");
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
+  expect(await paths.configure_thread(t, { model: "new" })).toMatchObject({
+    ok: true, resetPending: true, warnings: expect.arrayContaining([expect.stringContaining("`fixture` is offline")]),
+  });
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
+  expect(t.record().acpSessionId).toBe(SAVED_SESSION);
+
+  t.connect();
+  expect(t.router.getRuntime(t.h.record.id)?.getSlot()).toBe(t.slot);
+  await t.h.releasePrompt();
+  await t.completed(t.attemptId);
+  await vi.waitFor(() => expect(t.posted.join("\n")).toContain("HELD-REPLY"), { timeout: 10_000 });
+
+  await t.orch.submitUserMessage(t.message("1537-same-host", "NEXT-WORK"));
+  await t.completed("inbound-1537-same-host");
+  expect(t.h.commands.findLast(row => row.method === "spawn")?.params).toMatchObject({ model: "new" });
+  expect(await t.onOther()).toEqual([]);
+}, 90_000);

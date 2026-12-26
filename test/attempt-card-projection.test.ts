@@ -110,4 +110,10 @@ describe("durable attempt status-card projection (#576)", () => {
     // terminalize its own card without any durable terminal or replacement fact.
     expect(projectAttemptCard(attempt, attempt)).toBeNull();
   });
+
+  it("redacts the error it puts on the card (#1510)", () => {
+    const card = projectAttemptCard({ ...base(), state: "completed", outcome: { id: "inbound-1", target: "worker",
+      status: "failed", error: "rejected sk-FixtureKey0123456789abcdef <users/all>" } as TurnAttempt["outcome"] }, base());
+    expect(card?.action).toBe("Failed — rejected [redacted] ‹users/all>");
+  });
 });

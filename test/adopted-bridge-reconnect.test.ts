@@ -272,6 +272,15 @@ it("logs a slot exit that is handled after the store closed (#1462)", async () =
   "remote recovery exit handling failed");
 });
 
+it("cleans a handoff's error when it failed after a restart (#1510)", async () => {
+  const h = await setup("dispatch");
+  await drain();
+  h.complete("", { error: `bad key sk-FixtureKey0123456789abcdef <users/all>`, errorKind: "context_length" });
+  await h.run;
+  expect(h.visible).toEqual(["❌ bad key [redacted] ‹users/all>\nThis conversation is too long for the model. "
+    + "`/seam config reset` starts this thread over without its history."]);
+});
+
 describe("adoption preserves recorded stream delivery", () => {
   it.each(["inbound", "schedule", "dispatch"] as const)("does not resend the pre-restart %s final", async source => {
     const h = await setup(source, "full", { stream: { texts: ["SEAM880_FINAL"], delivered: 1 } });

@@ -1015,3 +1015,49 @@ describe("dispatch stream delivery ownership", () => {
   });
 
 });
+
+describe("a failed dispatch's error (#1510)", () => {
+  const KEY = "sk-proj-FixtureKey0123456789abcdef";
+  const RAW = `API Error: 400 {"api_key":"fixture-secret-value"} ${KEY} <users/all>\nPrompt is too long ${"x".repeat(400)} END`;
+  const REDACTED = `API Error: 400 {"api_key":"[redacted]"} [redacted]`;
+  const HINT = "This conversation is too long for the model. `/seam config reset`";
+
+  async function failing(style: "messages" | "card", over: Partial<DispatchSpec> = {}) {
+    const log: string[] = [];
+    const rt = fakeRuntime([], log);
+    rt.prompt = async () => { throw new Error(RAW); };
+    const { adapter, calls } = spyAdapter(log);
+    const orch = makeOrch({ dataDir, rt, adapter, style });
+    await expect(orch.dispatchInjectTurn(baseSpec({ returnTo: "thread-caller", ...over }))).rejects.toThrow("Prompt is too long");
+    const shown = JSON.stringify([calls.sendMessage, calls.editMessage, calls.sendPanel, calls.editPanel]);
+    const pending = dispatchDirs(dataDir).pending;
+    const [file] = (await readdir(pending)).filter((f) => f.endsWith(".json"));
+    return { calls, shown, reportBack: JSON.parse(await readFile(path.join(pending, file!), "utf8")).prompt as string };
+  }
+
+  it.each([
+    ["messages", true], ["messages", false], ["card", true], ["card", false],
+  ] as const)("is cleaned in the thread (%s, stream %s)", async (style, stream) => {
+    const { shown } = await failing(style, { stream });
+    expect(shown).toContain("[redacted]");
+    expect(shown).toContain("‹users/all>");
+    expect(shown).toContain(HINT);
+    for (const hidden of ["fixture-secret-value", KEY, "<users/all>", "END"]) expect(shown).not.toContain(hidden);
+  });
+
+  it("reaches the calling agent whole, apart from redaction", async () => {
+    const { reportBack } = await failing("messages");
+    expect(reportBack).toContain(`${REDACTED} <users/all>\nPrompt is too long ${"x".repeat(400)} END`);
+    expect(reportBack).not.toContain(KEY);
+  });
+
+  it("offers no reset for an isolated worker, whose conversation is not the thread's", async () => {
+    const log: string[] = [];
+    const { adapter, calls } = spyAdapter(log);
+    const orch = makeOrch({ dataDir, rt: fakeRuntime([], log), adapter });
+    // An isolated turn needs a bridge; the output step is what differs.
+    await (orch as any).postDispatchOutput({ platform: "discord", id: "thread-w" },
+      baseSpec({ session: "isolated" }), "", "Prompt is too long");
+    expect(calls.sendMessage.map((call) => call.text)).toEqual(["❌ Prompt is too long"]);
+  });
+});

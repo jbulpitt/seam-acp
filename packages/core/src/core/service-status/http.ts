@@ -10,19 +10,28 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /AIza[0-9A-Za-z_-]{20,}/g,
   /\b(?:bearer|token|api[_-]?key)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /([?&](?:key|token|api_key|apikey|access_token)=)[^&\s"']+/gi,
+  // Long, with a digit, so words and slugs starting "sk-" are left alone.
+  /\bsk-(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{20,}/g,
+  // JSON, also when the JSON is itself quoted inside a string.
+  /(\\?"(?:api_key|apiKey)\\?"\s*:\s*\\?")[^"\\]+/g,
 ];
 
 export const REDACTED = "[redacted]";
 
-/** Strip secrets and bound the length of any operator-visible message. */
-export function sanitizeErrorMessage(message: string, maxLength = 300): string {
+/** Strip secrets and nothing else. */
+export function redactSecrets(message: string): string {
   let clean = message;
   for (const pattern of SECRET_PATTERNS) {
     clean = clean.replace(pattern, (match, prefix?: string) =>
       typeof prefix === "string" ? `${prefix}${REDACTED}` : REDACTED
     );
   }
-  clean = clean.replace(/\s+/g, " ").trim();
+  return clean;
+}
+
+/** Strip secrets and bound the length of any operator-visible message. */
+export function sanitizeErrorMessage(message: string, maxLength = 300): string {
+  const clean = redactSecrets(message).replace(/\s+/g, " ").trim();
   return clean.length > maxLength ? `${clean.slice(0, maxLength - 1)}…` : clean;
 }
 

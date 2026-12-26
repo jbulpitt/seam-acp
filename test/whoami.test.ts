@@ -90,6 +90,18 @@ describe("/seam whoami", () => {
     });
   });
 
+  it.each([
+    ["copilot", " Run `copilot login` on the host."],
+    ["claude", " Run `claude /login` on the host."],
+    ["claude-vertex", ""],
+  ])("gives a signed-out %s only its own sign-in hint", async (agentId, hint) => {
+    const { orch, interaction } = fixture(agentId, "remote", undefined, async () => null);
+    await orch.cmdWhoami(interaction);
+    expect(interaction.editReply).toHaveBeenCalledWith({
+      content: `Agent \`${agentId}\` (${agentId}) — no logged-in account found.${hint}`,
+    });
+  });
+
   it("passes a host RPC failure through instead of replacing it with login advice", async () => {
     const { orch, interaction } = fixture("copilot", "remote", async () => { throw new Error("EACCES: account file unreadable"); });
     await orch.cmdWhoami(interaction);

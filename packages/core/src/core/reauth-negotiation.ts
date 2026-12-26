@@ -183,9 +183,11 @@ export interface ReauthNoticeContext {
 }
 
 export function reauthWaitNotice(park: ReauthPark, context?: ReauthNoticeContext): string {
+  const signIn = context?.agentId === "codex" ? "codex login"
+    : context?.agentId === "copilot" ? "copilot login" : undefined;
   const lines = [
     context
-      ? `${context.agentId === "codex" ? "Codex" : context.agentId} on ${context.host} needs to sign in again${context.agentId === "codex" ? " (`codex login`)" : ""}; this turn is parked.`
+      ? `${context.agentId === "codex" ? "Codex" : context.agentId} on ${context.host} needs to sign in again${signIn ? ` (\`${signIn}\`)` : ""}; this turn is parked.`
       : "Provider authentication expired while this turn was in flight. The turn is parked and its prompt will not be replayed.",
   ];
   if (context?.cause) lines.push(`Cause: ${context.cause}`);

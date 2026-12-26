@@ -233,18 +233,22 @@ process.stdin.on("data", (chunk) => {
       } else {
         if (process.env.FAKE_AGENT_RETRY) {
           // A provider retry as codex-acp reports it: silent until the retry gate opens.
-          const { warning, later, fail, gate } = JSON.parse(process.env.FAKE_AGENT_RETRY);
+          const { warning, later, fail, signIn, afterEnd, gate } = JSON.parse(process.env.FAKE_AGENT_RETRY);
           const failure = (fields) => ({ id: "fixture:error", revision: 1, category: "service", severity: "warning",
             actions: [], ...fields });
           const warn = (fields) => send({ method: "session/update", params: { sessionId: message.params.sessionId,
             update: { sessionUpdate: "session_info_update", _meta: { jetbrains: { air: { version: 1, sessionFailure: failure(fields) } } } } } });
-          warn(warning);
+          // `afterEnd` ends the turn first, then sends the retry warning and, well after it, the later one.
+          if (afterEnd) { update("done"); send({ id: message.id, result: { stopReason: "end_turn" } }); }
+          else warn(warning);
           const retry = setInterval(() => {
             if (!fs.existsSync(gate)) return;
             clearInterval(retry);
+            if (afterEnd) { warn(warning); setTimeout(() => warn(later), 3000); return; }
             if (later) warn(later);
             if (fail) send({ id: message.id, error: { code: -32603, message: fail, data: { sessionFailure:
-              failure({ category: "request", severity: "error", title: fail }) } } });
+              failure({ severity: "error", title: fail,
+                ...(signIn ? { category: "access", actions: ["login"] } : { category: "request" }) }) } } });
             else update("working again");
           }, 20);
         } else update("working on it");

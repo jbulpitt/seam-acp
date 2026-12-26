@@ -226,6 +226,7 @@ export class TurnStatus {
   }
 
   setNotice(notice: string, retry = false): void {
+    if (retry && terminalCardState(this.state)) return;
     this.notice = notice;
     this.noticeIsRetry = retry;
   }

@@ -5276,6 +5276,7 @@ export class Orchestrator {
           if (parked) {
             status.setState("Waiting");
             status.setAction("provider authentication");
+            status.clearRetryNotice();
             await refresh(true).catch((noticeErr) => {
               this.logger.warn({ err: noticeErr, session: record.id }, "reauth status refresh failed");
             });
@@ -11403,6 +11404,7 @@ export class Orchestrator {
           await msgRenderer?.flush();
           const parked = parkReauthAttempt(this.store.turnAttempts, spec.id, err.park, previousAttempt?.promptStarted === true);
           if (parked) {
+            statusPanel?.status.clearRetryNotice();
             await this.postReauthCard(spec.target, spec.id, err.park, err.message);
             throw parked;
           }

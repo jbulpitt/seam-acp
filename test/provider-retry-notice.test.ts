@@ -28,10 +28,12 @@ async function open(kind: string, options: Parameters<typeof savedSessionHost>[0
   turn.catch(() => {});
   const last = () => cards.at(-1) ?? "";
   const until = (check: () => unknown) => vi.waitFor(check, { timeout: 20_000 });
-  return { h, turn, last, until };
+  return { h, turn, cards, last, until };
 }
 
-async function start(kind: string, retry: { later?: { title: string; category: string }; fail?: string } = {}) {
+type Retry = { later?: { title: string; category: string }; fail?: string; signIn?: boolean };
+
+async function start(kind: string, retry: Retry = {}) {
   const t = await open(kind, { promptGate: true, retry: { warning, ...retry } });
   await t.until(() => expect(t.last()).toContain(shown));
   return t;
@@ -56,6 +58,17 @@ describe.each(["a typed message", "a handoff"])("a provider retry during %s", ki
     await t.h.releasePrompt();
     await t.turn;
     expect(t.last()).toContain("⚠️ Configuration warning");
+  }, 60_000);
+
+  it("goes from a card parked for sign-in", async () => {
+    const t = await start(kind, { fail: "Authentication required", signIn: true });
+    await t.h.releaseRetry();
+    await t.turn.catch(() => {});
+    const attempt = kind === "a handoff" ? "handoff" : "inbound-typed";
+    expect(t.h.store.turnAttempts.get(attempt)?.state).toBe("suspended");
+    const status = () => t.cards.filter(card => card.includes("Waiting")).at(-1) ?? "";
+    await t.until(() => expect(status()).not.toBe(""));
+    expect(status()).not.toContain(warning.title);
   }, 60_000);
 
   it("leaves the real cause on the card of a turn that fails", async () => {
@@ -102,6 +115,17 @@ describe.each(["a typed message", "a handoff"])("the bridge's own retry during %
     expect(t.last()).not.toContain(line);
   }, 60_000);
 });
+
+it("ignores a retry warning that arrives after a typed message's card has finished", async () => {
+  const later = { title: "Configuration warning", category: "unknown" };
+  const t = await open("a typed message", { retry: { warning, later, afterEnd: true } });
+  await t.turn;
+  await t.until(() => expect(t.last()).toContain("Done"));
+  await t.h.releaseRetry();
+  // The one-off warning is sent after the retry's, so both have been read once it shows.
+  await t.until(() => expect(t.last()).toContain("⚠️ Configuration warning"));
+  expect(t.cards.filter(card => card.includes(warning.title))).toEqual([]);
+}, 60_000);
 
 it("still drops a retry line from a card restored after a restart", () => {
   const status = new TurnStatus({ model: "m", repoDisplay: "r" });

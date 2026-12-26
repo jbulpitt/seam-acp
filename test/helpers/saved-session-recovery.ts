@@ -37,7 +37,7 @@ export async function savedSessionHost(options: {
   /** What a gated prompt says once released. */
   finalText?: string;
   retry?: { warning: { title: string; details?: string };
-    later?: { title: string; category: string }; fail?: string };
+    later?: { title: string; category: string }; fail?: string; signIn?: boolean; afterEnd?: boolean };
   flaky?: { cliLine?: string; fail?: string };
   sessionGone?: boolean;
   /** Each new session has its own id, and cannot be loaded until it has had a prompt;

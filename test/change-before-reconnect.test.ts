@@ -537,6 +537,33 @@ it.each(Object.keys(moves) as Array<keyof typeof moves>)(
       { timeout: 30_000 });
   }, 60_000);
 
+it.each([
+  { name: "configure_thread with a model", via: "configure_thread", change: { agent: "codex@other", model: "new" },
+    runs: { agentId: "codex", model: "new" } },
+  { name: "configure_thread with a different agent", via: "configure_thread", change: { agent: "claude@other" },
+    runs: { agentId: "claude" } },
+  { name: "/seam agent with a different agent", via: "the slash command", change: { agent: "claude@other" },
+    runs: { agentId: "claude" } },
+] as const)("repeating a move by $name applies both changes", async ({ via, change, runs }) => {
+  const t = await withDisconnectedHost("message", "connected");
+  t.orch.setMessagesWhileBusy(channel, "queue");
+  await t.orch.submitUserMessage(t.message("1537-repeat-with-change", "WAITING-WORK"));
+  expect(await moves.configure_thread(t)).toMatchObject({ ok: true, resetPending: true });
+  t.drop();
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
+
+  const repeated = await paths[via](t, change);
+  expect(repeated).toMatchObject(via === "configure_thread"
+    ? { ok: true, sessionReset: true, resetReason: "location-switch" }
+    : { ok: true, message: expect.stringContaining("Agent switched") });
+  expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(false);
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+  await vi.waitFor(async () => expect(await t.onOther()).toEqual([expect.stringContaining("WAITING-WORK")]),
+    { timeout: 30_000 });
+  expect(t.other.commands.findLast(row => row.method === "spawn")?.params).toMatchObject(runs);
+  expect(await t.prompted()).toHaveLength(1);
+}, 60_000);
+
 it("a short drop after saving a move keeps the old reply until it finishes", async () => {
   const t = await withDisconnectedHost("message", "connected");
   expect(await moves.configure_thread(t)).toMatchObject({ ok: true, resetPending: true });
@@ -584,7 +611,7 @@ it.each(["offline move", "connected move then reset"] as const)(
   }, 60_000);
 
 
-it("agent status explains how to repeat an offline waiting move", async () => {
+it("agent status and the settings card say how to repeat a waiting move and what it gives up", async () => {
   const t = await withDisconnectedHost("message", "connected");
   expect(await moves.configure_thread(t)).toMatchObject({ ok: true, resetPending: true });
   t.drop();
@@ -593,6 +620,9 @@ it("agent status explains how to repeat an offline waiting move", async () => {
   vi.spyOn(t.orch, "channelRefFromInteraction").mockReturnValue(channel);
   await t.orch.cmdAgent({ deferred: true, replied: false, ephemeral: true, editReply,
     options: { getString: () => null }, user: { id: actor.id } });
-  expect(editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Choose `other` again") }));
+  const hint = "`fixture` is offline, so the move to `other` is waiting for the reply still running there. To move now and give up that reply, choose `codex@other` again.";
+  expect(editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining(hint) }));
+  await t.orch.configUi.ui.openConfigEditorCard({ ...channel, parentId: "222222222222222222" }, actor.id);
+  expect(t.editorPanel.footer).toContain(hint);
   expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
 }, 60_000);

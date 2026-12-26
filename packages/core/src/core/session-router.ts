@@ -18,6 +18,7 @@ import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCar
 import { defaultMessagesWhileBusy, defaultSessionConfig, resolvePermissionMode } from "./types.js";
 import { makeSessionId } from "./session-store.js";
 import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
+import { formatAgentAtLocation } from "./location.js";
 import type { ChannelPreset, ThreadPreset } from "../config.js";
 import { retiredAgentMessage } from "./retired-agents.js";
 import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "./parked-agents.js";
@@ -539,9 +540,13 @@ export class SessionRouter {
 
   /** What to say about a change that waits for a reply on a disconnected host. */
   offlineWaitNote(record: SessionRecord): string | undefined {
-    const destination = this.describeConfig(record).location.value;
+    const saved = this.describeConfig(record);
+    const destination = saved.location.value;
     const movingFrom = this.waitingOfflineMoveSource(record, destination);
-    if (movingFrom) return `Saved. \`${movingFrom}\` is offline. The move to \`${destination}\` is waiting for its current reply. Choose \`${destination}\` again to move now.`;
+    if (movingFrom) {
+      const agent = formatAgentAtLocation(saved.agent.value, destination);
+      return `\`${movingFrom}\` is offline, so the move to \`${destination}\` is waiting for the reply still running there. To move now and give up that reply, choose \`${agent}\` again.`;
+    }
     const host = this.unattached?.offlineReplyHost(record);
     return host && `Saved. \`${host}\` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.`;
   }

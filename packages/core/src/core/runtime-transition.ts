@@ -749,6 +749,7 @@ export class RuntimeTransition {
       effortMechanism, desiredEffort, nextRole, fastModeChanged, reset, effortTouched,
       beforeIdentity, plannedChanges, warnings } = prepared;
     let { nextFastMode } = prepared;
+    const repeatDestination = parsedAgent?.explicit && !locationChanged ? location : undefined;
     const withBinding = (outcome: ConfigureThreadSuccess): ConfigureThreadSuccess => {
       const after = this.deps.router.describeConfig(this.deps.store.get(target.id) ?? target);
       const field = (from: string, to: string) => ({ before: from, after: to, changed: from !== to });
@@ -773,7 +774,7 @@ export class RuntimeTransition {
       !plannedChanges.disableThreadPrefix.changed &&
       !plannedChanges.fastMode.changed && !locationChanged && cwd === undefined
     ) {
-      const moved = parsedAgent?.explicit === true && await this.retrySavedMove(target, location);
+      const moved = repeatDestination !== undefined && await this.retrySavedMove(target, repeatDestination);
       const threadIdentityUpdated = await this.applyNaming(target);
       return withBinding({
         ok: true,
@@ -792,7 +793,9 @@ export class RuntimeTransition {
     // leave a waiting change alone: applying it can fail them or cancel a parked reply.
     const restartsForFast = fastModeChanged && fastModeNeedsFreshSession(
       { descriptor: profile.fastMode, nextFastMode, fastModeChanged });
-    if (restartsForFast) await this.applyWaiting(target);
+    if (restartsForFast && !(repeatDestination !== undefined && this.router.waitingOfflineMoveSource?.(target, repeatDestination))) {
+      await this.applyWaiting(target);
+    }
     const selectionBefore = locationChanged ? this.captureSelection(target, {
       platform: target.platform, id: target.channelRef, ...(target.parentRef ? { parentId: target.parentRef } : {}),
     }, before, "agent") : undefined;
@@ -830,22 +833,22 @@ export class RuntimeTransition {
     }
     held.saved();
     const currentSelection = this.deps.store.get(target.id) ?? target;
-    const running = await this.router.reattachBusy?.(target.id);
-    if ((running || this.router.getRuntime(target.id)?.busy) && (
-      reset.sessionReset ||
+    const repeatedMove = repeatDestination !== undefined && await this.retrySavedMove(currentSelection, repeatDestination);
+    const running = !repeatedMove && await this.router.reattachBusy?.(target.id);
+    const needsIdle = reset.sessionReset ||
       (modelChanged && (catalogModel?.applicationMode ?? "reload") === "reload") ||
       (plannedChanges.effort.changed && (!catalogModel || effortMechanism === "meta" ||
-        effortMechanism === "spawnArgs" || desiredEffort === undefined))
-    )) {
-      await this.applySavedSelection(currentSelection, before);
+        effortMechanism === "spawnArgs" || desiredEffort === undefined));
+    if (repeatedMove || (needsIdle && (running || this.router.getRuntime(target.id)?.busy))) {
+      if (!repeatedMove) await this.applySavedSelection(currentSelection, before);
       const current = this.deps.store.get(target.id) ?? currentSelection;
-      const moveApplied = locationChanged && !this.router.hasPendingRuntimeTransition(target.id);
+      const moveApplied = repeatedMove || (locationChanged && !this.router.hasPendingRuntimeTransition(target.id));
       const threadIdentityUpdated = await this.applyNaming(current);
       if (!moveApplied) warnings.push(this.router.offlineWaitNote(current) ?? "Settings saved; applies when the current reply finishes.");
       return withBinding({ ok: true, verification: selection.verification,
         applied: identityFromDescription(this.deps.router.describeConfig(current)),
         changes: plannedChanges, sessionReset: moveApplied,
-        ...(moveApplied ? { resetReason: reset.resetReason } : { resetPending: true }),
+        ...(moveApplied ? { resetReason: repeatedMove ? "location-switch" : reset.resetReason } : { resetPending: true }),
         runtimeReloaded: false, threadIdentityUpdated, warnings });
     }
     const cwdChanged = before.cwd.value !== this.deps.router.describeConfig(currentSelection).cwd.value;
@@ -1422,7 +1425,8 @@ export class RuntimeTransition {
         );
       }
 
-      await this.applySavedSelection(verified, describedBefore);
+      const repeatedMove = parsed.explicit && sameLocation && await this.retrySavedMove(verified, nextLocation);
+      if (!repeatedMove) await this.applySavedSelection(verified, describedBefore);
       this.router.bindRecordLocation(verified, nextLocation);
       await this.identityEffects.flush(record.id);
       const at = formatAgentAtLocation(parsed.agentId, nextLocation);

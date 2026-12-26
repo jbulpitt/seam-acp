@@ -17528,6 +17528,7 @@ export class Orchestrator {
   /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it.
    * True while a turn runs, including one that recovery has still to attach. */
   private async reattachBusySlot(record: SessionRecord, beforeAttach?: () => void): Promise<boolean> {
+    if (this.turnOnAbsentHost(record)) return true;
     for (const { location, row } of await this.unattachedSlots(record)) {
       if (!this.router.retainedBusy(record, row)) continue;
       if (this.slotHasTurnOwner(location, row.slot)) return true;
@@ -17535,6 +17536,16 @@ export class Orchestrator {
       return !!this.router.rebindRetainedSlot(record, row, location)?.busy;
     }
     return false;
+  }
+
+  /** A host yet to reconnect can't list its slots; the turn's attempt says a reply is still due. */
+  private turnOnAbsentHost(record: SessionRecord): boolean {
+    const connected = this.bridgeHub?.connectedIds?.();
+    if (!connected || !record.acpSessionId) return false;
+    return (["active", "suspended"] as const).some(state => this.store.turnAttempts.list(state).some(attempt =>
+      !attempt.stalledReason && attempt.spec.target === record.channelRef
+      && attempt.remoteRecovery?.acpSessionId === record.acpSessionId
+      && !connected.has(attempt.remoteRecovery.location)));
   }
 
   /** What an attached runtime's disposal would have done, for the slots that have none. */

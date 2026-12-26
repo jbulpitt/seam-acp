@@ -92,6 +92,29 @@ it("a message arriving while the slot is stopping does not re-attach it", async 
   } finally { await f.close(); }
 }, 35_000);
 
+it("a message arriving while a running turn is being attached gets that turn's process", async () => {
+  const f = await restarted({ busy: true });
+  try {
+    const changing = f.router.invalidate(f.h.record.id, { clearAcpSession: false });
+    const next = await f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+    await changing;
+    expect(next.getSlot()).toBe(f.slot);
+    expect(next.busy).toBe(true);
+    expect(f.kills()).toBe(0);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a second caller does not apply a change over the turn the first one attached", async () => {
+  const f = await restarted({ busy: true });
+  try {
+    const apply = vi.fn(async () => {});
+    f.router.queueRuntimeTransition(f.h.record.id, apply, { reload: true });
+    await Promise.all([1, 2].map(() => f.router.applyPendingRuntimeTransition(f.h.record.id)));
+    expect(apply).not.toHaveBeenCalled();
+    expect(f.kills()).toBe(0);
+  } finally { await f.close(); }
+}, 35_000);
+
 it("a change replaced while the hosts are being asked does not run", async () => {
   const f = await restarted();
   try {

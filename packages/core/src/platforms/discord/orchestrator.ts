@@ -7385,7 +7385,7 @@ export class Orchestrator {
     this.bridgeHub = hub;
     this.router.onUnattachedSlots?.({
       retire: (record, stopBusy) => this.retireUnattachedSlots(record, stopBusy),
-      reattachBusy: (record) => this.reattachBusySlot(record),
+      reattachBusy: (record, beforeAttach) => this.reattachBusySlot(record, beforeAttach),
     });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
   }
@@ -17543,9 +17543,10 @@ export class Orchestrator {
   }
 
   /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it. */
-  private async reattachBusySlot(record: SessionRecord): Promise<boolean> {
+  private async reattachBusySlot(record: SessionRecord, beforeAttach?: () => void): Promise<boolean> {
     for (const { location, row } of await this.unattachedSlots(record)) {
       if (!this.router.retainedBusy(record, row) || this.slotHasTurnOwner(location, row.slot)) continue;
+      beforeAttach?.();
       return !!this.router.rebindRetainedSlot(record, row, location)?.busy;
     }
     return false;

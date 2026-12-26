@@ -136,6 +136,8 @@ export type UnattachedSlots = {
   retire(record: SessionRecord, stopBusy: boolean): Promise<{ busy: boolean }>;
   /** `beforeAttach` runs right before attaching, with nothing awaited in between. */
   reattachBusy(record: SessionRecord, beforeAttach?: () => void): Promise<boolean>;
+  /** The thread's host, when it is disconnected and a reply is still due from it. */
+  offlineReplyHost(record: SessionRecord): string | undefined;
 };
 
 export type SessionInvalidationOptions = {
@@ -528,10 +530,17 @@ export class SessionRouter {
     return (await this.unattached?.reattachBusy(record)) ?? false;
   }
 
-  private sessionReplaced?: (channel: { platform: string; id: string }) => void;
+  /** What to say about a change that waits for a reply on a disconnected host. */
+  offlineWaitNote(record: SessionRecord): string | undefined {
+    const host = this.unattached?.offlineReplyHost(record);
+    const move = record.platform === "google-chat" ? "/new" : "/seam reset";
+    return host && `Saved. \`${host}\` is offline. The change starts after its current reply finishes. To move on now, use \`${move}\`.`;
+  }
+
+  private sessionReplaced?: (channel: { platform: string; id: string }, settled: string[]) => void;
 
   /** Called after an operator's replacement has retired a session that had work recorded on it. */
-  onSessionReplaced(listener: (channel: { platform: string; id: string }) => void): void {
+  onSessionReplaced(listener: (channel: { platform: string; id: string }, settled: string[]) => void): void {
     this.sessionReplaced = listener;
   }
 
@@ -1255,7 +1264,7 @@ export class SessionRouter {
     if (opts?.clearStartFailure) {
       this.lastStartFailure.delete(sessionId);
     }
-    if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef });
+    if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef }, settled);
   }
 
   private retireUnattached(slots: UnattachedSlots, record: SessionRecord, stopBusy: boolean): Promise<void> {

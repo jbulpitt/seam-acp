@@ -173,7 +173,7 @@ export interface ThreadSessionControlDeps {
     compareAndSwapAcpSession: SessionStore["compareAndSwapAcpSession"];
   };
   router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
-    "applySavedRuntimeSelection" | "reattachBusy" | "hasPendingRuntimeTransition" | "holdRuntimeTransition" | "planRuntimeSpawn" |
+    "applySavedRuntimeSelection" | "reattachBusy" | "hasPendingRuntimeTransition" | "offlineWaitNote" | "holdRuntimeTransition" | "planRuntimeSpawn" |
     "bindRecordLocation" | "detaching"> & {
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
@@ -817,7 +817,7 @@ export class RuntimeTransition {
     )) {
       await this.applySavedSelection(currentSelection, before);
       const threadIdentityUpdated = await this.applyNaming(currentSelection);
-      warnings.push("Settings saved; applies when the current reply finishes.");
+      warnings.push(this.router.offlineWaitNote(currentSelection) ?? "Settings saved; applies when the current reply finishes.");
       return withBinding({ ok: true, verification: selection.verification,
         applied: identityFromDescription(this.deps.router.describeConfig(currentSelection)),
         changes: plannedChanges, sessionReset: false, resetPending: true,
@@ -1231,7 +1231,8 @@ export class RuntimeTransition {
       const effortDescription = defaultEffort === undefined ? "" : ` with effort \`${defaultEffort}\``;
       await this.applySavedSelection(verified, describedBefore);
       if (this.router.hasPendingRuntimeTransition(verified.id)) {
-        message = `🧠 Model saved as \`${canonicalId}\`${effortDescription}; applies when the current reply finishes.`;
+        message = this.router.offlineWaitNote(verified)
+          ?? `🧠 Model saved as \`${canonicalId}\`${effortDescription}; applies when the current reply finishes.`;
       } else {
         message = `🧠 Model will be \`${canonicalId}\`${effortDescription} on the next turn${selected?.applicationMode === "live" ? "" : " (session respawn)"}.`;
       }
@@ -1369,7 +1370,8 @@ export class RuntimeTransition {
       await this.identityEffects.flush(record.id);
       const at = formatAgentAtLocation(parsed.agentId, nextLocation);
       const message = this.router.hasPendingRuntimeTransition(verified.id)
-        ? `🤖 Agent saved as \`${at}\` (${profile.displayName}), model \`${intendedModel}\`; applies when the current reply finishes.`
+        ? this.router.offlineWaitNote(verified)
+          ?? `🤖 Agent saved as \`${at}\` (${profile.displayName}), model \`${intendedModel}\`; applies when the current reply finishes.`
         : `🤖 Agent switched to \`${at}\` (${profile.displayName}), model \`${intendedModel}\`. Next message will start a fresh session.`;
       await respond(message);
       return { ok: true, message };

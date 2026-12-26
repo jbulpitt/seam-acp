@@ -1341,10 +1341,14 @@ export class Orchestrator {
         const built = service.prepare(record, row.input, actor);
         if (!built.ok) throw new Error(built.error);
         const result = service.apply(built.plan);
-        return { auditId: result.auditId, message: result.message };
+        const offline = result.ok && row.proposal.restartsSession
+          ? this.router.offlineWaitNote(this.store.get(record.id) ?? record) : undefined;
+        return { auditId: result.auditId, message: offline ?? result.message };
       },
       afterApply: async row => {
         if (row.proposal.restartsSession) await this.getRuntimeTransition().retire(row.sessionId);
+        // A host move applies now: the next message may be waiting behind the reply left there.
+        if (!this.router.getRuntime(row.sessionId)?.busy) await this.router.applyPendingRuntimeTransition(row.sessionId);
         await this.identityEffects.flush(row.sessionId);
         await this.adapter.sendMessage(row.channel, `✅ ${row.detail}`);
       },
@@ -1393,10 +1397,12 @@ export class Orchestrator {
       }).catch(err => this.logger.warn({ err, attempt: id }, "terminal status-card settlement failed")));
     });
 
-    this.router.onSessionReplaced?.(channel => this.trackContinuation(
-      new Promise<void>(resolve => setImmediate(resolve))
+    this.router.onSessionReplaced?.((channel, settled) => {
+      this.noticeReplyLeftBehind(channel.id, settled);
+      this.trackContinuation(new Promise<void>(resolve => setImmediate(resolve))
         .then(() => this.tryFireParked(channel.id, channel.platform))
-        .catch(err => this.logger.warn({ err, channelId: channel.id }, "waiting batch after session replacement failed"))));
+        .catch(err => this.logger.warn({ err, channelId: channel.id }, "waiting batch after session replacement failed")));
+    });
 
     this.autocomplete.register("config", "tts", "voice", "canonical", (ctx) =>
       toAutocompleteChoices(geminiTtsVoiceChoices(ctx.focusedValue))
@@ -7339,6 +7345,7 @@ export class Orchestrator {
     this.router.onUnattachedSlots?.({
       retire: (record, stopBusy) => this.retireUnattachedSlots(record, stopBusy),
       reattachBusy: (record, beforeAttach) => this.reattachBusySlot(record, beforeAttach),
+      offlineReplyHost: record => this.offlineReplyHost(record),
     });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
   }
@@ -7756,7 +7763,7 @@ export class Orchestrator {
         ? `\`${field.after}\`\nChanged from \`${field.before}\``
         : `\`${field.after}\` *(no change)*`;
     const runtime = outcome.resetPending
-      ? "Settings saved; applies when the current reply finishes; runtime unchanged for now"
+      ? this.router.offlineWaitNote(target) ?? "Settings saved; applies when the current reply finishes; runtime unchanged for now"
       : outcome.sessionReset
       ? `Fresh ACP session${outcome.resetReason ? ` — ${outcome.resetReason}` : ""}`
       : outcome.runtimeReloaded
@@ -15714,7 +15721,13 @@ export class Orchestrator {
         return { ok: false, error };
       }
       const applied = nextLevel === INHERIT_VALUE ? this.router.describeConfig(this.store.get(record.id) ?? record).effort : null;
-      const timing = this.router.hasPendingRuntimeTransition(record.id)
+      const pending = this.router.hasPendingRuntimeTransition(record.id);
+      const offline = pending ? this.router.offlineWaitNote(record) : undefined;
+      if (offline) {
+        await replyToInteraction(i, offline);
+        return { ok: true };
+      }
+      const timing = pending
         ? "saved; applies when the current reply finishes."
         : "applies on your next message.";
       await replyToInteraction(i, applied
@@ -15951,6 +15964,8 @@ export class Orchestrator {
       // A message sent meanwhile must not attach to the agent being stopped.
       const left = await this.router.holdStarts(record.id, () => this.retireUnattachedSlots(record, true));
       const unchecked = left.unreadable[0] ?? this.disconnectedHost(record);
+      const stillWaiting = unchecked && this.router.hasPendingRuntimeTransition(record.id)
+        ? " A waiting change applies once the old agent finishes." : "";
       const stoppedNote = left.stopped.length
         ? `🛑 Stopped this thread's agent on \`${left.stopped.join("`, `")}\`, which was still running with nothing attached to it.`
         : left.unconfirmed.length ? `⚠️ Couldn't confirm that the agent stopped on \`${left.unconfirmed[0]}\`.`
@@ -15959,7 +15974,7 @@ export class Orchestrator {
       const queue = this.inspectChannelQueue(record.channelRef);
       await replyToInteraction(i, {
         content: stoppedNote
-          ? `${stoppedNote}${cancelled.cancelled ? " Turn cancelled." : ""}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
+          ? `${stoppedNote}${cancelled.cancelled ? " Turn cancelled." : ""}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}${stillWaiting}`
           : cancelled.cancelled
           ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
           : parked
@@ -15975,7 +15990,9 @@ export class Orchestrator {
     }
 
     const outcome = await this.router.abortTurn(record.id, { force: true, byPerson: true });
-    const parkedNote = parked ? ` ${this.parkedCancelMessage(parked)}` : "";
+    const parkedNote = (parked ? ` ${this.parkedCancelMessage(parked)}` : "")
+      + (this.disconnectedHost(record) && this.router.hasPendingRuntimeTransition(record.id)
+        ? " A waiting change applies once the old agent finishes." : "");
     await replyToInteraction(i,
       outcome === "idle"
         ? cancelled.cancelled
@@ -17528,7 +17545,7 @@ export class Orchestrator {
   /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it.
    * True while a turn runs, including one that recovery has still to attach. */
   private async reattachBusySlot(record: SessionRecord, beforeAttach?: () => void): Promise<boolean> {
-    if (this.turnOnAbsentHost(record)) return true;
+    if (this.offlineReplyHost(record)) return true;
     for (const { location, row } of await this.unattachedSlots(record)) {
       if (!this.router.retainedBusy(record, row)) continue;
       if (this.slotHasTurnOwner(location, row.slot)) return true;
@@ -17538,14 +17555,24 @@ export class Orchestrator {
     return false;
   }
 
-  /** A host yet to reconnect can't list its slots; the turn's attempt says a reply is still due. */
-  private turnOnAbsentHost(record: SessionRecord): boolean {
-    const connected = this.bridgeHub?.connectedIds?.();
-    if (!connected || !record.acpSessionId) return false;
-    return (["active", "suspended"] as const).some(state => this.store.turnAttempts.list(state).some(attempt =>
+  /** A disconnected host can't list its slots; the turn's attempt says a reply is still due.
+   * Only for the host the thread is on: a thread moved off it no longer waits. */
+  private offlineReplyHost(record: SessionRecord): string | undefined {
+    const host = this.disconnectedHost(record);
+    return host && (["active", "suspended"] as const).some(state => this.store.turnAttempts.list(state).some(attempt =>
       !attempt.stalledReason && attempt.spec.target === record.channelRef
       && attempt.remoteRecovery?.acpSessionId === record.acpSessionId
-      && !connected.has(attempt.remoteRecovery.location)));
+      && normalizeLocation(attempt.remoteRecovery.location) === host)) ? host : undefined;
+  }
+
+  private noticeReplyLeftBehind(channelRef: string, settled: string[]): void {
+    const connected = this.bridgeHub?.connectedIds?.();
+    if (!connected) return;
+    const host = resolveThreadLocation(this.config, channelRef);
+    const left = settled.map(id => this.store.turnAttempts.get(id)?.remoteRecovery?.location)
+      .find(location => location && !connected.has(location) && location !== host);
+    if (left) this.trackContinuation(this.postResumeNotice(channelRef,
+      `Moved to \`${host}\`. The reply still running on \`${left}\` won't be posted.`));
   }
 
   /** What an attached runtime's disposal would have done, for the slots that have none. */

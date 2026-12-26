@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pino } from "pino";
 import type { AgentAdapter } from "@seam/adapters";
-import type { Config } from "../packages/core/src/config.js";
+import type { Config, ThreadPreset } from "../packages/core/src/config.js";
 import { createConfigFacades } from "../packages/core/src/core/config-apply-plan.js";
 import { ConfigMutationService } from "../packages/core/src/core/config-mutation.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
@@ -30,11 +30,11 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(agentId = "claude", agents = profiles, tierCEnabled = false) {
+function fixture(agentId = "claude", agents = profiles, tierCEnabled = false, threadPresets = new Map<string, ThreadPreset>()) {
   if (tierCEnabled) fs.writeFileSync(path.join(dir, "presets.json"), "{}");
   const modelCatalog = fixtureModelCatalog(agents);
   const router = new SessionRouter({
-    store, logger, profiles: agents, modelCatalog, defaultAgentId: agentId,
+    store, logger, profiles: agents, threadPresets, modelCatalog, defaultAgentId: agentId,
     defaultModel: "old", defaultPermissionMode: "ask",
   });
   const record = router.ensureSessionRecord({ platform: "discord", channelRef: tierCEnabled ? "111111111111111111" : "thread", parentRef: "channel", cwd: dir });
@@ -85,15 +85,29 @@ describe("configuration apply boundary", () => {
     expect(store.listConfigMutations()).toHaveLength(0);
   });
 
+  const modes: Record<string, string> = { claude: "fresh-session", codex: "live" };
+  const fastAgents = profiles.map(profile => modes[profile.id]
+    ? { ...profile, fastMode: { configId: "fast", applicationMode: modes[profile.id] } } as unknown as AgentAdapter : profile);
+  const refusal = (agent: string) => ({ ok: false, error: expect.stringContaining(`can't turn Fast on for ${agent}`) });
+
   it("refuses to propose Fast on where saving it would not apply it", () => {
-    const agents = profiles.map(profile => profile.id === "codex"
-      ? { ...profile, fastMode: { configId: "fast-mode", applicationMode: "live" } } as unknown as AgentAdapter : profile);
-    const claude = fixture("claude", agents, true);
-    expect(claude.plan.prepare(claude.record, { threadPreset: { fastMode: true } }, actor))
-      .toMatchObject({ ok: false, error: expect.stringContaining("can't turn Fast on for claude") });
-    expect(claude.plan.prepare(claude.record, { threadPreset: { fastMode: false, role: "worker" } }, actor)).toMatchObject({ ok: true });
-    expect(claude.plan.prepare(claude.record, { threadPreset: { agent: "codex", fastMode: true } }, actor))
-      .toMatchObject({ ok: true });
+    const claude = fixture("claude", fastAgents, true);
+    const propose = (threadPreset: Record<string, unknown>) => claude.plan.prepare(claude.record, { threadPreset }, actor);
+    expect(propose({ fastMode: true })).toMatchObject(refusal("claude"));
+    expect(propose({ agent: "ollama-cloud", fastMode: true })).toMatchObject(refusal("ollama-cloud"));
+    expect(propose({ fastMode: false, role: "worker" })).toMatchObject({ ok: true });
+  });
+
+  it("proposes Fast on where a live session or a fresh one applies it", () => {
+    const claude = fixture("claude", fastAgents, true);
+    expect(claude.plan.prepare(claude.record, { threadPreset: { agent: "codex", fastMode: true } }, actor)).toMatchObject({ ok: true });
+    const codex = fixture("codex", fastAgents, true);
+    expect(codex.plan.prepare(codex.record, { threadPreset: { agent: "claude", fastMode: true } }, actor)).toMatchObject({ ok: true });
+  });
+
+  it("accepts Fast that is already on as no change", () => {
+    const claude = fixture("claude", fastAgents, true, new Map([["111111111111111111", { fastMode: true }]]));
+    expect(claude.plan.prepare(claude.record, { threadPreset: { fastMode: true, role: "worker" } }, actor)).toMatchObject({ ok: true });
   });
 
   it("describes agent replacement, naming-only writes, and requested reconstruction", () => {

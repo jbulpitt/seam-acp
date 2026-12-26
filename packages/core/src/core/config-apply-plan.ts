@@ -145,15 +145,22 @@ export class ConfigApplyPlan {
     const before = this.router.describeConfig(record);
     const nextAgentId = changes?.agent ?? before.agent.value;
     const nextModel = changes?.model ?? before.model.value;
-    // A proposal only saves Fast. A live-Fast agent takes it when its session loads; the others never would.
-    if (input.threadPreset?.fastMode === true && this.router.getProfile(nextAgentId,
-      input.threadPreset.location ?? before.location.value)?.fastMode?.applicationMode !== "live") {
-      return { ok: false, error: `config_propose can't turn Fast on for ${nextAgentId}; use configure_thread, which applies it or says why not.` };
+    const nextLocation = input.threadPreset?.location ?? before.location.value;
+    const locationChanged = nextLocation !== before.location.value;
+    // A proposal only saves Fast. It applies when a live-Fast session loads, or when a new
+    // agent or location starts a fresh session.
+    if (input.threadPreset?.fastMode === true) {
+      const fast = this.router.getProfile(nextAgentId, nextLocation)?.fastMode;
+      const switched = nextAgentId !== before.agent.value || locationChanged;
+      const alreadyOn = before.fastMode.value === true && !switched;
+      if (!alreadyOn && fast?.applicationMode !== "live" && !(fast && switched)) {
+        return { ok: false, error: `config_propose can't turn Fast on for ${nextAgentId}; use configure_thread, which applies it or says why not.` };
+      }
     }
     const consequence = RuntimeTransition.consequence({
       previousAgentId: before.agent.value,
       nextAgentId,
-      locationChanged: (input.threadPreset?.location ?? before.location.value) !== before.location.value,
+      locationChanged,
       modelChanged: nextModel !== before.model.value,
       modelApplicationMode: this.modelCatalog.model({ agentId: nextAgentId, location: before.location.value }, nextModel)?.applicationMode,
       fastModeChanged: input.threadPreset?.fastMode !== undefined && input.threadPreset.fastMode !== before.fastMode?.value,

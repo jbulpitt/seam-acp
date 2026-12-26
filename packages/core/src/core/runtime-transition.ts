@@ -855,12 +855,19 @@ export class RuntimeTransition {
     // A later failure must still say the conversation was replaced.
     const lead = () => replacedMissing ? `${missingNotice} ` : "";
     const rethrow = (error: Error): never => { if (replacedMissing) error.message = lead() + error.message; throw error; };
-    // Keeps the original error; the saved settings go back to what the agent still has.
-    const putBack = (error: unknown, settings: readonly SavedSetting[]): unknown => {
+    const running = this.router.getRuntime(target.id);
+    // Puts back the saved settings the agent did not take. Returns what to add to the error if that fails.
+    const restoreUnsent = (settings: readonly SavedSetting[]): string => {
       // A new agent, location or folder stays saved, with the settings chosen for it.
-      if (agentChanged || locationChanged || cwdChanged) return error;
-      const unsaved = held.restore(settings, reset.sessionReset);
-      if (unsaved && error instanceof Error) error.message += `; the saved settings could not be restored: ${unsaved}`;
+      if (agentChanged || locationChanged || cwdChanged) return "";
+      // A runtime this call started is already on the saved effort.
+      const started = runtime !== undefined && runtime !== running;
+      const unsaved = held.restore(started ? settings.filter(setting => setting !== "effort") : settings, reset.sessionReset);
+      return unsaved ? `; the saved settings could not be restored: ${unsaved}` : "";
+    };
+    const putBack = (error: unknown, settings: readonly SavedSetting[]): unknown => {
+      const unsaved = restoreUnsent(settings);
+      if (unsaved && error instanceof Error) error.message += unsaved;
       return error;
     };
 
@@ -915,10 +922,8 @@ export class RuntimeTransition {
     if (fastModeChanged && profile.fastMode?.applicationMode === "live" && !reset.sessionReset) {
       try { await this.applyLiveFastMode(this.deps.store.get(target.id) ?? target, nextFastMode, before.fastMode.value, actor, runtime); }
       catch (error) {
-        // The model is already on the agent; Fast and effort are not.
-        const unsaved = held.restore(["effort", "fastMode"], false);
         return { ok: false, error: lead() + (error instanceof Error ? error.message : String(error))
-          + (unsaved ? `; the saved settings could not be restored: ${unsaved}` : "") };
+          + restoreUnsent(["effort", "fastMode"]) };
       }
       if (nextFastMode) warnings.push(fastModeCostWarning(profile.fastMode));
     }
@@ -928,9 +933,10 @@ export class RuntimeTransition {
     // this branch: its effort is `_meta` and was applied by the reload above.
     if (catalogModel && effortTouched && desiredEffort && effortMechanism === "configOption") {
       const configId = catalogModel.effort.configId;
-      if (!configId) {
-        return { ok: false, error: `${lead()}Catalog is missing the config id for ${nextAgentId}/${nextModel}.` };
-      }
+      // A refused level left saved would be refused again at every start.
+      const refuse = (error: string) => ({ ok: false as const,
+        error: lead() + error + (reset.sessionReset ? "" : restoreUnsent(["effort"])) });
+      if (!configId) return refuse(`Catalog is missing the config id for ${nextAgentId}/${nextModel}.`);
       const rawEffort = this.deps.modelCatalog.resolve(
         { agentId: nextAgentId, location },
         { model: nextModel, effort: desiredEffort }
@@ -947,13 +953,10 @@ export class RuntimeTransition {
           }
         }
       } else {
-        return {
-          ok: false,
-          error: lead() +
-            `Runtime/catalog drift: effort "${desiredEffort}" is not advertised by the live ` +
-            `${nextAgentId}/${nextModel} session. Valid runtime values: ` +
-            `${liveValues.length ? liveValues.join(", ") : "none"}.`,
-        };
+        return refuse(
+          `Runtime/catalog drift: effort "${desiredEffort}" is not advertised by the live ` +
+          `${nextAgentId}/${nextModel} session. Valid runtime values: ` +
+          `${liveValues.length ? liveValues.join(", ") : "none"}.`);
       }
     }
 

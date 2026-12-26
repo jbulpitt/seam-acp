@@ -150,8 +150,13 @@ process.stdin.on("data", (chunk) => {
         : { id: message.id, error: { code: -32002, message: "Resource not found",
           data: { sessionId: message.params.sessionId } } });
     } else if (message.method === "session/set_mode") {
-      currentModeId = message.params.modeId;
-      send({ id: message.id, result: {} });
+      const mode = message.params.modeId;
+      if (process.env.FAKE_AGENT_CLAUDE_MODES && !modes().modes.availableModes.some(row => row.id === mode)) {
+        send({ id: message.id, error: { code: -32602, message: `fixture does not offer ${mode}` } });
+      } else {
+        currentModeId = mode;
+        send({ id: message.id, result: {} });
+      }
     } else if (message.method === "session/set_config_option") {
       // A file, so a test can turn this on for a relaunched agent: it names the option to reject.
       const file = process.env.FAKE_AGENT_REJECT_CONFIG;

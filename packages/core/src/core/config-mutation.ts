@@ -1250,16 +1250,25 @@ export class ConfigMutationService {
     // mode — ACP mode id (`/seam mode`). Not layered by presets, so diff directly
     // against the stored config. `null`/"" clears the session-level override.
     if (changes.mode !== undefined) {
-      const before = cfg.mode ?? "(none)";
+      const policy = changes.permission ?? before.permission.value;
+      const beforeMode = cfg.mode ?? "(none)";
       if (changes.mode === null || changes.mode === "") {
         delete nextCfg.mode;
-        if (before !== "(none)") fields.push({ label: "mode", before, after: "(none)" });
+        if (cfg.mode !== undefined) {
+          fields.push({ label: "mode", before: beforeMode, after: "(none)" });
+          nextCfg.modeCarried = { sessionId: record.acpSessionId, modeId: "" };
+        }
       } else {
         const m = changes.mode.trim();
         if (!m) return { ok: false, error: "`mode` must be a non-empty string." };
         nextCfg.mode = m;
-        if (m !== cfg.mode && cfg.modeCarried) nextCfg.modeCarried = { ...cfg.modeCarried, modeId: "" };
-        if (m !== cfg.mode) fields.push({ label: "mode", before, after: m });
+        if (m !== cfg.mode || m === "plan") {
+          nextCfg.modeCarried = { sessionId: record.acpSessionId, modeId: "" };
+          fields.push({ label: "mode", before: beforeMode, after: m });
+          if ((m === "acceptEdits" || m === "bypassPermissions") && policy !== "always") {
+            warnings.push(`${m} lets the agent act without asking, even though this thread's permission policy is ${policy}.`);
+          }
+        }
       }
     }
 

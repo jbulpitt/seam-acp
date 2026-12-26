@@ -14,7 +14,7 @@ import { DEFAULT_ERROR_RULES } from "../core/error-resolution-rules.js";
 import { CONTINUE_PROMPT } from "../core/dispatch/turn-resume.js";
 import { recoveryStory } from "../core/dispatch/recovery-story.js";
 import type { ModelFallbackPlan } from "../core/model-fallback.js";
-import type { PermissionPolicyMode } from "../core/types.js";
+import type { CarriedMode, PermissionPolicyMode } from "../core/types.js";
 import {
   client,
   methods,
@@ -177,10 +177,9 @@ export type AgentEvent =
   | { kind: "error"; message: string }
   | { kind: "usage-update"; used: number; size: number };
 
-/** The mode pick a prompt last carried into this thread's conversation. */
 export type CarriedModeMemory = {
-  get(): { sessionId: string; modeId: string } | undefined;
-  set(carried: { sessionId: string; modeId: string }): void;
+  get(): CarriedMode | undefined;
+  set(carried: CarriedMode): void;
 };
 
 export type AgentEventHandler = (event: AgentEvent) => void | Promise<void>;
@@ -413,7 +412,9 @@ export class AgentRuntime {
   private readonly chosenMode?: () => string | undefined;
   private readonly carriedMode?: CarriedModeMemory;
   /** A mode this agent was given that no prompt has carried yet. */
-  private sentMode?: { sessionId: string; modeId: string };
+  private sentMode?: CarriedMode;
+  private rejectedMode?: string;
+  private readonly modeWrites = new SerialQueue();
   private readonly onSessionModes?: (info: SessionInfo) => void;
   private readonly onCommands?: (sessionId: string, names: string[]) => void;
   private commandNames: ReadonlySet<string> = new Set();
@@ -439,7 +440,7 @@ export class AgentRuntime {
   private readonly modelFallbacks?: (model: string, used?: number, effort?: string) => ModelFallbackPlan;
   private observedContextUsed?: number;
   private lastModelFallbackNotice?: string;
-  private readonly pendingModelNotices: string[] = [];
+  private readonly pendingRecoveryNotices: string[] = [];
   private startNotice?: { message: string; sent: () => void };
   private readonly betweenTurns?: BetweenTurnsOutput;
   /** The turn this runtime is running, for whoever is waiting on it. */
@@ -731,6 +732,7 @@ export class AgentRuntime {
 
     Object.assign(child, { remoteRung1Recovery: true });
     this.connectClient(child, true, true);
+    this.rememberLegacyMode();
     // A retained Claude session can be in Auto, including mid-turn. Not awaited: the prompt path retries.
     if (this.profile.harness === "claude") void this.applyPermissionMode();
   }
@@ -948,7 +950,7 @@ export class AgentRuntime {
       this.cwdFallbackPending = true;
     } else {
       const hostNotice = (child as { hostNotice?: unknown }).hostNotice;
-      if (typeof hostNotice === "string") this.pendingModelNotices.push(hostNotice);
+      if (typeof hostNotice === "string") this.pendingRecoveryNotices.push(hostNotice);
     }
 
     // Capture spawn errors (ENOENT, EACCES, etc.) so they surface as a
@@ -1253,6 +1255,7 @@ export class AgentRuntime {
       availableModes: this.toAvailableModes(result.modes),
       currentModeId: this.toCurrentModeId(result.modes),
     };
+    this.rememberLegacyMode();
     await this.applyPermissionMode();
 
     // Re-apply model preference on resume — Claude Code sessions don't persist
@@ -1639,7 +1642,7 @@ export class AgentRuntime {
       await this.emit({ kind: "cwd-fallback", ...this.cwdFallback });
     }
 
-    for (const message of this.pendingModelNotices.splice(0)) {
+    for (const message of this.pendingRecoveryNotices.splice(0)) {
       await this.emit({ kind: "recovery", message });
     }
     if (this.startNotice) {
@@ -2135,7 +2138,7 @@ export class AgentRuntime {
   /** Rehydrated by Seam after acquisition; the original notice survives restart. */
   queueModelFallbackNotice(notice: string): void {
     this.lastModelFallbackNotice = notice;
-    this.pendingModelNotices.push(notice);
+    this.pendingRecoveryNotices.push(notice);
   }
 
   /** Delivered with the next prompt; `sent` runs once it has been. */
@@ -2147,7 +2150,7 @@ export class AgentRuntime {
     const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
     const codeDetail = typeof code === "number" || typeof code === "string" ? ` (code ${code})` : "";
     const selected = this.sessionInfo?.currentModelId;
-    this.pendingModelNotices.push(
+    this.pendingRecoveryNotices.push(
       `⚠️ Could not apply requested model \`${modelId}\` for agent \`${this.profile.id}\`: ${errorMessage(error) || String(error)}${codeDetail}. ` +
       `Continuing with ${selected ? `the provider-selected model \`${selected}\`` : "the provider's current model"}.`
     );
@@ -2193,7 +2196,7 @@ export class AgentRuntime {
         this.lastModelFallbackNotice = candidate.notice;
         this.logger.warn({ requestedModel: modelId, selectedModel: selected }, candidate.notice);
         if (this.eventHandler) await this.emit({ kind: "recovery", message: candidate.notice });
-        else this.pendingModelNotices.push(candidate.notice);
+        else this.pendingRecoveryNotices.push(candidate.notice);
       }
       break;
     }
@@ -2259,16 +2262,46 @@ export class AgentRuntime {
     };
   }
 
-  /** Codex approvals and its sandbox are separate controls. */
-  async applyPermissionMode(): Promise<void> {
+  applyPermissionMode(approved?: { mode: string | undefined }): Promise<string | undefined> {
+    return this.modeWrites.run(() => this.applyMode(approved));
+  }
+
+  private async applyMode(approved?: { mode: string | undefined }): Promise<string | undefined> {
     if (!this.permissionMode) return;
-    if (this.profile.harness === "claude") return this.applyClaudeManualMode();
-    const pick = this.unsentPick();
-    const offered = this.sessionInfo?.availableModes ?? [];
-    // A re-attached agent has listed nothing; a pick left from another agent is not offered.
-    if (pick && (!offered.length || offered.some(mode => mode.id === pick))) await this.sendPick(pick);
-    if (this.profile.id !== "codex") return;
-    const policy = this.permissionMode();
+    const claude = this.profile.harness === "claude";
+    if (approved) {
+      this.sentMode = undefined;
+      this.rejectedMode = undefined;
+    }
+    const pick = approved ? approved.mode ?? (claude ? "default" : undefined) : this.unsentPick();
+    let refusal: string | undefined;
+    if (pick) {
+      try {
+        if (this.sessionInfo?.currentModeId !== pick) await this.setMode(pick);
+        const carried = { sessionId: this.requireSessionId(), modeId: pick };
+        // Plan can be entered and left during the same reply.
+        if (pick === "plan") this.carriedMode?.set(carried);
+        else this.sentMode = carried;
+      } catch (error) {
+        this.rejectedMode = pick;
+        this.logger.warn({ err: error, mode: pick }, "session mode could not be set");
+        refusal = `Could not apply mode ${pick}. ${errorMessage(error) || String(error)}`;
+      }
+    }
+    if (claude && (!pick || refusal)) await this.applyClaudeManualMode();
+    if (this.profile.id === "codex") {
+      await this.applyCodexSandbox(this.permissionMode());
+      const current = this.sessionInfo?.currentModeId;
+      if (pick && !refusal && current !== pick) {
+        refusal = `Could not apply mode ${pick}. The thread's permission policy uses mode ${current}.`;
+      }
+    }
+    if (refusal && !approved) this.pendingRecoveryNotices.push(refusal);
+    return refusal;
+  }
+
+  /** Codex approvals and its sandbox are separate controls. */
+  private async applyCodexSandbox(policy: PermissionPolicyMode): Promise<void> {
     const info = this.sessionInfo;
     if (!info) throw new Error(`Codex session has no advertised modes for permission policy "${policy}"`);
     const fullAccess = info.availableModes.find(mode => mode.id === "agent-full-access");
@@ -2283,36 +2316,37 @@ export class AgentRuntime {
     this.onSessionModes?.(this.sessionInfo!);
   }
 
-  /** The saved mode, until this agent has it. After that the agent's own changes, such as
-   * leaving an approved plan, stand. A cleared Claude pick means Manual. */
+  private rememberLegacyMode(): void {
+    const modeId = this.chosenMode?.();
+    if (this.sessionId && modeId && this.carriedMode && !this.carriedMode.get()) {
+      this.carriedMode.set({ sessionId: this.sessionId, modeId, legacy: true });
+    }
+  }
+
   private unsentPick(): string | undefined {
     if (!this.carriedMode) return undefined;
     const last = [this.sentMode, this.carriedMode.get()].find(mode => mode && mode.sessionId === this.sessionId);
     const held = last?.modeId;
     const cleared = this.profile.harness === "claude" && held !== undefined && held !== "default";
     const pick = this.chosenMode?.() || (cleared ? "default" : undefined);
-    return pick === held ? undefined : pick;
-  }
-
-  private async sendPick(pick: string): Promise<boolean> {
-    if (this.sessionInfo?.currentModeId !== pick && !await this.trySetMode(pick)) return false;
-    this.sentMode = { sessionId: this.sessionId!, modeId: pick };
-    return true;
+    return pick === held || pick === this.rejectedMode ? undefined : pick;
   }
 
   /** Claude's Auto mode refuses actions itself; Manual mode asks Seam, which applies the policy. */
   private async applyClaudeManualMode(): Promise<void> {
-    const pick = this.unsentPick();
-    if (pick && CLAUDE_MODES.has(pick) && await this.sendPick(pick)) return;
     const chosen = this.chosenMode?.();
-    if (chosen === "auto") return;
     const current = this.sessionInfo?.currentModeId;
+    if (chosen === "auto") return;
+    if (chosen === "plan" || (chosen && chosen === this.rejectedMode)) {
+      if (current === "auto") await this.trySetMode("default");
+      return;
+    }
+    const carried = this.carriedMode?.get();
+    if (carried?.legacy && carried.sessionId === this.sessionId && chosen === carried.modeId) return;
     if (chosen && chosen !== "default" && CLAUDE_MODES.has(chosen)) {
-      // Put the pick back only in place of Auto. Unknown after a re-attach, so it may be Auto.
       if (current !== "auto" && current !== undefined) return;
       if (await this.trySetMode(chosen)) return;
     } else if (current === "default" || current === "plan") {
-      // The agent enters plan mode itself and leaves it with an approved plan.
       return;
     }
     await this.trySetMode("default");
@@ -2332,8 +2366,6 @@ export class AgentRuntime {
     const conn = this.requireConnection();
     const sid = this.requireSessionId();
     await conn.setSessionMode({ sessionId: sid, modeId });
-    // Claude's `/seam mode` comes through here, and a card may clear it before any prompt.
-    if (this.profile.harness === "claude") this.sentMode = { sessionId: sid, modeId };
     if (this.sessionInfo) {
       this.sessionInfo = { ...this.sessionInfo, currentModeId: modeId };
       this.onSessionModes?.(this.sessionInfo);
@@ -2782,7 +2814,7 @@ export class AgentRuntime {
     }
     if (!this.eventHandler) return;
     try {
-      for (const message of this.pendingModelNotices.splice(0)) {
+      for (const message of this.pendingRecoveryNotices.splice(0)) {
         await this.eventHandler({ kind: "recovery", message });
       }
       await this.eventHandler(event);

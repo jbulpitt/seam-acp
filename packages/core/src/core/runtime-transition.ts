@@ -340,19 +340,25 @@ export class RuntimeTransition {
     await this.applyPermissionMode(record);
   }
 
-  async setMode(record: SessionRecord, id: string): Promise<void> {
+  async applySavedMode(record: SessionRecord, mode: string | undefined): Promise<string> {
+    const runtime = this.router.getRuntime(record.id);
+    if (!runtime || this.router.detaching) {
+      return mode ? `Saved mode ${mode} for the next message.` : "Cleared the saved mode for the next message.";
+    }
+    try {
+      return await runtime.applyPermissionMode({ mode }) ?? (mode ? `Applied mode ${mode}.` : "Cleared the saved mode.");
+    } catch (error) {
+      const action = mode ? `apply mode ${mode}` : "clear the mode";
+      return `Could not ${action}. ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+
+  async setMode(record: SessionRecord, id: string): Promise<string> {
     const cfg = this.store.readConfig(record);
     cfg.mode = id;
-    if (cfg.modeCarried) cfg.modeCarried = { ...cfg.modeCarried, modeId: "" }; // send it even if picked before
+    cfg.modeCarried = { sessionId: record.acpSessionId, modeId: "" };
     this.persistConfig(record, cfg);
-    if (this.settings!.router.hasRuntime(record.id)) {
-      try {
-        const runtime = await this.settings!.router.getOrStartRuntime(record);
-        await runtime.setMode(id);
-      } catch (err) {
-        this.settings!.logger.warn({ err }, "live mode set failed");
-      }
-    }
+    return this.applySavedMode(record, id);
   }
 
   private get store() { return this.settings!.store; }

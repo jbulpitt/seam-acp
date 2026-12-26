@@ -7,6 +7,7 @@ import type {
 } from "@seam/adapters";
 import { isRemoteRung1Policy, isRemoteRecoverySnapshot, isRemoteRecoveryResult, classifyClaudeError, classifyCodexError, PROVIDER_RETRY_WINDOW_MS } from "@seam/adapters";
 import { createRung1Recovery } from "../packages/bridge/src/rung1-recovery.js";
+import { classifyCopilotError } from "../packages/adapters/src/profiles/copilot.js";
 import { DEFAULT_REMOTE_RUNG1_POLICY } from "../packages/core/src/core/remote-spawn.js";
 
 const policy: RemoteRung1Policy = {
@@ -20,16 +21,17 @@ function line(value: unknown): string {
   return `${JSON.stringify(value)}\n`;
 }
 
-function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; codex?: boolean; claude?: boolean; clock?: () => number; write?: () => boolean } = {}) {
+function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; codex?: boolean; claude?: boolean; copilot?: boolean; clock?: () => number; write?: () => boolean } = {}) {
   const writes: string[] = [];
   const snapshots: RemoteRecoverySnapshot[] = [];
   const results: RemoteRecoveryResult[] = [];
   const output: string[] = [];
   const recovery = createRung1Recovery({
     policyFor: () => opts.policy ?? policy,
-    agentId: opts.codex ? "codex" : opts.claude ? "claude" : undefined,
+    agentId: opts.codex ? "codex" : opts.claude ? "claude" : opts.copilot ? "copilot" : undefined,
     classify: (_slot, error) => opts.codex ? classifyCodexError(error).errorKind
-      : opts.claude ? classifyClaudeError(error).errorKind : opts.kind ?? "timeout",
+      : opts.claude ? classifyClaudeError(error).errorKind
+      : opts.copilot ? classifyCopilotError(error).errorKind : opts.kind ?? "timeout",
     write: (_slot, value) => { writes.push(value); return opts.write?.() ?? true; },
     publishSnapshot: (_slot, value) => snapshots.push(value),
     publishResult: (_slot, value) => results.push(value),
@@ -112,6 +114,42 @@ describe("#467 bridge-owned rung 1", () => {
       sessionId: "provider-session", prompt: [{ type: "text", text: "real brief" }],
     } }));
   }
+
+  const rejections = [
+    ["claude", "Prompt is too long"],
+    ["claude", "API Error: an image in the conversation could not be processed and was removed."],
+    ["codex", JSON.stringify({ error: { type: "invalid_request_error", message: "bad history", code: null } })],
+    ["codex", JSON.stringify({ detail: "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account." })],
+  ] as const;
+
+  it.each(rejections)("stops a %s rejection on the first failure: %s", async (agent, title) => {
+    vi.useFakeTimers();
+    const h = harness({ [agent]: true, policy: DEFAULT_REMOTE_RUNG1_POLICY });
+    sendCodex(h);
+    expect(h.recovery.observeOutput(4, typedFailure(17, title)).forward).toContain(JSON.stringify(title));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.writes).toEqual([]);
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", error: title })]);
+  });
+
+  // Progress on a resend resets the retry count, so a rejection retried there never ended (#1495).
+  it.each(rejections)("stops a %s rejection after a resend made progress: %s", async (agent, title) => {
+    vi.useFakeTimers();
+    const h = harness({ [agent]: true, policy: DEFAULT_REMOTE_RUNG1_POLICY });
+    sendCodex(h);
+    const outage = agent === "claude" ? "API Error: 500 Internal server error"
+      : JSON.stringify({ error: { type: "server_error", message: "The server had an error" } });
+    expect(h.recovery.observeOutput(4, typedFailure(17, outage))).toEqual({ forward: null });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const retry = JSON.parse(h.writes[0]!);
+    h.recovery.observeOutput(4, line({ method: "session/update", params: { sessionId: "provider-session",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Compacting" } } } }));
+    expect(h.recovery.snapshot(4)).toMatchObject({ phase: "executing", retry: 0 });
+    expect(h.recovery.observeOutput(4, typedFailure(retry.id, title)).forward).toContain(JSON.stringify(title));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.writes).toHaveLength(1);
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", error: title })]);
+  });
 
   it("retries a typed end_turn failure through the real adapter classifier, keeping its session", async () => {
     vi.useFakeTimers();
@@ -712,5 +750,41 @@ describe("a resumed turn's text after session/load", () => {
     const capacity = "Selected model is at capacity. Please try a different model.";
     const result = resumed([user("first"), agent("Old."), user("job")], { codex: true, reply: capacity });
     expect(result.status).toBe("failed");
+  });
+});
+
+describe("#1497 Copilot's own error line", () => {
+  const chunk = (text: string, messageId?: string) => line({ method: "session/update", params: { sessionId: "s",
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, ...(messageId ? { messageId } : {}) } } });
+  const armed = (opts: Parameters<typeof harness>[0] = {}) => {
+    const h = harness({ copilot: true, ...opts });
+    h.recovery.arm(4, { submissionId: "one", acpSessionId: "s", continuation: "continue" });
+    h.recovery.observeInput(4, line({ id: 17, method: "session/prompt", params: {
+      sessionId: "s", prompt: [{ type: "text", text: "brief" }] } }));
+    return h;
+  };
+  const end = (id: unknown) => line({ id, result: { stopReason: "end_turn" } });
+
+  it("retries a server error, and its retry notices do not refill the budget", async () => {
+    vi.useFakeTimers();
+    const h = armed({ policy: { ...policy, retryableErrorKinds: ["server_error"] } });
+    const failed = "Error: Failed to get response from the AI model; retried 5 times Last error: 500 The server had an error";
+    const fail = (id: unknown) => {
+      expect(h.recovery.observeOutput(4, chunk("Info: Request failed due to a transient API error. Retrying...")).forward)
+        .not.toBeNull();
+      expect(h.recovery.observeOutput(4, chunk(failed)).forward).toBeNull();
+      return h.recovery.observeOutput(4, end(id)).forward;
+    };
+    expect(fail(17)).toBeNull();
+    await vi.advanceTimersByTimeAsync(25);
+    expect(JSON.parse(fail(JSON.parse(h.writes[0]!).id)!)).toMatchObject({ id: 17, error: { message: failed } });
+    expect(h.writes).toHaveLength(1);
+  });
+
+  it("forwards a model reply that reads like one", () => {
+    const h = armed();
+    const reply = chunk("Error: 400 quoted by the model", "reply");
+    expect(JSON.parse(h.recovery.observeOutput(4, reply).forward!)).toEqual(JSON.parse(reply));
+    expect(JSON.parse(h.recovery.observeOutput(4, end(17)).forward!)).toMatchObject({ result: { stopReason: "end_turn" } });
   });
 });

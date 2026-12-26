@@ -77,9 +77,11 @@ describe("operator move of a legacy Chat conversation", () => {
       expect.objectContaining({ effort: expect.objectContaining({ value: "low" }) }));
   });
 
-  it("compares session-level mode and tool settings too, not only the preset selection", async () => {
+  it("compares session-level mode too, not only the preset selection, and ignores saved tool lists", async () => {
     const h = fixture(); h.store.upsert({ ...h.store.get(h.source.id)!, configJson: '{"model":"old","reasoningEffort":"low","mode":"plan","excludedTools":["exec"]}' });
-    await expect(h.move()).rejects.toThrow(/mode.*plan.*excludedTools.*exec/);
+    const refusal = await h.move().then(() => "moved", (err: Error) => err.message);
+    expect(refusal).toMatch(/mode.*plan/);
+    expect(refusal).not.toContain("excludedTools");
     expect(h.store.get(h.source.id)?.channelRef).toBe("old.topic");
   });
 

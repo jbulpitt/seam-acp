@@ -22,7 +22,7 @@ describe("preset plugin storage compatibility", () => {
     const store = new SessionStore(file);
     const row: Preset = {
       id: "pre_existing", name: "reviewer", projectRef: "project", description: "existing data", agentId: "claude", model: "model",
-      effort: "low", repoPath: "/repo", role: "qa", disableThreadPrefix: true, permission: "always", toolsAllow: ["Read"], toolsExclude: ["Write"],
+      effort: "low", repoPath: "/repo", role: "qa", disableThreadPrefix: true, permission: "always",
       instructions: "Original opening prompt.", statusCardStyle: "simple", createdBy: "owner", createdUtc: "2026-09-01T00:00:00Z", updatedUtc: "2026-09-02T00:00:00Z",
     };
     store.upsertPreset(row);
@@ -51,8 +51,8 @@ describe("preset plugin storage compatibility", () => {
     const store = new SessionStore(path.join(dir, "seam.db"));
     const preset: Preset = {
       id: "existing", name: "worker", projectRef: "project", description: null, agentId: "claude", model: null,
-      effort: null, repoPath: null, role: "worker", disableThreadPrefix: null, permission: null, toolsAllow: null,
-      toolsExclude: null, instructions: "Original opening prompt.", statusCardStyle: null, createdBy: "owner", createdUtc: "created", updatedUtc: "updated",
+      effort: null, repoPath: null, role: "worker", disableThreadPrefix: null, permission: null,
+      instructions: "Original opening prompt.", statusCardStyle: null, createdBy: "owner", createdUtc: "created", updatedUtc: "updated",
     };
     store.upsertPreset(preset);
     const blocker = path.join(dir, "not-a-directory"); fs.writeFileSync(blocker, "file");
@@ -84,7 +84,12 @@ describe("preset plugin storage compatibility", () => {
     const repository = new PresetRepository(db);
     const old = repository.getPresetByNameScoped("GLOBAL", "project")!;
     expect(old).toMatchObject({ id: "legacy", projectRef: null, description: "old description", model: "old-model", repoPath: "/old/repo",
-      toolsAllow: ["Read"], toolsExclude: ["Write"], instructions: "Old identity.", createdUtc: "created", updatedUtc: "updated" });
+      instructions: "Old identity.", createdUtc: "created", updatedUtc: "updated" });
+    expect(old).not.toHaveProperty("toolsAllow");
+    // Saving over a row that has lists leaves the unused column as it was.
+    repository.upsertPreset({ ...old, effort: "high" });
+    expect(db.prepare("SELECT effort, tools_json FROM presets WHERE id = 'legacy'").get())
+      .toEqual({ effort: "high", tools_json: '{"allow":["Read"],"exclude":["Write"]}' });
     repository.upsertPreset({ ...old, id: "project", projectRef: "project", model: "project-model" });
     expect(repository.getPresetByNameScoped("global", "project")?.model).toBe("project-model");
     expect(repository.getPresetByNameScoped("global", "other")?.model).toBe("old-model");

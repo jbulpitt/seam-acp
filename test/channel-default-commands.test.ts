@@ -22,7 +22,7 @@ const actor = { id: "admin", name: "Admin" };
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 
-async function fixture() {
+async function fixture(fastModes: Record<string, "live" | "fresh-session"> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seam-channel-default-"));
   const file = path.join(dir, "presets.json");
   fs.writeFileSync(file, JSON.stringify({ channels: { [PARENT]: {
@@ -34,6 +34,7 @@ async function fixture() {
   const profiles = ["claude", "codex"].map(id => ({ id, displayName: id, defaultModel: `${id}-default`,
     staticModels: ["default", "channel", "pin"].map(name => ({ modelId: `${id}-${name}`, name })),
     effort: { mechanism: "meta", levels: ["low", "high"] },
+    ...(fastModes[id] ? { fastMode: { configId: "fast-mode", onValue: "on", offValue: "off", applicationMode: fastModes[id] } } : {}),
     spawn: () => { throw new Error("No provider request in this test"); },
   })) as unknown as AgentAdapter[];
   const catalog = fixtureModelCatalog(profiles);
@@ -596,4 +597,70 @@ it("uses one target rule for parent, thread and channel-default scope", () => {
   expect(configTarget({ platform: "discord", id: PARENT })).toEqual({ kind: "channel", id: PARENT });
   expect(configTarget({ platform: "discord", id: THREAD, parentId: PARENT })).toEqual({ kind: "thread", id: THREAD, parentRef: PARENT });
   expect(configTarget({ platform: "discord", id: THREAD, parentId: PARENT }, "channel")).toEqual({ kind: "channel", id: PARENT });
+});
+
+describe("Fast on the config card without a live session (#1505)", () => {
+  const channel = { platform: "discord", id: THREAD, parentId: PARENT };
+  async function card(agent: "claude" | "codex", fastMode: boolean,
+    fastModes: Record<string, "live" | "fresh-session"> = { claude: "fresh-session", codex: "live" }) {
+    const h = await fixture(fastModes);
+    h.row();
+    expect(h.plan.applyThreadOverlay({ threadId: THREAD, parentRef: PARENT,
+      changes: { agent, model: `${agent}-pin`, ...(fastMode ? { fastMode } : {}) }, actor }).ok).toBe(true);
+    const draft = await h.ui.openConfigEditorCard(channel, actor.id) as ThreadConfigDraft;
+    const press = (action: string) => h.ui.handleConfigEditorComponent({ kind: "button",
+      customId: `seam-cfg-edit:${draft.id}:${action}`, channel, messageId: draft.messageId, userId: actor.id,
+      userName: actor.name, followUpEphemeral: vi.fn(async () => {}) });
+    const hub = () => (h.adapter.editPanel.mock.calls.at(-1)?.[1] ?? h.adapter.sendPanel.mock.calls.at(-1)![1]) as any;
+    const button = () => hub().actions.flat().find((action: any) => action.customId.endsWith(":fast"));
+    const choices = () => h.adapter.sendChoicePicker.mock.calls.at(-1)![1].choices.map((choice: any) => choice.value);
+    h.adapter.sendChoicePicker.mockResolvedValue({ value: "off", userId: actor.id });
+    return { ...h, press, hub, button, choices };
+  }
+
+  it("turns Codex Fast off on an idle thread by attaching the session on Save", async () => {
+    const h = await card("codex", true);
+    const setFastMode = vi.fn(async (_value: boolean) => {});
+    const attach = vi.spyOn(h.router, "getOrStartRuntime").mockResolvedValue({ setFastMode } as never);
+    expect(h.button().disabled).toBe(false);
+    await h.press("fast");
+    expect(h.choices()).toEqual(["off", "on"]);
+    await h.press("save");
+    expect(attach).toHaveBeenCalled();
+    expect(setFastMode).toHaveBeenCalledWith(false);
+    expect(h.config.threadPresets.get(THREAD)?.fastMode).toBe(false);
+  });
+
+  it("offers only off when the live model does not offer Fast, and shows the pending change", async () => {
+    const h = await card("codex", true);
+    vi.spyOn(h.router, "getRuntime").mockReturnValue({ busy: false,
+      getFastModeAvailability: () => ({ available: false, reason: "no Fast on this model" }) } as never);
+    await h.press("fast");
+    expect(h.choices()).toEqual(["off"]);
+    expect(h.hub().fields.find((field: any) => field.name.includes("Fast")).value).toContain("will be `off`");
+  });
+
+  it("keeps the conversation when Off clears a flag on an agent with no Fast", async () => {
+    // A switch from Codex leaves Fast saved on for an agent that has none.
+    const h = await card("codex", true, { claude: "fresh-session" });
+    const row = h.row();
+    // The switch itself has happened; only the leftover flag is being turned off.
+    await h.router.applyPendingRuntimeTransition(row.id);
+    h.store.upsert({ ...h.store.get(row.id)!, acpSessionId: "conversation" }, { source: "fixture", cause: "bind a conversation" });
+    expect(h.store.get(row.id)!.acpSessionId).toBe("conversation");
+    await h.press("fast");
+    expect(h.choices()).toEqual(["off"]);
+    await h.press("save");
+    expect(h.config.threadPresets.get(THREAD)?.fastMode).toBe(false);
+    expect(h.store.get(row.id)!.acpSessionId).toBe("conversation");
+  });
+
+  it("turns Claude Fast off without a live session, and does not offer on", async () => {
+    const off = await card("claude", false);
+    expect(off.button().disabled).toBe(true);
+    const on = await card("claude", true);
+    expect(on.button().disabled).toBe(false);
+    await on.press("fast");
+    expect(on.choices()).toEqual(["off"]);
+  });
 });

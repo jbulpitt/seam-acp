@@ -7,6 +7,9 @@ import {
   sessionFailureError,
   supportsSessionFailures,
   CodexReplyGate,
+  CopilotReplyGate,
+  isCopilotCliLine,
+  type ReplyGate,
   isSessionRecoveryProgress,
   resolveError,
   GROK_SPENDING_LIMIT_RULE,
@@ -53,7 +56,7 @@ interface ArmedRecovery {
   replayed?: "prompt" | "interrupted";
   /** A prompt may have gone to the agent. */
   promptMayBeWritten: boolean;
-  replyGate?: CodexReplyGate;
+  replyGate?: ReplyGate;
   failureStartedMs?: number;
   snapshot: RemoteRecoverySnapshot;
   timer?: ReturnType<typeof setTimeout>;
@@ -225,6 +228,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
 
   const progress = (slot: number, state: ArmedRecovery, update: unknown): void => {
     if (state.snapshot.phase !== "retrying" || !isSessionRecoveryProgress(update)) return;
+    // Copilot's retry notices would otherwise refill the budget on every attempt.
+    if (hooks.agentId === "copilot" && isCopilotCliLine(update)) return;
     resetEpisode(state);
     publish(slot, state, { phase: "executing", disposition: "none" });
   };
@@ -278,7 +283,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
     }
     state.retry += 1;
     state.kindRetries.set(kind, kindRetry + 1);
-    if (state.replyGate) state.replyGate = new CodexReplyGate();
+    if (state.replyGate) state.replyGate = hooks.agentId === "copilot" ? new CopilotReplyGate() : new CodexReplyGate();
     publish(slot, state, {
       phase: "backoff",
       disposition: "continue_same_session",
@@ -376,7 +381,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         promptMayBeWritten: resumed,
         resumed,
         ...(input.promptHash ? { promptHash: input.promptHash } : {}),
-        ...(hooks.agentId === "codex" && !typedFailures.has(slot) ? { replyGate: new CodexReplyGate() } : {}),
+        ...(hooks.agentId === "copilot" ? { replyGate: new CopilotReplyGate() }
+          : hooks.agentId === "codex" && !typedFailures.has(slot) ? { replyGate: new CodexReplyGate() } : {}),
         snapshot,
       };
       armed.set(slot, state);
@@ -429,7 +435,8 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
 
       const chunk = textChunk(message, state.acpSessionId);
       if (chunk !== undefined) {
-        const text = state.replyGate ? state.replyGate.push(chunk) : chunk;
+        const text = state.replyGate
+          ? state.replyGate.push(chunk, record(record(message.params)?.update)?.messageId) : chunk;
         const gap = appendReply(state, text);
         // Its own frame, so the agent's chunk reaches the controller unchanged.
         const before = gap ? textFrame(state.acpSessionId, gap) : "";

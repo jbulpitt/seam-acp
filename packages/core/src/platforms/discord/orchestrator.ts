@@ -29,6 +29,7 @@ import {
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
+import { sanitizeErrorMessage } from "../../core/service-status/http.js";
 import { BootAcquisitionExhaustedError, DispatchAcquisitionPhase, isRetryableBootAcquisitionError, bootRecoveryBackoff, bootErrorClassification } from "../../core/dispatch/acquisition-phase.js";
 import { BridgeUnreachableError, PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
 import { compareExecutionIdentity, executionIdentity, onlySelectionChanged, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
@@ -602,6 +603,8 @@ const STATUS_EDIT_DEBOUNCE_MS = 2500;
 const STATUS_HEARTBEAT_MS = 5000;
 const BETWEEN_TURNS_QUIET_MS = 60_000;
 export const DISPATCH_SETTLEMENT_WARN_MS = 5_000;
+/** A lost run's teardown is usually seconds; past this its thread is told. */
+const SLOW_TEARDOWN_NOTICE_MS = 30_000;
 const PLATFORM = "discord";
 /** Delay before each restart of an agent that keeps dying without doing work; one more death ends the turn. */
 const AGENT_RESTART_DELAYS_MS = [0, ...providerRetryBackoff("unclassified")!];
@@ -624,6 +627,18 @@ function permanentDiscordDeliveryCause(err: unknown): string | null {
  */
 const RETAINED_WITHOUT_REASON =
   "resume was retained after startup readiness; execution did not begin";
+
+/** The thread's notice for a failed turn: the provider's own words, and what to do if it is too long. */
+export function turnFailedMessage(err: unknown, platform: string): string {
+  const message = err instanceof Error ? err.message : String(err);
+  // Discord suppresses pings when sending; Google Chat would act on `<users/all>`.
+  const detail = sanitizeErrorMessage(message).replace(/<(?=users\/)/g, "‹");
+  const tooLong = readErrorClassification(err)?.errorKind === "context_length" || /prompt is too long/i.test(message);
+  const next = !tooLong ? "" : platform === "google-chat"
+    ? "\nThis conversation is too long for the model. `/new` starts a fresh one."
+    : "\nThis conversation is too long for the model. `/seam config reset` starts this thread over without its history.";
+  return `The turn failed before its response was delivered. ${detail}${next}`;
+}
 
 /** Stable bounded HTTP-facing failure text; never retain an Error/cause chain. */
 function ingestFailureText(err: unknown): string {
@@ -1044,6 +1059,8 @@ export class Orchestrator {
   private readonly restartWaits = new Map<string, () => void>();
   /** Dispatches continued after a lost agent or bridge: they may take a new model or effort. */
   private readonly lostDispatches = new Set<string>();
+  /** Lost dispatches to be continued once the old run releases its claim. */
+  private readonly awaitingClaim = new Set<string>();
   private remoteRecoveryReconciliation?: Promise<void>;
   private readonly adoptedDeliveryRetryAfter = new Map<string, number>();
   private resumeLookupRetries?: Map<string, { generation: number; nextCheck: number; expiresAt: number; running?: boolean }>;
@@ -4438,16 +4455,6 @@ export class Orchestrator {
       );
     };
 
-    // Non-human rejections clear the ACP ID to avoid replaying bad content,
-    // unless a content-repair path keeps it.
-    const isAgentRejectionError = (e: unknown): boolean => {
-      return (e as any)?.code === 400;
-    };
-
-    // Dimension errors can use repairSession when the session manager supports it.
-    const isImageDimensionError = (msg: string): boolean =>
-      /dimension limit for many-image|exceeds the dimension limit/i.test(msg);
-
     // Non-human reconnect retries keep the ACP ID so the saved session can resume.
     const isConnectionClosedError = (e: unknown): boolean => {
       const msg = e instanceof Error ? e.message : String(e);
@@ -4593,7 +4600,7 @@ export class Orchestrator {
               postedRetryNotice = false; // allow future retries to notify again
             }
             // Runaway-loop check (cheap; runs before buffering).
-            const stuck = runaway.feed(event.text);
+            const stuck = event.fromCli ? undefined : runaway.feed(event.text);
             if (stuck) {
               this.logger.warn({ session: record.id, ...stuck.detail },
                 "runaway agent output detected; cancelling turn");
@@ -5291,71 +5298,19 @@ export class Orchestrator {
         this.logger.warn({ session: record.id }, "session not found on agent; invalidating runtime");
         await this.router.invalidate(record.id, { clearAcpSession: true,
           bindingChange: { source: "Orchestrator.handleIncomingMessageInner", cause: errMsg } });
-      } else if (!humanAttempt && (isAgentRejectionError(err) || errMsg.includes("Prompt is too long") || isImageDimensionError(errMsg))) {
-        const isPromptTooLong = errMsg.includes("Prompt is too long");
-        const isImageDimension = isImageDimensionError(errMsg);
-        // Preserve the ACP session ID so retries resume image-stripped history.
-        const needsRepair = isPromptTooLong || isImageDimension;
-        this.logger.warn(
-          { session: record.id, isPromptTooLong, isImageDimension },
-          "agent rejected prompt; invalidating session runtime"
-        );
-        await this.router.invalidate(record.id, needsRepair ? { clearAcpSession: false } : {
-          clearAcpSession: true,
-          bindingChange: { source: "Orchestrator.handleIncomingMessageInner", cause: errMsg },
-        });
-
-        if (needsRepair) {
-          const location = described.location.value;
-          const profile = this.router.getProfile(described.agent.value, location);
-          const manager = profile
-            ? this.sessionManagerFor(profile, described.agent.value, location)
-            : undefined;
-          const cwd = effectiveCwd;
-          let repaired = false;
-
-          if (manager && typeof manager.repairSession === "function" && record.acpSessionId) {
-            try {
-              this.logger.info(
-                { session: record.id, acpSessionId: record.acpSessionId, reason: isImageDimension ? "image-dimension" : "context-size" },
-                "auto-repairing session"
-              );
-              await manager.repairSession(cwd, record.acpSessionId);
-              repaired = true;
-            } catch (repairErr) {
-              this.logger.error({ err: repairErr, session: record.id }, "failed to auto-repair session");
-            }
-          }
-
-          if (repaired && isImageDimension) {
-            await this.adapter.sendMessage(
-              channel,
-              "⚠️ **An image in the conversation exceeded the 2000px many-image limit.** The session was automatically repaired by stripping image payloads from the history (testing screenshots are the usual cause). You can safely retry your message now!"
-            );
-          } else if (repaired) {
-            await this.adapter.sendMessage(
-              channel,
-              "⚠️ **Claude hit its context limit before auto-compacting.** The session was automatically repaired by stripping heavy base64 image payloads and rolling back the last incomplete message. You can safely retry your message now!"
-            );
-          } else {
-            await this.adapter.sendMessage(
-              channel,
-              "⚠️ **Claude hit its context limit before auto-compacting.** The context grew too large in a single turn. Try running `/compact` to free up space!"
-            );
-          }
-        }
       }
       status.setState("Failed");
       status.setAction(this.renderer.trimShort(isSessionGoneError(err) ? "Session lost — please resend your message." : errMsg, 120));
-      if (humanAttempt && humanOutcomeOwned && !humanDelivered) {
+      // Stop drops the turn from the live map, and can still end a retry wait with the provider's error.
+      const stillLive = !this.restartCutoff && this.liveTurnByChannel.get(channel.id) === liveMarkerId;
+      if (!humanDelivered && (humanAttempt ? humanOutcomeOwned : stillLive)) {
         await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
-          ? GROK_DISABLED_MESSAGE : `The turn failed before its response was delivered.${
-          readErrorClassification(err)?.errorKind === "output_overflow"
-            || bootErrorClassification(err)?.sourceKind === "session_kept" ? ` ${errMsg}` : ""
-        }`);
+          ? GROK_DISABLED_MESSAGE : turnFailedMessage(err, channel.platform));
         // A captured successful output must remain deliverable even if a
         // later Discord/status operation failed.
-        humanDelivered = this.store.turnAttempts.get(humanAttempt.id)?.outcome?.status === "failed";
+        if (humanAttempt) {
+          humanDelivered = this.store.turnAttempts.get(humanAttempt.id)?.outcome?.status === "failed";
+        }
       }
     } finally {
       if (scheduledAttempt) this.scheduledActivity?.phase(scheduledAttempt.id, "cleanup");
@@ -5852,8 +5807,6 @@ export class Orchestrator {
           return this.cmdMode(interaction);
         case "repo":
           return this.cmdRepo(interaction);
-        case "tools":
-          return this.cmdTools(interaction);
         case "approve":
           return this.cmdApprove(interaction);
         case "reset":
@@ -6061,11 +6014,12 @@ export class Orchestrator {
       ...(described.effort.value ? { effort: described.effort.value } : {}),
       summary: built.seed,
     });
+    const acOldId = record.acpSessionId;
     record.acpSessionId = acNewId; // keep the in-memory record in sync (see getOrStartRuntime)
     this.store.upsert({ ...record, updatedUtc: new Date().toISOString() }, {
       source: "Orchestrator.runAgyAutoCompact", cause: "attach auto-compacted provider session",
     });
-    await this.router.invalidate(record.id, { clearAcpSession: false });
+    await this.router.invalidate(record.id, { clearAcpSession: false, outgoingSessionId: acOldId });
 
     const elapsedSec = Math.round((Date.now() - compactStartedAt) / 1000);
     const summaryText = built.seed;
@@ -7382,6 +7336,10 @@ export class Orchestrator {
 
   setBridgeHub(hub: BridgeHub): void {
     this.bridgeHub = hub;
+    this.router.onUnattachedSlots?.({
+      retire: (record, stopBusy) => this.retireUnattachedSlots(record, stopBusy),
+      reattachBusy: (record, beforeAttach) => this.reattachBusySlot(record, beforeAttach),
+    });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
   }
 
@@ -14041,6 +13999,12 @@ export class Orchestrator {
             }
             // Its agent died mid-turn and the bridge recovery now owns it.
             if (done.remoteRecovery) return;
+            // Whoever parked it, such as a restart inside this run, recorded why.
+            if (done.stalledReason) {
+              this.patchScheduledStatus(id, `retained: ${done.stalledReason}`);
+              await this.notifyParkedTurn(done);
+              return;
+            }
             throw DispatchSuspendedError.defect(done.id,
               "the scheduled turn returned without settling its attempt");
           }
@@ -15982,10 +15946,21 @@ export class Orchestrator {
     );
     const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
+    for (let held; (held = this.router.retired?.(record.id));) await held;
     if (!this.router.hasRuntime(record.id)) {
+      // A message sent meanwhile must not attach to the agent being stopped.
+      const left = await this.router.holdStarts(record.id, () => this.retireUnattachedSlots(record, true));
+      const unchecked = left.unreadable[0] ?? this.disconnectedHost(record);
+      const stoppedNote = left.stopped.length
+        ? `🛑 Stopped this thread's agent on \`${left.stopped.join("`, `")}\`, which was still running with nothing attached to it.`
+        : left.unconfirmed.length ? `⚠️ Couldn't confirm that the agent stopped on \`${left.unconfirmed[0]}\`.`
+          : unchecked ? `⚠️ Couldn't reach \`${unchecked}\`, so an agent may still be running there.`
+            : "";
       const queue = this.inspectChannelQueue(record.channelRef);
       await replyToInteraction(i, {
-        content: cancelled.cancelled
+        content: stoppedNote
+          ? `${stoppedNote}${cancelled.cancelled ? " Turn cancelled." : ""}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
+          : cancelled.cancelled
           ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
           : parked
           ? this.parkedCancelMessage(parked)
@@ -16589,6 +16564,8 @@ export class Orchestrator {
       if (attempt.spec.session === "live") {
         recoveryRecord = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt)) ?? undefined;
         if (!recoveryRecord) throw new Error("the recovered thread session no longer exists");
+        // A change may be holding the thread while it asks the hosts about a leftover slot.
+        for (let held; (held = this.router.retired?.(recoveryRecord.id));) await held;
         const cached = this.router.getRuntime(recoveryRecord.id);
         if (cached?.getSlot() === binding.slot && cached.getSessionInfo()?.sessionId === binding.acpSessionId) {
           // Transfer this controller's failed invocation, not the bridge's work.
@@ -17279,14 +17256,34 @@ export class Orchestrator {
     // Asked again: the turn can be cancelled while it unwinds, after a wait of no length.
     if (hold && !(await hold && this.store.turnAttempts.get(attempt.id)?.state === "suspended")) return;
     if (this.restartCutoff) return;
+    // A fenced caller holds the thread's queue position, which the old run has already left.
+    if (!queueFence && attempt.source === "dispatch" && !await this.awaitDispatchClaim(attempt)) return;
     this.assertQueueFence(queueFence);
     this.lostDispatches.add(attempt.id);
     const message = await this.resumeTurnManually(attempt.id, queueFence, true);
     this.logger.info({ attempt: attempt.id, message }, "lost remote turn continuation requested");
-    if (/^(Cannot resume|No interrupted)/.test(message) && attempt.spec?.target) {
+    // A cancel or another continuation may have taken it while the request was in flight.
+    if (/^(Cannot resume|No interrupted)/.test(message) && attempt.spec?.target
+      && this.store.turnAttempts.get(attempt.id)?.state === "suspended") {
       await this.postResumeNotice(attempt.spec.target,
         `⚠️ An interrupted turn could not continue on its own: ${message}`);
     }
+  }
+
+  /** The run that lost this dispatch may still be unwinding, and its claim hides it from a resume.
+   *  False when there is nothing left to continue by then. */
+  private async awaitDispatchClaim(attempt: TurnAttempt): Promise<boolean> {
+    const parked = () => this.store.turnAttempts.get(attempt.id)?.state === "suspended";
+    const slow = setTimeout(() => {
+      if (parked()) void this.postResumeNotice(attempt.spec.target,
+        "⏳ An interrupted turn is waiting for its previous run to shut down. It continues on its own when " +
+        "that finishes; `/seam workflows` can cancel it.");
+    }, SLOW_TEARDOWN_NOTICE_MS);
+    slow.unref?.();
+    this.awaitingClaim.add(attempt.id);
+    try { await this.dispatchWatcher?.claimReleased(attempt.id); }
+    finally { clearTimeout(slow); this.awaitingClaim.delete(attempt.id); }
+    return !this.restartCutoff && parked();
   }
 
   /** Counts this exit and says how long to wait; no `delayMs` means stop. */
@@ -17416,7 +17413,8 @@ export class Orchestrator {
           if (this.slotHasTurnOwner(location, row.slot)) continue;
           const record = this.router.retainedSlotSession(location, row);
           if (record) {
-            this.router.rebindRetainedSlot(record, row, location);
+            try { this.router.rebindRetainedSlot(record, row, location); }
+            catch (err) { this.logger.warn({ err, location, slot: row.slot }, "could not re-attach a retained slot"); }
             continue;
           }
           if (record === undefined) {
@@ -17487,6 +17485,75 @@ export class Orchestrator {
         throw error;
       }
     }
+  }
+
+  /** Live slots running this thread's saved conversation with nothing attached to them. */
+  private async unattachedSlots(record: SessionRecord, unreadable: string[] = []):
+    Promise<Array<{ location: string; row: BridgeSlotHealth }>> {
+    const sessionId = record.acpSessionId;
+    if (!sessionId) return [];
+    const found = await Promise.all([...this.bridgeHub?.connectedIds?.() ?? []].map(async (location) => {
+      const mux = this.bridgeHub!.muxFor(location);
+      if (!mux) return [];
+      try {
+        const reply = await mux.sendCmd("listSlots", {}) as { health?: BridgeSlotHealth[] };
+        return (reply.health ?? []).filter((row) => {
+          const running = row.session?.acpSessionId
+            ?? (isRemoteRecoverySnapshot(row.recovery) ? row.recovery.acpSessionId : undefined);
+          // A slot already being stopped, or attached to something, is not ours to take.
+          if (row.alive !== true || running !== sessionId || mux.isBound(row.slot) || mux.killHeld?.(row.slot)) return false;
+          const thread = row.session?.threadId;
+          if (thread ? thread === record.channelRef
+            : this.store.findByAcpSessionId(sessionId).every((other) => other.id === record.id)) return true;
+          this.logger.warn({ location, slot: row.slot, sessionId: record.id, thread },
+            "leaving a slot that may belong to another thread");
+          return false;
+        }).map((row) => ({ location, row }));
+      } catch (err) {
+        this.logger.warn({ err, location, sessionId: record.id }, "could not list slots for this thread");
+        unreadable.push(location);
+        return [];
+      }
+    }));
+    return found.flat();
+  }
+
+  /** The thread's host, when it has a conversation and the host can't be asked about it. */
+  private disconnectedHost(record: SessionRecord): string | undefined {
+    const host = resolveThreadLocation(this.config, record.channelRef);
+    const connected = this.bridgeHub?.connectedIds?.();
+    return record.acpSessionId && connected && !connected.has(host) ? host : undefined;
+  }
+
+  /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it.
+   * True while a turn runs, including one that recovery has still to attach. */
+  private async reattachBusySlot(record: SessionRecord, beforeAttach?: () => void): Promise<boolean> {
+    for (const { location, row } of await this.unattachedSlots(record)) {
+      if (!this.router.retainedBusy(record, row)) continue;
+      if (this.slotHasTurnOwner(location, row.slot)) return true;
+      beforeAttach?.();
+      return !!this.router.rebindRetainedSlot(record, row, location)?.busy;
+    }
+    return false;
+  }
+
+  /** What an attached runtime's disposal would have done, for the slots that have none. */
+  private async retireUnattachedSlots(record: SessionRecord, stopBusy: boolean):
+    Promise<{ stopped: string[]; unconfirmed: string[]; unreadable: string[]; busy: boolean }> {
+    const stopped: string[] = [];
+    const unconfirmed: string[] = [];
+    const unreadable: string[] = [];
+    let busy = false;
+    for (const { location, row } of await this.unattachedSlots(record, unreadable)) {
+      // A turn another owner is about to re-attach counts as running.
+      if (!stopBusy && (this.router.retainedBusy(record, row) || this.slotHasTurnOwner(location, row.slot))) {
+        busy = true;
+        continue;
+      }
+      this.logger.info({ location, slot: row.slot, sessionId: record.id }, "stopping this thread's unattached slot");
+      (await this.stopLingeringSlot(location, row.slot) ? stopped : unconfirmed).push(location);
+    }
+    return { stopped, unconfirmed, unreadable, busy };
   }
 
   /** Stop a slot this controller no longer owns, and wait until it is gone. */
@@ -18413,6 +18480,9 @@ export class Orchestrator {
       return `Cannot resume \`${id}\` — this legacy turn has no recorded execution, so Seam can't tell whether its prompt was sent.`;
     }
     if (this.restartHolds.has(id)) return `\`${id}\` is waiting to restart its agent and will run on its own.`;
+    if (this.awaitingClaim.has(id)) {
+      return `\`${id}\` is waiting for its previous run to shut down and will continue on its own.`;
+    }
     return `No interrupted/cancelled turn \`${id}\`.`;
   }
 
@@ -18436,7 +18506,9 @@ export class Orchestrator {
     }
     const stale = (await this.dispatchWatcher?.listStaleRunning()) ?? [];
     assertCurrent?.();
-    const spec = stale.find((s) => s.id === id);
+    // A dispatch waiting on its old run's claim is parked too, though the watcher does not list it yet.
+    const spec = stale.find((s) => s.id === id)
+      ?? (completed?.state === "suspended" && this.awaitingClaim.has(id) ? completed.spec : undefined);
     if (spec) {
       await this.abandonDispatchSpec(spec, "cancelled by operator");
       await this.retireParkedTurnCards(id);
@@ -18685,10 +18757,12 @@ export class Orchestrator {
       });
       return;
     }
+    const unreachable = this.disconnectedHost(record);
     await this.resetChannel({ platform: record.platform, id: record.channelRef }, "Orchestrator.cmdReset");
     await replyToInteraction(i, {
       content:
-        "Session reset. Your next message will start a fresh ACP session (history is gone, but config is kept).",
+        "Session reset. Your next message will start a fresh ACP session (history is gone, but config is kept)."
+        + (unreachable ? `\n\n⚠️ \`${unreachable}\` isn't connected. An agent still running there is stopped about 90 seconds after it reconnects.` : ""),
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -19958,26 +20032,6 @@ export class Orchestrator {
       load: async () => (await import("../../plugins/session-browser/index.js")).sessionBrowserPlugin(facade) }]);
   }
 
-  private async cmdTools(i: ChatInputCommandInteraction): Promise<void> {
-    const record = this.recordFromInteraction(i);
-    if (!record) {
-      await replyToInteraction(i, { content: "Use inside a thread.", flags: MessageFlags.Ephemeral });
-      return;
-    }
-    const action = i.options.getString("action", true);
-    const list = parseCsv(i.options.getString("list") ?? "");
-    const cfg = this.store.readConfig(record);
-    if (action === "allow") cfg.availableTools = list;
-    else if (action === "exclude") cfg.excludedTools = list;
-    this.persistConfig(record, cfg);
-    await this.router.invalidate(record.id);
-    await this.identityEffects.flush(record.id);
-    await replyToInteraction(i, {
-      content: `Tool ${action} list: ${list.length === 0 ? "(cleared)" : "`" + list.join(", ") + "`"}. Next turn starts a fresh runtime.`,
-      flags: MessageFlags.Ephemeral,
-    });
-  }
-
   /** Rebuild this thread from Discord after a successful `/seam config set`. */
   private async configSetRebuildNote(record: SessionRecord, channel: ChannelRef): Promise<string> {
     try {
@@ -21095,7 +21149,7 @@ export class Orchestrator {
         waitForQuiet();
         // Cancelled as stuck: the rest of the same burst is the same loop.
         if (stuck) return;
-        const loop = runaway.feed(event.text);
+        const loop = event.fromCli ? undefined : runaway.feed(event.text);
         if (loop) {
           stuck = true;
           logger.warn(loop.detail, "runaway agent output detected between turns; cancelling");
@@ -22829,7 +22883,7 @@ export class Orchestrator {
       cwd: this.config.REPOS_ROOT,
     });
     const pinned = this.persistSessionCwd(record, resolved);
-    await this.router.invalidate(record.id);
+    await this.router.invalidate(record.id, { stopUnattached: true });
     return { ok: true, record: pinned };
   }
 
@@ -23276,13 +23330,6 @@ async function raceWithTimeout<T>(
       return typeof at === "number" && Number.isFinite(at) ? Math.max(started, at) : started;
     },
   });
-}
-
-function parseCsv(s: string): string[] {
-  return s
-    .split(",")
-    .map((x) => x.trim())
-    .filter((x) => x.length > 0);
 }
 
 function voiceConsoleEmbed(panel: VoiceConsolePanelSpec): EmbedBuilder {

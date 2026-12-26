@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pino } from "pino";
-import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
+import { Orchestrator, turnFailedMessage } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
@@ -15,7 +15,7 @@ import { listLiveMarkers } from "../packages/core/src/core/dispatch/turn-resume.
 import type { DeliveryNonceLookup } from "../packages/core/src/platforms/chat-adapter.js";
 import { EventEmitter } from "node:events";
 import { RequestError } from "@agentclientprotocol/sdk";
-import { makeClaudeProfile, readErrorClassification } from "@seam/adapters";
+import { attachErrorClassification, classifyCodexError, makeClaudeProfile, readErrorClassification, sessionFailureError } from "@seam/adapters";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import {
   StreamingMessageRenderer,
@@ -1017,9 +1017,82 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
       promptStarted: false,
       outcome: { status: "failed", error: refusal },
     });
-    expect(h.adapter.sendMessage).toHaveBeenCalledWith(expect.anything(), "The turn failed before its response was delivered.");
+    expect(h.adapter.sendMessage).toHaveBeenCalledWith(expect.anything(),
+      `The turn failed before its response was delivered. ${refusal}`);
     // Removing executeIncomingMessage's owned-error completion leaves this
     // claimed turn active with no visible refusal until a future restart.
+  });
+
+  const CODEX_FULL = "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.";
+  it.each([
+    ["Claude", new Error("Internal error: Prompt is too long")],
+    // What codex-acp 2.7.0 and 2.17.0 report: a structured failure, classified by kind.
+    ["Codex", (() => {
+      const error = sessionFailureError({ _meta: { jetbrains: { air: { sessionFailure: {
+        id: "f", category: "limit", severity: "error", title: CODEX_FULL, actions: ["new_session"] } } } } })!;
+      attachErrorClassification(error, classifyCodexError(error));
+      return error;
+    })()],
+  ])("tells a person what %s said and how to get past a too-long conversation", async (_agent, failure) => {
+    const h = setup();
+    const repair = vi.fn();
+    Object.assign(h.router, { invalidate: vi.fn(async () => {}), getProfile: () => ({ sessionManager: { repairSession: repair } }) });
+    h.runtime.prompt.mockRejectedValueOnce(failure);
+
+    await h.run();
+
+    expect(h.adapter.sendMessage).toHaveBeenCalledWith(expect.anything(),
+      `The turn failed before its response was delivered. ${failure.message}\n` +
+      "This conversation is too long for the model. `/seam config reset` starts this thread over without its history.");
+    expect(repair).not.toHaveBeenCalled();
+    expect(h.router.invalidate).not.toHaveBeenCalled();
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("recorded-acp");
+  });
+
+  it.each([
+    ["a 400", Object.assign(new Error("API Error: 400 bad request"), { code: 400 })],
+    ["a too-long conversation", new Error("Internal error: Prompt is too long")],
+    ["an oversized image", new Error("At least one of the image dimensions exceeds the dimension limit")],
+  ])("keeps the conversation when a turn with no attempt fails with %s", async (_label, failure) => {
+    const h = setup();
+    const invalidate = vi.fn(async () => {});
+    const repair = vi.fn();
+    Object.assign(h.router, { invalidate, getProfile: () => ({ sessionManager: { repairSession: repair } }) });
+    h.runtime.prompt.mockRejectedValueOnce(failure);
+
+    await (h.orch as any).handleIncomingMessageInner({ channel: { platform: "discord", id: "worker" },
+      authorId: "user", authorIsBot: false, text: "SYNTHETIC OPENING TURN" });
+
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(repair).not.toHaveBeenCalled();
+    expect(h.adapter.sendMessage).toHaveBeenCalledWith(expect.anything(), expect.stringContaining(failure.message));
+  });
+
+  it("posts nothing after a Stop ends a turn with no attempt", async () => {
+    const h = setup();
+    Object.assign(h.router, { abortTurn: vi.fn(async () => "cancelled") });
+    let fail!: (error: Error) => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => { entered = resolve; });
+    h.runtime.prompt.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; entered(); }));
+    const turn = (h.orch as any).handleIncomingMessageInner({ channel: { platform: "discord", id: "worker" },
+      authorId: "user", authorIsBot: false, text: "SYNTHETIC OPENING TURN" });
+    await waiting;
+
+    await h.orch.cancelChannel({ platform: "discord", id: "worker" });
+    // A Stop during a retry wait surfaces the error that was being retried.
+    fail(new Error("API Error: 529 overloaded"));
+    await turn;
+
+    expect(h.adapter.sendMessage.mock.calls.filter(([, text]) => text.includes("turn failed"))).toEqual([]);
+  });
+
+  it("redacts the provider's text and keeps it from mentioning a Google Chat space", () => {
+    const text = turnFailedMessage(new Error(
+      "prompt is too long <users/all> at https://example.invalid/?key=abcdef123456"), "google-chat");
+    expect(text).not.toContain("<users/");
+    expect(text).not.toContain("abcdef123456");
+    expect(text).toContain("`/new` starts a fresh one.");
   });
 
   it("shows the complete native overflow cause in the Failed card and follow-up without retrying", async () => {

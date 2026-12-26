@@ -46,7 +46,6 @@ interface PresetRow {
   role: string | null;
   disable_thread_prefix: number | null;
   permission: string | null;
-  tools_json: string | null;
   instructions: string | null;
   status_card_style: string | null;
   created_by: string;
@@ -55,20 +54,6 @@ interface PresetRow {
 }
 
 const mapPreset = (r: PresetRow): Preset => {
-  let toolsAllow: string[] | null = null;
-  let toolsExclude: string[] | null = null;
-  if (r.tools_json) {
-    try {
-      const parsed = JSON.parse(r.tools_json) as {
-        allow?: string[];
-        exclude?: string[];
-      };
-      if (parsed.allow) toolsAllow = parsed.allow;
-      if (parsed.exclude) toolsExclude = parsed.exclude;
-    } catch {
-      /* corrupt json — treat as "no tool overrides" rather than failing the read */
-    }
-  }
   return {
     id: r.id,
     name: r.name,
@@ -82,8 +67,6 @@ const mapPreset = (r: PresetRow): Preset => {
     disableThreadPrefix:
       r.disable_thread_prefix === null ? null : r.disable_thread_prefix !== 0,
     permission: r.permission as PermissionPolicyMode | null,
-    toolsAllow,
-    toolsExclude,
     instructions: r.instructions,
     statusCardStyle: parseStatusCardStyle(r.status_card_style) ?? null,
     createdBy: r.created_by,
@@ -193,22 +176,15 @@ export class PresetRepository {
   }
 
   upsertPreset(p: Preset): void {
-    const toolsJson =
-      p.toolsAllow || p.toolsExclude
-        ? JSON.stringify({
-            allow: p.toolsAllow ?? undefined,
-            exclude: p.toolsExclude ?? undefined,
-          })
-        : null;
     this.db
       .prepare(
         `INSERT INTO presets
            (id, name, project_ref, description, agent_id, model, effort,
-            repo_path, role, disable_thread_prefix, permission, tools_json, instructions, status_card_style,
+            repo_path, role, disable_thread_prefix, permission, instructions, status_card_style,
             created_by, created_utc, updated_utc)
          VALUES
            (@id, @name, @projectRef, @description, @agentId, @model, @effort,
-            @repoPath, @role, @disableThreadPrefix, @permission, @toolsJson, @instructions, @statusCardStyle,
+            @repoPath, @role, @disableThreadPrefix, @permission, @instructions, @statusCardStyle,
             @createdBy, @createdUtc, @updatedUtc)
          ON CONFLICT(id) DO UPDATE SET
            name         = excluded.name,
@@ -221,7 +197,6 @@ export class PresetRepository {
            role         = excluded.role,
            disable_thread_prefix = excluded.disable_thread_prefix,
            permission   = excluded.permission,
-           tools_json   = excluded.tools_json,
            instructions = excluded.instructions,
            status_card_style = excluded.status_card_style,
            updated_utc  = excluded.updated_utc`
@@ -239,7 +214,6 @@ export class PresetRepository {
         disableThreadPrefix:
           p.disableThreadPrefix === null ? null : p.disableThreadPrefix ? 1 : 0,
         permission: p.permission,
-        toolsJson,
         instructions: p.instructions,
         statusCardStyle: p.statusCardStyle ?? null,
         createdBy: p.createdBy,

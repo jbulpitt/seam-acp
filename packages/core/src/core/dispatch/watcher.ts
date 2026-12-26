@@ -226,6 +226,7 @@ export class DispatchWatcher {
    *  spec that's mid-flight (the rename claim also guards this, but only until
    *  the file lands in `running/`). */
   private readonly inFlight = new Map<string, ClaimOwnership>();
+  private readonly releaseWaiters = new Map<string, () => void>();
   /** Pending-file reads that have not resolved enough metadata to become an
    * owned claim yet. Target fencing is detected with `fenceSequence`. */
   private readonly claiming = new Set<string>();
@@ -429,6 +430,21 @@ export class DispatchWatcher {
       .sort();
   }
 
+  /** Resolves once the id is no longer claimed. A claimed dispatch is hidden from `listStaleRunning`. */
+  claimReleased(id: string): Promise<void> {
+    if (!this.inFlight.has(id)) return Promise.resolve();
+    return new Promise(resolve => {
+      const earlier = this.releaseWaiters.get(id);
+      this.releaseWaiters.set(id, () => { earlier?.(); resolve(); });
+    });
+  }
+
+  private releaseClaim(id: string): void {
+    this.inFlight.delete(id);
+    this.releaseWaiters.get(id)?.();
+    this.releaseWaiters.delete(id);
+  }
+
   /**
    * Resolve once every CLAIMED spec has finished and its done-file is written.
    *
@@ -546,7 +562,7 @@ export class DispatchWatcher {
       this.runSpec(id, spec, owner)
         .catch((err) => this.logger.error({ err, id }, "dispatch failed unexpectedly"))
         .finally(() => {
-          if (this.inFlight.get(id) === owner) this.inFlight.delete(id);
+          if (this.inFlight.get(id) === owner) this.releaseClaim(id);
         })
     );
     await Promise.all([...jobs, reconciliation]);
@@ -604,7 +620,7 @@ export class DispatchWatcher {
       await this.runSpec(id, admitted.spec, admitted, atAdmission);
       return true;
     } finally {
-      if (this.inFlight.get(id) === admitted) this.inFlight.delete(id);
+      if (this.inFlight.get(id) === admitted) this.releaseClaim(id);
     }
   }
 
@@ -661,7 +677,7 @@ export class DispatchWatcher {
       } finally {
         // This run uses up the claim, so a copy the tick queued behind the caller cannot start it again.
         const spent = used ?? claimed?.owner;
-        if (spent && this.inFlight.get(spent.spec.id) === spent) this.inFlight.delete(spent.spec.id);
+        if (spent && this.inFlight.get(spent.spec.id) === spent) this.releaseClaim(spent.spec.id);
       }
     }
   }
@@ -688,7 +704,7 @@ export class DispatchWatcher {
     this.queues.set(target, new SerialQueue());
     const claims = [...this.inFlight.values()].filter((owner) => this.targetKey(owner.spec) === target);
     for (const owner of claims) {
-      if (this.inFlight.get(owner.spec.id) === owner) this.inFlight.delete(owner.spec.id);
+      if (this.inFlight.get(owner.spec.id) === owner) this.releaseClaim(owner.spec.id);
     }
     return Object.freeze({
       target,
@@ -1367,7 +1383,7 @@ export class DispatchWatcher {
     this.fenceSequence += 1;
     const claims = [...this.inFlight.values()];
     for (const owner of claims) {
-      if (this.inFlight.get(owner.spec.id) === owner) this.inFlight.delete(owner.spec.id);
+      if (this.inFlight.get(owner.spec.id) === owner) this.releaseClaim(owner.spec.id);
     }
     return Object.freeze({
       token,
@@ -1376,7 +1392,7 @@ export class DispatchWatcher {
   }
 
   private revokeArtifact(id: string): void {
-    this.inFlight.delete(id);
+    this.releaseClaim(id);
   }
 
   private async terminalizeLocked(spec: DispatchSpec, error: string): Promise<void> {

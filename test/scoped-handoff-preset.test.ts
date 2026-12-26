@@ -126,7 +126,7 @@ async function fixture(opts: { cold?: boolean } = {}) {
       id: `fixture-${projectRef ?? "global"}-${name}`, name, projectRef,
       description: null, agentId: "agy", model: "scoped-model", effort: "high",
       repoPath: path.join(root, "preset-repo"), instructions: "FIXTURE_PRESET_IDENTITY",
-      role: null, disableThreadPrefix: null, permission: null, toolsAllow: null, toolsExclude: null,
+      role: null, disableThreadPrefix: null, permission: null,
       statusCardStyle: null, createdBy: "fixture-author", createdUtc: "2026-01-01T00:00:00Z",
       updatedUtc: "2026-01-01T00:00:00Z", ...overrides,
     };

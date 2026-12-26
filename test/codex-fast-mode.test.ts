@@ -241,6 +241,8 @@ describe("Codex configure_thread Fast", () => {
     });
     const transition = new RuntimeTransition({ store, router, modelCatalog: fixtureModelCatalog([profile]),
       mutation: { applyThreadOverlay: ({ changes }: any) => { if (changes.fastMode !== undefined) saved.fast = changes.fastMode; return { ok: true, message: "ok", auditId: "audit" }; },
+        readThreadPresetEntry: () => ({ fastMode: saved.fast }),
+        restoreThreadPresetEntry: (_key: string, previous?: { fastMode?: boolean }) => { saved.fast = previous?.fastMode ?? false; return { ok: true }; },
         applySessionConfig: () => ({ ok: true, result: { ok: true, message: "ok", auditId: "audit", fields: [], warnings: [] } }) } as never });
     return { rt, connection, target, store, router, transition, saved, bridge };
   }

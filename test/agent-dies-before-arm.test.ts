@@ -6,6 +6,7 @@ import { pino } from "pino";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
 import { scheduledOccurrenceKey } from "../packages/core/src/core/scheduled-prompts/occurrence-store.js";
@@ -95,9 +96,10 @@ async function host(dies: (arm: number) => boolean,
       pinnedSessionId: null, ...own };
     h.store.upsertScheduled(row);
     const key = scheduledOccurrenceKey(row.id, "2026-12-25T12:00:00.000Z");
-    void orch.runScheduledPrompt(row.id, key).catch(() => {});
+    run = orch.runScheduledPrompt(row.id, key).catch(() => {});
     return key.id;
   }
+  let run: Promise<unknown> | undefined;
   async function ownFolder() {
     const cwd = path.join(h.root, "own");
     await fs.mkdir(cwd);
@@ -131,7 +133,7 @@ async function host(dies: (arm: number) => boolean,
     () => expect(attempt(id)?.outcome).toMatchObject({ status: "completed" }), { timeout: 40_000 });
   const watch = () => watcher.start({ waitForInitialDispatches: false });
   return { h, orch, channel, start, watch, schedule, ownFolder, queueMessage, sent, prompts, notices, attempt,
-    completed, killAgent, models, changeModel, arms: () => arms, slept: () => slept };
+    completed, ran: () => run, killAgent, models, changeModel, arms: () => arms, slept: () => slept };
 }
 
 describe.each(KINDS)("a %s turn whose agent dies before the arm", kind => {
@@ -319,21 +321,48 @@ describe("a schedule that loses its agent after the thread's model changed", () 
     }, 60_000);
 });
 
-it("retries a restarted schedule whose thread lookup failed for a moment", async () => {
-  const t = await host(arm => arm === 1);
-  const lookup = vi.fn(async () => ({ locked: false, archived: false }))
-    .mockResolvedValueOnce({ locked: false, archived: false })
-    .mockRejectedValueOnce(new Error("Discord is unavailable"));
-  (t.orch as any).adapter.getThreadLiveState = lookup;
+it.each(["isolated", "live"] as const)(
+  "retries a restarted %s schedule whose thread lookup failed for a moment", async mode => {
+    const t = await host(arm => arm === 1);
+    let failed = false;
+    let id = "";
+    (t.orch as any).adapter.getThreadLiveState = async () => {
+      if (!failed && (t.attempt(id)?.generation ?? 0) > 1) {
+        failed = true;
+        throw new Error("Discord is unavailable");
+      }
+      return { locked: false, archived: false };
+    };
+    await t.h.releasePrompt();
+    id = t.schedule(mode);
+    await vi.waitFor(() => expect(t.attempt(id)?.resumeLookupFailure?.waiting).toBe(true), { timeout: 30_000 });
+    // A live restart runs inside the first run; let that one finish too.
+    await t.ran();
+    expect(t.attempt(id)).toMatchObject({ resumeLookupFailure: { waiting: true },
+      stalledReason: expect.stringContaining("Discord is unavailable") });
+    expect(t.h.notices.filter(notice => notice.text.includes("is parked"))).toHaveLength(1);
+    // The next minute's check, now.
+    await vi.waitFor(() => expect((t.orch as any).resumeLookupRetries?.get(id)).toBeDefined());
+    (t.orch as any).resumeLookupRetries.get(id).nextCheck = 0;
+    await t.orch.reconcileRemoteRecoveries();
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+  }, 60_000);
+
+it("keeps the real reason when a restarted live schedule parks", async () => {
+  let folder = "";
+  const t = await host(arm => arm === 1, { beforeDeath: () => {
+    const record = t.h.store.get(t.h.record.id)!;
+    t.h.store.upsert({ ...record, repoPath: folder,
+      configJson: t.h.store.writeConfig({ ...t.h.store.readConfig(record), sessionCwdExplicit: true }) });
+  } });
+  folder = await t.ownFolder();
   await t.h.releasePrompt();
-  const id = t.schedule("isolated");
-  await vi.waitFor(() => expect(t.attempt(id)?.resumeLookupFailure?.waiting).toBe(true), { timeout: 30_000 });
-  // The next minute's check, now.
-  await vi.waitFor(() => expect((t.orch as any).resumeLookupRetries?.get(id)).toBeDefined());
-  (t.orch as any).resumeLookupRetries.get(id).nextCheck = 0;
-  await t.orch.reconcileRemoteRecoveries();
-  await t.completed(id);
-  expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+  const id = t.schedule("live");
+  await vi.waitFor(() => expect(t.attempt(id)?.stalledReason).toBeTruthy(), { timeout: 30_000 });
+  await t.ran();
+  expect(t.attempt(id)?.stalledReason).toContain("working directory changed");
+  expect(t.h.notices.filter(notice => notice.text.includes("is parked"))).toHaveLength(1);
 }, 60_000);
 
 describe("an isolated dispatch that loses its agent after the thread's model changed", () => {
@@ -361,4 +390,64 @@ describe("an isolated dispatch that loses its agent after the thread's model cha
     expect((await t.models()).at(-1)).toBe(model ?? "slow");
     expect(parked).not.toHaveBeenCalled();
   }, 60_000);
+});
+
+describe("an isolated dispatch whose old run is still shutting down when it is lost (#1503)", () => {
+  /** The agent dies mid-turn, with the bridge stopped or up, and the old run's teardown hangs until
+   *  `finishTeardown`. */
+  async function lostDuringTeardown(bridge: "stopped" | "up" = "stopped") {
+    const t = await host(() => false);
+    const dispose = AgentRuntime.prototype.disposeWithOutcome;
+    let finishTeardown!: () => void;
+    const teardownHeld = new Promise<void>(resolve => { finishTeardown = resolve; });
+    vi.spyOn(AgentRuntime.prototype, "disposeWithOutcome").mockImplementation(async function (this: AgentRuntime) {
+      await teardownHeld;
+      return dispose.call(this);
+    });
+    const asked = vi.spyOn(t.orch as any, "requestLostRemoteContinuation");
+    const id = await t.start("isolated");
+    await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
+    if (bridge === "stopped") t.h.disconnectBridge();
+    await t.killAgent();
+    await t.h.releasePrompt();
+    if (bridge === "stopped") await t.h.restartBridge();
+    await vi.waitFor(() => expect(asked).toHaveBeenCalled(), { timeout: 30_000 });
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    const said = () => t.h.notices.map(notice => notice.text).join("\n");
+    return { t, id, finishTeardown, said };
+  }
+
+  it("continues once the old run has let go, and says so if that takes long", async () => {
+    const { t, id, finishTeardown, said } = await lostDuringTeardown();
+    expect(said()).not.toContain("could not continue on its own");
+    expect(t.attempt(id)?.state).toBe("suspended");
+    expect(await t.prompts()).toHaveLength(1);
+    expect(await t.orch.resumeTurnManually(id)).toContain("waiting for its previous run to shut down");
+    await vi.waitFor(() => expect(said()).toContain("It continues on its own"), { timeout: 40_000 });
+    finishTeardown();
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK"), expect.stringMatching(/^continue\b/)]);
+    expect(said()).not.toContain("could not continue on its own");
+  }, 120_000);
+
+  it("continues when only the agent dies and the bridge stays up", async () => {
+    const { t, id, finishTeardown, said } = await lostDuringTeardown("up");
+    expect(said()).not.toContain("could not continue on its own");
+    expect(t.attempt(id)?.state).toBe("suspended");
+    finishTeardown();
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK"), expect.stringMatching(/^continue\b/)]);
+  }, 90_000);
+
+  // A run lost before its session was bound still reads `dispatched`, which the ledger branch of Cancel
+  // does not cover.
+  it("can be cancelled during the wait, and stays cancelled", async () => {
+    const { t, id, finishTeardown } = await lostDuringTeardown();
+    t.h.store.updateDelegationStatus(id, "dispatched");
+    expect(await t.orch.cancelTurnManually(id)).toContain("Cancelled");
+    finishTeardown();
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    expect(t.attempt(id)?.state).toBe("cancelled");
+    expect(await t.prompts()).toHaveLength(1);
+  }, 90_000);
 });

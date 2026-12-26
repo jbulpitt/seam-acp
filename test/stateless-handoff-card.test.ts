@@ -61,8 +61,6 @@ function fakePreset(name: string): Preset {
     role: null,
     disableThreadPrefix: null,
     permission: null,
-    toolsAllow: null,
-    toolsExclude: null,
     instructions: null,
     statusCardStyle: null,
     createdBy: "test",

@@ -9,7 +9,7 @@ import type { ModelCatalogService } from "./model-catalog/service.js";
 import type { CatalogModel } from "@seam/adapters";
 import type { ThreadSessionControlDeps } from "./runtime-transition.js";
 import { RuntimeTransition, normalizeStoredEffort, type RuntimeSettingsDeps } from "./runtime-transition.js";
-import { type ConfigMutationService, type ConfigMutationInput, type ConfigProposal, type MutationActor, type ConfigMutationTier, type ProposedField, type ChannelPresetChanges, type ThreadPresetChanges } from "./config-mutation.js";
+import { type ConfigMutationService, type ConfigMutationInput, type ConfigProposal, type MutationActor, type ConfigMutationTier, type ProposedField, type ChannelPresetChanges, type ThreadPresetChanges, REMOVED_TOOL_LIST_FIELDS, toolListRemoved } from "./config-mutation.js";
 import { configTarget, configOverrideFields, CONFIG_DEFAULT_FIELDS, type ConfigDefaultField, type OverrideCounts } from "./config-target.js";
 import { parseStatusCardStyle, parseSimpleCardGif, type SessionRecord, type SessionConfigState, type PermissionPolicyMode, type StatusCardStyle, type Preset } from "./types.js";
 import { parseAgentAtLocation } from "./location.js";
@@ -145,10 +145,22 @@ export class ConfigApplyPlan {
     const before = this.router.describeConfig(record);
     const nextAgentId = changes?.agent ?? before.agent.value;
     const nextModel = changes?.model ?? before.model.value;
+    const nextLocation = input.threadPreset?.location ?? before.location.value;
+    const locationChanged = nextLocation !== before.location.value;
+    // A proposal only saves Fast. It applies when a live-Fast session loads, or when a new
+    // agent or location starts a fresh session.
+    if (input.threadPreset?.fastMode === true) {
+      const fast = this.router.getProfile(nextAgentId, nextLocation)?.fastMode;
+      const switched = nextAgentId !== before.agent.value || locationChanged;
+      const alreadyOn = before.fastMode.value === true && !switched;
+      if (!alreadyOn && fast?.applicationMode !== "live" && !(fast && switched)) {
+        return { ok: false, error: `config_propose can't turn Fast on for ${nextAgentId}; use configure_thread, which applies it or says why not.` };
+      }
+    }
     const consequence = RuntimeTransition.consequence({
       previousAgentId: before.agent.value,
       nextAgentId,
-      locationChanged: (input.threadPreset?.location ?? before.location.value) !== before.location.value,
+      locationChanged,
       modelChanged: nextModel !== before.model.value,
       modelApplicationMode: this.modelCatalog.model({ agentId: nextAgentId, location: before.location.value }, nextModel)?.applicationMode,
       fastModeChanged: input.threadPreset?.fastMode !== undefined && input.threadPreset.fastMode !== before.fastMode?.value,
@@ -534,12 +546,8 @@ export class ConfigApplyPlan {
     if (cfg.sessionCwdExplicit !== undefined && typeof cfg.sessionCwdExplicit !== "boolean") {
       return "`sessionCwdExplicit` must be a boolean.";
     }
-    for (const key of ["availableTools", "excludedTools"] as const) {
-      const value = cfg[key];
-      if (value !== undefined && (!Array.isArray(value) || value.some((item) => typeof item !== "string"))) {
-        return `\`${key}\` must be an array of strings.`;
-      }
-    }
+    const removed = REMOVED_TOOL_LIST_FIELDS.find((key) => key in cfg);
+    if (removed) return toolListRemoved(removed);
     return null;
   }
 
@@ -1083,14 +1091,6 @@ export class ConfigApplyPlan {
       delete cfg.autoApprovePermissions;
       changes.push(`Permission → ${preset.permission}`);
     }
-    if (preset.toolsAllow) {
-      cfg.availableTools = preset.toolsAllow;
-      changes.push(`Tools allow → ${preset.toolsAllow.join(", ")}`);
-    }
-    if (preset.toolsExclude) {
-      cfg.excludedTools = preset.toolsExclude;
-      changes.push(`Tools exclude → ${preset.toolsExclude.join(", ")}`);
-    }
     if (preset.statusCardStyle === "full" || preset.statusCardStyle === "simple") {
       if (preset.statusCardStyle === "full") {
         delete cfg.statusCardStyle;
@@ -1252,7 +1252,9 @@ export class ConfigApplyPlan {
     // not read like an ordinary successful save.
     let fastRetireFailed = false;
     const fastNeedsFreshSession = fastModeWillResetSession(draft);
-    if (fastNeedsFreshSession && bound && before && this.router.getRuntime(bound.id)?.busy) {
+    // After a restart a running turn may not be attached yet, and would look idle.
+    const running = fastNeedsFreshSession && bound ? await this.router.reattachBusy?.(bound.id) : false;
+    if (fastNeedsFreshSession && bound && before && (running || this.router.getRuntime(bound.id)?.busy)) {
       await this.runtime.applySavedSelection(this.store.get(bound.id) ?? bound, before);
     } else if (fastNeedsFreshSession) {
       if (bound) {

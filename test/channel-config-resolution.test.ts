@@ -217,7 +217,7 @@ describe("one channel configuration resolution", () => {
       id: "channel-resolution-explicit", name: "Explicit selection", projectRef: channel.parentId,
       agentId: "claude", model: "claude-explicit", effort: "low", repoPath: path.join(dir, "explicit"),
       description: null, role: null, disableThreadPrefix: null, permission: null,
-      toolsAllow: null, toolsExclude: null, instructions: null, statusCardStyle: null,
+      instructions: null, statusCardStyle: null,
       createdBy: actor.id, createdUtc: "2026-11-13T00:00:00.000Z", updatedUtc: "2026-11-13T00:00:00.000Z",
     };
     store.presets.upsertPreset(namedPreset);

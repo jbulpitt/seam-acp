@@ -200,8 +200,6 @@ describe("SessionStore project-scoped presets (#21)", () => {
     effort: null,
     repoPath: null,
     permission: null,
-    toolsAllow: null,
-    toolsExclude: null,
     instructions: null,
     statusCardStyle: null,
     role: null,

@@ -310,27 +310,6 @@ export function buildSeamCommand(): SlashCommandBuilder {
       )
       .addSubcommand((sub) =>
         declareAccess(sub, { kind: "mutating" }, "ephemeral")
-          .setName("tools")
-          .setDescription("Set tool allow / exclude lists")
-          .addStringOption((o) =>
-            o
-              .setName("action")
-              .setDescription("allow | exclude")
-              .setRequired(true)
-              .addChoices(
-                { name: "allow", value: "allow" },
-                { name: "exclude", value: "exclude" }
-              )
-          )
-          .addStringOption((o) =>
-            o
-              .setName("list")
-              .setDescription("Comma-separated tool names (empty = clear)")
-              .setRequired(false)
-          )
-      )
-      .addSubcommand((sub) =>
-        declareAccess(sub, { kind: "mutating" }, "ephemeral")
           .setName("approve")
           .setDescription("Set permission policy for this thread")
           .addStringOption((o) =>
@@ -906,7 +885,6 @@ export type SeamSubcommand =
   | "agent"
   | "mode"
   | "repo"
-  | "tools"
   | "approve"
   | "reset"
   | "init"

@@ -40,7 +40,7 @@ export function createPresetPlugin(ui: PresetUi): Plugin {
       }),
       components: [
         { namespace: "preset:", types: ["button", "select", "modal"], lifetime: "persistent", access: "read-only", authorization: "user",
-          acknowledgement: evt => evt.kind === "button" && ["details", "naming", "tools", "instr"].includes(evt.customId.split(":")[1]!) ? "modal" : "update",
+          acknowledgement: evt => evt.kind === "button" && ["details", "naming", "instr"].includes(evt.customId.split(":")[1]!) ? "modal" : "update",
           handle: async event => { await ui.cards.handle(ui.ports.component(event)); } },
         { namespace: "pr:", types: ["button"], lifetime: "persistent", access: "read-only", authorization: "user",
           acknowledgement: evt => ["edit", "apply"].includes(evt.customId.split(":")[1]!) ? "ephemeral" : "update",

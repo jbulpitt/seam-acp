@@ -52,6 +52,9 @@ import {
   sessionFailureError,
   supportsSessionFailures,
   CodexReplyGate,
+  CopilotReplyGate,
+  isCopilotCliLine,
+  type ReplyGate,
   isSessionRecoveryProgress,
   providerRetryBackoff,
   providerRetryWindow,
@@ -139,7 +142,8 @@ export type AgentEvent =
   | { kind: "recovery"; message: string }
   | { kind: "cwd-fallback"; requested: string; used: string }
   /** `fromLink`: Seam wrote this text for a resource link; the agent's own reply does not contain it. */
-  | { kind: "agent-text"; text: string; messageId?: string; fromLink?: true }
+  /** `fromCli`: the agent's CLI wrote this line itself, such as a retry notice; the model did not. */
+  | { kind: "agent-text"; text: string; messageId?: string; fromLink?: true; fromCli?: true }
   | { kind: "agent-thought"; text: string }
   | {
       kind: "tool-start";
@@ -388,6 +392,13 @@ export const slashCommandName = (text: string): string | undefined => /^\/(\S+)/
 /** Claude Code's permission modes, as the ACP wrapper names them. */
 const CLAUDE_MODES: ReadonlySet<string> = new Set(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]);
 
+/** What a re-attached agent should be running; an absent field is left alone. */
+export interface SavedSettings {
+  model?: string;
+  effort?: { configId: string; value: string };
+  fast?: boolean;
+}
+
 export class AgentRuntime {
   private readonly profile: AgentAdapter;
   private readonly logger: Logger;
@@ -456,7 +467,9 @@ export class AgentRuntime {
    *  tell whether a graceful cancel actually ended the turn before escalating. */
   private promptInFlight = false;
   private retainedPromptCompletion?: Promise<void>;
-  private providerReplyGate?: CodexReplyGate;
+  /** Saved settings a re-attached agent has not been sent yet. */
+  private unsentSettings?: () => SavedSettings;
+  private providerReplyGate?: ReplyGate;
   private sessionFailuresSupported = false;
   /** The bridge owns this in-flight turn's result (#467); set while it runs. */
   private delegatedTurn = false;
@@ -709,6 +722,11 @@ export class AgentRuntime {
     this.connectClient(child, true, true);
     // A retained Claude session can be in Auto, including mid-turn. Not awaited: the prompt path retries.
     if (this.profile.harness === "claude") void this.applyPermissionMode();
+  }
+
+  /** A save made while the bridge was away may never have reached this agent. */
+  sendBeforeNextPrompt(settings: () => SavedSettings): void {
+    this.unsentSettings = settings;
   }
 
   /** A person stopped this turn: its kill waits for an absent bridge. */
@@ -1598,6 +1616,7 @@ export class AgentRuntime {
     const conn = this.requireConnection();
     const sid = this.requireSessionId();
     await this.applyPermissionMode();
+    await this.applyUnsentSettings();
 
     if (this.cwdFallbackPending && this.cwdFallback) {
       this.cwdFallbackPending = false;
@@ -1718,7 +1737,8 @@ export class AgentRuntime {
       const sendPrompt = (): Promise<{ stopReason: string }> =>
         new Promise<{ stopReason: string }>((resolve, reject) => {
           this.rejectInFlightPrompt = reject;
-          this.providerReplyGate = this.profile.id === "codex" && !this.sessionFailuresSupported ? new CodexReplyGate() : undefined;
+          this.providerReplyGate = this.profile.id === "copilot" ? new CopilotReplyGate()
+            : this.profile.id === "codex" && !this.sessionFailuresSupported ? new CodexReplyGate() : undefined;
           const context = (this.profile.harness === "agy" || this.profile.id === "agy") ? this.catalogContext?.(
             this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel ?? "default") : undefined;
           const meta = {
@@ -2277,6 +2297,37 @@ export class AgentRuntime {
       this.sessionInfo = { ...this.sessionInfo, currentModeId: modeId };
       this.onSessionModes?.(this.sessionInfo);
     }
+  }
+
+  /** A re-attached agent has listed nothing, so the first write's reply is what says what it has. */
+  private async applyUnsentSettings(): Promise<void> {
+    if (!this.unsentSettings) return;
+    const { fast, model, effort } = this.unsentSettings();
+    // Throws: the message must not run on Fast when Fast is saved off.
+    const fastWrite = (on: boolean) =>
+      this.withClassifiedErrors("session/set_config_option:fast-mode", () => this.setFastMode(on));
+    if (fast === false) await fastWrite(false).catch(error => {
+      if (error instanceof Error) error.message =
+        `Fast is saved off but could not be turned off, so this message was not sent: ${error.message}`;
+      throw error;
+    });
+    const send = async (name: string, configId: string, value: string, write: () => Promise<void>) => {
+      if (this.getConfigCurrentValue(configId) === value) return;
+      try { await write(); }
+      catch (error) { await this.reportUnapplied(name, value, error); }
+    };
+    if (model) await send("model", "model", model, () => this.setModel(model, { allowFallback: false }));
+    if (effort) await send("effort", effort.configId, effort.value,
+      () => this.withClassifiedErrors("session/set_config_option:effort",
+        () => this.setConfigOption(effort.configId, effort.value)));
+    if (fast) await fastWrite(true).catch(error => this.reportUnapplied("Fast mode", "on", error));
+    this.unsentSettings = undefined;
+  }
+
+  private async reportUnapplied(name: string, value: string, error: unknown): Promise<void> {
+    this.logger.warn({ err: error, name, value }, "saved setting could not be applied after re-attach");
+    await this.emit({ kind: "recovery",
+      message: `⚠️ Could not apply the saved ${name} \`${value}\` after reconnecting: ${errorMessage(error) || String(error)}` });
   }
 
   async setConfigOption(
@@ -2859,11 +2910,13 @@ export class AgentRuntime {
       }
       case "agent_message_chunk": {
         const content = update.content.type === "text" && this.providerReplyGate
-          ? { ...update.content, text: this.providerReplyGate.push(update.content.text) } : update.content;
+          ? { ...update.content, text: this.providerReplyGate.push(update.content.text, update.messageId) } : update.content;
         if (content.type === "text" && !content.text) return;
-        if (isSessionRecoveryProgress({ ...update, content })) this.recoveryProgress?.();
+        const fromCli = this.profile.id === "copilot" && isCopilotCliLine(update);
+        if (!fromCli && isSessionRecoveryProgress({ ...update, content })) this.recoveryProgress?.();
         await this.handleContentBlock(content, "message", {
           messageId: update.messageId ?? undefined,
+          ...(fromCli ? { fromCli } : {}),
         });
         return;
       }
@@ -2958,7 +3011,7 @@ export class AgentRuntime {
   private async handleContentBlock(
     content: unknown,
     source: "message" | "tool",
-    extra: { messageId?: string } = {}
+    extra: { messageId?: string; fromCli?: true } = {}
   ): Promise<void> {
     if (!content || typeof content !== "object") return;
     const block = content as { type?: string };
@@ -2982,6 +3035,7 @@ export class AgentRuntime {
           kind: "agent-text",
           text,
           ...(extra.messageId ? { messageId: extra.messageId } : {}),
+          ...(extra.fromCli ? { fromCli: extra.fromCli } : {}),
         });
       }
       return;

@@ -519,7 +519,7 @@ export function createBrowser(ports: SessionBrowserFacade, actions: SessionActio
       if (session) {
         const confirmEmbed = new EmbedBuilder()
           .setTitle("⚠️ Repair Session?")
-          .setDescription(`This will attempt to repair session \`${session.sessionId}\` by rolling back to the last clean user state. Proceed?`)
+          .setDescription(`This removes every image from the saved history of \`${session.sessionId}\`, and anything recorded after the agent's last reply. Proceed?`)
           .setColor(0xe74c3c);
 
         const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -550,7 +550,7 @@ export function createBrowser(ports: SessionBrowserFacade, actions: SessionActio
           const embed = opts.embeds?.[0];
           if (embed) {
             embed.setDescription(
-              `✨ **Session repaired successfully!**\n\n` +
+              `✨ **Repair finished.** Any images, and anything after the last reply, are gone from the saved history.\n\n` +
               (embed.data.description ?? "")
             );
           }

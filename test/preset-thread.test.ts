@@ -56,8 +56,6 @@ function preset(over: Partial<Preset> & { name: string }): Preset {
       ? over.disableThreadPrefix ?? null
       : null,
     permission: over.permission ?? "ask",
-    toolsAllow: over.toolsAllow ?? null,
-    toolsExclude: over.toolsExclude ?? null,
     instructions: over.instructions ?? "Be a specialist.",
     statusCardStyle: over.statusCardStyle ?? null,
     createdBy: "admin",

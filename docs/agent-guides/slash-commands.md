@@ -17,7 +17,7 @@ Discord has no aliases; old invocations simply disappear.
 **Top-level (6):** `cancel`, `steer`, `new`, `workflows`, `queue`, `interrupt`
 
 **Groups (3):**
-- `config` (18): `model` `effort` `agent` `role` `mode` `repo` `tools` `card`
+- `config` (17): `model` `effort` `agent` `role` `mode` `repo` `card`
   `gif` `approve` `reset` `init` `detach` `tts` `show` `edit` `set` `audit`
   - `role` sets a thread's naming role. `rename` / `namer` are **no longer
     here** — they live under `/seamadmin naming`.

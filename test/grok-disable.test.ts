@@ -57,7 +57,7 @@ function fixture(enabled = false, location = "local", online = true) {
   store.upsert(savedRecord);
   const preset: Preset = { id: "grok-preset", name: "saved-grok", projectRef: null, description: null,
     agentId: "grok", model: "default", effort: null, repoPath: dir, role: null, disableThreadPrefix: null,
-    permission: null, toolsAllow: null, toolsExclude: null, instructions: null, statusCardStyle: null,
+    permission: null, instructions: null, statusCardStyle: null,
     createdBy: "fixture", createdUtc: now, updatedUtc: now };
   store.upsertPreset(preset);
   const row: ScheduledPrompt = { id: "grok-schedule", platform: "discord", channelRef: "worker", parentRef: "parent",

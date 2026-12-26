@@ -225,6 +225,7 @@ function harness(opts: {
   });
 
   return {
+    deps: { ...deps, router: controlRouter },
     caller,
     target,
     records,
@@ -614,5 +615,71 @@ describe("ThreadSessionControlService", () => {
     });
     expect(h.mutations).toEqual([]);
     expect(h.invalidated).toEqual([]);
+  });
+});
+
+describe("a change the agent does not take (#1490)", () => {
+  const copilot = { ...profile("copilot", "qwen-old", ["qwen-old", "qwen-new"]),
+    effort: { mechanism: "configOption", configId: "reasoning_effort", levels: ["low", "high"] },
+    fastMode: { configId: "fast-mode", onValue: "on", offValue: "off", applicationMode: "live" } } as AgentAdapter;
+  const refused = async () => { throw new Error("not taken"); };
+  const refusesOn = async (on: boolean) => { if (on) throw new Error("not taken"); };
+  async function thread(patch: Record<string, unknown>, efforts?: string[]) {
+    const h = harness({ profiles: [copilot], ...(efforts ? { efforts } : {}), target: record({ agentId: "copilot",
+      configJson: JSON.stringify({ model: "qwen-old", reasoningEffort: "low" }) }) });
+    const start = h.deps.router.getOrStartRuntime;
+    h.deps.router.getOrStartRuntime = async value =>
+      Object.assign(await start(value), { getConfigCurrentValue: () => "low", ...patch });
+    const saved = () => ({ ...JSON.parse(h.records.get(h.target.id)!.configJson),
+      fast: h.threadPresets.get("target")?.fastMode ?? false });
+    return { ...h, saved };
+  }
+  const before = { model: "qwen-old", reasoningEffort: "low", fast: false };
+  const outcome = (h: Awaited<ReturnType<typeof thread>>, change: Parameters<typeof h.service.configure>[2]) =>
+    h.service.configure(h.caller, h.target, change).then(
+      result => result.ok ? "ok" : result.error, (error: Error) => error.message);
+
+  it.each([
+    ["effort", { setConfigOption: refused }, { effort: "high" }],
+    ["model and effort", { setModel: refused }, { model: "qwen-new", effort: "high" }],
+    ["effort and Fast", { setFastMode: refusesOn }, { effort: "high", fastMode: true }],
+  ])("puts the refused %s back", async (_what, patch, change) => {
+    const h = await thread(patch);
+    expect(await outcome(h, change)).toContain("not taken");
+    expect(h.saved()).toEqual(before);
+    expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
+  });
+
+  it("sends an effort to a re-attached agent that has listed no options", async () => {
+    const setConfigOption = vi.fn(async () => {});
+    const h = await thread({ setConfigOption }, []);
+    expect(await outcome(h, { effort: "high" })).toBe("ok");
+    expect(setConfigOption).toHaveBeenCalledWith("reasoning_effort", "high");
+    expect(h.saved()).toEqual({ ...before, reasoningEffort: "high" });
+  });
+
+  it("puts an effort the live session does not offer back", async () => {
+    const h = await thread({}, ["low"]);
+    expect(await outcome(h, { effort: "high" })).toContain("is not advertised");
+    expect(h.saved()).toEqual(before);
+  });
+
+  it("puts a change that replaces the conversation back, even during shutdown", async () => {
+    const h = harness({ failFreshStart: true,
+      target: record({ agentId: "codex", configJson: JSON.stringify({ model: "gpt-old", reasoningEffort: "low" }) }) });
+    Object.assign(h.deps.router, { detaching: true });
+    await expect(h.service.configure(h.caller, h.target, { model: "gpt-new" })).rejects.toThrow("replacement unavailable");
+    expect(JSON.parse(h.records.get(h.target.id)!.configJson).model).toBe("gpt-old");
+    expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
+  });
+
+  // Starting the agent for the change puts it on the saved effort before anything is refused.
+  it.each([
+    ["Fast", { setFastMode: refusesOn }, { effort: "high", fastMode: true }],
+    ["model", { setModel: refused }, { model: "qwen-new", effort: "high" }],
+  ])("keeps an effort the agent is already on when %s is refused", async (_what, patch, change) => {
+    const h = await thread({ ...patch, getConfigCurrentValue: () => "high" });
+    expect(await outcome(h, change)).toContain("not taken");
+    expect(h.saved()).toEqual({ ...before, reasoningEffort: "high" });
   });
 });

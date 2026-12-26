@@ -9,7 +9,7 @@ interface CardState {
   target: string; expires: number;
 }
 export interface PresetListCard extends CardState { kind: "list"; page: number }
-export type PresetDraft = Pick<Preset, "name" | "agentId" | "model" | "effort" | "repoPath" | "permission" | "toolsAllow" | "toolsExclude" | "instructions" | "statusCardStyle" | "role" | "disableThreadPrefix"> & { description: string };
+export type PresetDraft = Pick<Preset, "name" | "agentId" | "model" | "effort" | "repoPath" | "permission" | "instructions" | "statusCardStyle" | "role" | "disableThreadPrefix"> & { description: string };
 export interface PresetBuilderCard extends CardState {
   kind: "builder"; existing?: Preset; draft: PresetDraft;
   location: string; profiles: Array<{ id: string; displayName: string }>; repoDirs: string[];

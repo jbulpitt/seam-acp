@@ -52,7 +52,7 @@ export class GoogleChatSessionMove {
     const before = router.describeConfig(source), desired = router.describeConfig(target);
     const changes = differences(before, desired);
     const sourceConfig = store.readConfig(source), targetConfig = store.readConfig(target);
-    for (const key of ["mode", "availableTools", "excludedTools", "mcpServers"] as const) {
+    for (const key of ["mode", "mcpServers"] as const) {
       if (JSON.stringify(sourceConfig[key]) !== JSON.stringify(targetConfig[key])) {
         changes.push(`${key}: ${JSON.stringify(sourceConfig[key])} → ${JSON.stringify(targetConfig[key])}`);
       }
@@ -77,7 +77,7 @@ export class GoogleChatSessionMove {
         simpleCardGif: desired.simpleCardGif.value, sessionCwdExplicit: true });
       if (desired.effort.value === null) delete cfg.reasoningEffort; else cfg.reasoningEffort = desired.effort.value;
       if (desired.role.value === null) delete cfg.role; else cfg.role = desired.role.value;
-      for (const key of ["mode", "availableTools", "excludedTools", "mcpServers"] as const) {
+      for (const key of ["mode", "mcpServers"] as const) {
         delete cfg[key]; if (destinationConfig[key] !== undefined) Object.assign(cfg, { [key]: destinationConfig[key] });
       }
       delete cfg.autoApprovePermissions;

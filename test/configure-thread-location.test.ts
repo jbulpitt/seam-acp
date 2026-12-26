@@ -57,7 +57,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
 
 const logger = pino({ level: "silent" });
 const profiles = ["claude", "codex"].map(id => ({ id, displayName: id, defaultModel: "native",
-  staticModels: [{ modelId: "native", name: "Native" }], effort: { mechanism: "meta", levels: ["low", "high"] },
+  staticModels: [{ modelId: "native", name: "Native" }, { modelId: "other", name: "Other" }], effort: { mechanism: "meta", levels: ["low", "high"] },
 })) as unknown as AgentAdapter[];
 const channel = { platform: "discord", id: "111111111111111111", parentId: "222222222222222222" };
 const stops: Array<() => void | Promise<void>> = [];
@@ -182,7 +182,7 @@ async function fixture(separateHostRoots = false) {
     expect(body.error).toBeUndefined();
     return body.result as { isError?: boolean; content: Array<{ text: string }> };
   };
-  return { call, store, router, plan, hub, record, rpcs, root, nextCwd, remoteRoot, remoteCwd, outcomes, presetsFile };
+  return { call, store, router, plan, hub, record, rpcs, root, nextCwd, remoteRoot, remoteCwd, outcomes, presetsFile, mutation };
 }
 
 describe("configure_thread agent@location and shared cwd selection", () => {
@@ -323,5 +323,55 @@ describe("configure_thread agent@location and shared cwd selection", () => {
     expect(h.store.readConfig(row).sessionCwdExplicit).toBeUndefined();
     expect(h.router.describeConfig(row).cwd.value).toBe(h.root);
     expect(h.outcomes.at(-1)).toMatchObject({ applied: { cwd: h.root }, changes: { cwd: { changed: true } } });
+  });
+});
+
+describe("a model or effort change that cannot reach the agent (#1490)", () => {
+  const offline = "Remote bridge is offline. Make sure the bridge is running.";
+  async function thread(agent: "codex" | "claude", sessionId = "existing-context") {
+    const h = await fixture();
+    expect((await h.call({ agent, model: "native", effort: "low" })).isError).toBeFalsy();
+    await h.router.invalidate(h.record.id, {});
+    h.store.upsert({ ...h.store.get(h.record.id)!, acpSessionId: sessionId }, { source: "fixture", cause: "saved session" });
+    const start = vi.spyOn(h.router, "getOrStartRuntime").mockRejectedValue(new Error(offline));
+    const saved = () => {
+      const row = h.store.get(h.record.id)!;
+      const { model, reasoningEffort } = h.store.readConfig(row);
+      return { model, reasoningEffort, session: row.acpSessionId,
+        preset: h.mutation.readThreadPresetEntry(channel.id) };
+    };
+    return { ...h, saved, start };
+  }
+
+  it.each([
+    ["codex", { model: "other" }],
+    ["claude", { model: "other" }],
+    ["codex", { effort: "high" }],
+    ["claude", { model: "other", effort: "high" }],
+  ] as const)("keeps the saved settings and conversation: %s %j", async (agent, change) => {
+    const h = await thread(agent);
+    const before = h.saved();
+    const reply = await h.call(change);
+    expect(reply.isError).toBe(true);
+    expect(reply.content[0]?.text).toContain(offline);
+    expect(h.saved()).toEqual(before);
+  });
+
+  it("still saves the choice for a thread with no conversation yet", async () => {
+    const h = await thread("codex", "");
+    expect((await h.call({ model: "other", effort: "high" })).isError).toBe(true);
+    expect(h.saved()).toMatchObject({ model: "other", reasoningEffort: "high" });
+  });
+
+  it("does not overwrite a newer change", async () => {
+    const h = await thread("claude");
+    h.start.mockImplementationOnce(async () => {
+      expect(h.mutation.applyThreadOverlay({ threadId: channel.id, changes: { effort: "low" },
+        actor: { id: "other", name: "other" } }).ok).toBe(true);
+      throw new Error(offline);
+    });
+    expect((await h.call({ model: "other", effort: "high" })).isError).toBe(true);
+    expect(h.mutation.readThreadPresetEntry(channel.id))
+      .toMatchObject({ model: { value: "native" }, effort: { value: "low" } });
   });
 });

@@ -30,11 +30,12 @@ import {
   classifyAndAttach,
   classifyWith,
   classified,
+  httpStatusOf,
   type AdapterErrorClassification,
   type AdapterErrorKind,
   type ClassifyContext,
 } from "../error-classification.js";
-import { providerResponse } from "../session-failure.js";
+import { classifySessionFailure, providerResponse } from "../session-failure.js";
 import { CODEX_FAST_MODE } from "../fast-mode.js";
 
 /**
@@ -86,6 +87,17 @@ function matchCodexError(ctx: ClassifyContext): AdapterErrorClassification | Ada
   }
   if (/\bmodel_not_found\b/.test(haystack)) {
     return classified(agentId, "model_not_found", { details: message });
+  }
+  // A rejected request arrives labelled a retryable provider error. A more specific label still wins.
+  if ((httpStatusOf(ctx) ?? 400) === 400 && (classifySessionFailure(ctx) ?? "server_error") === "server_error") {
+    // Only this wording of the bare `detail` body: others can clear on a retry.
+    if (/"detail":\s*"[^"]*\bmodel is not supported\b/.test(message)) {
+      return classified(agentId, "model_not_found", { details: message });
+    }
+    // "Not enabled in" is retried on purpose.
+    if (/"type":\s*"invalid_request_error"/.test(message) && !/is not enabled in/i.test(message)) {
+      return classified(agentId, "invalid_request", { details: message });
+    }
   }
   return null;
 }

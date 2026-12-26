@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyCodexError, classifyClaudeError,
-  sessionFailureError, readSessionFailure, codexReplyFailure, CodexReplyGate,
+  sessionFailureError, readSessionFailure, codexReplyFailure, CodexReplyGate, CopilotReplyGate,
 } from "@seam/adapters";
+import { classifyCopilotError } from "../packages/adapters/src/profiles/copilot.js";
 
 const rollout = JSON.stringify({ type: "error", error: {
   message: "model 'gpt-6.1-sol' is not enabled in rustponsesapi", type: "invalid_request_error", param: null, code: null,
@@ -88,5 +89,73 @@ describe("observed provider failures", () => {
     expect(json.push(reply)).toBe(reply);
     expect(json.failure()).toBeUndefined();
     expect(json.flush()).toBe("");
+  });
+});
+
+describe("a rejected request is not retried (#1495)", () => {
+  const rejected = (message: string, code: string | null = null) =>
+    JSON.stringify({ error: { type: "invalid_request_error", message, code } });
+  const failed = (title: string, category?: string, actions?: string[]) =>
+    sessionFailureError(terminal(title, category, actions))!;
+
+  it.each([
+    ["API Error: 400 injected provider failure", "invalid_request"],
+    ["Prompt is too long", "context_length"],
+    ["API Error: an image in the conversation could not be processed and was removed.", "invalid_request"],
+    ["API Error: 500 Internal server error", "server_error"],
+    ["API Error: 529 Overloaded", "server_error"],
+  ])("classifies Claude's %s", (title, kind) => {
+    expect(classifyClaudeError(failed(title)).errorKind).toBe(kind);
+  });
+
+  it.each([
+    [rejected("injected provider failure"), "invalid_request"],
+    [JSON.stringify(JSON.parse(rejected("Invalid image", "invalid_image")), null, 2), "invalid_request"],
+    [`unexpected status 400 Bad Request: ${rejected("Unsupported value")}`, "invalid_request"],
+    [rejected("Too many tokens", "context_length_exceeded"), "context_length"],
+    [JSON.stringify({ detail: "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account." }), "model_not_found"],
+    [JSON.stringify({ type: "error", status: 400, error: { type: "invalid_request_error",
+      message: "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account." } }), "invalid_request"],
+    [JSON.stringify({ detail: "Bad Request" }), "server_error"],
+    [`unexpected status 503 Service Unavailable: ${JSON.stringify({ detail: "Unable to verify access. Please try again." })}`, "server_error"],
+    [rejected("model 'fixture' is not enabled in rustponsesapi"), "server_error"],
+    [`unexpected status 500 Internal Server Error: ${rejected("Broken")}`, "server_error"],
+    [JSON.stringify({ error: { type: "server_error", message: "The server had an error" } }), "server_error"],
+  ])("classifies Codex's %s", (title, kind) => {
+    expect(classifyCodexError(failed(title)).errorKind).toBe(kind);
+  });
+
+  it.each([
+    ["limit", ["retry"], "rate_limit"],
+    ["limit", [], "quota_exhausted"],
+    ["access", ["login"], "auth_required"],
+  ])("keeps the wrapper's %s %j label", (category, actions, kind) => {
+    expect(classifyClaudeError(failed("API Error: 400 refused", category, actions)).errorKind).toBe(kind);
+    expect(classifyCodexError(failed(rejected("refused"), category, actions)).errorKind).toBe(kind);
+  });
+});
+
+describe("Copilot's own error lines (#1497)", () => {
+  // As Copilot CLI 1.0.129 wrote them against a fake provider.
+  const retried = "Error: Failed to get response from the AI model; retried 5 times (total retry wait time: 15.11 seconds) Last error:";
+  it.each([
+    ["Error: 400 injected provider failure", "invalid_request"],
+    [`${retried} 429 Rate limit reached for requests`, "rate_limit"],
+    [`${retried} 500 The server had an error`, "server_error"],
+    ["Error: Authentication failed with provider at http://127.0.0.1:9/v1 (HTTP 401).", "auth_required"],
+    ["Error: The provider rejected the prompt as too long, but automatic recovery could not reduce it. Reduce context before retrying.", "context_length"],
+  ])("classifies %s", (text, kind) => {
+    const gate = new CopilotReplyGate();
+    expect(gate.push(text)).toBe("");
+    expect(classifyCopilotError(gate.failure()).errorKind).toBe(kind);
+  });
+
+  it("keeps the failure across later CLI lines and drops it when the model replies", () => {
+    const gate = new CopilotReplyGate();
+    expect(gate.push("Error: 400 injected provider failure")).toBe("");
+    expect(gate.push("Info: Operation cancelled by user")).toBe("Info: Operation cancelled by user");
+    expect(gate.failure()?.message).toBe("Error: 400 injected provider failure");
+    expect(gate.push("Carrying on.", "reply")).toBe("Error: 400 injected provider failureCarrying on.");
+    expect(gate.failure()).toBeUndefined();
   });
 });

@@ -14,7 +14,7 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.useRealTimers(); });
 const channel = { platform: "discord", id: "thread", parentId: "project" };
 const preset = (n: number): Preset => ({ id: `pre_${n}`, name: `preset-${n}`, projectRef: "project", description: null,
-  agentId: "claude", model: "sonnet", effort: "low", repoPath: "/repo", permission: "ask", toolsAllow: ["Read"], toolsExclude: null,
+  agentId: "claude", model: "sonnet", effort: "low", repoPath: "/repo", permission: "ask",
   instructions: "Original instructions", statusCardStyle: "simple", role: "worker", disableThreadPrefix: null,
   createdBy: "owner", createdUtc: "created", updatedUtc: "updated" });
 

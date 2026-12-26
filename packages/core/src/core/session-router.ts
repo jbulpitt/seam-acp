@@ -317,6 +317,8 @@ export interface ConfigResolution {
   model?: string;
   effort?: string | null;
   location?: string;
+  /** Presets about to be saved, in place of the loaded ones. */
+  presets?: { channelPresets: Map<string, ChannelPreset>; threadPresets: Map<string, ThreadPreset> };
 }
 
 /** Layout the status card should render. Always `"full"` or `"simple"`. */
@@ -623,12 +625,14 @@ export class SessionRouter {
 
   /** Read-only resolution shared by runtime spawning, config views and previews. */
   describeConfig(record: SessionRecord, selection: ConfigResolution = {}): ConfigDescription {
+    const channelPresets = selection.presets?.channelPresets ?? this.channelPresets;
+    const threadPresets = selection.presets?.threadPresets ?? this.threadPresets;
     const chan = record.parentRef
-      ? this.channelPresets.get(record.parentRef)
+      ? channelPresets.get(record.parentRef)
       : undefined;
-    const thread = selection.inherit ? undefined : this.threadPresets.get(record.channelRef);
+    const thread = selection.inherit ? undefined : threadPresets.get(record.channelRef);
     const preset = resolveChannelPreset(
-      { channelPresets: this.channelPresets, threadPresets: this.threadPresets },
+      { channelPresets, threadPresets },
       record.parentRef ?? undefined,
       selection.inherit ? undefined : record.channelRef
     );
@@ -648,7 +652,7 @@ export class SessionRouter {
           : { value: record.agentId, source: "session config" };
 
     const locationValue = selection.location ?? resolveThreadLocation(
-      { threadPresets: this.threadPresets },
+      { threadPresets },
       record.channelRef
     );
     const channelMatchesAgent = (chan?.agent?.value ?? this.defaultAgentId) === agent.value;
@@ -1098,6 +1102,28 @@ export class SessionRouter {
     await pending.applying;
   }
 
+  private savedSelectionReset(before: ConfigDescription, after: ConfigDescription): ReturnType<typeof detectSessionReset> {
+    const agentChanged = before.agent.value !== after.agent.value;
+    const modelChanged = before.model.value !== after.model.value;
+    const binding = { agentId: after.agent.value, location: after.location.value };
+    return detectSessionReset({
+      previousAgentId: before.agent.value,
+      nextAgentId: after.agent.value,
+      locationChanged: before.location.value !== after.location.value,
+      modelChanged,
+      modelApplicationMode: this.modelCatalog.model(binding, after.model.value)?.applicationMode ?? "reload",
+      fastModeChanged: fastModeNeedsFreshSession({ descriptor: this.getProfile(after.agent.value, after.location.value)?.fastMode,
+        nextFastMode: after.fastMode.value, fastModeChanged: before.fastMode.value !== after.fastMode.value,
+        modelChanged, agentChanged }),
+    });
+  }
+
+  /** Whether applying a saved change drops the thread's conversation. */
+  startsNewConversation(before: ConfigDescription, after: ConfigDescription): boolean {
+    return this.savedSelectionReset(before, after).sessionReset
+      || before.cwd.value !== after.cwd.value;
+  }
+
   /** The shared idle transition for a saved selection, including retained adoption. */
   async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false): Promise<void> {
     const after = this.describeConfig(record);
@@ -1111,15 +1137,7 @@ export class SessionRouter {
 
     const binding = { agentId: after.agent.value, location: after.location.value };
     const model = this.modelCatalog.model(binding, after.model.value);
-    const reset = detectSessionReset({
-      previousAgentId: before.agent.value,
-      nextAgentId: after.agent.value,
-      locationChanged,
-      modelChanged,
-      modelApplicationMode: model?.applicationMode ?? "reload",
-      fastModeChanged: fastModeNeedsFreshSession({ descriptor: this.getProfile(after.agent.value, after.location.value)?.fastMode,
-        nextFastMode: after.fastMode.value, fastModeChanged, modelChanged, agentChanged }),
-    });
+    const reset = this.savedSelectionReset(before, after);
     if (reset.sessionReset) {
       await this.invalidate(record.id, {
         clearAcpSession: true,

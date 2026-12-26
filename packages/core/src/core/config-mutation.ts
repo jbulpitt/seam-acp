@@ -30,7 +30,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { AGY_EXECUTABLE_LABELS, type AdapterRuntimeDescriptor } from "@seam/adapters";
-import { PresetsFileSchema, threadPresetKey } from "../config.js";
+import { PresetsFileSchema, threadPresetKey, presetMaps } from "../config.js";
 import { renderCatalogEvidenceLines } from "./catalog-evidence-render.js";
 import { uniqueBridgeId } from "./bridge-pairing.js";
 import type { Logger } from "../lib/logger.js";
@@ -309,6 +309,10 @@ export interface ConfigProposal {
   /** True when applying invalidates the runtime (model/agent/cwd/effort/Tier-C);
    *  the platform restarts the session so the change takes effect (Trap 3). */
   restartsSession: boolean;
+  /** What would be saved, to work out what applying it does. */
+  preview?: { record?: SessionRecord; presets?: ReturnType<typeof presetMaps> };
+  /** The card warns about this before Apply. */
+  startsNewConversation?: boolean;
   apply: (actor: MutationActor) => ConfigApplyResult;
 }
 
@@ -1096,6 +1100,20 @@ export class ConfigMutationService {
 
     const cfg = this.deps.store.readConfig(record);
     const nextCfg: SessionConfigState = { ...cfg };
+    // Another agent's model and level don't carry over, as with `/seam agent`.
+    const leavingAgent = nextAgentId !== record.agentId && nextAgentId !== before.agent.value;
+    if (leavingAgent) {
+      delete nextCfg.model;
+      delete nextCfg.reasoningEffort;
+      delete nextCfg.lastContextUsage;
+      if (changes.model === undefined) {
+        const next = this.deps.describeConfig({ ...record, agentId: nextAgentId,
+          configJson: this.deps.store.writeConfig(nextCfg) });
+        if (next.model.value !== before.model.value) {
+          fields.push({ label: "model", before: before.model.value, after: next.model.value });
+        }
+      }
+    }
 
     // model
     if (changes.model !== undefined) {
@@ -1119,7 +1137,9 @@ export class ConfigMutationService {
       if (m !== before.model.value) {
         fields.push({ label: "model", before: before.model.value, after: m });
       }
-      if (before.model.source === "thread preset" || before.model.source === "channel preset") {
+      // A change of agent clears the thread's own pin.
+      if ((before.model.source === "thread preset" && !(leavingAgent && before.agent.source === "session config"))
+        || before.model.source === "channel preset") {
         warnings.push(
           `model is currently pinned by the ${before.model.source} ` +
             `("${before.model.value}") — the write persists to session config but the ` +
@@ -1311,6 +1331,7 @@ export class ConfigMutationService {
       warnings: verification === "unverified"
         ? [...warnings, "Model verification: unverified; the typed id is passed unchanged to the provider."] : warnings,
       restartsSession,
+      preview: { record: { ...record, agentId: nextAgentId, repoPath: nextRepoPath, configJson: this.deps.store.writeConfig(nextCfg) } },
       apply: (actor) => {
         const updated: SessionRecord = {
           ...record,
@@ -1806,6 +1827,7 @@ export class ConfigMutationService {
         ...(verification === "unverified" ? ["Model verification: unverified; the typed id is passed unchanged to the provider."] : []),
       ],
       restartsSession: true,
+      preview: { presets: presetMaps(parsed.data) },
       apply: (actor) => {
         const persisted = this.persistPresetsCandidate({
           file,
@@ -2183,6 +2205,7 @@ export class ConfigMutationService {
       restartsSession: !fields.every((f) =>
         ["detached", "tts", "ttsVoice", "ttsPace", "ttsStyle"].includes(f.label)
       ),
+      preview: { presets: presetMaps(parsed.data) },
       // location changes pin the session to a different host (D2) — restart.
       apply: (actor) => {
         const persisted = this.persistPresetsCandidate({

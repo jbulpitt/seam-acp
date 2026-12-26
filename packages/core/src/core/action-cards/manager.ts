@@ -237,7 +237,8 @@ export class ActionCardManager {
   private proposalCard(row: ProposalCardRecord): ElicitationCardPost {
     return {
       panel: { color: 0x5865f2, title: `🧩 ${row.proposal.title}`,
-        description: row.proposal.restartsSession ? "Applying this restarts the session so the change takes effect." : undefined,
+        description: row.proposal.restartsSession ? "Applying this restarts the session so the change takes effect."
+          + (row.proposal.startsNewConversation ? "\nThis starts a new conversation." : "") : undefined,
         fields: [...row.proposal.fields.slice(0, 20).map(field => ({ name: field.label, value: `\`${field.before}\` → \`${field.after}\``.slice(0, 1024) })),
           ...(row.proposal.warnings.length ? [{ name: "⚠ Notes", value: row.proposal.warnings.join("\n").slice(0, 1024) }] : [])],
         footer: row.detail ?? `Nothing changes until you click Apply · expires at ${row.expiresUtc}.` },

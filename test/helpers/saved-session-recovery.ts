@@ -211,7 +211,8 @@ export async function savedSessionHost(options: {
     routers.push(router);
     return router;
   }
-  function makeOrchestrator(router: SessionRouter, adapterOverrides: Record<string, unknown> = {}) {
+  function makeOrchestrator(router: SessionRouter, adapterOverrides: Record<string, unknown> = {},
+    configOverrides: Record<string, unknown> = {}) {
     const adapter = { sendMessage: async (channel: unknown, text: string) => {
       notices.push({ channel, text }); return { channel, id: "fixture-message" };
     },
@@ -221,7 +222,7 @@ export async function savedSessionHost(options: {
       ...(options.recoverySleep ? { recoverySleep: options.recoverySleep } : {}),
       config: { ...visualConfig, DATA_DIR: root, REPOS_ROOT: root, TURN_TIMEOUT_SECONDS: 60, REPO_EMOJIS: new Map(),
         DISCORD_ALLOWED_USER_IDS: new Set(["fixture-user"]),
-        channelPresets: new Map(), threadPresets: new Map() } as any });
+        channelPresets: new Map(), threadPresets: new Map(), ...configOverrides } as any });
     orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => mux, onBridgeReady: () => () => {} } as any);
     return orch;
   }

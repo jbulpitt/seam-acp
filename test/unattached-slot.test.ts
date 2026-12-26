@@ -1,4 +1,6 @@
 // A restarted controller has nothing attached to the slots its predecessor left.
+import { writeFileSync } from "node:fs";
+import path from "node:path";
 import { afterAll, expect, it, vi } from "vitest";
 import { MessageFlags } from "discord.js";
 import { pino } from "pino";
@@ -9,10 +11,14 @@ import { prepareSessionExecutables } from "./helpers/saved-session-executables.j
 const executables = await prepareSessionExecutables();
 afterAll(() => executables.close());
 const THREAD = "111111111111111111";
+const REPLACEMENT = "seeded-conversation";
 
-/** A thread whose agent is running, then a new controller with nothing attached to it. */
-async function restarted(options: { busy?: boolean; offline?: boolean } = {}) {
-  const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true });
+/** A thread whose agent is running, then a new controller with nothing attached to it.
+ * `replacement` also leaves an agent running on the conversation about to replace it. */
+async function restarted(options: { busy?: boolean; offline?: boolean; replacement?: boolean;
+  metaEffort?: boolean; config?: (root: string) => Record<string, unknown> } = {}) {
+  const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true,
+    metaEffort: options.metaEffort });
   const previous = h.makeRouter();
   const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
   const slot = runtime.getSlot()!;
@@ -22,15 +28,26 @@ async function restarted(options: { busy?: boolean; offline?: boolean } = {}) {
     void original.catch(() => {});
     await vi.waitFor(async () => expect((await h.requests()).some(row => row.method === "session/prompt")).toBe(true));
   }
+  let replacement = 0;
+  if (options.replacement) {
+    const move = (acpSessionId: string) => h.store.upsert({ ...h.store.get(h.record.id)!, acpSessionId },
+      { source: "fixture", cause: "seed the replacement conversation" });
+    const seeder = h.makeRouter();
+    move(REPLACEMENT);
+    replacement = (await seeder.getOrStartRuntime(h.store.get(h.record.id)!)).getSlot()!;
+    await seeder.disposeAll();
+    move(SAVED_SESSION);
+    expect(replacement).not.toBe(slot);
+  }
   await previous.disposeAll();
   h.reconnectController(true);
   const router = h.makeRouter();
-  const orch = h.makeOrchestrator(router) as any;
+  const orch = h.makeOrchestrator(router, {}, options.config?.(h.root)) as any;
   orch.config.threadPresets.set(THREAD, { location: "fixture" });
   orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
     connectedIds: () => new Set(options.offline ? [] : ["fixture"]) });
-  const alive = async () => (await h.slots.listSlots()).health.some(row => row.slot === slot && row.alive);
-  const kills = () => h.commands.filter(row => row.type === "kill" && row.slot === slot).length;
+  const alive = async (of = slot) => (await h.slots.listSlots()).health.some(row => row.slot === of && row.alive);
+  const kills = (of = slot) => h.commands.filter(row => row.type === "kill" && row.slot === of).length;
   const command = async (name: "cmdAbort" | "cmdReset") => {
     const replies: string[] = [];
     vi.spyOn(orch, "recordFromInteraction").mockImplementation(() => h.store.get(h.record.id));
@@ -47,7 +64,8 @@ async function restarted(options: { busy?: boolean; offline?: boolean } = {}) {
     vi.restoreAllMocks();
   };
   expect(await alive()).toBe(true);
-  return { h, router, orch, slot, alive, kills, command, close };
+  if (options.replacement) expect(await alive(replacement)).toBe(true);
+  return { h, router, orch, slot, replacement, alive, kills, command, close };
 }
 
 it("a reset stops the thread's slot that nothing is attached to", async () => {
@@ -78,6 +96,47 @@ it("attaching a compacted conversation stops the slot on the one it replaces", a
     expect(outcome.attached).toBe(true);
     expect(await f.alive()).toBe(false);
     expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe("compacted-conversation");
+  } finally { await f.close(); }
+}, 35_000);
+
+/** The old conversation's agent is gone, the new one's is left alone, and the thread loads the new one. */
+async function replaced(f: Awaited<ReturnType<typeof restarted>>) {
+  expect(f.h.store.get(f.h.record.id)?.acpSessionId).toBe(REPLACEMENT);
+  expect(f.kills(f.replacement)).toBe(0);
+  expect(await f.alive(f.replacement)).toBe(true);
+  expect(await f.alive()).toBe(false);
+  const next = await f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+  expect(next.getSessionInfo()?.sessionId).toBe(REPLACEMENT);
+  expect(next.getSlot()).not.toBe(f.slot);
+}
+
+it("adopting a migrated conversation stops the agent left on the old one", async () => {
+  const presets = (root: string) => path.join(root, "presets.json");
+  // The identity a migration saves needs an effort the model has.
+  const f = await restarted({ replacement: true, metaEffort: true, config: root => {
+    writeFileSync(presets(root), JSON.stringify({ channels: {}, threads: { [THREAD]: { location: "fixture" } } }));
+    return { CHANNEL_PRESETS_FILE: presets(root) };
+  } });
+  try {
+    await f.orch.getRuntimeTransition().adoptMigratedSession(f.h.store.get(f.h.record.id)!,
+      { agent: "codex", model: "default", effort: "low", acpSessionId: REPLACEMENT }, { id: "user", name: "User" });
+    await replaced(f);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("automatic compaction stops the agent left on the conversation it replaces", async () => {
+  const f = await restarted({ replacement: true });
+  try {
+    // Reading the transcript, summarizing it and seeding the new conversation all call a model.
+    vi.spyOn(f.orch, "sessionManagerFor").mockReturnValue({ getTranscript: async () => "synthetic" });
+    vi.spyOn(f.orch, "compactionModelFor").mockReturnValue("default");
+    vi.spyOn(f.orch, "buildDefaultCompactionSeed")
+      .mockResolvedValue({ seed: "synthetic summary", keptTurns: 1, summarizedTurns: 0, pinnedCount: 0 });
+    const seed = vi.spyOn(f.orch, "seedNewSession").mockResolvedValue(REPLACEMENT);
+    await f.orch.runAgyAutoCompact(f.h.store.get(f.h.record.id)!, { platform: "discord", id: THREAD },
+      { setState: () => {}, setAction: () => {} }, async () => {}, 1000);
+    expect(seed).toHaveBeenCalledTimes(1);
+    await replaced(f);
   } finally { await f.close(); }
 }, 35_000);
 

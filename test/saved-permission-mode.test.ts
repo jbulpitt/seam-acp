@@ -193,6 +193,25 @@ it("still restores delivered bypassPermissions after reload in Auto", async () =
   expect(await t.sent()).toEqual(["load", "mode bypassPermissions", "prompt", "load", "mode bypassPermissions", "prompt"]);
 }, 60_000);
 
+it("restores legacy bypassPermissions on an Auto reload after a controller restart", async () => {
+  const t = await claudeThread();
+  await t.seamMode("bypassPermissions");
+  await t.say();
+  t.saveLegacyMode("bypassPermissions");
+  expect(t.config().modeCarried).toBeUndefined();
+
+  await t.restartController(false);
+  await t.say();
+  expect(await t.sent()).toEqual(["load", "mode bypassPermissions", "prompt", "prompt"]);
+
+  await t.stopAgent();
+  t.loadInAuto();
+  await t.say();
+  expect(await t.sent()).toEqual([
+    "load", "mode bypassPermissions", "prompt", "prompt", "load", "mode bypassPermissions", "prompt",
+  ]);
+}, 60_000);
+
 it.each(["plan", "bypassPermissions"])("records legacy %s on load without sending it", async mode => {
   const t = await claudeThread();
   t.saveLegacyMode(mode);

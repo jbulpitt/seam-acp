@@ -2381,7 +2381,7 @@ export class AgentRuntime {
       return;
     }
     const carried = this.carriedMode?.get();
-    if (carried?.legacy && carried.sessionId === this.sessionId && chosen === carried.modeId) return;
+    if (carried?.legacy && carried.sessionId === this.sessionId && chosen === carried.modeId && current !== "auto") return;
     if (chosen && chosen !== "default" && CLAUDE_MODES.has(chosen)) {
       if (current !== "auto" && current !== undefined) return;
       if (await this.trySetMode(chosen)) return;

@@ -26,7 +26,7 @@ async function host(effort: string, options: Partial<Parameters<typeof savedSess
   h.store.upsert({ ...h.record, configJson: JSON.stringify({ reasoningEffort: effort }) });
   const presets = path.join(h.root, "presets.json");
   await fs.writeFile(presets, JSON.stringify({ channels: {}, threads: { [THREAD]: { location: "fixture" } } }));
-  const cards: Array<{ footer?: string; status?: { model?: string } }> = [];
+  const cards: Array<{ title?: string; footer?: string; status?: { model?: string; state?: string } }> = [];
 
   async function boot() {
     const router = h.makeRouter();
@@ -50,11 +50,13 @@ async function host(effort: string, options: Partial<Parameters<typeof savedSess
 
   /** A typed message, to the point its turn settles; returns that turn's last card footer. */
   const typed = async (orch: any, messageId: string) => {
+    const before = cards.length;
     void orch.handleIncomingMessage({ messageId, channel: { platform: "discord", id: THREAD },
       authorId: "fixture-user", authorName: "Fixture", authorIsBot: false, text: `continue ${messageId}` });
     await expect.poll(() => h.store.turnAttempts.get(`inbound-${messageId}`)?.state, { timeout: 20_000 })
       .toBe("completed");
-    await expect.poll(() => cards.at(-1)?.footer, { timeout: 10_000 }).toBeDefined();
+    // The turn settles before its card does.
+    await expect.poll(() => cards.slice(before).at(-1)?.title, { timeout: 10_000 }).toMatch(/Done/);
     return cards.at(-1)!.footer!;
   };
   const refusalNotices = () => h.notices.map(n => n.text).filter(text => text.includes("Could not apply the saved effort"));

@@ -1261,6 +1261,7 @@ export class ConfigMutationService {
         const m = changes.mode.trim();
         if (!m) return { ok: false, error: "`mode` must be a non-empty string." };
         nextCfg.mode = m;
+        if (m !== cfg.mode && cfg.modeCarried) nextCfg.modeCarried = { ...cfg.modeCarried, modeId: "" };
         if (m !== cfg.mode) fields.push({ label: "mode", before, after: m });
       }
     }
@@ -1319,7 +1320,6 @@ export class ConfigMutationService {
       changes.agent !== undefined ||
       changes.model !== undefined ||
       changes.cwd !== undefined ||
-      changes.mode !== undefined ||
       (changes.effort !== undefined && "reasoningEffort" in nextCfg) ||
       changes.effort === null;
 

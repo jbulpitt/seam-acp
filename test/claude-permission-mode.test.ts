@@ -109,7 +109,7 @@ describe("Claude sessions run in Manual mode", () => {
     await runtime.newSession({ cwd: "/workspace" });
     await expect(runtime.prompt("hello")).resolves.toMatchObject({ stopReason: "end_turn" });
     expect(connection.prompt).toHaveBeenCalledTimes(1);
-    expect(logged).toContainEqual(expect.objectContaining({ msg: "Claude session mode could not be set",
+    expect(logged).toContainEqual(expect.objectContaining({ msg: "session mode could not be set",
       err: expect.objectContaining({ message: "Mode default is not available in this session" }) }));
   });
 

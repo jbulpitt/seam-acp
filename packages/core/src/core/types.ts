@@ -38,6 +38,8 @@ export interface SessionConfigState {
   model?: string;
   /** ACP mode id (e.g. agent / plan / autopilot URI). */
   mode?: string;
+  /** The mode pick a prompt last carried, so it is not sent over the agent's own changes. */
+  modeCarried?: { sessionId: string; modeId: string };
   /** Runtime-advertised Codex modes survive controller adoption. */
   codexModes?: { sessionId: string; availableModes: ReadonlyArray<{ id: string; name: string }>; currentModeId?: string };
   /** Slash command names the agent advertised; an adopted session is not told again. */

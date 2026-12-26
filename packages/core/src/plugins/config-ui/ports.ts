@@ -42,7 +42,7 @@ export interface ConfigUiPorts {
   saveEditor(draft: ThreadConfigDraft, actor: MutationActor): ReturnType<ConfigApplyPlan["saveEditor"]>;
   prepareSet(channel: ChannelRef, request: ConfigSetRequest): ReturnType<ConfigApplyPlan["prepareConfigSet"]>;
   applySet(channel: ChannelRef, request: ConfigSetRequest, prepared: PreparedConfigSet, actor: { id: string; name: string }, options: { retireRuntime: boolean; applyName: boolean }): Promise<
-    { ok: true; effective: ConfigDescription; restartRequested: boolean; pending?: boolean; hiddenNote?: string } | { ok: false; message: string; rollbackError: string }>;
+    { ok: true; effective: ConfigDescription; restartRequested: boolean; pending?: boolean; offlineNote?: string; hiddenNote?: string } | { ok: false; message: string; rollbackError: string }>;
   prepareChannelSet: ConfigApplyPlan["prepareChannelSet"];
   applyChannelSet: ConfigApplyPlan["applyChannelSet"];
   overrideCounts(channelId: string, fields?: readonly ConfigDefaultField[]): OverrideCounts;

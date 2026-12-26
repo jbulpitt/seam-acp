@@ -61,7 +61,7 @@ export async function saveConfigEditorCard(draft: ThreadConfigDraft, evt: Compon
               "discarded — run `/seam config reset` before the next turn.",
           }
         : saved.selectionPending
-          ? { ...savedPanel, footer: "Saved; applies when the current reply finishes." }
+          ? { ...savedPanel, footer: saved.offlineNote ?? "Saved; applies when the current reply finishes." }
           : savedPanel
     );
   }

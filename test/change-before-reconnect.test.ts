@@ -1,0 +1,300 @@
+/** A change saved after a restart, before the host of a running turn is back (#1518). */
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { MessageFlags } from "discord.js";
+import { pino } from "pino";
+import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
+import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
+import { CONFIG_SET_FIELD_NAMES, type ConfigSetRequest } from "../packages/core/src/core/config-apply-plan.js";
+import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
+import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
+import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
+
+const THREAD = "111111111111111111";
+let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
+beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
+afterAll(async () => { await executables?.close(); });
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const close of cleanups.splice(0).reverse()) await close();
+});
+
+/** A turn runs on a real sessiond slot, then the controller restarts. `other` is a healthy second host. */
+async function restartedBeforeItsBridge(work: "message" | "handoff" = "message") {
+  const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true,
+    finalText: "HELD-REPLY", models: ["new"], otherAgent: true });
+  cleanups.push(() => h.close());
+  cleanups.push(() => h.releasePrompt());
+  const other = await savedSessionHost({ ...executables, promptGate: true, finalText: "MOVED-REPLY", otherAgent: true });
+  cleanups.push(() => other.close());
+  // The fixture agent finishes a turn only once its gate is open.
+  await other.releasePrompt();
+  // Both controllers run in this process; the first must count as exited.
+  simulateRetiredOwnerProcess();
+  const presets = path.join(h.root, "presets.json");
+  writeFileSync(presets, JSON.stringify({ channels: {}, threads: { [THREAD]: { location: "fixture" } } }));
+
+  const posted: string[] = [];
+  let card: any;
+  let footer = "";
+  const post = async (channel: unknown, content: unknown) => {
+    posted.push(typeof content === "string" ? content : JSON.stringify(content));
+    return { channel, id: `posted-${posted.length}` };
+  };
+  let connected = true;
+  const ready = new Set<(location: string) => void>();
+  const up = (location: string) => location === "other" || connected;
+  const hub = { isBridgeReady: up, muxFor: (location: string) => location === "other" ? other.mux : connected ? h.mux : undefined,
+    connectedIds: () => new Set(["other", ...(connected ? ["fixture"] : [])]), slotHealthFor: () => [], markSessionBridge: () => {},
+    get: (location: string) => ({ host: { workspaceRoot: location === "other" ? other.root : h.root } }),
+    listWorkspaces: async () => [], hostExec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+    onBridgeReady: (listener: (location: string) => void) => { ready.add(listener); return () => ready.delete(listener); } };
+
+  /** One controller lifetime. */
+  async function boot() {
+    const router = h.makeRouter();
+    for (const wiring of [(router as any).seamMcp, (router as any).executionBridge]) {
+      wiring.muxForLocation = (location: string) => location === "other" ? other.mux : h.mux;
+    }
+    const orch = h.makeOrchestrator(router, {
+      sendMessage: post, sendPanel: post,
+      editMessage: async (ref: unknown, content: unknown) => { await post(ref, content); },
+      findMessageByNonce: async () => ({ status: "absent" }),
+      sendElicitationCard: async (channel: unknown, value: unknown) => { card = value; return { channel, id: "proposal-card" }; },
+      editElicitationCard: async (_ref: unknown, value: any) => { footer = value.panel.footer; },
+    }, { CHANNEL_PRESETS_FILE: presets, SEAM_TURN_RESUME_ENABLED: true,
+      SEAM_CONFIG_MUTATION_TIER_C_ENABLED: true }) as any;
+    // Production gives the router and the orchestrator one preset map.
+    orch.config.threadPresets = (router as any).threadPresets;
+    orch.setBridgeHub(hub);
+    await orch.loadPlugins();
+    const watcher = createRuntimeDispatchWatcher({ attempts: h.store.turnAttempts, dataDir: h.root,
+      logger: pino({ level: "silent" }) as any, resumeEnabled: true, pollMs: 100, runtime: orch as any });
+    orch.setDispatchWatcher(watcher);
+    cleanups.push(() => watcher.stop());
+    cleanups.push(() => orch.actionCards.detach());
+    watcher.start();
+    return { router, orch, watcher };
+  }
+
+  const message = (messageId: string, text: string) => ({ messageId,
+    channel: { platform: "discord", id: THREAD }, authorId: "fixture-user", authorName: "Fixture",
+    authorIsBot: false, text });
+  const requests = () => h.requests().catch(() => [] as any[]);
+  const prompted = async () => (await requests()).filter(row => row.method === "session/prompt");
+
+  const first = await boot();
+  const handoff = (id: string, prompt: string) => enqueueDispatchSpec(h.root, { id, target: THREAD, prompt,
+    session: "live", kind: "handoff", reportBack: false, stream: true, createdUtc: new Date().toISOString() },
+    h.store.turnAttempts);
+  if (work === "handoff") await handoff("1518-handoff", "ORIGINAL-WORK");
+  else void first.orch.submitUserMessage(message("1518-running", "ORIGINAL-WORK")).catch(() => {});
+  await vi.waitFor(async () => expect(await prompted()).toHaveLength(1), { timeout: 30_000 });
+  const attemptId = work === "handoff" ? "1518-handoff" : "inbound-1518-running";
+  await vi.waitFor(() => expect(h.store.turnAttempts.get(attemptId)?.remoteRecovery).toBeTruthy());
+  const slot = first.router.getRuntime(h.record.id)!.getSlot()!;
+
+  // As `index.ts` does on SIGTERM. The next controller starts before the bridge has dialled it.
+  first.watcher.stop();
+  first.orch.suspendForRestart();
+  await first.router.disposeAll();
+  // A real restart ends the process, so nothing it registered hears what follows.
+  (h.store.turnAttempts as any).settledListeners.clear();
+  expect(h.store.turnAttempts.get(attemptId)).toMatchObject({ state: "suspended", remoteRecovery: { slot } });
+  connected = false;
+  h.reconnectController(true);
+  h.disconnectBridge();
+  const next = await boot();
+  await next.orch.recoverInterruptedTurns();
+  cleanups.push(() => next.router.disposeAll());
+
+  const connect = () => {
+    h.reconnectController();
+    connected = true;
+    for (const listener of [...ready]) listener("fixture");
+  };
+  const alive = async () => (await h.slots.listSlots()).health.some(row => row.slot === slot && row.alive);
+  const record = () => h.store.get(h.record.id)!;
+  const completed = (id: string) => vi.waitFor(() => expect(h.store.turnAttempts.get(id)?.state).toBe("completed"),
+    { timeout: 30_000 });
+  /** What the healthy host's agent was asked. */
+  const onOther = async () => (await other.requests().catch(() => [] as any[]))
+    .filter(row => row.method === "session/prompt")
+    .map(row => row.params.prompt.map((part: any) => part.text).join("") as string);
+  /** The agent proposes, and a person clicks Apply. */
+  const approve = async (change: Record<string, unknown>) => {
+    expect(await next.orch.proposeConfig(record(), change)).toMatchObject({ ok: true });
+    await next.orch.actionCards.handleProposal({ customId: card.buttons[0].customId, messageId: "proposal-card",
+      channel: { platform: "discord", id: THREAD }, userId: "fixture-user", userName: "Fixture", kind: "button",
+      replyEphemeral: async () => {}, followUpEphemeral: async () => {}, deferUpdate: async () => {} });
+  };
+  return { approve, get footer() { return footer; }, h, other, ...next, attemptId, slot, posted, message, prompted, connect, alive, record, handoff, completed, onOther };
+}
+
+type Restarted = Awaited<ReturnType<typeof restartedBeforeItsBridge>>;
+const actor = { id: "fixture-user", name: "Fixture" };
+const channel = { platform: "discord", id: THREAD };
+
+/** The ways a person or an agent saves these two changes. */
+const paths = {
+  "configure_thread": (t: Restarted, change: Change) =>
+    t.orch.getRuntimeTransition().configure(t.record(), t.record(), change),
+  "the slash command": (t: Restarted, change: Change) => t.orch.getRuntimeTransition()[change.agent
+    ? "applyAgentChange" : "applyModelChange"](channel, t.record(), change.agent ?? change.model, actor, async () => {}),
+  "config set": async (t: Restarted, change: Change) => {
+    const request = { json: null, rebuild: false,
+      values: { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(key => [key, null])), ...change },
+      supplied: CONFIG_SET_FIELD_NAMES.filter(key => change[key as keyof Change] != null) } as ConfigSetRequest;
+    const plan = t.orch.getConfigApplyPlan();
+    const prepared = await plan.prepareConfigSet(t.record(), channel, request);
+    if (!prepared.ok) throw new Error(prepared.message);
+    return plan.applyPreparedConfigSet(t.record(), channel, request, prepared.prepared, actor,
+      { retireRuntime: true, applyName: false });
+  },
+};
+type Change = { model?: string; agent?: string };
+const changes: Array<{ name: string; change: Change; runs: Record<string, string> }> = [
+  { name: "a Codex model", change: { model: "new" }, runs: { agentId: "codex", model: "new" } },
+  { name: "an agent switch", change: { agent: "claude" }, runs: { agentId: "claude" } },
+];
+const cases = changes.flatMap(row => [
+  ...Object.keys(paths).map(via => ({ ...row, via: via as keyof typeof paths, back: false })),
+  { ...row, via: "configure_thread" as const, back: true },
+]);
+
+it.each(cases)("$name through $via leaves the running reply to finish (host back first: $back)",
+  async ({ change, runs, via, back }) => {
+    const t = await restartedBeforeItsBridge();
+    if (back) {
+      t.connect();
+      await vi.waitFor(() => expect(t.router.getRuntime(t.h.record.id)?.busy).toBe(true), { timeout: 15_000 });
+    }
+    const saved = await paths[via](t, change);
+    expect(saved).toMatchObject({ ok: true });
+    // Away, the person is told which host and how to move on.
+    const waits = "Saved. `fixture` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.";
+    if (back) expect(JSON.stringify([saved, t.posted])).not.toContain("is offline");
+    else expect(JSON.stringify([saved, t.posted])).toContain(waits);
+    // Still waiting on the running turn, on its own conversation.
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("suspended");
+    expect(t.record().acpSessionId).toBe(SAVED_SESSION);
+    expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(true);
+
+    if (!back) t.connect();
+    await t.h.releasePrompt();
+    await vi.waitFor(() => expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("completed"),
+      { timeout: 15_000 });
+    await vi.waitFor(() => expect(t.posted.join("\n")).toContain("HELD-REPLY"), { timeout: 5_000 });
+
+    // The change applies to the next message: a fresh conversation, on what was saved.
+    await t.orch.submitUserMessage(t.message("1518-next", "NEXT-WORK"));
+    await vi.waitFor(() => expect(t.h.store.turnAttempts.get("inbound-1518-next")?.state).toBe("completed"),
+      { timeout: 15_000 });
+    const next = (await t.prompted()).at(-1)!;
+    expect(next.params.prompt.map((part: any) => part.text).join("")).toContain("NEXT-WORK");
+    expect(next.params.sessionId).not.toBe(SAVED_SESSION);
+    expect(t.h.commands.findLast(row => row.method === "spawn")!.params).toMatchObject(runs);
+  }, 60_000);
+
+// A host may never come back, so the person's own stop must still end the wait.
+it.each(["cmdAbort", "cmdReset"] as const)("%s ends the wait when the host has not come back", async name => {
+  const t = await restartedBeforeItsBridge();
+  expect(await paths.configure_thread(t, { agent: "claude" })).toMatchObject({ ok: true, resetPending: true });
+  const replies: string[] = [];
+  const reply = async (message: { content: string }) => { replies.push(message.content); };
+  vi.spyOn(t.orch, "recordFromInteraction").mockImplementation(() => t.record());
+  await t.orch[name]({ deferred: true, replied: false, ephemeral: true, flags: MessageFlags.Ephemeral,
+    editReply: reply, followUp: reply });
+  if (name === "cmdAbort") expect(replies.join()).toContain("A waiting change applies once the old agent finishes.");
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+
+  t.connect();
+  await t.h.releasePrompt();
+  // An abort cannot reach an absent host, so let the agent it left behind finish.
+  await vi.waitFor(async () => expect((await t.h.slots.listSlots()).health
+    .find(row => row.slot === t.slot && row.alive)?.recovery?.phase).toBe("succeeded"), { timeout: 10_000 });
+  await t.orch.submitUserMessage(t.message("1518-next", "NEXT-WORK"));
+  await vi.waitFor(() => expect(t.h.store.turnAttempts.get("inbound-1518-next")?.state).toBe("completed"),
+    { timeout: 15_000 });
+  expect(t.h.commands.findLast(row => row.method === "spawn")!.params).toMatchObject({ agentId: "claude" });
+}, 60_000);
+
+/** The ways a thread is moved to another host. */
+const moves = {
+  "configure_thread": (t: Restarted) => t.orch.getRuntimeTransition().configure(t.record(), t.record(), { agent: "codex@other" }),
+  "the slash command": (t: Restarted) => t.orch.getRuntimeTransition()
+    .applyAgentChange(channel, t.record(), "codex@other", actor, async () => {}),
+  "config set": (t: Restarted) => paths["config set"](t, { agent: "codex@other" }),
+  "a proposal card": async (t: Restarted) => {
+    await t.approve({ threadPreset: { location: "other" } });
+    return { ok: true };
+  },
+  "an agent switch to the other host": (t: Restarted) =>
+    t.orch.getRuntimeTransition().configure(t.record(), t.record(), { agent: "claude@other" }),
+};
+const movedNotice = "Moved to `other`. The reply still running on `fixture` won't be posted.";
+
+it.each(Object.keys(moves) as Array<keyof typeof moves>)(
+  "moving off a host that never returns through %s applies at once", async via => {
+    const t = await restartedBeforeItsBridge();
+    expect(await moves[via](t)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(t.posted).toContain(movedNotice), { timeout: 10_000 });
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+
+    await t.orch.submitUserMessage(t.message("1518-next", "NEXT-WORK"));
+    await t.completed("inbound-1518-next");
+    expect((await t.onOther()).join()).toContain("NEXT-WORK");
+    expect(t.posted.join("\n")).not.toContain("is offline");
+
+    // The old host coming back posts nothing from the turn left there.
+    t.connect();
+    await t.h.releasePrompt();
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    expect(t.posted.join("\n")).not.toContain("HELD-REPLY");
+    expect(t.posted.filter(text => text === movedNotice)).toHaveLength(1);
+  }, 60_000);
+
+it("a proposal card on the same host says the host is offline, and waits", async () => {
+  const t = await restartedBeforeItsBridge();
+  await t.approve({ session: { model: "new" } });
+  const waits = "Saved. `fixture` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.";
+  expect(t.footer).toBe(`✅ ${waits}`);
+  expect(t.posted).not.toContain(`✅ ${waits}`);
+  expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("suspended");
+}, 60_000);
+
+it.each([
+  { work: "handoff" as const, queue: false, via: "configure_thread" as const },
+  { work: "message" as const, queue: true, via: "configure_thread" as const },
+  { work: "handoff" as const, queue: true, via: "configure_thread" as const },
+  { work: "handoff" as const, queue: false, via: "a proposal card" as const },
+])("work waiting behind a lost $work runs after a move by $via (queue mode: $queue)", async ({ work, queue, via }) => {
+  const t = await restartedBeforeItsBridge(work);
+  if (queue) t.orch.setMessagesWhileBusy(channel, "queue");
+  const waiting = t.orch.submitUserMessage(t.message("1518-waiting", "WAITING-WORK"));
+  // Long enough to have run, if nothing held it.
+  await new Promise(resolve => setTimeout(resolve, 1_000));
+  expect(await t.onOther()).toEqual([]);
+
+  expect(await moves[via](t)).toMatchObject({ ok: true });
+  await waiting;
+  await vi.waitFor(async () => expect((await t.onOther()).join()).toContain("WAITING-WORK"), { timeout: 30_000 });
+
+  // And work sent afterwards.
+  await t.handoff("1518-later-handoff", "LATER-HANDOFF");
+  await t.completed("1518-later-handoff");
+  const now = new Date().toISOString();
+  t.h.store.upsertScheduled({ id: "1518-schedule", platform: "discord", channelRef: THREAD, parentRef: null,
+    name: "Later", promptText: "SCHEDULED-WORK", cron: "* * * * *", timezone: "UTC", model: null, cwd: null,
+    targetChannel: THREAD, outputType: "card", sessionMode: "live", catchupSeconds: 0, enabled: true,
+    legacyAttachmentCount: 0, createdBy: "fixture", createdUtc: now, updatedUtc: now, lastRunUtc: null,
+    lastStatus: null, nextRunUtc: null, pinnedSessionId: null });
+  await t.orch.runScheduledPrompt("1518-schedule");
+  await vi.waitFor(async () => expect((await t.onOther()).join()).toContain("SCHEDULED-WORK"), { timeout: 30_000 });
+  expect((await t.onOther()).join()).toContain("LATER-HANDOFF");
+  // Nothing went to the lost host.
+  expect(await t.prompted()).toHaveLength(1);
+}, 90_000);

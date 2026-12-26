@@ -76,12 +76,13 @@ async function running() {
   const slot = controller.router.getRuntime(h.record.id)!.getSlot()!;
 
   /** As `index.ts` does on SIGTERM, then the next controller re-attaches the turn. */
-  const restart = async () => {
+  const restart = async ({ reattach = true } = {}) => {
     controller.orch.suspendForRestart();
     await controller.router.disposeAll();
     h.reconnectController(true);
     controller = await boot();
     cleanups.push(() => controller.router.disposeAll());
+    if (!reattach) return;
     await controller.orch.recoverInterruptedTurns();
     await vi.waitFor(() => expect(controller.router.getRuntime(h.record.id)?.busy).toBe(true), { timeout: 15_000 });
   };
@@ -179,4 +180,13 @@ it.each([
   expect((await t.h.requests()).filter(row => row.pid === next.pid && row.method === "session/load")).toEqual([]);
   expect(t.h.commands.findLast(row => row.method === "spawn")!.params)
     .toMatchObject(name === "agent" ? { agentId: "claude" } : { cwd: t.otherFolder });
+}, 60_000);
+
+it("approved before the running turn is re-attached, the message says it waits", async () => {
+  const t = await running();
+  await t.restart({ reattach: false });
+  await t.approve({ session: { model: "new" } });
+  expect(t.posted).toContain("✅ Saved. The change starts after the current reply.");
+  expect(t.posted.join("\n")).not.toContain("Applied.");
+  expect({ kills: t.kills(), alive: await t.alive() }).toEqual({ kills: 0, alive: true });
 }, 60_000);

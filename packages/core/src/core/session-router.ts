@@ -1,5 +1,5 @@
 import path from "node:path";
-import { detectSessionReset, keepsConversationAcrossProcesses } from "./config-mutation.js";
+import { detectSessionReset } from "./config-mutation.js";
 import { fastModeNeedsFreshSession } from "./fast-mode.js";
 import { AgentRuntime, type SavedSettings, type BetweenTurnsOutput, type BridgeHealthSource } from "../agents/agent-runtime.js";
 import {
@@ -1121,12 +1121,7 @@ export class SessionRouter {
   /** Whether applying a saved change drops the thread's conversation. */
   startsNewConversation(before: ConfigDescription, after: ConfigDescription): boolean {
     return this.savedSelectionReset(before, after).sessionReset
-      // As `invalidate`: an AGY conversation outlives its process.
-      || (before.cwd.value !== after.cwd.value && !this.keepsConversation(after.agent.value, after.location.value));
-  }
-
-  private keepsConversation(agentId: string, location: string): boolean {
-    return keepsConversationAcrossProcesses(agentId, this.getProfile(agentId, location)?.harness);
+      || before.cwd.value !== after.cwd.value;
   }
 
   /** The shared idle transition for a saved selection, including retained adoption. */
@@ -1264,7 +1259,7 @@ export class SessionRouter {
       if (record?.acpSessionId) {
         // Native AGY keeps its durable cascade key across fresh process spawns.
         // Invalidation leaves it available for the next turn.
-        if (this.keepsConversation(record.agentId, this.describeConfig(record).location.value)) {
+        if (record.agentId === "agy" || this.getProfile(record.agentId, this.describeConfig(record).location.value)?.harness === "agy") {
           this.logger.info(
             { sessionId },
             "preserving agy acp/cascade id across invalidate (durable across agy -p spawns)"

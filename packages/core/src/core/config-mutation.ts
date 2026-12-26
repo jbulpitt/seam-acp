@@ -268,11 +268,6 @@ export interface SessionResetDecision {
   resetReason?: "agent-switch" | "location-switch" | "model-switch" | "fast-mode-switch";
 }
 
-/** Native AGY keeps its conversation key across fresh process spawns. */
-export function keepsConversationAcrossProcesses(agentId: string, harness: string | undefined): boolean {
-  return agentId === "agy" || harness === "agy";
-}
-
 /** Backend reset semantics for cross-thread session control (#129). */
 export function detectSessionReset(input: {
   previousAgentId: string;
@@ -1142,7 +1137,9 @@ export class ConfigMutationService {
       if (m !== before.model.value) {
         fields.push({ label: "model", before: before.model.value, after: m });
       }
-      if (before.model.source === "thread preset" || before.model.source === "channel preset") {
+      // A change of agent clears the thread's own pin.
+      if ((before.model.source === "thread preset" && !(leavingAgent && before.agent.source === "session config"))
+        || before.model.source === "channel preset") {
         warnings.push(
           `model is currently pinned by the ${before.model.source} ` +
             `("${before.model.value}") — the write persists to session config but the ` +

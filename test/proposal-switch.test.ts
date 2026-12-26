@@ -1,5 +1,5 @@
 /** A config proposal that starts a new conversation (#1527). */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
@@ -77,7 +77,15 @@ async function idleThread({ inheritsFolder = false } = {}) {
       prompted: sent.filter(row => row.method === "session/prompt").map(row => row.params.sessionId),
       spawn: h.commands.findLast(row => row.method === "spawn")!.params };
   };
-  return { h, posted, record, approveThenSay, otherFolder };
+  /** A model set as `/seam model` or `configure_thread` set it, and an effort: both pin the thread. */
+  const pin = async () => {
+    expect(await orch.getRuntimeTransition().configure(record(), record(), { model: "other" })).toMatchObject({ ok: true });
+    expect(orch.getConfigApplyPlan().applyThreadOverlay({ threadId: THREAD, changes: { effort: "high" },
+      actor: { id: null, name: "fixture" } })).toMatchObject({ ok: true });
+    await say("pinned-message");
+  };
+  const pins = () => JSON.parse(readFileSync(presets, "utf8")).threads[THREAD];
+  return { h, posted, record, approveThenSay, otherFolder, pin, pins };
 }
 
 const fresh = { warned: true, loaded: [], opened: 1, prompted: ["replacement-conversation"] };
@@ -113,4 +121,31 @@ it("a change that keeps the conversation still loads it", async () => {
   const sent = await t.approveThenSay({ session: { role: "proof", mode: "agent" } });
   expect(sent).toMatchObject({ warned: false, loaded: [SAVED_SESSION], opened: 0, prompted: [SAVED_SESSION] });
   expect(t.posted.join("\n")).not.toContain(said);
+}, 60_000);
+
+it.each(["session", "threadPreset"])("a pinned model and effort stay behind on an agent change (%s)", async tier => {
+  const t = await idleThread();
+  await t.pin();
+  const sent = await t.approveThenSay({ [tier]: { agent: "claude" } });
+  expect(sent).toMatchObject(fresh);
+  expect(sent.spawn).toMatchObject({ agentId: "claude", model: "default" });
+  expect(sent.spawn.effort).not.toBe("high");
+  expect(t.pins()).not.toHaveProperty("model");
+  expect(t.pins()).not.toHaveProperty("effort");
+  expect(t.posted.join("\n")).not.toContain("model other (from thread preset), agent claude");
+}, 60_000);
+
+it.each(["session", "threadPreset"])("a model the card names wins over the pin (%s)", async tier => {
+  const t = await idleThread();
+  await t.pin();
+  const sent = await t.approveThenSay({ [tier]: { agent: "claude", model: "new" } });
+  expect(sent.spawn).toMatchObject({ agentId: "claude", model: "new" });
+  expect(sent.spawn.effort).not.toBe("high");
+}, 60_000);
+
+it("a pinned model stays on a change that keeps the agent", async () => {
+  const t = await idleThread();
+  await t.pin();
+  await t.approveThenSay({ session: { mode: "agent" } });
+  expect(t.pins()).toMatchObject({ model: { value: "other" }, effort: { value: "high" } });
 }, 60_000);

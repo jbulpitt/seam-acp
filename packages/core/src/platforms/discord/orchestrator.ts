@@ -1361,7 +1361,9 @@ export class Orchestrator {
         if (row.detail === changeWaits) return;
         const fresh = record?.acpSessionId && !this.store.get(row.sessionId)?.acpSessionId
           ? " The next message starts a fresh conversation." : "";
-        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}${fresh}`);
+        // Approved before the running turn was re-attached: the card already reads as applied.
+        const waiting = row.proposal.restartsSession && this.router.hasPendingRuntimeTransition(row.sessionId);
+        await this.adapter.sendMessage(row.channel, waiting ? changeWaits : `✅ ${row.detail}${fresh}`);
       },
     });
     this.store.turnAttempts.onSettled(id => {

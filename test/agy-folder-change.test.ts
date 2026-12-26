@@ -80,6 +80,8 @@ it.each(["agy", "agy-work"].flatMap(agent => ["save", "restart"].map(how => ({ a
     const before = router.describeConfig(f.store.get(ID)!);
     if (how === "restart") await router.disposeAll();
     f.store.upsert({ ...f.store.get(ID)!, repoPath: moved });
+    // What a proposal card warns about before Apply.
+    expect(router.startsNewConversation(before, router.describeConfig(f.store.get(ID)!))).toBe(true);
     if (how === "restart") router = f.makeRouter();
     else await router.applySavedRuntimeSelection(f.store.get(ID)!, before);
     // The id is still saved, as AGY keeps it; only loading it shows the folder is wrong.

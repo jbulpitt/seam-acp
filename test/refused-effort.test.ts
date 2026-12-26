@@ -62,7 +62,24 @@ async function host(effort: string, options: Partial<Parameters<typeof savedSess
   const refuseEffort = (code?: number) => fs.writeFile(refusing, ["reasoning_effort", code].filter(Boolean).join(" "));
   const acceptEffort = () => fs.rm(refusing);
   const refuseModel = () => fs.writeFile(refusing, "model");
-  return { h, boot, typed, cards, refusalNotices, refuseEffort, refuseModel, acceptEffort };
+  /** The controller restarts while the agent's process carries on. */
+  async function restart(running: Awaited<ReturnType<typeof boot>>, whileAway?: () => Promise<unknown>) {
+    h.disconnectBridge();
+    const saving = whileAway?.();
+    if (saving) await new Promise(resolve => setTimeout(resolve, 500));
+    running.stop();
+    await running.router.disposeAll();
+    await saving;
+    h.reconnectController(true);
+  }
+  return { h, boot, restart, typed, cards, refusalNotices, refuseEffort, refuseModel, acceptEffort };
+}
+
+/** What a run on its own process additionally asks of the bridge hub. */
+function spawningHub(orch: any, t: Awaited<ReturnType<typeof host>>) {
+  orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => t.h.mux, onBridgeReady: () => () => {},
+    markSessionBridge: () => {}, get: () => ({ mux: t.h.mux, host: { workspaceRoot: t.h.root } }),
+    mcpServersForBridgeSpawn: () => null, defaultCwdForLocation: () => t.h.root, rpc: async () => ({}) } as any);
 }
 
 /** `/seam config set effort:` as the slash command applies it. */
@@ -84,15 +101,9 @@ it("runs messages after a restart when the agent refuses the effort saved while 
   const t = await host("low");
   const first = await t.boot();
   await t.typed(first.orch, "one");
-  t.h.disconnectBridge();
-  const saving = setEffort(t, first.orch, "high").catch(() => {});
-  await new Promise(resolve => setTimeout(resolve, 500));
-  first.stop();
-  await first.router.disposeAll();
-  await saving;
-  t.h.reconnectController(true);
+  await t.restart(first, () => setEffort(t, first.orch, "high").catch(() => {}));
   await t.refuseEffort();
-  const second = await t.boot();
+  let second = await t.boot();
 
   const footer = await t.typed(second.orch, "two");
   expect(t.refusalNotices()).toEqual([
@@ -102,6 +113,12 @@ it("runs messages after a restart when the agent refuses the effort saved while 
   expect(footer).not.toContain("high effort");
 
   expect(await t.typed(second.orch, "three")).toContain("low effort");
+  expect(t.refusalNotices()).toHaveLength(1);
+
+  // Another restart, the same process: it is still on `low`.
+  await t.restart(second);
+  second = await t.boot();
+  expect(await t.typed(second.orch, "again")).toContain("low effort");
   expect(t.refusalNotices()).toHaveLength(1);
 
   // A new agent process refuses it again, silently. It is on its own default.
@@ -165,13 +182,26 @@ it("fails a fresh session asked for by a person when its agent refuses the saved
     .rejects.toThrow("fixture rejected option");
 }, 60_000);
 
-it("counts only invalid params as a refusal", async () => {
+it("counts Codex's and Copilot's refusal codes, and not session-not-found", async () => {
   const t = await host("low");
   const { router, orch } = await t.boot();
   await t.typed(orch, "one");
+  const apply = () => router.getRuntime(t.h.record.id)!.applyEffort("reasoning_effort", "high");
+  await t.refuseEffort(-32603);
+  await expect(apply()).resolves.toBeUndefined();
   await t.refuseEffort(-32002);
-  await expect(router.getRuntime(t.h.record.id)!.applyEffort("reasoning_effort", "high"))
-    .rejects.toMatchObject({ code: -32002 });
+  await expect(apply()).rejects.toMatchObject({ code: -32002 });
+}, 60_000);
+
+it("fails a run on its own process with the agent's reason, as schedules, ingest and pipeline stages are", async () => {
+  const t = await host("high");
+  await t.refuseEffort();
+  const { router, orch } = await t.boot();
+  spawningHub(orch, t);
+  const result = await (orch as any).injectTurn(t.h.store.get(t.h.record.id)!, "continue on its own", {
+    session: "isolated", profile: router.getProfile("codex"), cwd: t.h.root, location: "fixture", effort: "high" });
+  expect(result.error).toContain("fixture rejected option");
+  expect((await t.h.requests()).filter(row => row.method === "session/prompt")).toEqual([]);
 }, 60_000);
 
 it("says a refusal again after the default, and for another model", async () => {
@@ -194,38 +224,48 @@ it("says a refusal again after the default, and for another model", async () => 
   expect(t.refusalNotices()).toHaveLength(3);
 }, 90_000);
 
-it("runs the first message after a restart when the re-attached agent refuses the saved model", async () => {
+it("runs on the model and effort the re-attached agent has when it refuses the saved model", async () => {
   // Copilot switches model on the running process. Every prompt ends at once, its `/context` probe too.
-  const t = await host("default", { agentId: "copilot", promptChunks: [{ text: "ok", messageId: "reply" }] });
+  const t = await host("low", { agentId: "copilot", promptChunks: [{ text: "ok", messageId: "reply" }] });
   const first = await t.boot();
   await t.typed(first.orch, "one");
-  t.h.disconnectBridge();
-  const request = { json: null, rebuild: false,
-    values: { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(key => [key, null])), model: "other" },
-    supplied: ["model"] } as unknown as ConfigSetRequest;
-  const channel = { platform: "discord", id: THREAD };
-  const plan = first.orch.getConfigApplyPlan();
-  const record = t.h.store.get(t.h.record.id)!;
-  const prepared = await plan.prepareConfigSet(record, channel, request);
-  if (!prepared.ok) throw new Error(prepared.message);
-  const saving = plan.applyPreparedConfigSet(record, channel, request, prepared.prepared,
-    { id: "fixture-user", name: "Fixture" }, { retireRuntime: true, applyName: false }).catch(() => {});
-  await new Promise(resolve => setTimeout(resolve, 500));
-  first.stop();
-  await first.router.disposeAll();
-  await saving;
-  t.h.reconnectController(true);
+  await t.restart(first, async () => {
+    const values = { model: "other", effort: "high" };
+    const request = { json: null, rebuild: false,
+      values: { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(key => [key, null])), ...values },
+      supplied: ["model", "effort"] } as unknown as ConfigSetRequest;
+    const channel = { platform: "discord", id: THREAD };
+    const plan = first.orch.getConfigApplyPlan();
+    const record = t.h.store.get(t.h.record.id)!;
+    const prepared = await plan.prepareConfigSet(record, channel, request);
+    if (!prepared.ok) throw new Error(prepared.message);
+    await plan.applyPreparedConfigSet(record, channel, request, prepared.prepared,
+      { id: "fixture-user", name: "Fixture" }, { retireRuntime: true, applyName: false }).catch(() => {});
+  });
   await t.refuseModel();
   const second = await t.boot();
+  const notices = () => t.h.notices.map(n => n.text).filter(text => text.includes("saved model"));
+  const running = (footer: string) => {
+    expect(t.cards.at(-1)).toMatchObject({ status: { model: "default" } });
+    expect(footer).toContain("low effort");
+  };
 
   await t.typed(second.orch, "two");
-  await t.typed(second.orch, "three");
-  const notices = t.h.notices.map(n => n.text).filter(text => text.includes("saved model"));
-  expect(notices).toEqual([expect.stringMatching(/`other`.*fixture rejected option.*Continuing with `default`\./)]);
-  expect(t.cards.at(-1)).toMatchObject({ status: { model: "default" } });
-  const prompts = (await t.h.requests()).filter(row => row.method === "session/prompt"
-    && row.params.prompt.some((part: any) => part.text?.includes("continue t")));
-  // Both ran, on the process that was re-attached.
+  running(await t.typed(second.orch, "three"));
+  // The same process again: the turns since have recorded the saved model.
+  await t.restart(second);
+  const third = await t.boot();
+  running(await t.typed(third.orch, "four"));
+
+  expect(notices()).toEqual([expect.stringMatching(/`other`.*fixture rejected option.*Continuing with `default`\./)]);
+  expect(t.refusalNotices()).toEqual([]);
+  const requests = await t.h.requests();
+  const prompts = requests.filter(row => row.method === "session/prompt"
+    && row.params.prompt.some((part: any) => part.text?.includes("continue t")
+      || part.text?.includes("continue f")));
+  // All three ran, on the process that was re-attached, and it was never given the new effort.
   expect(new Set(prompts.map(row => row.pid)).size).toBe(1);
-  expect(prompts).toHaveLength(2);
-}, 90_000);
+  expect(prompts).toHaveLength(3);
+  expect(requests.filter(row => row.method === "session/set_config_option"
+    && row.params.configId === "reasoning_effort" && row.params.value === "high")).toEqual([]);
+}, 120_000);

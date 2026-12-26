@@ -14,7 +14,7 @@ import {
 } from "@seam/adapters";
 import type { Logger } from "../lib/logger.js";
 import type { SessionStore, SessionBindingChange } from "./session-store.js";
-import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCardStyle } from "./types.js";
+import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCardStyle, KeptSettings } from "./types.js";
 import { defaultMessagesWhileBusy, defaultSessionConfig, resolvePermissionMode } from "./types.js";
 import { makeSessionId } from "./session-store.js";
 import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
@@ -1167,14 +1167,18 @@ export class SessionRouter {
       });
       if (modelChanged) {
         if (after.model.value === report?.model) {
-          await runtime.applySavedModel(selection.raw.model, selection.raw.effort, before.model.value);
+          await runtime.applySavedModel(selection.raw.model, { effort: selection.raw.effort },
+            { model: before.model.value, effort: before.effort.value ?? undefined });
         } else await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
       }
       if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
         const configId = model!.effort.configId!;
-        if (report && after.effort.value === report.effort) {
+        if (!report || after.effort.value !== report.effort) {
+          await runtime.setConfigOption(configId, selection.raw.effort);
+        } else if (!runtime.refusesModel(selection.raw.model)) {
+          // An effort saved with a refused model is not sent to the one still running.
           await runtime.applyEffort(configId, selection.raw.effort, before.effort.value ?? undefined);
-        } else await runtime.setConfigOption(configId, selection.raw.effort);
+        }
       }
     }
   }
@@ -2081,12 +2085,16 @@ export class SessionRouter {
       });
   }
 
-  private setEffortRefusalTold(record: SessionRecord, key: string | undefined): void {
+  private patchConfig(record: SessionRecord, patch: Partial<SessionConfigState>): void {
     const live = this.store.get(record.id);
     if (!live) return;
-    const configJson = this.store.writeConfig({ ...this.store.readConfig(live), effortRefusalTold: key });
+    const configJson = this.store.writeConfig({ ...this.store.readConfig(live), ...patch });
     this.store.upsert({ ...live, configJson });
     record.configJson = configJson;
+  }
+
+  private keptSettings(record: SessionRecord): KeptSettings {
+    return this.store.readConfig(this.store.get(record.id) ?? record).keptSettings ?? {};
   }
 
   /** Back on the default, so a refusal of the same level later is news again. */
@@ -2094,7 +2102,7 @@ export class SessionRouter {
     const live = this.store.get(record.id) ?? record;
     const saved = this.describeConfig(live).effort.value;
     if (saved && saved !== "default") return;
-    if (this.store.readConfig(live).effortRefusalTold) this.setEffortRefusalTold(record, undefined);
+    if (this.store.readConfig(live).effortRefusalTold) this.patchConfig(record, { effortRefusalTold: undefined });
   }
 
   private makeRuntime(
@@ -2141,10 +2149,15 @@ export class SessionRouter {
       },
       ...this.clientOptions(record),
       chosenMode: () => this.store.readConfig(this.store.get(record.id) ?? record).mode,
-      effortRefusals: {
+      refusals: {
         model: () => this.describeConfig(this.store.get(record.id) ?? record).model.value,
         get: () => this.store.readConfig(this.store.get(record.id) ?? record).effortRefusalTold,
-        set: key => this.setEffortRefusalTold(record, key),
+        set: key => this.patchConfig(record, { effortRefusalTold: key }),
+        kept: () => this.keptSettings(record),
+        keep: change => {
+          const kept = { ...this.keptSettings(record), ...change };
+          this.patchConfig(record, { keptSettings: Object.values(kept).some(Boolean) ? kept : undefined });
+        },
       },
       onSessionModes: info => {
         if (profile.id !== "codex") return;
@@ -2181,6 +2194,10 @@ export class SessionRouter {
     // DB. See resolveChannelPreset in config.ts.
     const { fastMode, cwd } = plan;
 
+    // A new process runs what it is started with.
+    if (Object.keys(this.keptSettings(record)).length > 0) {
+      this.patchConfig(record, { keptSettings: undefined });
+    }
     const runtime = this.makeRuntime(record, plan, model, effort);
     const preserveSession = recovery || (model !== plan.model && record.acpSessionId
       ? { resumeSessionId: record.acpSessionId } : undefined);
@@ -2199,7 +2216,7 @@ export class SessionRouter {
           model,
           acquisitionModelFallback: true,
           ...(effort ? { effort } : {}),
-          ...(requireEffort ? { requireEffort } : {}),
+          ...(requireEffort ? {} : { reportRefusedEffort: true }),
           // #37: the persisted REQUEST, for reporting only. loadSession
           // never applies Fast — re-enabling it on a session that already
           // has history is the repricing case the design forbids.
@@ -2230,7 +2247,7 @@ export class SessionRouter {
         // then prompt whichever default the provider happened to retain.
         ...(model !== plan.model ? { strictModel: true } : {}),
         ...(effort ? { effort } : {}),
-        ...(requireEffort ? { requireEffort } : {}),
+        ...(requireEffort ? {} : { reportRefusedEffort: true }),
         // #37: Fast is a session-start dimension, so it is passed HERE only.
         // The resume branch above deliberately omits it — re-enabling Fast on a
         // loaded session is the repricing case the design forbids.

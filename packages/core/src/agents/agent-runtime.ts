@@ -136,7 +136,7 @@ interface PromptOptions {
 
 /** Events surfaced from the ACP `session/update` stream. */
 export type AgentEvent =
-  | ({ kind: "notice"; agent: string } & Notice)
+  | ({ kind: "notice"; agent: string; retry?: true } & Notice)
   | { kind: "submission-evidence"; evidence: SubmissionEvidence }
   | { kind: "agy-stdout-fallback"; code: string }
   | { kind: "recovery"; message: string }
@@ -2895,6 +2895,13 @@ export class AgentRuntime {
   private async dispatchSessionUpdate(update: SessionUpdate): Promise<void> {
     const failure = readSessionFailure(update);
     if (failure) this.logger.warn({ agentId: this.profile.id, ...failure }, "ACP session failure update");
+    // Show a warning's own text, or a turn waiting on a retry just looks busy (#1519).
+    // Adapters file their one-off notices under "unknown"; the other warnings are retries.
+    if (failure?.severity === "warning") {
+      await this.emit({ kind: "notice", agent: this.profile.id, severity: "warning",
+        title: failure.title, description: failure.details ?? null,
+        ...(failure.category !== "unknown" ? { retry: true as const } : {}) });
+    }
     switch (update.sessionUpdate) {
       case "notice": {
         const notice = {
@@ -2905,7 +2912,8 @@ export class AgentRuntime {
         };
         const level = update.severity === "error" ? "error" : update.severity === "warning" ? "warn" : "info";
         this.logger[level](notice, "ACP session notice");
-        await this.emit({ kind: "notice", ...notice });
+        const retry = (update._meta as { seam?: { retry?: unknown } } | undefined)?.seam?.retry === true;
+        await this.emit({ kind: "notice", ...notice, ...(retry ? { retry } : {}) });
         return;
       }
       case "agent_message_chunk": {

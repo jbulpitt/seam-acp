@@ -165,6 +165,29 @@ process.stdin.on("data", (chunk) => {
         send({ id: message.id, result: { stopReason: "end_turn" } });
         continue;
       }
+      if (process.env.FAKE_AGENT_FLAKY) {
+        // One retryable failure. The continuation waits for the retry gate, then answers or fails for good.
+        const { cliLine, fail, gate } = JSON.parse(process.env.FAKE_AGENT_FLAKY);
+        const say = (chunk, messageId) => send({ method: "session/update", params: { sessionId: message.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk }, ...(messageId ? { messageId } : {}) } } });
+        const refuse = (category, title, actions) => send({ id: message.id, error: { code: -32603, message: title,
+          data: { sessionFailure: { id: "fixture:flaky", category, severity: "error", title, actions } } } });
+        const end = () => send({ id: message.id, result: { stopReason: "end_turn" } });
+        if (!text.includes("continue")) {
+          // Copilot reports the same failure as a line of its own in the reply.
+          if (cliLine) { say("Error: Failed to get response from the AI model; retried 5 times Last error: 500 flaky"); end(); }
+          else refuse("service", "the provider is unavailable", ["retry"]);
+          continue;
+        }
+        if (cliLine) say(cliLine);
+        const timer = setInterval(() => {
+          if (!fs.existsSync(gate)) return;
+          clearInterval(timer);
+          if (fail) refuse("request", fail, []);
+          else { say("resumed ok", "reply"); end(); }
+        }, 20);
+        continue;
+      }
       if (process.env.FAKE_AGENT_CONNECTION_FAILURE && fs.existsSync(process.env.FAKE_AGENT_CONNECTION_FAILURE)) {
         fs.unlinkSync(process.env.FAKE_AGENT_CONNECTION_FAILURE);
         const cause = 'Error running remote compact task: unexpected status 503 Service Unavailable: {"detail":"Unable to verify Daybreak Blue access. Please try again."}';
@@ -208,7 +231,27 @@ process.stdin.on("data", (chunk) => {
           } });
         } else finish();
       } else {
-        update("working on it");
+        if (process.env.FAKE_AGENT_RETRY) {
+          // A provider retry as codex-acp reports it: silent until the retry gate opens.
+          const { warning, later, fail, signIn, afterEnd, gate } = JSON.parse(process.env.FAKE_AGENT_RETRY);
+          const failure = (fields) => ({ id: "fixture:error", revision: 1, category: "service", severity: "warning",
+            actions: [], ...fields });
+          const warn = (fields) => send({ method: "session/update", params: { sessionId: message.params.sessionId,
+            update: { sessionUpdate: "session_info_update", _meta: { jetbrains: { air: { version: 1, sessionFailure: failure(fields) } } } } } });
+          // `afterEnd` ends the turn first, then sends the retry warning and, well after it, the later one.
+          if (afterEnd) { update("done"); send({ id: message.id, result: { stopReason: "end_turn" } }); }
+          else warn(warning);
+          const retry = setInterval(() => {
+            if (!fs.existsSync(gate)) return;
+            clearInterval(retry);
+            if (afterEnd) { warn(warning); setTimeout(() => warn(later), 3000); return; }
+            if (later) warn(later);
+            if (fail) send({ id: message.id, error: { code: -32603, message: fail, data: { sessionFailure:
+              failure({ severity: "error", title: fail,
+                ...(signIn ? { category: "access", actions: ["login"] } : { category: "request" }) }) } } });
+            else update("working again");
+          }, 20);
+        } else update("working on it");
         if (process.env.FAKE_AGENT_PROMPT_GATE) {
           const timer = setInterval(() => {
             if (!fs.existsSync(process.env.FAKE_AGENT_PROMPT_GATE)) return;

@@ -2477,6 +2477,13 @@ export class AgentRuntime {
     if (result?.configOptions) {
       this.sessionConfigOptions = result.configOptions;
     }
+    // Copilot can fall back to its default in a successful effort reply.
+    if (this.profile.id === "copilot" && configId === "reasoning_effort" && typeof value === "string") {
+      const reported = result?.configOptions?.find(option => option.id === configId);
+      if (reported?.type === "select" && typeof reported.currentValue === "string" && reported.currentValue !== value) {
+        throw new RequestError(-32602, `Seam requested \`${value}\` for reasoning effort and Copilot reported \`${reported.currentValue}\``);
+      }
+    }
     const kept = this.refusals?.kept();
     if (configId === "model") {
       this.refusedModel = undefined;

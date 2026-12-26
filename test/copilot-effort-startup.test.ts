@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { pino } from "pino";
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError, type SessionConfigOption } from "@agentclientprotocol/sdk";
 import { makeCopilotProfile } from "@seam/adapters";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { controllerMetadataAdapter } from "../packages/core/src/agents/controller-metadata.js";
@@ -21,14 +21,16 @@ class AcpBoundary {
   prompts = 0;
   error?: RequestError;
   reportEffort = true;
+  effortReply?: string;
   currentModel = "claude-sonnet-5.5";
   currentEffort = "medium";
-  options() {
-    return [{ id: "model", name: "Model", type: "select", currentValue: this.currentModel,
-      options: [{ name: "Current model", value: this.currentModel }] },
-    ...(this.reportEffort ? [{ id: "reasoning_effort", name: "Reasoning effort", type: "select",
+  options(): SessionConfigOption[] {
+    const options: SessionConfigOption[] = [{ id: "model", name: "Model", type: "select", currentValue: this.currentModel,
+      options: [{ name: "Current model", value: this.currentModel }] }];
+    if (this.reportEffort) options.push({ id: "reasoning_effort", name: "Reasoning effort", type: "select",
       currentValue: this.currentEffort,
-      options: ["low", "medium", "high", "xhigh", "max"].map(value => ({ name: value, value })) }] : [])];
+      options: ["low", "medium", "high", "xhigh", "max"].map(value => ({ name: value, value })) });
+    return options;
   }
   async newSession() { return { sessionId: "own-fresh-session", configOptions: this.options(), modes: null }; }
   async loadSession(params: { sessionId: string }) { return { sessionId: params.sessionId, configOptions: this.options(), modes: null }; }
@@ -36,7 +38,7 @@ class AcpBoundary {
     this.calls.push(params);
     if (params.configId === "reasoning_effort") {
       if (this.error) throw this.error;
-      this.currentEffort = params.value;
+      this.currentEffort = this.effortReply ?? params.value;
     } else if (params.configId === "model") this.currentModel = params.value;
     return { configOptions: this.options() };
   }
@@ -44,8 +46,9 @@ class AcpBoundary {
   async cancel() {}
 }
 
-async function harness(model: string, requestedEffort?: string) {
+async function harness(model: string, requestedEffort?: string, agentId = "copilot") {
   const profile = makeCopilotProfile({
+    id: agentId,
     cliPath: process.execPath, defaultModel: "claude-sonnet-5.5",
     catalogProbe: async () => ({ defaultModel: "claude-sonnet-5.5", models: [
       { modelId: "claude-sonnet-5.5", displayName: "Sonnet", effortChoices: ["low", "medium", "high", "xhigh", "max"], effortDefault: "medium", priceCategory: null },
@@ -55,7 +58,7 @@ async function harness(model: string, requestedEffort?: string) {
   });
   const store = new ModelCatalogStore(":memory:");
   opened.push(store);
-  const binding = { agentId: "copilot", location: "local" };
+  const binding = { agentId, location: "local" };
   const catalog = new ModelCatalogService({ store, logger, bindings: () => [binding],
     scope: () => profile.catalog.scope(), fetch: () => profile.catalog.fetch() });
   const publication = await catalog.refresh(binding);
@@ -123,6 +126,56 @@ describe("Copilot catalog effort through ordinary session startup", () => {
     expect(events.filter(event => event.kind === "effort-changed").map(event => event.effort)).toEqual(["medium", "medium"]);
     expect(connection.calls).toHaveLength(1);
     expect(connection.prompts).toBe(2);
+  });
+
+  it.each(["newSession", "loadSession"] as const)("uses the effort reported by Copilot after a successful mismatch on %s", async method => {
+    const { runtime, connection, input } = await harness("claude-opus-5.5", "high");
+    connection.effortReply = "medium";
+    const events: Array<{ kind: string; message?: string; effort?: string }> = [];
+    runtime.onEvent(event => { events.push(event); });
+
+    if (method === "newSession") await runtime.newSession({ ...input, reportRefusedEffort: true });
+    else await runtime.loadSession({ ...input, sessionId: "own-retained-session", reportRefusedEffort: true });
+    await runtime.prompt("ordinary first prompt");
+
+    expect(events.filter(event => event.kind === "recovery").map(event => event.message))
+      .toEqual([expect.stringMatching(/requested `high`.*reported `medium`.*Continuing with `medium`/s)]);
+    expect(events).toContainEqual({ kind: "effort-changed", effort: "medium" });
+    expect(connection.prompts).toBe(1);
+  });
+
+  it("fails a strict Copilot effort write that reports a different value", async () => {
+    const { runtime, connection, input } = await harness("claude-opus-5.5", "high");
+    connection.effortReply = "medium";
+
+    await expect(runtime.newSession(input)).rejects.toThrow(/requested `high`.*reported `medium`/);
+    expect(runtime.getConfigCurrentValue("reasoning_effort")).toBe("medium");
+    expect(connection.prompts).toBe(0);
+  });
+
+  it("accepts an effort reply from another agent that reports an alias", async () => {
+    const { runtime, connection, input } = await harness("claude-opus-5.5", "high", "codex");
+    connection.effortReply = "high-alias";
+
+    await expect(runtime.newSession(input)).resolves.toBeDefined();
+    expect(runtime.getConfigCurrentValue("reasoning_effort")).toBe("high-alias");
+  });
+
+  it("leaves a Copilot write with no effort readback to a later config option update", async () => {
+    const { runtime, connection, input } = await harness("claude-opus-5.5");
+    const events: Array<{ kind: string }> = [];
+    runtime.onEvent(event => { events.push(event); });
+    const session = await runtime.newSession(input);
+    expect(runtime.getConfigCurrentValue("reasoning_effort")).toBe("medium");
+    connection.reportEffort = false;
+    await runtime.applyEffort("reasoning_effort", "high");
+
+    connection.reportEffort = true;
+    await runtime["handleSessionUpdate"]({ sessionUpdate: "config_option_update",
+      configOptions: connection.options() }, session.sessionId);
+    await runtime.prompt("ordinary first prompt");
+    expect(runtime.getConfigCurrentValue("reasoning_effort")).toBe("high");
+    expect(events.filter(event => event.kind === "recovery" || event.kind === "effort-changed")).toEqual([]);
   });
 
   it("still fails the start when the effort write gets no answer from the agent", async () => {

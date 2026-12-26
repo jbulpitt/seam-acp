@@ -278,6 +278,15 @@ it("logs a slot exit that is handled after the store closed (#1462)", async () =
   "remote recovery exit handling failed");
 });
 
+it("cleans a handoff's error when it failed after a restart (#1510)", async () => {
+  const h = await setup("dispatch");
+  await drain();
+  h.complete("", { error: `bad key AIzaFixtureKey0123456789abcdef <users/all>`, errorKind: "context_length" });
+  await h.run;
+  expect(h.visible).toEqual(["❌ bad key [redacted] ‹users/all>\nThis conversation is too long for the model. "
+    + "`/seam config reset` starts this thread over without its history."]);
+});
+
 it("waits for every change holding the thread, then re-attaches its running turn (#1492)", async () => {
   const releases: Array<() => void> = [];
   const holds = [1, 2].map(() => new Promise<void>(resolve => { releases.push(resolve); }));

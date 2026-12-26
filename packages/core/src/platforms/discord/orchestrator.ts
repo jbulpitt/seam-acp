@@ -15987,8 +15987,10 @@ export class Orchestrator {
     );
     const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
+    for (let held; (held = this.router.retired?.(record.id));) await held;
     if (!this.router.hasRuntime(record.id)) {
-      const left = await this.retireUnattachedSlots(record, true);
+      // A message sent meanwhile must not attach to the agent being stopped.
+      const left = await this.router.holdStarts(record.id, () => this.retireUnattachedSlots(record, true));
       const unchecked = left.unreadable[0] ?? this.disconnectedHost(record);
       const stoppedNote = left.stopped.length
         ? `🛑 Stopped this thread's agent on \`${left.stopped.join("`, `")}\`, which was still running with nothing attached to it.`
@@ -16604,7 +16606,7 @@ export class Orchestrator {
         recoveryRecord = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt)) ?? undefined;
         if (!recoveryRecord) throw new Error("the recovered thread session no longer exists");
         // A change may be holding the thread while it asks the hosts about a leftover slot.
-        await this.router.retired?.(recoveryRecord.id);
+        for (let held; (held = this.router.retired?.(recoveryRecord.id));) await held;
         const cached = this.router.getRuntime(recoveryRecord.id);
         if (cached?.getSlot() === binding.slot && cached.getSessionInfo()?.sessionId === binding.acpSessionId) {
           // Transfer this controller's failed invocation, not the bridge's work.

@@ -39,8 +39,8 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
     /** Update types the previous controller had already read. */
     observed?: string[];
     stream?: { texts: string[]; delivered: number; visible?: number };
-    /** A change is holding the thread until this resolves. */
-    held?: Promise<void> } = {}) {
+    /** Each is a change holding the thread until it resolves. */
+    holds?: Promise<void>[] } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-adopt-reconnect-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   let store = new SessionStore(path.join(dir, "test.db"));
@@ -169,10 +169,10 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   socket.deliver({ type: "hello", instanceId: "first", capabilities: { durableSlots: true } });
   let runtime!: AgentRuntime;
   let adoptionUnavailable = options.adoptionUnavailable ?? false;
-  let holding = !!options.held;
-  void options.held?.then(() => { holding = false; });
+  const holding = [...(options.holds ?? [])];
+  for (const hold of holding) void hold.then(() => { holding.splice(holding.indexOf(hold), 1); });
   const router = testSessionRouter({
-    retired: async () => { await options.held; },
+    retired: () => holding[0],
     getProfile: () => ({ id: "codex", displayName: "Codex", defaultModel: "test",
       harness: "codex", provider: "openai", account: { provenance: "configured-context" } }) as AgentAdapter,
     isBusy: () => runtime?.busy ?? false,
@@ -181,7 +181,7 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
       location: { value: "remote" }, cwd: { value: "/synthetic" } }),
     adoptRecoveryRuntime: (_record: unknown, child: any, session: string) => {
       if (adoptionUnavailable) throw new Error("fixture bridge catalog not ready");
-      if (holding) throw new Error("thread runtime is already owned by this controller");
+      if (holding.length) throw new Error("thread runtime is already owned by this controller");
       runtime = new AgentRuntime({ profile: { id: "codex" } as AgentAdapter,
         logger: pino({ level: "silent" }) as any, spawnFn: () => { throw new Error("must not spawn"); },
         ...(options.hangProbe ? { bridgeHealth: { sendCmd: mux.sendCmd }, hangSilenceMs: 20 } : {}),
@@ -278,12 +278,16 @@ it("logs a slot exit that is handled after the store closed (#1462)", async () =
   "remote recovery exit handling failed");
 });
 
-it("waits for a change that is holding the thread, then re-attaches its running turn (#1492)", async () => {
-  let release!: () => void;
-  const h = await setup("inbound", "full", { held: new Promise<void>(resolve => { release = resolve; }) });
+it("waits for every change holding the thread, then re-attaches its running turn (#1492)", async () => {
+  const releases: Array<() => void> = [];
+  const holds = [1, 2].map(() => new Promise<void>(resolve => { releases.push(resolve); }));
+  const h = await setup("inbound", "full", { holds });
   await drain();
   expect(h.runtime()).toBeUndefined();
-  release();
+  releases[0]!();
+  await drain();
+  expect(h.runtime()).toBeUndefined();
+  releases[1]!();
   await drain();
   expect(h.runtime()?.busy).toBe(true);
   h.complete("final");

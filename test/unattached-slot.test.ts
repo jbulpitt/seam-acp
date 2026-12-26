@@ -219,6 +219,66 @@ it("holds a saved change until the running turn ends", async () => {
   } finally { await f.close(); }
 }, 35_000);
 
+/** The turn is still running on its own process, which is replaced once it ends. */
+async function keptThenReplaced(f: Awaited<ReturnType<typeof restarted>>) {
+  expect(f.kills()).toBe(0);
+  const running = f.router.getRuntime(f.h.record.id)!;
+  expect(running.getSlot()).toBe(f.slot);
+  expect(running.busy).toBe(true);
+  await f.h.releasePrompt();
+  await vi.waitFor(() => expect(running.busy).toBe(false), { timeout: 10_000 });
+  const next = await f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+  expect(next.getSlot()).not.toBe(f.slot);
+  expect(await f.alive()).toBe(false);
+}
+
+it("a second change made while the first attaches a running turn does not end it", async () => {
+  const f = await restarted({ busy: true });
+  try {
+    await Promise.all([1, 2].map(() => f.router.invalidate(f.h.record.id, { clearAcpSession: false })));
+    await keptThenReplaced(f);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a message's saved change waits for another change to attach the running turn", async () => {
+  const f = await restarted({ busy: true });
+  try {
+    // The second listing answers late, so the first caller resumes while the change still holds.
+    const send = f.h.mux.sendCmd.bind(f.h.mux);
+    let listings = 0;
+    vi.spyOn(f.h.mux, "sendCmd").mockImplementation(async (action, payload) => {
+      const late = action === "listSlots" && ++listings === 2;
+      const reply = await send(action, payload);
+      if (late) await new Promise(resolve => setTimeout(resolve, 200));
+      return reply;
+    });
+    const apply = vi.fn(async () => { await f.router.invalidate(f.h.record.id, { clearAcpSession: false }); });
+    f.router.queueRuntimeTransition(f.h.record.id, apply);
+    const message = f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+    const change = f.router.invalidate(f.h.record.id, { clearAcpSession: false });
+    expect((await message).getSlot()).toBe(f.slot);
+    await change;
+    expect(apply).not.toHaveBeenCalled();
+    await keptThenReplaced(f);
+    expect(apply).toHaveBeenCalledTimes(1);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a message sent during a force-cancel does not attach to the agent being stopped", async () => {
+  const f = await restarted();
+  try {
+    const lookup = f.orch.unattachedSlots.bind(f.orch);
+    let message: ReturnType<typeof f.router.getOrStartRuntime> | undefined;
+    vi.spyOn(f.orch, "unattachedSlots").mockImplementation(async (...args: unknown[]) => {
+      message ??= f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+      return lookup(...args);
+    });
+    await f.command("cmdAbort");
+    expect((await message!).getSlot()).not.toBe(f.slot);
+    expect(await f.alive()).toBe(false);
+  } finally { await f.close(); }
+}, 35_000);
+
 it("a reset stops it even mid-turn", async () => {
   const f = await restarted({ busy: true });
   try {

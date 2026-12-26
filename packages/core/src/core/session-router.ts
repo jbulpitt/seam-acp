@@ -1068,10 +1068,13 @@ export class SessionRouter {
     const pending = this.pendingRuntimeTransitions.get(sessionId);
     if (!pending) return;
     if (!pending.applying && this.unattached && !this.runtimes.has(sessionId)) {
-      // Another caller may have attached the running turn while the hosts were being asked,
+      for (let held; (held = this.retired(sessionId));) await held;
+      // Another caller may have attached the running turn meanwhile,
       // or a newer change may have replaced this one.
       if (await this.reattachBusy(sessionId) || this.runtimes.get(sessionId)?.busy) return;
-      if (this.pendingRuntimeTransitions.get(sessionId) !== pending) return this.applyPendingRuntimeTransition(sessionId);
+      if (this.retirements.has(sessionId) || this.pendingRuntimeTransitions.get(sessionId) !== pending) {
+        return this.applyPendingRuntimeTransition(sessionId);
+      }
     }
     const runtime = this.runtimes.get(sessionId);
     pending.applying ??= Promise.resolve().then(async () => {
@@ -1210,11 +1213,15 @@ export class SessionRouter {
       }
     }
 
-    const retiring = this.retirements.get(sessionId);
-    if (retiring) await retiring;
+    const unattached = !this.runtimes.has(sessionId);
+    for (let held; (held = this.retired(sessionId));) await held;
 
+    const stopBusy = opts?.operatorIntent === "replace-session" || opts?.stopUnattached === true;
     const rt = this.runtimes.get(sessionId);
-    if (rt) {
+    if (rt && unattached && !stopBusy && rt.busy) {
+      // Attached while this change waited: its turn is not this change's to end.
+      this.queueRuntimeTransition(sessionId, async () => {}, { reload: true });
+    } else if (rt) {
       const record = this.store.get(sessionId);
       if (record) {
         await this.cancelElicitations?.(
@@ -1226,8 +1233,7 @@ export class SessionRouter {
       await this.retireRuntime(sessionId, rt, "invalidate");
     } else if (outgoing && this.unattached) {
       const leaving = opts?.outgoingSessionId ?? outgoing.acpSessionId;
-      if (leaving) await this.retireUnattached(this.unattached, { ...outgoing, acpSessionId: leaving },
-        opts?.operatorIntent === "replace-session" || opts?.stopUnattached === true);
+      if (leaving) await this.retireUnattached(this.unattached, { ...outgoing, acpSessionId: leaving }, stopBusy);
     }
     if (opts?.clearAcpSession) {
       const record = this.store.get(sessionId);
@@ -1251,26 +1257,31 @@ export class SessionRouter {
     if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef });
   }
 
-  private async retireUnattached(slots: UnattachedSlots, record: SessionRecord, stopBusy: boolean): Promise<void> {
-    // As retireRuntime does: nothing starts while the hosts are asked and the old process stops.
-    let release!: () => void;
-    const barrier = new Promise<void>(resolve => { release = resolve; });
-    this.retirements.set(record.id, barrier);
-    const lift = () => {
-      if (this.retirements.get(record.id) === barrier) this.retirements.delete(record.id);
-      release();
-    };
-    try {
+  private retireUnattached(slots: UnattachedSlots, record: SessionRecord, stopBusy: boolean): Promise<void> {
+    return this.holdStarts(record.id, async lift => {
       // A running turn is attached like any other, and replaced once it ends.
       const waiting = (!stopBusy && await slots.reattachBusy(record, lift))
         || (await slots.retire(record, stopBusy)).busy;
       if (waiting) this.queueRuntimeTransition(record.id, async () => {}, { reload: true });
-    } finally { lift(); }
+    });
   }
 
-  /** Resolves once nothing is holding this thread, so attaching to it won't be refused. */
-  async retired(sessionId: string): Promise<void> {
-    await this.retirements.get(sessionId);
+  /** As retireRuntime does: nothing starts or attaches while `work` runs, unless it calls `lift`.
+   * Wait out `retired` first, with no await in between. */
+  async holdStarts<T>(sessionId: string, work: (lift: () => void) => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    this.retirements.set(sessionId, barrier);
+    const lift = () => {
+      if (this.retirements.get(sessionId) === barrier) this.retirements.delete(sessionId);
+      release();
+    };
+    try { return await work(lift); } finally { lift(); }
+  }
+
+  /** The hold on this thread, if any. Another may follow it, so wait until this returns nothing. */
+  retired(sessionId: string): Promise<void> | undefined {
+    return this.retirements.get(sessionId);
   }
 
   /** Cleanly abort the active turn for a session without terminating the agent process. */

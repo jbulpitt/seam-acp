@@ -200,7 +200,8 @@ export type FastModeSettlement =
       retireSession: boolean;
     };
 
-/** Claude changes require a fresh session; live descriptors preserve context. */
+/** Claude changes require a fresh session; live descriptors preserve context. An agent without
+ *  Fast has nothing to restart for: only a saved flag changes. */
 export function fastModeNeedsFreshSession(input: {
   descriptor?: FastModeDescriptor;
   /** Fast state after the pending change. */
@@ -210,7 +211,7 @@ export function fastModeNeedsFreshSession(input: {
   agentChanged?: boolean;
   locationChanged?: boolean;
 }): boolean {
-  if (input.descriptor?.applicationMode === "live") return false;
+  if (!input.descriptor || input.descriptor.applicationMode === "live") return false;
   if (input.fastModeChanged) return true;
   if (!input.nextFastMode) return false;
   return (

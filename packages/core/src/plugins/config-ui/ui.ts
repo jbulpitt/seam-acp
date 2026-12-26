@@ -221,9 +221,9 @@ export class ConfigUi {
     return this.configEditor.touch(draft.id, { messageId: ref.id }) ?? draft;
   }
 
-  /** Availability belongs to the live session, not a cached model name. */
+  /** Availability belongs to the live session, not a cached model name. Turning Fast off is always offered. */
   private fastDisabledFor(draft: ThreadConfigDraft): boolean {
-    return !this.fastStatusFor(draft).available;
+    return !this.fastStatusFor(draft).available && draft.snapshot.fastMode?.value !== true;
   }
 
   private fastStatusFor(draft: ThreadConfigDraft) {
@@ -850,13 +850,13 @@ export class ConfigUi {
             label: "Off (default)",
             description: "Normal serving; covered by your subscription",
           },
-          {
+          ...(this.fastStatusFor(draft).available ? [{
             value: "on",
             label: this.fastStatusFor(draft).descriptor?.applicationMode === "live" ? "On — increased usage" : "On — paid usage credits",
             description: this.fastStatusFor(draft).descriptor?.applicationMode === "live"
               ? "Lower latency, increased subscription quota or purchased-credit usage"
               : "Lower latency, billed outside subscription limits",
-          },
+          }] : []),
         ],
         authorizedUserIds: owner,
       });

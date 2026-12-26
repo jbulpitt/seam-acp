@@ -292,8 +292,9 @@ describe("#37 — a live model switch re-derives the recorded Fast state", () =>
 });
 
 describe("#37 shared fresh-session rule", () => {
+  const descriptor = { configId: "fast", onValue: "on", offValue: "off", applicationMode: "freshSession" } as never;
   it("requires a fresh session for a model/agent/host change while Fast is on", () => {
-    const on = { nextFastMode: true, fastModeChanged: false };
+    const on = { descriptor, nextFastMode: true, fastModeChanged: false };
     expect(fastModeNeedsFreshSession({ ...on, modelChanged: true })).toBe(true);
     expect(fastModeNeedsFreshSession({ ...on, agentChanged: true })).toBe(true);
     expect(fastModeNeedsFreshSession({ ...on, locationChanged: true })).toBe(true);
@@ -302,8 +303,12 @@ describe("#37 shared fresh-session rule", () => {
 
   it("always requires one when the Fast setting itself moves", () => {
     expect(
-      fastModeNeedsFreshSession({ nextFastMode: false, fastModeChanged: true })
+      fastModeNeedsFreshSession({ descriptor, nextFastMode: false, fastModeChanged: true })
     ).toBe(true);
+  });
+
+  it("never requires one for an agent without Fast", () => {
+    expect(fastModeNeedsFreshSession({ nextFastMode: false, fastModeChanged: true })).toBe(false);
   });
 
   it("never requires one for a model change while Fast is off", () => {
@@ -708,6 +713,7 @@ function snapshot(over: Partial<ThreadConfigSnapshot> = {}): ThreadConfigSnapsho
     permission: setting("ask"),
     detached: setting(false),
     fastMode: setting(false),
+    fastModeDescriptor: CLAUDE_FAST_MODE,
     statusCardStyle: setting("full"),
     simpleCardGif: setting(false),
     role: setting(null),

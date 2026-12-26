@@ -716,7 +716,7 @@ export function renderHub(
         ? "will be `detached`"
         : "will be `attached`";
 
-  const fastLine = ctx.fastUnavailableReason && !channelScope ? ctx.fastUnavailableReason : channelScope
+  const fastLine = ctx.fastDisabled && ctx.fastUnavailableReason && !channelScope ? ctx.fastUnavailableReason : channelScope
     ? fieldLine("`per-thread`", "Fast is never pinned channel-wide")
     : fieldLine(
         fastCurrent,

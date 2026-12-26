@@ -36,6 +36,9 @@ export async function savedSessionHost(options: {
   promptGate?: boolean;
   /** What a gated prompt says once released. */
   finalText?: string;
+  retry?: { warning: { title: string; details?: string };
+    later?: { title: string; category: string }; fail?: string; signIn?: boolean; afterEnd?: boolean };
+  flaky?: { cliLine?: string; fail?: string };
   sessionGone?: boolean;
   /** Each new session has its own id, and cannot be loaded until it has had a prompt;
    * the refusal is worded as this agent words it. */
@@ -165,6 +168,8 @@ export async function savedSessionHost(options: {
       ...(options.newGate ? { FAKE_AGENT_NEW_GATE: path.join(root, "new.release") } : {}),
       ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
       ...(options.finalText ? { FAKE_AGENT_FINAL_TEXT: options.finalText } : {}),
+      ...(options.flaky ? { FAKE_AGENT_FLAKY: JSON.stringify({ ...options.flaky, gate: path.join(root, "retry.release") }) } : {}),
+      ...(options.retry ? { FAKE_AGENT_RETRY: JSON.stringify({ ...options.retry, gate: path.join(root, "retry.release") }) } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
       ...(options.promptChunks ? { FAKE_AGENT_PROMPT_CHUNKS: JSON.stringify(options.promptChunks) } : {}),
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
@@ -265,6 +270,7 @@ export async function savedSessionHost(options: {
     releaseLoad: () => fs.writeFile(path.join(root, "load.release"), "released"),
     releaseNew: () => fs.writeFile(path.join(root, "new.release"), "released"),
     releasePrompt: () => fs.writeFile(path.join(root, "prompt.release"), "released"),
+    releaseRetry: () => fs.writeFile(path.join(root, "retry.release"), "released"),
     async close() {
       for (const router of routers) await router.disposeAll();
       socket.close();

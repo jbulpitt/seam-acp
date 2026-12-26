@@ -36,6 +36,7 @@ export interface StatusPanelInput {
   origin?: PanelOrigin;
   action: string;
   notice?: string;
+  noticeIsRetry?: boolean;
   /** Optional context-window line shown when tokens are known. */
   context?: string;
   /** Integer percent of the context window used, when known. */
@@ -146,6 +147,8 @@ export class TurnStatus {
   state: TurnState = "Working";
   action = "Starting…";
   notice?: string;
+  /** The notice is a provider retry's, so it goes once the retry is over. */
+  private noticeIsRetry = false;
   model: string;
   /** Catalog-owned provenance for the selected model (#236), display only. */
   private modelDescription?: string;
@@ -219,6 +222,20 @@ export class TurnStatus {
 
   setState(state: TurnState): void {
     this.state = state;
+    if (terminalCardState(state)) this.clearRetryNotice();
+  }
+
+  setNotice(notice: string, retry = false): void {
+    if (retry && terminalCardState(this.state)) return;
+    this.notice = notice;
+    this.noticeIsRetry = retry;
+  }
+
+  clearRetryNotice(): boolean {
+    if (!this.noticeIsRetry) return false;
+    this.noticeIsRetry = false;
+    this.notice = undefined;
+    return true;
   }
 
   snapshot(): TurnStatusSnapshot {
@@ -232,6 +249,7 @@ export class TurnStatus {
     status.state = input.state;
     status.action = input.action;
     status.notice = input.notice;
+    status.noticeIsRetry = input.noticeIsRetry ?? false;
     status.resolvedModel = input.resolvedModel;
     status.fastMode = input.fastMode;
     status.context = input.context;
@@ -339,6 +357,7 @@ export class TurnStatus {
       ...(this.origin ? { origin: this.origin } : {}),
       action: this.action,
       ...(this.notice ? { notice: this.notice } : {}),
+      ...(this.noticeIsRetry ? { noticeIsRetry: true } : {}),
       context: this.context,
       ...(contextPct != null ? { contextPct } : {}),
       activity: this.activity.length ? [...this.activity] : undefined,

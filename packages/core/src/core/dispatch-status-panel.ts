@@ -168,10 +168,13 @@ export class DispatchStatusPanel<TRef = unknown> {
   handleEvent(event: AgentEvent): void {
     if (this.finalized || !this.isLive) return;
     const s = this.status;
+    // Output means a retry is over. A CLI's own line is not output: Copilot writes them while retrying.
+    const retried = ((event.kind === "agent-text" && !event.fromCli) || event.kind === "agent-thought"
+      || event.kind === "tool-start") && s.clearRetryNotice();
     switch (event.kind) {
       case "notice":
         if (event.severity !== "warning") return;
-        s.notice = formatAgentNotice(event);
+        s.setNotice(formatAgentNotice(event), event.retry);
         break;
       case "cwd-fallback":
         s.setRepo(`${event.used} · fallback from ${event.requested}`);
@@ -215,7 +218,7 @@ export class DispatchStatusPanel<TRef = unknown> {
       }
       default:
         // agent-text / agent-file / mode-changed / config-options / error
-        return;
+        if (!retried) return;
     }
     this.requestRefresh();
   }

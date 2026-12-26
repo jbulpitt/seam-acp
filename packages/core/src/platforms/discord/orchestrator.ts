@@ -29,6 +29,7 @@ import {
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
+import { sanitizeErrorMessage } from "../../core/service-status/http.js";
 import { BootAcquisitionExhaustedError, DispatchAcquisitionPhase, isRetryableBootAcquisitionError, bootRecoveryBackoff, bootErrorClassification } from "../../core/dispatch/acquisition-phase.js";
 import { BridgeUnreachableError, PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
 import { compareExecutionIdentity, executionIdentity, onlySelectionChanged, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
@@ -626,6 +627,18 @@ function permanentDiscordDeliveryCause(err: unknown): string | null {
  */
 const RETAINED_WITHOUT_REASON =
   "resume was retained after startup readiness; execution did not begin";
+
+/** The thread's notice for a failed turn: the provider's own words, and what to do if it is too long. */
+export function turnFailedMessage(err: unknown, platform: string): string {
+  const message = err instanceof Error ? err.message : String(err);
+  // Discord suppresses pings when sending; Google Chat would act on `<users/all>`.
+  const detail = sanitizeErrorMessage(message).replace(/<(?=users\/)/g, "‹");
+  const tooLong = readErrorClassification(err)?.errorKind === "context_length" || /prompt is too long/i.test(message);
+  const next = !tooLong ? "" : platform === "google-chat"
+    ? "\nThis conversation is too long for the model. `/new` starts a fresh one."
+    : "\nThis conversation is too long for the model. `/seam config reset` starts this thread over without its history.";
+  return `The turn failed before its response was delivered. ${detail}${next}`;
+}
 
 /** Stable bounded HTTP-facing failure text; never retain an Error/cause chain. */
 function ingestFailureText(err: unknown): string {
@@ -4442,16 +4455,6 @@ export class Orchestrator {
       );
     };
 
-    // Non-human rejections clear the ACP ID to avoid replaying bad content,
-    // unless a content-repair path keeps it.
-    const isAgentRejectionError = (e: unknown): boolean => {
-      return (e as any)?.code === 400;
-    };
-
-    // Dimension errors can use repairSession when the session manager supports it.
-    const isImageDimensionError = (msg: string): boolean =>
-      /dimension limit for many-image|exceeds the dimension limit/i.test(msg);
-
     // Non-human reconnect retries keep the ACP ID so the saved session can resume.
     const isConnectionClosedError = (e: unknown): boolean => {
       const msg = e instanceof Error ? e.message : String(e);
@@ -5295,71 +5298,19 @@ export class Orchestrator {
         this.logger.warn({ session: record.id }, "session not found on agent; invalidating runtime");
         await this.router.invalidate(record.id, { clearAcpSession: true,
           bindingChange: { source: "Orchestrator.handleIncomingMessageInner", cause: errMsg } });
-      } else if (!humanAttempt && (isAgentRejectionError(err) || errMsg.includes("Prompt is too long") || isImageDimensionError(errMsg))) {
-        const isPromptTooLong = errMsg.includes("Prompt is too long");
-        const isImageDimension = isImageDimensionError(errMsg);
-        // Preserve the ACP session ID so retries resume image-stripped history.
-        const needsRepair = isPromptTooLong || isImageDimension;
-        this.logger.warn(
-          { session: record.id, isPromptTooLong, isImageDimension },
-          "agent rejected prompt; invalidating session runtime"
-        );
-        await this.router.invalidate(record.id, needsRepair ? { clearAcpSession: false } : {
-          clearAcpSession: true,
-          bindingChange: { source: "Orchestrator.handleIncomingMessageInner", cause: errMsg },
-        });
-
-        if (needsRepair) {
-          const location = described.location.value;
-          const profile = this.router.getProfile(described.agent.value, location);
-          const manager = profile
-            ? this.sessionManagerFor(profile, described.agent.value, location)
-            : undefined;
-          const cwd = effectiveCwd;
-          let repaired = false;
-
-          if (manager && typeof manager.repairSession === "function" && record.acpSessionId) {
-            try {
-              this.logger.info(
-                { session: record.id, acpSessionId: record.acpSessionId, reason: isImageDimension ? "image-dimension" : "context-size" },
-                "auto-repairing session"
-              );
-              await manager.repairSession(cwd, record.acpSessionId);
-              repaired = true;
-            } catch (repairErr) {
-              this.logger.error({ err: repairErr, session: record.id }, "failed to auto-repair session");
-            }
-          }
-
-          if (repaired && isImageDimension) {
-            await this.adapter.sendMessage(
-              channel,
-              "⚠️ **An image in the conversation exceeded the 2000px many-image limit.** The session was automatically repaired by stripping image payloads from the history (testing screenshots are the usual cause). You can safely retry your message now!"
-            );
-          } else if (repaired) {
-            await this.adapter.sendMessage(
-              channel,
-              "⚠️ **Claude hit its context limit before auto-compacting.** The session was automatically repaired by stripping heavy base64 image payloads and rolling back the last incomplete message. You can safely retry your message now!"
-            );
-          } else {
-            await this.adapter.sendMessage(
-              channel,
-              "⚠️ **Claude hit its context limit before auto-compacting.** The context grew too large in a single turn. Try running `/compact` to free up space!"
-            );
-          }
-        }
       }
       status.setState("Failed");
       status.setAction(this.renderer.trimShort(isSessionGoneError(err) ? "Session lost — please resend your message." : errMsg, 120));
-      if (humanAttempt && humanOutcomeOwned && !humanDelivered) {
+      // Stop drops the turn from the live map, and can still end a retry wait with the provider's error.
+      const stillLive = !this.restartCutoff && this.liveTurnByChannel.get(channel.id) === liveMarkerId;
+      if (!humanDelivered && (humanAttempt ? humanOutcomeOwned : stillLive)) {
         await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
-          ? GROK_DISABLED_MESSAGE : `The turn failed before its response was delivered.${
-          readErrorClassification(err)?.errorKind === "output_overflow"
-            || bootErrorClassification(err)?.sourceKind === "session_kept" ? ` ${errMsg}` : ""
-        }`);
+          ? GROK_DISABLED_MESSAGE : turnFailedMessage(err, channel.platform));
         // A captured successful output must remain deliverable even if a
         // later Discord/status operation failed.
-        humanDelivered = this.store.turnAttempts.get(humanAttempt.id)?.outcome?.status === "failed";
+        if (humanAttempt) {
+          humanDelivered = this.store.turnAttempts.get(humanAttempt.id)?.outcome?.status === "failed";
+        }
       }
     } finally {
       if (scheduledAttempt) this.scheduledActivity?.phase(scheduledAttempt.id, "cleanup");

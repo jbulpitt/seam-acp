@@ -915,6 +915,29 @@ describe("saved settings during an active reply", () => {
     } finally { acquire.mockRestore(); await h.router.disposeAll(); }
   });
 
+  it("does not stop a running reply that is not yet re-attached on a card Fast change", async () => {
+    const h = await fixture();
+    // As after a redeploy: the reply runs in its slot and no runtime is attached.
+    await h.router.invalidate(h.record.id, { clearAcpSession: false });
+    let attached: any, running: Promise<unknown> | undefined;
+    const retire = vi.fn(async () => ({ busy: false }));
+    h.router.onUnattachedSlots({
+      reattachBusy: async record => {
+        attached = h.router.adoptRecoveryRuntime(record, {} as never, record.acpSessionId, { busy: true });
+        running = attached.prompt("running reply");
+        void running!.catch(() => {});
+        return true;
+      },
+      retire,
+    });
+    try {
+      expect(await h.save({ fastMode: true })).toMatchObject({ ok: true, selectionPending: true });
+      expect(retire).not.toHaveBeenCalled();
+      expect(attached.disposed).toBe(false);
+      expect(store.get(h.record.id)!.acpSessionId).toBe("existing-context");
+    } finally { attached?.finishPrompt?.(); await running?.catch(() => {}); await h.router.disposeAll(); }
+  });
+
   it("keeps strict original-session recovery separate from applying a saved selection", async () => {
     const h = await fixture(), running = h.warm.prompt("original request");
     void running.catch(() => {});

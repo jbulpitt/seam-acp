@@ -893,16 +893,24 @@ function ctrlHarness(opts: {
       readConfig: (v) => JSON.parse(v.configJson || "{}") as SessionConfigState,
       writeConfig: (v) => JSON.stringify(v),
       upsert: (v) => { records.set(v.id, v); },
+      compareAndSwapAcpSession: (id, expected, next) => {
+        const current = records.get(id);
+        if (!current || current.acpSessionId !== expected) return false;
+        records.set(id, { ...current, acpSessionId: next });
+        return true;
+      },
     }),
     router: testSessionRouter({
       describeConfig,
       getProfile: (id) => byId.get(id),
       assertAgentAllowedForRecord: () => {},
-      invalidate: async (id) => {
+      invalidate: async (id, o) => {
         invalidated.push(id);
         if (opts.failRetire && invalidated.length > 1) {
           throw new Error("runtime stuck");
         }
+        const current = records.get(id);
+        if (o?.clearAcpSession && current) records.set(id, { ...current, acpSessionId: "" });
       },
       getOrStartRuntime: async (value) => {
         const current = records.get(value.id) ?? value;
@@ -935,8 +943,11 @@ function ctrlHarness(opts: {
       },
     }),
     mutation: {
-      readThreadPresetEntry: () => undefined,
-      restoreThreadPresetEntry: () => ({ ok: true }),
+      readThreadPresetEntry: () => ({ fastMode: fastPreset }),
+      restoreThreadPresetEntry: (_key: string, value?: { fastMode?: boolean }) => {
+        fastPreset = value?.fastMode === true;
+        return { ok: true as const };
+      },
       applyThreadOverlay: ({ changes }) => {
         overlays.push(changes);
         if (changes.fastMode !== undefined) fastPreset = changes.fastMode === true;
@@ -1382,7 +1393,7 @@ describe("#37 — an unverifiable enable retires the session it may have enabled
     }
   });
 
-  it("configure_thread rolls back AND discards the unverified session", async () => {
+  it("configure_thread discards the unverified session and keeps the conversation", async () => {
     const h = ctrlHarness({ appliedOverride: null });
     const res = await h.service.configure(h.caller, h.target, { fastMode: true });
     expect(res.ok).toBe(true);
@@ -1394,6 +1405,9 @@ describe("#37 — an unverifiable enable retires the session it may have enabled
     // A discarded session id must not be advertised back to the caller.
     expect(res.newSessionId).toBeUndefined();
     expect(res.warnings.join(" ")).toMatch(/discarded because it could not be confirmed Fast-free/);
+    expect(res.warnings.join(" ")).toMatch(/conversation is kept/);
+    expect(res.sessionReset).toBe(false);
+    expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
   });
 
   it("configure_thread keeps the session when `off` was actually observed", async () => {
@@ -1408,10 +1422,10 @@ describe("#37 — an unverifiable enable retires the session it may have enabled
     expect(res.warnings.join(" ")).not.toMatch(/discarded/);
   });
 
-  it("the config-edit Save path rolls back AND discards it too", async () => {
+  it("the config-edit Save path discards it too and keeps the conversation", async () => {
     const h = saveHarness({ appliedOverride: null });
     await h.run(applyPickerValue(draft(), "fast", FAST_MODE_ON, caps));
-    expect(h.overlays).toContainEqual({ fastMode: false });
+    expect(h.sessionNow()).toBe("acp-old");
     expect(h.fastPresetNow()).toBe(false);
     expect(h.invalidated).toHaveLength(2);
     expect(h.invalidated[1]).toMatchObject({ opts: { clearAcpSession: true } });

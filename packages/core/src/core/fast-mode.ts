@@ -183,7 +183,7 @@ export function settleFastMode(input: {
     refusal: observedOff
       ? refusal
       : `${refusal} The replacement session was discarded because it could not be ` +
-        `confirmed Fast-free; the next turn starts a clean one with Fast off.`,
+        `confirmed Fast-free.`,
   };
 }
 

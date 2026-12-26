@@ -1096,6 +1096,20 @@ export class ConfigMutationService {
 
     const cfg = this.deps.store.readConfig(record);
     const nextCfg: SessionConfigState = { ...cfg };
+    // Another agent's model and level don't carry over, as with `/seam agent`.
+    const leavingAgent = nextAgentId !== record.agentId && nextAgentId !== before.agent.value;
+    if (leavingAgent) {
+      delete nextCfg.model;
+      delete nextCfg.reasoningEffort;
+      delete nextCfg.lastContextUsage;
+      if (changes.model === undefined) {
+        const next = this.deps.describeConfig({ ...record, agentId: nextAgentId,
+          configJson: this.deps.store.writeConfig(nextCfg) });
+        if (next.model.value !== before.model.value) {
+          fields.push({ label: "model", before: before.model.value, after: next.model.value });
+        }
+      }
+    }
 
     // model
     if (changes.model !== undefined) {

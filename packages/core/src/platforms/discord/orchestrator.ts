@@ -1311,6 +1311,9 @@ export class Orchestrator {
     });
     this.threadReconfigureReady = this.plugins.loadBuiltins([{ id: "thread-reconfigure", load: async () => createThreadReconfigurePlugin(threadReconfigure) }]);
 
+    // Settings as they were before each applied card, by card id.
+    const prior = new Map<string, ReturnType<SessionRouter["describeConfig"]>>();
+    const changeWaits = "✅ Saved. The change starts after the current reply.";
     this.actionCards = new ActionCardManager({
       store: this.store.actionCards, adapter: this.adapter, logger: this.logger,
       binding: (record, acpSessionId) => {
@@ -1340,17 +1343,25 @@ export class Orchestrator {
         const service = this.getConfigApplyPlan();
         const built = service.prepare(record, row.input, actor);
         if (!built.ok) throw new Error(built.error);
+        const before = this.router.describeConfig(record);
         const result = service.apply(built.plan);
-        return { auditId: result.auditId, message: result.message };
+        prior.set(row.id, before);
+        const waits = result.ok && row.proposal.restartsSession && this.router.getRuntime(record.id)?.busy;
+        return { auditId: result.auditId, message: waits ? changeWaits : result.message };
       },
       afterApply: async row => {
-        // As other saved settings do, the restart waits for a running reply.
-        if (row.proposal.restartsSession) await this.router.transitionWhenIdle(row.sessionId,
-          () => this.getRuntimeTransition().retire(row.sessionId), { reload: true });
+        const before = prior.get(row.id)!;
+        prior.delete(row.id);
+        const record = this.store.get(row.sessionId);
+        // Restarts after a running reply, resetting what `/seam agent` would. It compares with
+        // what is saved by then, so a later change is covered too.
+        if (record && row.proposal.restartsSession) await this.getRuntimeTransition()
+          .applySavedSelection(record, before, { restart: true, keepSessionOnCwdChange: true });
         await this.identityEffects.flush(row.sessionId);
-        const waits = this.router.hasPendingRuntimeTransition(row.sessionId)
-          ? " The restart waits for the current reply to finish." : "";
-        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}${waits}`);
+        if (row.detail === changeWaits) return;
+        const fresh = record?.acpSessionId && !this.store.get(row.sessionId)?.acpSessionId
+          ? " The next message starts a fresh conversation." : "";
+        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}${fresh}`);
       },
     });
     this.store.turnAttempts.onSettled(id => {

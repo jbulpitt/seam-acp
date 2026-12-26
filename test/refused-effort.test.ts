@@ -18,15 +18,15 @@ afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await 
 
 const THREAD = "111111111111111111";
 
-async function host(effort: string) {
-  const h = await savedSessionHost({ ...executables, threadRef: THREAD,
-    configEffort: true, rejectConfig: true });
+async function host(effort: string, options: Partial<Parameters<typeof savedSessionHost>[0]> = {}) {
+  const h = await savedSessionHost({ ...executables, ...options, threadRef: THREAD,
+    configEffort: true, rejectConfig: true, models: ["other"] });
   cleanups.push(() => h.close());
   simulateRetiredOwnerProcess();
   h.store.upsert({ ...h.record, configJson: JSON.stringify({ reasoningEffort: effort }) });
   const presets = path.join(h.root, "presets.json");
   await fs.writeFile(presets, JSON.stringify({ channels: {}, threads: { [THREAD]: { location: "fixture" } } }));
-  const cards: Array<{ footer?: string }> = [];
+  const cards: Array<{ footer?: string; status?: { model?: string } }> = [];
 
   async function boot() {
     const router = h.makeRouter();
@@ -59,9 +59,10 @@ async function host(effort: string) {
   };
   const refusalNotices = () => h.notices.map(n => n.text).filter(text => text.includes("Could not apply the saved effort"));
   const refusing = path.join(h.root, "reject.config");
-  const refuseEffort = () => fs.writeFile(refusing, "reasoning_effort");
+  const refuseEffort = (code?: number) => fs.writeFile(refusing, ["reasoning_effort", code].filter(Boolean).join(" "));
   const acceptEffort = () => fs.rm(refusing);
-  return { h, boot, typed, refusalNotices, refuseEffort, acceptEffort };
+  const refuseModel = () => fs.writeFile(refusing, "model");
+  return { h, boot, typed, cards, refusalNotices, refuseEffort, refuseModel, acceptEffort };
 }
 
 /** `/seam config set effort:` as the slash command applies it. */
@@ -135,3 +136,96 @@ it("runs the message when a starting agent refuses the saved effort, and says so
     "⚠️ Could not apply the saved effort `high`: fixture rejected option. Continuing with the agent's current effort.",
   ]);
 }, 60_000);
+
+it("fails `/seam effort` and `/seam config set` with the agent's reason when a running agent refuses", async () => {
+  const t = await host("low");
+  const { orch } = await t.boot();
+  const saved = () => t.h.store.readConfig(t.h.store.get(t.h.record.id)!).reasoningEffort;
+  await t.typed(orch, "one");
+  await t.refuseEffort();
+
+  expect(await setEffort(t, orch, "high")).toMatchObject({ ok: false,
+    message: expect.stringContaining("fixture rejected option") });
+  expect(saved()).toBe("low");
+
+  await t.typed(orch, "two");
+  await expect(orch.getRuntimeTransition().applyEffortChange(t.h.store.get(t.h.record.id)!, "high"))
+    .rejects.toThrow("fixture rejected option");
+  // As before, `/seam effort` keeps the level, and the next message still runs.
+  expect(saved()).toBe("high");
+  expect(await t.typed(orch, "three")).toContain("default effort");
+}, 90_000);
+
+it("fails a fresh session asked for by a person when its agent refuses the saved effort", async () => {
+  const t = await host("high");
+  await t.refuseEffort();
+  const { orch } = await t.boot();
+  await t.typed(orch, "one");
+  await expect(orch.getRuntimeTransition().reset(t.h.store.get(t.h.record.id)!))
+    .rejects.toThrow("fixture rejected option");
+}, 60_000);
+
+it("counts only invalid params as a refusal", async () => {
+  const t = await host("low");
+  const { router, orch } = await t.boot();
+  await t.typed(orch, "one");
+  await t.refuseEffort(-32002);
+  await expect(router.getRuntime(t.h.record.id)!.applyEffort("reasoning_effort", "high"))
+    .rejects.toMatchObject({ code: -32002 });
+}, 60_000);
+
+it("says a refusal again after the default, and for another model", async () => {
+  const t = await host("high");
+  await t.refuseEffort();
+  const { router, orch } = await t.boot();
+  const record = () => t.h.store.get(t.h.record.id)!;
+  await t.typed(orch, "one");
+  expect(t.refusalNotices()).toHaveLength(1);
+
+  await orch.getRuntimeTransition().applyEffortChange(record(), "default");
+  await router.invalidate(t.h.record.id);
+  await orch.getRuntimeTransition().applyEffortChange(record(), "high");
+  await t.typed(orch, "two");
+  expect(t.refusalNotices()).toHaveLength(2);
+
+  await router.invalidate(t.h.record.id);
+  t.h.store.upsert({ ...record(), configJson: JSON.stringify({ ...t.h.store.readConfig(record()), model: "other" }) });
+  await t.typed(orch, "three");
+  expect(t.refusalNotices()).toHaveLength(3);
+}, 90_000);
+
+it("runs the first message after a restart when the re-attached agent refuses the saved model", async () => {
+  // Copilot switches model on the running process. Every prompt ends at once, its `/context` probe too.
+  const t = await host("default", { agentId: "copilot", promptChunks: [{ text: "ok", messageId: "reply" }] });
+  const first = await t.boot();
+  await t.typed(first.orch, "one");
+  t.h.disconnectBridge();
+  const request = { json: null, rebuild: false,
+    values: { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(key => [key, null])), model: "other" },
+    supplied: ["model"] } as unknown as ConfigSetRequest;
+  const channel = { platform: "discord", id: THREAD };
+  const plan = first.orch.getConfigApplyPlan();
+  const record = t.h.store.get(t.h.record.id)!;
+  const prepared = await plan.prepareConfigSet(record, channel, request);
+  if (!prepared.ok) throw new Error(prepared.message);
+  const saving = plan.applyPreparedConfigSet(record, channel, request, prepared.prepared,
+    { id: "fixture-user", name: "Fixture" }, { retireRuntime: true, applyName: false }).catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 500));
+  first.stop();
+  await first.router.disposeAll();
+  await saving;
+  t.h.reconnectController(true);
+  await t.refuseModel();
+  const second = await t.boot();
+
+  await t.typed(second.orch, "two");
+  await t.typed(second.orch, "three");
+  const notices = t.h.notices.map(n => n.text).filter(text => text.includes("saved model"));
+  expect(notices).toEqual([expect.stringMatching(/`other`.*fixture rejected option.*Continuing with `default`\./)]);
+  expect(t.cards.at(-1)).toMatchObject({ status: { model: "default" } });
+  const prompts = (await t.h.requests()).filter(row => row.method === "session/prompt"
+    && row.params.prompt.some((part: any) => part.text?.includes("continue t")));
+  // Both ran, on the process that was re-attached.
+  expect(new Set(prompts.map(row => row.pid)).size).toBe(1);
+  expect(prompts).toHaveLength(2);
+}, 90_000);

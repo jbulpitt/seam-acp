@@ -1271,7 +1271,7 @@ export class ConfigApplyPlan {
         if (willVerifyFastMode(draft)) {
           try {
             const fresh = this.store.get(bound.id) ?? bound;
-            const runtime = await this.router.getOrStartRuntime(fresh);
+            const runtime = await this.router.getOrStartRuntime(fresh, undefined, undefined, true);
             const described = this.router.describeConfig(fresh);
             const settled = settleFastMode({
               outcome: runtime.getFastModeOutcome(),

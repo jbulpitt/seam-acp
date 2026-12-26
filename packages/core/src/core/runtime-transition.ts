@@ -179,7 +179,8 @@ export interface ThreadSessionControlDeps {
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
     unregisteredAgentMessage?(agentId: string, fallback: string): string;
-    getOrStartRuntime(record: SessionRecord): Promise<SessionControlRuntime>;
+    getOrStartRuntime(record: SessionRecord, recovery?: undefined, beforeCache?: undefined,
+      requireEffort?: boolean): Promise<SessionControlRuntime>;
     invalidate(
       sessionId: string,
       opts?: SessionInvalidationOptions
@@ -263,7 +264,7 @@ export class RuntimeTransition {
     if (this.deps.router.detaching) return;
     let live = runtime;
     try {
-      live ??= await this.deps.router.getOrStartRuntime(record);
+      live ??= await this.deps.router.getOrStartRuntime(record, undefined, undefined, true);
       await live.setFastMode!(requested);
     } catch (error) {
       if (this.deps.router.detaching) return;
@@ -1442,7 +1443,8 @@ export class RuntimeTransition {
     record: SessionRecord
   ): Promise<{ runtime: SessionControlRuntime; replacedMissing: boolean }> {
     try {
-      return { runtime: await this.deps.router.getOrStartRuntime(record), replacedMissing: false };
+      return { runtime: await this.deps.router.getOrStartRuntime(record, undefined, undefined, true),
+        replacedMissing: false };
     } catch (error) {
       if (readErrorClassification(error)?.errorKind !== "session_gone") throw error;
       journal.warn({ err: error, sessionId: record.id, lostSessionId: record.acpSessionId },
@@ -1469,7 +1471,7 @@ export class RuntimeTransition {
     const fresh = this.deps.store.get(sessionId);
     if (!fresh) throw new Error("Target session disappeared while forging its replacement.");
     try {
-      const runtime = await this.deps.router.getOrStartRuntime(fresh);
+      const runtime = await this.deps.router.getOrStartRuntime(fresh, undefined, undefined, true);
       return { record: fresh, runtime };
     } catch (error) {
       journal.warn({ sessionId, previousAcpSessionId: current.acpSessionId,

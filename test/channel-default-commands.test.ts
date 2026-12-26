@@ -601,8 +601,9 @@ it("uses one target rule for parent, thread and channel-default scope", () => {
 
 describe("Fast on the config card without a live session (#1505)", () => {
   const channel = { platform: "discord", id: THREAD, parentId: PARENT };
-  async function card(agent: "claude" | "codex", fastMode: boolean) {
-    const h = await fixture({ claude: "fresh-session", codex: "live" });
+  async function card(agent: "claude" | "codex", fastMode: boolean,
+    fastModes: Record<string, "live" | "fresh-session"> = { claude: "fresh-session", codex: "live" }) {
+    const h = await fixture(fastModes);
     h.row();
     expect(h.plan.applyThreadOverlay({ threadId: THREAD, parentRef: PARENT,
       changes: { agent, model: `${agent}-pin`, ...(fastMode ? { fastMode } : {}) }, actor }).ok).toBe(true);
@@ -637,6 +638,21 @@ describe("Fast on the config card without a live session (#1505)", () => {
     await h.press("fast");
     expect(h.choices()).toEqual(["off"]);
     expect(h.hub().fields.find((field: any) => field.name.includes("Fast")).value).toContain("will be `off`");
+  });
+
+  it("keeps the conversation when Off clears a flag on an agent with no Fast", async () => {
+    // A switch from Codex leaves Fast saved on for an agent that has none.
+    const h = await card("codex", true, { claude: "fresh-session" });
+    const row = h.row();
+    // The switch itself has happened; only the leftover flag is being turned off.
+    await h.router.applyPendingRuntimeTransition(row.id);
+    h.store.upsert({ ...h.store.get(row.id)!, acpSessionId: "conversation" }, { source: "fixture", cause: "bind a conversation" });
+    expect(h.store.get(row.id)!.acpSessionId).toBe("conversation");
+    await h.press("fast");
+    expect(h.choices()).toEqual(["off"]);
+    await h.press("save");
+    expect(h.config.threadPresets.get(THREAD)?.fastMode).toBe(false);
+    expect(h.store.get(row.id)!.acpSessionId).toBe("conversation");
   });
 
   it("turns Claude Fast off without a live session, and does not offer on", async () => {

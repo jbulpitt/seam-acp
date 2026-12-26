@@ -51,9 +51,9 @@ describe("reauthChoiceSpec", () => {
     ]);
   });
 
-  it.each(["copilot", "copilot-work"])("says how to sign %s in again", agentId => {
-    const spec = reauthChoiceSpec("attempt-1", { errorKind: "auth_required" }, { agentId, host: "worker-host" });
-    expect(spec.body).toContain(`${agentId} on worker-host needs to sign in again (\`copilot login\`)`);
+  it("says how to sign Copilot in again", () => {
+    const spec = reauthChoiceSpec("attempt-1", { errorKind: "auth_required" }, { agentId: "copilot", host: "worker-host" });
+    expect(spec.body).toContain("copilot on worker-host needs to sign in again (`copilot login`)");
   });
 
   it("offers one accept route plus Cancel, keeping the device code out of the payload", () => {

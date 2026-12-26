@@ -90,3 +90,46 @@ describe("observed provider failures", () => {
     expect(json.flush()).toBe("");
   });
 });
+
+describe("a rejected request is not retried (#1495)", () => {
+  const rejected = (message: string, code: string | null = null) =>
+    JSON.stringify({ error: { type: "invalid_request_error", message, code } });
+  const failed = (title: string, category?: string, actions?: string[]) =>
+    sessionFailureError(terminal(title, category, actions))!;
+
+  it.each([
+    ["API Error: 400 injected provider failure", "invalid_request"],
+    ["Prompt is too long", "context_length"],
+    ["API Error: an image in the conversation could not be processed and was removed.", "invalid_request"],
+    ["API Error: 500 Internal server error", "server_error"],
+    ["API Error: 529 Overloaded", "server_error"],
+  ])("classifies Claude's %s", (title, kind) => {
+    expect(classifyClaudeError(failed(title)).errorKind).toBe(kind);
+  });
+
+  it.each([
+    [rejected("injected provider failure"), "invalid_request"],
+    [JSON.stringify(JSON.parse(rejected("Invalid image", "invalid_image")), null, 2), "invalid_request"],
+    [`unexpected status 400 Bad Request: ${rejected("Unsupported value")}`, "invalid_request"],
+    [rejected("Too many tokens", "context_length_exceeded"), "context_length"],
+    [JSON.stringify({ detail: "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account." }), "model_not_found"],
+    [JSON.stringify({ type: "error", status: 400, error: { type: "invalid_request_error",
+      message: "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account." } }), "invalid_request"],
+    [JSON.stringify({ detail: "Bad Request" }), "server_error"],
+    [`unexpected status 503 Service Unavailable: ${JSON.stringify({ detail: "Unable to verify access. Please try again." })}`, "server_error"],
+    [rejected("model 'fixture' is not enabled in rustponsesapi"), "server_error"],
+    [`unexpected status 500 Internal Server Error: ${rejected("Broken")}`, "server_error"],
+    [JSON.stringify({ error: { type: "server_error", message: "The server had an error" } }), "server_error"],
+  ])("classifies Codex's %s", (title, kind) => {
+    expect(classifyCodexError(failed(title)).errorKind).toBe(kind);
+  });
+
+  it.each([
+    ["limit", ["retry"], "rate_limit"],
+    ["limit", [], "quota_exhausted"],
+    ["access", ["login"], "auth_required"],
+  ])("keeps the wrapper's %s %j label", (category, actions, kind) => {
+    expect(classifyClaudeError(failed("API Error: 400 refused", category, actions)).errorKind).toBe(kind);
+    expect(classifyCodexError(failed(rejected("refused"), category, actions)).errorKind).toBe(kind);
+  });
+});

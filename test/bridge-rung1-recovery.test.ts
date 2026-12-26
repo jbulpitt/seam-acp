@@ -113,6 +113,42 @@ describe("#467 bridge-owned rung 1", () => {
     } }));
   }
 
+  const rejections = [
+    ["claude", "Prompt is too long"],
+    ["claude", "API Error: an image in the conversation could not be processed and was removed."],
+    ["codex", JSON.stringify({ error: { type: "invalid_request_error", message: "bad history", code: null } })],
+    ["codex", JSON.stringify({ detail: "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account." })],
+  ] as const;
+
+  it.each(rejections)("stops a %s rejection on the first failure: %s", async (agent, title) => {
+    vi.useFakeTimers();
+    const h = harness({ [agent]: true, policy: DEFAULT_REMOTE_RUNG1_POLICY });
+    sendCodex(h);
+    expect(h.recovery.observeOutput(4, typedFailure(17, title)).forward).toContain(JSON.stringify(title));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.writes).toEqual([]);
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", error: title })]);
+  });
+
+  // Progress on a resend resets the retry count, so a rejection retried there never ended (#1495).
+  it.each(rejections)("stops a %s rejection after a resend made progress: %s", async (agent, title) => {
+    vi.useFakeTimers();
+    const h = harness({ [agent]: true, policy: DEFAULT_REMOTE_RUNG1_POLICY });
+    sendCodex(h);
+    const outage = agent === "claude" ? "API Error: 500 Internal server error"
+      : JSON.stringify({ error: { type: "server_error", message: "The server had an error" } });
+    expect(h.recovery.observeOutput(4, typedFailure(17, outage))).toEqual({ forward: null });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const retry = JSON.parse(h.writes[0]!);
+    h.recovery.observeOutput(4, line({ method: "session/update", params: { sessionId: "provider-session",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Compacting" } } } }));
+    expect(h.recovery.snapshot(4)).toMatchObject({ phase: "executing", retry: 0 });
+    expect(h.recovery.observeOutput(4, typedFailure(retry.id, title)).forward).toContain(JSON.stringify(title));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.writes).toHaveLength(1);
+    expect(h.results).toEqual([expect.objectContaining({ status: "failed", error: title })]);
+  });
+
   it("retries a typed end_turn failure through the real adapter classifier, keeping its session", async () => {
     vi.useFakeTimers();
     const h = harness({ codex: true, policy: DEFAULT_REMOTE_RUNG1_POLICY });

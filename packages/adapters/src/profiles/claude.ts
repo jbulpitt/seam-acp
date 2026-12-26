@@ -28,6 +28,7 @@ import { claudeProjectSlug } from "../claude-project-slug.js";
 import type { SessionSummary, SessionSummaryLine } from "../session-manager.js";
 import { CLAUDE_FAST_MODE } from "../fast-mode.js";
 import { redactProbeText } from "../probe-process.js";
+import { classifySessionFailure } from "../session-failure.js";
 import {
   classifyAndAttach,
   classifyWith,
@@ -103,6 +104,14 @@ function matchClaudeError(ctx: ClassifyContext): AdapterErrorClassification | Ad
 
   const acpKind = typeof data?.errorKind === "string" ? data.errorKind : null;
   if (httpStatusOf(ctx) === 529) return classified(agentId, "overloaded", { details: message, sourceKind: acpKind ?? "529" });
+  // The wrapper calls most rejected requests a retryable provider error. A more
+  // specific label, such as billing or sign-in, still wins.
+  if (((acpKind ? CLAUDE_ACP_KIND[acpKind] : classifySessionFailure(ctx)) ?? "server_error") === "server_error") {
+    if (/^prompt is too long\b/i.test(message)) return classified(agentId, "context_length", { details: message });
+    if (/^api error: (400\b|an? [\w ]+ in the conversation could not be processed)/i.test(message)) {
+      return classified(agentId, "invalid_request", { details: message });
+    }
+  }
   if (acpKind && CLAUDE_ACP_KIND[acpKind]) {
     const mapped = CLAUDE_ACP_KIND[acpKind]!;
     return classified(agentId, mapped, { details: message, sourceKind: acpKind });

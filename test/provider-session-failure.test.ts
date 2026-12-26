@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyCodexError, classifyClaudeError,
-  sessionFailureError, readSessionFailure, codexReplyFailure, CodexReplyGate,
+  sessionFailureError, readSessionFailure, codexReplyFailure, CodexReplyGate, CopilotReplyGate,
 } from "@seam/adapters";
+import { classifyCopilotError } from "../packages/adapters/src/profiles/copilot.js";
 
 const rollout = JSON.stringify({ type: "error", error: {
   message: "model 'gpt-6.1-sol' is not enabled in rustponsesapi", type: "invalid_request_error", param: null, code: null,
@@ -131,5 +132,30 @@ describe("a rejected request is not retried (#1495)", () => {
   ])("keeps the wrapper's %s %j label", (category, actions, kind) => {
     expect(classifyClaudeError(failed("API Error: 400 refused", category, actions)).errorKind).toBe(kind);
     expect(classifyCodexError(failed(rejected("refused"), category, actions)).errorKind).toBe(kind);
+  });
+});
+
+describe("Copilot's own error lines (#1497)", () => {
+  // As Copilot CLI 1.0.129 wrote them against a fake provider.
+  const retried = "Error: Failed to get response from the AI model; retried 5 times (total retry wait time: 15.11 seconds) Last error:";
+  it.each([
+    ["Error: 400 injected provider failure", "invalid_request"],
+    [`${retried} 429 Rate limit reached for requests`, "rate_limit"],
+    [`${retried} 500 The server had an error`, "server_error"],
+    ["Error: Authentication failed with provider at http://127.0.0.1:9/v1 (HTTP 401).", "auth_required"],
+    ["Error: The provider rejected the prompt as too long, but automatic recovery could not reduce it. Reduce context before retrying.", "context_length"],
+  ])("classifies %s", (text, kind) => {
+    const gate = new CopilotReplyGate();
+    expect(gate.push(text)).toBe("");
+    expect(classifyCopilotError(gate.failure()).errorKind).toBe(kind);
+  });
+
+  it("keeps the failure across later CLI lines and drops it when the model replies", () => {
+    const gate = new CopilotReplyGate();
+    expect(gate.push("Error: 400 injected provider failure")).toBe("");
+    expect(gate.push("Info: Operation cancelled by user")).toBe("Info: Operation cancelled by user");
+    expect(gate.failure()?.message).toBe("Error: 400 injected provider failure");
+    expect(gate.push("Carrying on.", "reply")).toBe("Error: 400 injected provider failureCarrying on.");
+    expect(gate.failure()).toBeUndefined();
   });
 });

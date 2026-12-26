@@ -4600,7 +4600,7 @@ export class Orchestrator {
               postedRetryNotice = false; // allow future retries to notify again
             }
             // Runaway-loop check (cheap; runs before buffering).
-            const stuck = runaway.feed(event.text);
+            const stuck = event.fromCli ? undefined : runaway.feed(event.text);
             if (stuck) {
               this.logger.warn({ session: record.id, ...stuck.detail },
                 "runaway agent output detected; cancelling turn");
@@ -21059,7 +21059,7 @@ export class Orchestrator {
         waitForQuiet();
         // Cancelled as stuck: the rest of the same burst is the same loop.
         if (stuck) return;
-        const loop = runaway.feed(event.text);
+        const loop = event.fromCli ? undefined : runaway.feed(event.text);
         if (loop) {
           stuck = true;
           logger.warn(loop.detail, "runaway agent output detected between turns; cancelling");

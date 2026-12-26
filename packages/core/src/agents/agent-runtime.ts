@@ -52,6 +52,9 @@ import {
   sessionFailureError,
   supportsSessionFailures,
   CodexReplyGate,
+  CopilotReplyGate,
+  isCopilotCliLine,
+  type ReplyGate,
   isSessionRecoveryProgress,
   providerRetryBackoff,
   providerRetryWindow,
@@ -139,7 +142,8 @@ export type AgentEvent =
   | { kind: "recovery"; message: string }
   | { kind: "cwd-fallback"; requested: string; used: string }
   /** `fromLink`: Seam wrote this text for a resource link; the agent's own reply does not contain it. */
-  | { kind: "agent-text"; text: string; messageId?: string; fromLink?: true }
+  /** `fromCli`: the agent's CLI wrote this line itself, such as a retry notice; the model did not. */
+  | { kind: "agent-text"; text: string; messageId?: string; fromLink?: true; fromCli?: true }
   | { kind: "agent-thought"; text: string }
   | {
       kind: "tool-start";
@@ -465,7 +469,7 @@ export class AgentRuntime {
   private retainedPromptCompletion?: Promise<void>;
   /** Saved settings a re-attached agent has not been sent yet. */
   private unsentSettings?: () => SavedSettings;
-  private providerReplyGate?: CodexReplyGate;
+  private providerReplyGate?: ReplyGate;
   private sessionFailuresSupported = false;
   /** The bridge owns this in-flight turn's result (#467); set while it runs. */
   private delegatedTurn = false;
@@ -1733,7 +1737,8 @@ export class AgentRuntime {
       const sendPrompt = (): Promise<{ stopReason: string }> =>
         new Promise<{ stopReason: string }>((resolve, reject) => {
           this.rejectInFlightPrompt = reject;
-          this.providerReplyGate = this.profile.id === "codex" && !this.sessionFailuresSupported ? new CodexReplyGate() : undefined;
+          this.providerReplyGate = this.profile.id === "copilot" ? new CopilotReplyGate()
+            : this.profile.id === "codex" && !this.sessionFailuresSupported ? new CodexReplyGate() : undefined;
           const context = (this.profile.harness === "agy" || this.profile.id === "agy") ? this.catalogContext?.(
             this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel ?? "default") : undefined;
           const meta = {
@@ -2905,11 +2910,13 @@ export class AgentRuntime {
       }
       case "agent_message_chunk": {
         const content = update.content.type === "text" && this.providerReplyGate
-          ? { ...update.content, text: this.providerReplyGate.push(update.content.text) } : update.content;
+          ? { ...update.content, text: this.providerReplyGate.push(update.content.text, update.messageId) } : update.content;
         if (content.type === "text" && !content.text) return;
-        if (isSessionRecoveryProgress({ ...update, content })) this.recoveryProgress?.();
+        const fromCli = this.profile.id === "copilot" && isCopilotCliLine(update);
+        if (!fromCli && isSessionRecoveryProgress({ ...update, content })) this.recoveryProgress?.();
         await this.handleContentBlock(content, "message", {
           messageId: update.messageId ?? undefined,
+          ...(fromCli ? { fromCli } : {}),
         });
         return;
       }
@@ -3004,7 +3011,7 @@ export class AgentRuntime {
   private async handleContentBlock(
     content: unknown,
     source: "message" | "tool",
-    extra: { messageId?: string } = {}
+    extra: { messageId?: string; fromCli?: true } = {}
   ): Promise<void> {
     if (!content || typeof content !== "object") return;
     const block = content as { type?: string };
@@ -3028,6 +3035,7 @@ export class AgentRuntime {
           kind: "agent-text",
           text,
           ...(extra.messageId ? { messageId: extra.messageId } : {}),
+          ...(extra.fromCli ? { fromCli: extra.fromCli } : {}),
         });
       }
       return;

@@ -65,6 +65,12 @@ export async function savedSessionHost(options: {
   effortLevels?: string[];
   /** A second agent, `claude`, on the same fixture. */
   otherAgent?: boolean;
+  /** The saved session's agent. The bridge picks its adapter by this id. */
+  agentId?: "codex" | "copilot";
+  /** What every prompt streams back before ending. */
+  promptChunks?: Array<{ text: string; messageId?: string }>;
+  /** A bridge that does not own turn recovery, so the controller reads the raw reply. */
+  olderBridge?: boolean;
   /** Models the agent offers besides `default`. */
   models?: string[];
 } & Partial<SessionExecutables> = {}) {
@@ -122,7 +128,7 @@ export async function savedSessionHost(options: {
       if (frame.type === "rpc" && frame.method === "spawn") {
         slots.configure(frame.params.slot, frame.params);
         this.deliver({ type: "rpc_reply", id: frame.id, ok: true,
-          result: { projectMcpInjection: true, rung1RecoveryVersion: 1 } });
+          result: { projectMcpInjection: true, ...(options.olderBridge ? {} : { rung1RecoveryVersion: 1 }) } });
         return;
       }
       if (frame.type !== "cmd") return;
@@ -160,6 +166,7 @@ export async function savedSessionHost(options: {
       ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
       ...(options.finalText ? { FAKE_AGENT_FINAL_TEXT: options.finalText } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
+      ...(options.promptChunks ? { FAKE_AGENT_PROMPT_CHUNKS: JSON.stringify(options.promptChunks) } : {}),
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
         message: "Failed to authenticate: OAuth session expired and could not be refreshed",
         data: classifyClaudeError(new Error("Failed to authenticate: OAuth session expired and could not be refreshed"), "codex") }) } : {}),
@@ -182,17 +189,19 @@ export async function savedSessionHost(options: {
   const db = path.join(root, "sessions.db");
   const store = new SessionStore(db);
   const now = new Date().toISOString();
+  const agentId = options.agentId ?? "codex";
   const threadRef = options.threadRef ?? "fixture-thread";
   const record = { id: `discord:${threadRef}`, platform: "discord", channelRef: threadRef,
-    parentRef: null, agentId: "codex", acpSessionId: options.notFound ? NOT_FOUND_SESSION : SAVED_SESSION, repoPath: root,
+    parentRef: null, agentId, acpSessionId: options.notFound ? NOT_FOUND_SESSION : SAVED_SESSION, repoPath: root,
     configJson: "{}", createdUtc: now, updatedUtc: now };
   store.upsert(record);
   // These cases keep the fixture's "codex" id, so the classifier is told that id too.
   const classifyError = options.forgetsUnprompted === "copilot" || options.notFound?.copilot
     ? (error: unknown) => classifyCopilotError(error, "codex")
     : options.forgetsUnprompted === "claude" || options.notFound && !options.notFound.codex
-    ? (error: unknown) => classifyClaudeError(error, "codex") : classifyCodexError;
-  const profile = { id: "codex", defaultModel: "default", classifyError,
+    ? (error: unknown) => classifyClaudeError(error, "codex")
+    : agentId === "copilot" ? (error: unknown) => classifyCopilotError(error) : classifyCodexError;
+  const profile = { id: agentId, defaultModel: "default", classifyError,
     ...(options.models ? { staticModels: ["default", ...options.models].map(id => ({ modelId: id, name: id })) } : {}),
     ...(options.metaEffort ? { effort: { mechanism: "meta", levels: options.effortLevels ?? ["low", "high"] },
       newSessionMeta: (_model?: string, effort?: string) => ({ claudeCode: { options: { effort } } }) } : {}),
@@ -204,7 +213,7 @@ export async function savedSessionHost(options: {
   function makeRouter(additionalThreads: readonly string[] = []) {
     const router = new SessionRouter({ logger, store, profiles, modelCatalog: catalog,
       runtimeIdleTtlMs: options.runtimeIdleTtlMs,
-      defaultAgentId: "codex", defaultModel: "default",
+      defaultAgentId: agentId, defaultModel: "default",
       threadPresets: new Map([record.channelRef, ...additionalThreads].map(thread => [thread, { location: "fixture" }])),
       seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
         bindSessionLocation: () => {}, muxForLocation: () => mux } });

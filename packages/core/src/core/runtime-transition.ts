@@ -145,6 +145,7 @@ export interface SessionControlRuntime {
   setFastMode?(requested: boolean): Promise<void>;
   getSessionInfo(): { sessionId: string; availableModels: ReadonlyArray<{ modelId: string }> } | undefined;
   getConfigSelectValues(configId: string): ReadonlyArray<string>;
+  getConfigCurrentValue?(configId: string): string | undefined;
   /** #37: what Fast actually resolved to on the live session, if determined. */
   getFastModeOutcome?(): FastModeOutcome | undefined;
   getLastModelFallbackNotice?(): string | undefined;
@@ -855,14 +856,19 @@ export class RuntimeTransition {
     // A later failure must still say the conversation was replaced.
     const lead = () => replacedMissing ? `${missingNotice} ` : "";
     const rethrow = (error: Error): never => { if (replacedMissing) error.message = lead() + error.message; throw error; };
-    const running = this.router.getRuntime(target.id);
+    // A start applies the saved effort but attaching to a running agent does not, so ask the agent.
+    const agentHasEffort = () => {
+      const option = catalogModel?.effort.mechanism === "configOption" ? catalogModel.effort : undefined;
+      if (!option?.configId || !desiredEffort) return false;
+      const raw = option.choices.find(choice => choice.id === desiredEffort)?.raw ?? desiredEffort;
+      return runtime?.getConfigCurrentValue?.(option.configId) === raw;
+    };
     // Puts back the saved settings the agent did not take. Returns what to add to the error if that fails.
     const restoreUnsent = (settings: readonly SavedSetting[]): string => {
       // A new agent, location or folder stays saved, with the settings chosen for it.
       if (agentChanged || locationChanged || cwdChanged) return "";
-      // A runtime this call started is already on the saved effort.
-      const started = runtime !== undefined && runtime !== running;
-      const unsaved = held.restore(started ? settings.filter(setting => setting !== "effort") : settings, reset.sessionReset);
+      const unsent = agentHasEffort() ? settings.filter(setting => setting !== "effort") : settings;
+      const unsaved = held.restore(unsent, reset.sessionReset);
       return unsaved ? `; the saved settings could not be restored: ${unsaved}` : "";
     };
     const putBack = (error: unknown, settings: readonly SavedSetting[]): unknown => {

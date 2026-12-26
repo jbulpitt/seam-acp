@@ -624,14 +624,12 @@ describe("a change the agent does not take (#1490)", () => {
     fastMode: { configId: "fast-mode", onValue: "on", offValue: "off", applicationMode: "live" } } as AgentAdapter;
   const refused = async () => { throw new Error("not taken"); };
   const refusesOn = async (on: boolean) => { if (on) throw new Error("not taken"); };
-  async function thread(running: boolean, patch: Record<string, unknown>, efforts?: string[]) {
+  async function thread(patch: Record<string, unknown>, efforts?: string[]) {
     const h = harness({ profiles: [copilot], ...(efforts ? { efforts } : {}), target: record({ agentId: "copilot",
       configJson: JSON.stringify({ model: "qwen-old", reasoningEffort: "low" }) }) });
     const start = h.deps.router.getOrStartRuntime;
-    const patched = async (value: SessionRecord) => Object.assign(await start(value), patch);
-    const warm = running ? await patched(h.target) : undefined;
-    h.deps.router.getOrStartRuntime = warm ? async () => warm : patched;
-    if (warm) h.deps.router.getRuntime = () => warm as never;
+    h.deps.router.getOrStartRuntime = async value =>
+      Object.assign(await start(value), { getConfigCurrentValue: () => "low", ...patch });
     const saved = () => ({ ...JSON.parse(h.records.get(h.target.id)!.configJson),
       fast: h.threadPresets.get("target")?.fastMode ?? false });
     return { ...h, saved };
@@ -645,25 +643,25 @@ describe("a change the agent does not take (#1490)", () => {
     ["effort", { setConfigOption: refused }, { effort: "high" }],
     ["model and effort", { setModel: refused }, { model: "qwen-new", effort: "high" }],
     ["effort and Fast", { setFastMode: refusesOn }, { effort: "high", fastMode: true }],
-  ])("puts the refused %s back on a running agent", async (_what, patch, change) => {
-    const h = await thread(true, patch);
+  ])("puts the refused %s back", async (_what, patch, change) => {
+    const h = await thread(patch);
     expect(await outcome(h, change)).toContain("not taken");
     expect(h.saved()).toEqual(before);
     expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
   });
 
   it("puts an effort the live session does not offer back", async () => {
-    const h = await thread(true, {}, ["low"]);
+    const h = await thread({}, ["low"]);
     expect(await outcome(h, { effort: "high" })).toContain("is not advertised");
     expect(h.saved()).toEqual(before);
   });
 
-  // Starting the agent for the change already puts it on the saved effort.
+  // Starting the agent for the change puts it on the saved effort before anything is refused.
   it.each([
     ["Fast", { setFastMode: refusesOn }, { effort: "high", fastMode: true }],
     ["model", { setModel: refused }, { model: "qwen-new", effort: "high" }],
-  ])("keeps the effort a new agent started on when %s is refused", async (_what, patch, change) => {
-    const h = await thread(false, patch);
+  ])("keeps an effort the agent is already on when %s is refused", async (_what, patch, change) => {
+    const h = await thread({ ...patch, getConfigCurrentValue: () => "high" });
     expect(await outcome(h, change)).toContain("not taken");
     expect(h.saved()).toEqual({ ...before, reasoningEffort: "high" });
   });

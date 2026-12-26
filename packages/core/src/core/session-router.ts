@@ -1363,10 +1363,16 @@ export class SessionRouter {
     return ids.length;
   }
 
+  private shuttingDown = false;
+
+  /** This controller is letting go of its agents, so a write still waiting on one is cut off. */
+  get detaching(): boolean { return this.shuttingDown; }
+
   /** Detach all runtimes (graceful shutdown / SIGTERM).
    *  #76: MUST NOT clear turn-resume markers — shutdown is the event
    *  resume exists for. */
   async disposeAll(): Promise<void> {
+    this.shuttingDown = true;
     this.stopIdleReaper();
     const pending = [...this.retirements.values()];
     for (const [sessionId, rt] of [...this.runtimes]) {

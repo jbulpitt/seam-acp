@@ -1006,7 +1006,7 @@ export class ConfigUi {
       : "";
     if (validated.prepared.kind === "json") {
       await i.reply((applied.pending && !request.rebuild
-        ? "Config saved; applies when the current reply finishes."
+        ? applied.offlineNote ?? "Config saved; applies when the current reply finishes."
         : "Config replaced; next turn starts a fresh runtime.") + rebuildNote +
         (applied.hiddenNote ? `\n${applied.hiddenNote}` : ""));
       return;
@@ -1014,7 +1014,7 @@ export class ConfigUi {
     const changed = request.supplied.map((name) => `\`${name}\``).join(", ");
     await i.reply(
       `Updated ${changed}. Effective: ${configSetSummary(applied.effective, this.ports.repoDisplay)}.` +
-        (applied.pending && !request.rebuild ? " Saved; applies when the current reply finishes."
+        (applied.pending && !request.rebuild ? ` ${applied.offlineNote ?? "Saved; applies when the current reply finishes."}`
           : applied.restartRequested ? " Next turn uses the new runtime configuration." : "") +
         rebuildNote
     );

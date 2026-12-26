@@ -584,7 +584,6 @@ export function makeCopilotProfile(opts: {
   const credentialProfile = opts.credentialProfile?.trim() || configDir || "default";
 
   const catalogIdentity = { provider: "github-copilot", credentialProfile };
-  let identityCache: AgentIdentity | null | undefined;
 
   const probeEnvironment = (): NodeJS.ProcessEnv => {
     const env: NodeJS.ProcessEnv = { ...(opts.environment ?? process.env) };
@@ -698,9 +697,7 @@ export function makeCopilotProfile(opts: {
       });
     },
     async whoami() {
-      if (identityCache !== undefined) return identityCache;
-      identityCache = await readCopilotIdentity(configDir);
-      return identityCache;
+      return readCopilotIdentity(configDir);
     },
     sessionManager: {
       async listSessions(cwd: string): Promise<SessionSummary[]> {
@@ -837,9 +834,7 @@ export function makeCopilotProfile(opts: {
 function readCopilotTokenSync(configDir: string): string | undefined {
   const file = path.join(configDir, "config.json");
   try {
-    // Strip JS-style comments before parsing (Copilot uses JSONC)
-    const raw = fs.readFileSync(file, "utf8").replace(/^\s*\/\/.*$/gm, "");
-    const parsed = JSON.parse(raw) as {
+    const parsed = parseCopilotConfig(fs.readFileSync(file, "utf8")) as {
       lastLoggedInUser?: { host?: string; login?: string };
       copilotTokens?: Record<string, string>;
     };
@@ -852,30 +847,41 @@ function readCopilotTokenSync(configDir: string): string | undefined {
   }
 }
 
+/** Copilot's `config.json` opens with `//` lines. Only whole lines: values hold URLs. */
+function parseCopilotConfig(raw: string): unknown {
+  return JSON.parse(raw.replace(/^[ \t]*\/\/.*$/gm, ""));
+}
+
 /**
- * Read GitHub login from Copilot's `config.json`. Returns null on any
- * failure (file missing, malformed JSON, no logged-in user).
+ * Read GitHub login from Copilot's `config.json`. Null means no file or no
+ * logged-in user; a file that can't be read throws.
  */
 async function readCopilotIdentity(
   configDir: string | undefined
 ): Promise<AgentIdentity | null> {
   const dir = configDir ?? path.join(process.env.HOME ?? "", ".copilot");
-  const file = path.join(dir, "config.json");
+  const unreadable = (why: string) => new Error(`Couldn't read the Copilot account: config.json ${why}.`);
+  let raw: string;
   try {
-    const raw = await fsp.readFile(file, "utf8");
-    const parsed = JSON.parse(raw) as {
-      lastLoggedInUser?: { login?: string; host?: string };
-      loggedInUsers?: Array<{ login?: string; host?: string }>;
-    };
-    const u =
-      parsed.lastLoggedInUser ??
-      (parsed.loggedInUsers && parsed.loggedInUsers[0]) ??
-      undefined;
-    if (!u || !u.login) return null;
-    return u.host ? { login: u.login, host: u.host } : { login: u.login };
-  } catch {
-    return null;
+    raw = await fsp.readFile(path.join(dir, "config.json"), "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    throw unreadable(`could not be opened (${code})`);
   }
+  let parsed: {
+    lastLoggedInUser?: { login?: string; host?: string };
+    loggedInUsers?: Array<{ login?: string; host?: string }>;
+  } | null;
+  try {
+    parsed = parseCopilotConfig(raw) as typeof parsed;
+  } catch {
+    // The parser's own message quotes the file, which holds tokens.
+    throw unreadable("is not valid JSON");
+  }
+  const u = parsed?.lastLoggedInUser ?? parsed?.loggedInUsers?.[0];
+  if (!u?.login) return null;
+  return u.host ? { login: u.login, host: u.host } : { login: u.login };
 }
 
 export interface CopilotQuotaSnapshot {
@@ -915,7 +921,8 @@ export async function fetchCopilotUsage(
     completions: null,
     premiumInteractions: null,
   };
-  const identity = await readCopilotIdentity(configDir);
+  // Usage still has the token and the API's own login when the file can't be read.
+  const identity = await readCopilotIdentity(configDir).catch(() => null);
   if (identity?.login) result.login = identity.login;
   const token = readCopilotTokenSync(dir);
   if (!token) return result;

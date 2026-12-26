@@ -1,5 +1,5 @@
 import path from "node:path";
-import { detectSessionReset, keepsConversationAcrossProcesses } from "./config-mutation.js";
+import { detectSessionReset } from "./config-mutation.js";
 import { fastModeNeedsFreshSession } from "./fast-mode.js";
 import { AgentRuntime, type SavedSettings, type BetweenTurnsOutput, type BridgeHealthSource } from "../agents/agent-runtime.js";
 import {
@@ -136,6 +136,8 @@ export type UnattachedSlots = {
   retire(record: SessionRecord, stopBusy: boolean): Promise<{ busy: boolean }>;
   /** `beforeAttach` runs right before attaching, with nothing awaited in between. */
   reattachBusy(record: SessionRecord, beforeAttach?: () => void): Promise<boolean>;
+  /** The thread's host, when it is disconnected and a reply is still due from it. */
+  offlineReplyHost(record: SessionRecord): string | undefined;
 };
 
 export type SessionInvalidationOptions = {
@@ -351,6 +353,9 @@ export function simpleCardGifForRender(d: ConfigDescription): boolean {
  */
 export const CANCEL_SIGNAL_TIMEOUT_MS = 2000;
 
+/** The step of a waiting change that only restarts the process. */
+const reloadOnly = async (): Promise<void> => {};
+
 export class SessionRouter {
   private readonly logger: Logger;
   private readonly store: SessionStore;
@@ -530,10 +535,16 @@ export class SessionRouter {
     return (await this.unattached?.reattachBusy(record)) ?? false;
   }
 
-  private sessionReplaced?: (channel: { platform: string; id: string }) => void;
+  /** What to say about a change that waits for a reply on a disconnected host. */
+  offlineWaitNote(record: SessionRecord): string | undefined {
+    const host = this.unattached?.offlineReplyHost(record);
+    return host && `Saved. \`${host}\` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.`;
+  }
+
+  private sessionReplaced?: (channel: { platform: string; id: string }, settled: string[]) => void;
 
   /** Called after an operator's replacement has retired a session that had work recorded on it. */
-  onSessionReplaced(listener: (channel: { platform: string; id: string }) => void): void {
+  onSessionReplaced(listener: (channel: { platform: string; id: string }, settled: string[]) => void): void {
     this.sessionReplaced = listener;
   }
 
@@ -1052,6 +1063,8 @@ export class SessionRouter {
         ...(opts?.cwdChanged ? { keepSessionOnCwdChange: opts.keepSessionOnCwdChange === true } : {}) });
     } else {
       const pending = this.pendingRuntimeTransitions.get(sessionId)!;
+      // A queued restart has no step of its own to keep.
+      if (pending.apply === reloadOnly) pending.apply = apply;
       if (opts?.reload) pending.reload = true;
       if (opts?.cwdChanged) pending.keepSessionOnCwdChange = pending.keepSessionOnCwdChange !== false && opts.keepSessionOnCwdChange === true;
     }
@@ -1121,12 +1134,7 @@ export class SessionRouter {
   /** Whether applying a saved change drops the thread's conversation. */
   startsNewConversation(before: ConfigDescription, after: ConfigDescription): boolean {
     return this.savedSelectionReset(before, after).sessionReset
-      // As `invalidate`: an AGY conversation outlives its process.
-      || (before.cwd.value !== after.cwd.value && !this.keepsConversation(after.agent.value, after.location.value));
-  }
-
-  private keepsConversation(agentId: string, location: string): boolean {
-    return keepsConversationAcrossProcesses(agentId, this.getProfile(agentId, location)?.harness);
+      || before.cwd.value !== after.cwd.value;
   }
 
   /** The shared idle transition for a saved selection, including retained adoption. */
@@ -1244,7 +1252,7 @@ export class SessionRouter {
     const rt = this.runtimes.get(sessionId);
     if (rt && unattached && !stopBusy && rt.busy) {
       // Attached while this change waited: its turn is not this change's to end.
-      this.queueRuntimeTransition(sessionId, async () => {}, { reload: true });
+      this.queueRuntimeTransition(sessionId, reloadOnly, { reload: true });
     } else if (rt) {
       const record = this.store.get(sessionId);
       if (record) {
@@ -1264,7 +1272,7 @@ export class SessionRouter {
       if (record?.acpSessionId) {
         // Native AGY keeps its durable cascade key across fresh process spawns.
         // Invalidation leaves it available for the next turn.
-        if (this.keepsConversation(record.agentId, this.describeConfig(record).location.value)) {
+        if (record.agentId === "agy" || this.getProfile(record.agentId, this.describeConfig(record).location.value)?.harness === "agy") {
           this.logger.info(
             { sessionId },
             "preserving agy acp/cascade id across invalidate (durable across agy -p spawns)"
@@ -1278,7 +1286,7 @@ export class SessionRouter {
     if (opts?.clearStartFailure) {
       this.lastStartFailure.delete(sessionId);
     }
-    if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef });
+    if (settled.length && outgoing) this.sessionReplaced?.({ platform: outgoing.platform, id: outgoing.channelRef }, settled);
   }
 
   private retireUnattached(slots: UnattachedSlots, record: SessionRecord, stopBusy: boolean): Promise<void> {
@@ -1286,7 +1294,7 @@ export class SessionRouter {
       // A running turn is attached like any other, and replaced once it ends.
       const waiting = (!stopBusy && await slots.reattachBusy(record, lift))
         || (await slots.retire(record, stopBusy)).busy;
-      if (waiting) this.queueRuntimeTransition(record.id, async () => {}, { reload: true });
+      if (waiting) this.queueRuntimeTransition(record.id, reloadOnly, { reload: true });
     });
   }
 

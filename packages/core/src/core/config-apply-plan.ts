@@ -167,9 +167,13 @@ export class ConfigApplyPlan {
       runtimeTouched: proposal.restartsSession || input.session?.permission !== undefined || input.session?.mode !== undefined,
       rebuild: intent.rebuild,
     });
-    if (proposal.preview && proposal.restartsSession && record.acpSessionId) {
+    if (proposal.preview && proposal.restartsSession) {
       const { record: saved = record, presets } = proposal.preview;
-      proposal.startsNewConversation = this.router.startsNewConversation(before, this.router.describeConfig(saved, { presets }));
+      const after = this.router.describeConfig(saved, { presets });
+      if (record.acpSessionId) proposal.startsNewConversation = this.router.startsNewConversation(before, after);
+      if ((input.session || input.threadPreset) && after.agent.value !== before.agent.value) {
+        this.leavePinnedSelection(record, proposal, input.threadPreset);
+      }
     }
     delete proposal.preview;
     return { ok: true, plan: {
@@ -179,6 +183,28 @@ export class ConfigApplyPlan {
       consequence,
       proposal,
     } };
+  }
+
+  /** Another agent's pinned model and effort don't follow the thread, as in `configure_thread`. */
+  private leavePinnedSelection(record: SessionRecord, proposal: ConfigProposal, pinned?: ThreadPresetChanges): void {
+    // A session card saves what it names in the session config; a thread-preset card pins it.
+    const pins = this.configMutation.readThreadPresetEntry(threadPresetKey(record.platform, record.channelRef)) as
+      { model?: unknown; effort?: unknown } | undefined;
+    if (!pinned && !pins?.model && !pins?.effort) return;
+    const write = proposal.apply;
+    const clear = (actor: MutationActor) => this.applyTargetIdentity(this.store.get(record.id) ?? record,
+      { inheritSelection: true, ...(pinned?.model ? { model: pinned.model } : {}),
+        ...(pinned?.effort ? { effort: pinned.effort } : {}) }, actor);
+    proposal.apply = actor => {
+      // Before a session write, so the reply names what takes effect.
+      if (!pinned) {
+        const cleared = clear(actor);
+        return cleared.ok ? write(actor) : { ok: false, message: cleared.error, auditId: "" };
+      }
+      const result = write(actor);
+      const cleared = result.ok ? clear(actor) : undefined;
+      return cleared && !cleared.ok ? { ok: false, message: cleared.error, auditId: "" } : result;
+    };
   }
 
   buildProposal(record: SessionRecord, input: ConfigMutationInput) {
@@ -291,8 +317,9 @@ export class ConfigApplyPlan {
       const latest = this.router.describeConfig(after);
       const resetPending = changed && wasBusy && Boolean(original.acpSessionId) && Boolean(after.acpSessionId);
       const sessionReset = changed && Boolean(original.acpSessionId) && !after.acpSessionId;
+      const offline = this.router.hasPendingRuntimeTransition(record.id) ? this.router.offlineWaitNote(after) : undefined;
       return { ok: true, sessionReset, resetPending,
-        message: `Repo set to \`${latest.cwd.value}\`. ${resetPending
+        message: offline ?? `Repo set to \`${latest.cwd.value}\`. ${resetPending
           ? "Session reset pending; the current turn finishes unchanged, then the next turn starts a fresh session."
           : sessionReset ? "Session reset; the next turn starts a fresh session." : "Session not reset."}` };
     } catch (err) {
@@ -803,7 +830,7 @@ export class ConfigApplyPlan {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean; hiddenNote?: string }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean; offlineNote?: string; hiddenNote?: string }
     | { ok: false; message: string; rollbackError: string }
   > {
     if (prepared.kind === "overlay") {
@@ -844,7 +871,7 @@ export class ConfigApplyPlan {
         if (opts.applyName) await this.identityEffects.flush(record.id);
         const committed = this.store.get(record.id) ?? current;
         return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false,
-          pending: this.selectionPending(committed, before) };
+          pending: this.selectionPending(committed, before), offlineNote: this.router.offlineWaitNote(committed) };
       } catch (err) {
         const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
         this.store.upsert(source, { source: "ConfigApplyPlan.applyPreparedConfigSet",
@@ -968,6 +995,7 @@ export class ConfigApplyPlan {
         ? this.hiddenJsonSettingsNote(request.json!, prepared.cfg, effective) : "";
       return { ok: true, record: committed, effective, restartRequested,
         pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id),
+        offlineNote: this.router.offlineWaitNote(committed),
         ...(hiddenNote ? { hiddenNote } : {}) };
     } catch (err) {
       let rollbackError = "";
@@ -1135,7 +1163,8 @@ export class ConfigApplyPlan {
     }
 
     await this.runtime.applySavedSelection(this.store.get(record.id) ?? record, before, { reload: true, keepSessionOnCwdChange: true });
-    if (this.router.hasPendingRuntimeTransition(record.id)) notes.push("Settings saved; applies when the current reply finishes.");
+    if (this.router.hasPendingRuntimeTransition(record.id)) notes.push(this.router.offlineWaitNote(record)
+      ?? "Settings saved; applies when the current reply finishes.");
 
     this.settings!.store.presets.recordApplication(record.id, preset);
     await this.identityEffects.flush(record.id);
@@ -1154,11 +1183,13 @@ export class ConfigApplyPlan {
   async saveEditor(draft: ThreadConfigDraft, actor: MutationActor, canEditChannelPreset: (parent: string) => boolean): Promise<
     | { ok: false; error: string }
     | { ok: true; draft: ThreadConfigDraft; snapshot: ReturnType<ConfigApplyPlan["snapshot"]>;
-        fastRefusal?: string; fastRetireFailed: boolean; selectionPending?: boolean }
+        fastRefusal?: string; fastRetireFailed: boolean; selectionPending?: boolean; offlineNote?: string }
   > {
     const channel: ChannelRef = { platform: "discord", id: draft.threadId,
       ...(!draft.channelOnly && draft.parentRef ? { parentId: draft.parentRef } : {}) };
+    const fastNeedsFreshSession = fastModeWillResetSession(draft);
     const bound = draft.channelOnly ? null : this.settings!.store.getByChannel("discord", draft.threadId);
+    if (fastNeedsFreshSession && bound) await this.runtime.applyWaiting(bound);
     const before = bound ? this.router.describeConfig(bound) : undefined;
     // Compare touched fields with the latest save, so a revert cancels a pending selection.
     const plan = buildSavePlan(before ? { ...draft, snapshot: {
@@ -1166,6 +1197,7 @@ export class ConfigApplyPlan {
       threadOverrides: this.threadOverrideFields(bound!),
     } } : draft);
     const hasPreset = Object.keys(plan.threadPreset).length > 0;
+    const held = bound ? this.runtime.holdSaved(bound) : undefined;
     if (hasPreset) {
       const original = bound ? { ...bound } : undefined;
       const overlayBefore = this.readThreadPresetEntry(draft.threadId);
@@ -1192,6 +1224,7 @@ export class ConfigApplyPlan {
         }` };
       }
     }
+    held?.saved();
     if (plan.channelPreset && Object.keys(plan.channelPreset).length > 0) {
       if (!draft.parentRef) {
         return { ok: false as const, error: "Could not save: this thread has no parent channel to pin a channel-wide setting on." };
@@ -1256,7 +1289,6 @@ export class ConfigApplyPlan {
     // Set when a possibly-Fast session could NOT be discarded — the card must
     // not read like an ordinary successful save.
     let fastRetireFailed = false;
-    const fastNeedsFreshSession = fastModeWillResetSession(draft);
     // After a restart a running turn may not be attached yet, and would look idle.
     const running = fastNeedsFreshSession && bound ? await this.router.reattachBusy?.(bound.id) : false;
     if (fastNeedsFreshSession && bound && before && (running || this.router.getRuntime(bound.id)?.busy)) {
@@ -1274,9 +1306,11 @@ export class ConfigApplyPlan {
             this.logger.warn({ err, threadId: draft.threadId }, "fast-mode session reset failed")
           );
         if (willVerifyFastMode(draft)) {
+          let started = false;
           try {
             const fresh = this.store.get(bound.id) ?? bound;
             const runtime = await this.router.getOrStartRuntime(fresh);
+            started = true;
             const described = this.router.describeConfig(fresh);
             const settled = settleFastMode({
               outcome: runtime.getFastModeOutcome(),
@@ -1295,39 +1329,54 @@ export class ConfigApplyPlan {
             this.logger.warn({ err, threadId: draft.threadId }, "fast-mode verification failed");
           }
           if (fastRefusal) {
-            // Roll back both the saved flag and the card draft.
-            const reverted = this.configMutation.applyThreadOverlay({
-              threadId: draft.threadId,
-              ...(draft.parentRef ? { parentRef: draft.parentRef } : {}),
-              changes: { fastMode: false },
-              actor,
-            });
-            if (!reverted.ok) {
-              this.logger.error(
-                { err: reverted.error, threadId: draft.threadId },
-                "fast-mode rollback failed; persisted flag may be stale"
-              );
-            }
-            draft = { ...draft, overlay: { ...draft.overlay, fastMode: false } };
+            const now = this.router.describeConfig(this.store.get(bound.id) ?? bound);
+            const sameBinding = (["agent", "location", "cwd"] as const)
+              .every(field => now[field].value === before![field].value);
+            let discarded = false;
             if (retireUnverifiedSession) {
               // Retire the fresh session if its Fast state is unconfirmed.
               try {
                 await this.runtime.retire(bound.id, {
                   clearAcpSession: true,
-                  bindingChange: { source: "ConfigApplyPlan.saveEditor", cause: fastRefusal ?? "provider did not confirm Fast-mode state" },
+                  bindingChange: { source: "ConfigApplyPlan.saveEditor", cause: fastRefusal },
                   clearStartFailure: true,
                 });
+                discarded = true;
               } catch (err) {
-                // Report failed retirement in the saved card.
-                this.logger.error(
-                  { err, threadId: draft.threadId },
-                  "could not retire unverified fast-mode session"
-                );
-                fastRefusal = fastModeRetirementFailure(
-                  err instanceof Error ? err.message : String(err)
-                );
+                this.logger.error({ err, threadId: draft.threadId }, "could not discard the fresh fast-mode session");
+                // It may be serving Fast, so report it in the saved card.
+                fastRefusal = fastModeRetirementFailure(err instanceof Error ? err.message : String(err));
                 fastRetireFailed = true;
               }
+            }
+            // As configure_thread does: if no fresh session took over, the change goes
+            // back, conversation included. A new agent, host or folder stays saved.
+            let kept = false;
+            if ((!started || discarded) && sameBinding) {
+              const unsaved = held!.restore(["model", "effort", "fastMode"], true);
+              if (unsaved) fastRefusal += `; the saved settings could not be restored: ${unsaved}`;
+              kept = Boolean(held!.sessionId) && this.store.get(bound.id)?.acpSessionId === held!.sessionId;
+            }
+            if (kept) {
+              fastRefusal += "\nModel, effort and Fast are unchanged, and the conversation is kept.";
+              const { model: _model, effort: _effort, fastMode: _fast, ...overlay } = draft.overlay;
+              draft = { ...draft, overlay };
+            } else {
+              // Roll back both the saved flag and the card draft.
+              const reverted = this.configMutation.applyThreadOverlay({
+                threadId: draft.threadId,
+                ...(draft.parentRef ? { parentRef: draft.parentRef } : {}),
+                changes: { fastMode: false },
+                actor,
+              });
+              if (!reverted.ok) {
+                this.logger.error(
+                  { err: reverted.error, threadId: draft.threadId },
+                  "fast-mode rollback failed; persisted flag may be stale"
+                );
+              }
+              draft = { ...draft, overlay: { ...draft.overlay, fastMode: false } };
+              if (discarded) fastRefusal += " The next turn starts a clean session with Fast off.";
             }
           }
         }
@@ -1347,7 +1396,8 @@ export class ConfigApplyPlan {
 
     await this.identityEffects.flush(`discord:${draft.threadId}`);
     return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal, fastRetireFailed,
-      selectionPending: bound && before ? this.selectionPending(this.store.get(bound.id) ?? bound, before) : false };
+      selectionPending: bound && before ? this.selectionPending(this.store.get(bound.id) ?? bound, before) : false,
+      offlineNote: bound ? this.router.offlineWaitNote(this.store.get(bound.id) ?? bound) : undefined };
   }
 }
 

@@ -29,7 +29,8 @@ import {
   type SettledUnstartedAttempt,
   type TurnAttempt,
 } from "../../core/dispatch/attempt-store.js";
-import { sanitizeErrorMessage } from "../../core/service-status/http.js";
+import { redactSecrets } from "../../core/service-status/http.js";
+import { threadErrorDetail, threadErrorText } from "../../core/service-status/thread-error.js";
 import { BootAcquisitionExhaustedError, DispatchAcquisitionPhase, isRetryableBootAcquisitionError, bootRecoveryBackoff, bootErrorClassification } from "../../core/dispatch/acquisition-phase.js";
 import { BridgeUnreachableError, PROVIDER_RETRY_WINDOW_MS, providerRetryBackoff } from "@seam/adapters";
 import { compareExecutionIdentity, executionIdentity, onlySelectionChanged, parseExecutionIdentity } from "../../core/dispatch/execution-identity.js";
@@ -631,13 +632,13 @@ const RETAINED_WITHOUT_REASON =
 /** The thread's notice for a failed turn: the provider's own words, and what to do if it is too long. */
 export function turnFailedMessage(err: unknown, platform: string): string {
   const message = err instanceof Error ? err.message : String(err);
-  // Discord suppresses pings when sending; Google Chat would act on `<users/all>`.
-  const detail = sanitizeErrorMessage(message).replace(/<(?=users\/)/g, "‹");
-  const tooLong = readErrorClassification(err)?.errorKind === "context_length" || /prompt is too long/i.test(message);
-  const next = !tooLong ? "" : platform === "google-chat"
-    ? "\nThis conversation is too long for the model. `/new` starts a fresh one."
-    : "\nThis conversation is too long for the model. `/seam config reset` starts this thread over without its history.";
-  return `The turn failed before its response was delivered. ${detail}${next}`;
+  return `The turn failed before its response was delivered. ${
+    threadErrorText(message, platform, readErrorClassification(err)?.errorKind)}`;
+}
+
+/** What a dispatch's thread shows for its error. Only a live thread can be reset. */
+function dispatchErrorText(spec: DispatchSpec, platform: string, error: string, errorKind?: string): string {
+  return spec.session === "live" ? threadErrorText(error, platform, errorKind) : threadErrorDetail(error);
 }
 
 /** Stable bounded HTTP-facing failure text; never retain an Error/cause chain. */
@@ -1346,8 +1347,10 @@ export class Orchestrator {
         const before = this.router.describeConfig(record);
         const result = service.apply(built.plan);
         prior.set(row.id, before);
-        const waits = result.ok && row.proposal.restartsSession && this.router.getRuntime(record.id)?.busy;
-        return { auditId: result.auditId, message: waits ? changeWaits : result.message };
+        const restarts = result.ok && row.proposal.restartsSession;
+        const offline = restarts ? this.router.offlineWaitNote(this.store.get(record.id) ?? record) : undefined;
+        const waits = restarts && this.router.getRuntime(record.id)?.busy;
+        return { auditId: result.auditId, message: offline ? `✅ ${offline}` : waits ? changeWaits : result.message };
       },
       afterApply: async row => {
         const before = prior.get(row.id)!;
@@ -1361,10 +1364,13 @@ export class Orchestrator {
         else if (record && row.input.session?.mode !== undefined) await this.getRuntimeTransition()
           .applyPermissionMode(record);
         await this.identityEffects.flush(row.sessionId);
-        if (row.detail === changeWaits) return;
+        // The card already says it is waiting.
+        if (row.detail?.startsWith("✅ ")) return;
         const fresh = record?.acpSessionId && !this.store.get(row.sessionId)?.acpSessionId
           ? " The next message starts a fresh conversation." : "";
-        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}${fresh}`);
+        // Approved before the running turn was re-attached: the card already reads as applied.
+        const waiting = row.proposal.restartsSession && this.router.hasPendingRuntimeTransition(row.sessionId);
+        await this.adapter.sendMessage(row.channel, waiting ? changeWaits : `✅ ${row.detail}${fresh}`);
       },
     });
     this.store.turnAttempts.onSettled(id => {
@@ -1411,10 +1417,12 @@ export class Orchestrator {
       }).catch(err => this.logger.warn({ err, attempt: id }, "terminal status-card settlement failed")));
     });
 
-    this.router.onSessionReplaced?.(channel => this.trackContinuation(
-      new Promise<void>(resolve => setImmediate(resolve))
+    this.router.onSessionReplaced?.((channel, settled) => {
+      this.noticeReplyLeftBehind(channel.id, settled);
+      this.trackContinuation(new Promise<void>(resolve => setImmediate(resolve))
         .then(() => this.tryFireParked(channel.id, channel.platform))
-        .catch(err => this.logger.warn({ err, channelId: channel.id }, "waiting batch after session replacement failed"))));
+        .catch(err => this.logger.warn({ err, channelId: channel.id }, "waiting batch after session replacement failed")));
+    });
 
     this.autocomplete.register("config", "tts", "voice", "canonical", (ctx) =>
       toAutocompleteChoices(geminiTtsVoiceChoices(ctx.focusedValue))
@@ -4589,12 +4597,13 @@ export class Orchestrator {
         // after it goes quiet, back to Done. Display-only — no session state
         // touched. A tool title is not evidence of pending work.
         if (event.kind === "agent-text" || event.kind === "agent-thought" || event.kind === "tool-start") {
+          if (!(event.kind === "agent-text" && event.fromCli) && status.clearRetryNotice()) void refresh();
           noteResumedActivity();
         }
         switch (event.kind) {
           case "notice":
             if (event.severity === "warning") {
-              status.notice = formatAgentNotice(event);
+              status.setNotice(formatAgentNotice(event), event.retry);
               void refresh();
             } else if (event.severity === "error") {
               await this.adapter.sendMessage(channel, `❗ ${formatAgentNotice(event)}`);
@@ -5293,6 +5302,7 @@ export class Orchestrator {
           if (parked) {
             status.setState("Waiting");
             status.setAction("provider authentication");
+            status.clearRetryNotice();
             await refresh(true).catch((noticeErr) => {
               this.logger.warn({ err: noticeErr, session: record.id }, "reauth status refresh failed");
             });
@@ -7357,6 +7367,7 @@ export class Orchestrator {
     this.router.onUnattachedSlots?.({
       retire: (record, stopBusy) => this.retireUnattachedSlots(record, stopBusy),
       reattachBusy: (record, beforeAttach) => this.reattachBusySlot(record, beforeAttach),
+      offlineReplyHost: record => this.offlineReplyHost(record),
     });
     hub.onOutputGap?.(gap => this.trackContinuation(this.notifyBridgeOutputGap(gap)));
   }
@@ -7774,7 +7785,7 @@ export class Orchestrator {
         ? `\`${field.after}\`\nChanged from \`${field.before}\``
         : `\`${field.after}\` *(no change)*`;
     const runtime = outcome.resetPending
-      ? "Settings saved; applies when the current reply finishes; runtime unchanged for now"
+      ? this.router.offlineWaitNote(target) ?? "Settings saved; applies when the current reply finishes; runtime unchanged for now"
       : outcome.sessionReset
       ? `Fresh ACP session${outcome.resetReason ? ` — ${outcome.resetReason}` : ""}`
       : outcome.runtimeReloaded
@@ -11420,6 +11431,7 @@ export class Orchestrator {
           await msgRenderer?.flush();
           const parked = parkReauthAttempt(this.store.turnAttempts, spec.id, err.park, previousAttempt?.promptStarted === true);
           if (parked) {
+            statusPanel?.status.clearRetryNotice();
             await this.postReauthCard(spec.target, spec.id, err.park, err.message);
             throw parked;
           }
@@ -11541,7 +11553,7 @@ export class Orchestrator {
             const finalCard = await this.publishStatelessHandoffCard(target, spec, panelRef, header, startedAt, result!);
             if (finalCard) await this.deliverReplyAudio(spec.id, target, finalCard);
           } else {
-            await this.postDispatchOutput(target, spec, result!.text, result!.error);
+            await this.postDispatchOutput(target, spec, result!.text, result!.error, result!.cause);
           }
         }
       ).then(
@@ -11561,7 +11573,7 @@ export class Orchestrator {
         const finalAction = result.timedOut
           ? `Timed out after ${this.config.TURN_TIMEOUT_SECONDS}s`
           : result.error
-            ? result.error.slice(0, 200)
+            ? threadErrorDetail(result.error, 200)
             : outputPresentation.status === "failed"
               ? `Output delivery failed; turn completed: ${String(outputPresentation.err).slice(0, 200)}`
               : deliveredReports(batched ?? spec, result.stopReason) ?? (result.stopReason || "Completed");
@@ -12102,7 +12114,7 @@ export class Orchestrator {
       if (!outcomeOwned) lifecycle?.onOutcome(result);
       if (!result) throw new Error("ingest: injectTurn returned no result");
       if (outputTo) {
-        await this.postDispatchOutput(outputTo, spec, result.text, result.error).catch((err) =>
+        await this.postDispatchOutput(outputTo, spec, result.text, result.error, result.cause).catch((err) =>
           this.logger.warn({ err, dispatch: spec.id }, "ingest: notify post failed")
         );
       }
@@ -12381,7 +12393,7 @@ export class Orchestrator {
     if (!returnTo || spec.reportBack === false || (returnTo === spec.target && spec.returnToPlatform === spec.targetPlatform)) return;
     const correlation = spec.correlationId ?? spec.id;
     const body = error
-      ? `The worker did not complete cleanly: ${error}\n\n--- partial output ---\n${output}`
+      ? `The worker did not complete cleanly: ${redactSecrets(error)}\n\n--- partial output ---\n${output}`
       : output;
     const wrapped = [
       `<seam-report-back correlation="${correlation}" ${spec.targetPlatform === "google-chat" ? "from-space" : "from-thread"}="${spec.targetPlatform === "google-chat" ? spaceTarget(spec.target) : spec.target}">`,
@@ -12676,7 +12688,7 @@ export class Orchestrator {
     }
 
     const body = error
-      ? `The chain broke at a hop: ${error}\n\n--- partial output ---\n${output}`
+      ? `The chain broke at a hop: ${redactSecrets(error)}\n\n--- partial output ---\n${output}`
       : output;
     await this.enqueueChainDelivery(plan.originRef, chainId, body, plan.dispatchId, spec.restricted);
     this.store.completeChain(chainId, error ? "failed" : "completed");
@@ -12737,13 +12749,14 @@ export class Orchestrator {
     channel: ChannelRef,
     spec: DispatchSpec,
     text: string,
-    error?: string
+    error?: string,
+    cause?: unknown,
   ): Promise<void> {
     if (!error && this.preparedReplyAudio(spec.id)) {
       await this.sendTerminalAttemptDelivery(spec.id, channel, { kind: "message", text });
       return;
     }
-    if (error) await this.postDispatchProse(channel, spec, "", error);
+    if (error) await this.postDispatchProse(channel, spec, "", error, readErrorClassification(cause)?.errorKind);
     await this.renderCapturedAgentText(channel, text,
       (prose) => prose.trim() || !error
         ? this.postDispatchProse(channel, spec, prose) : Promise.resolve(), spec);
@@ -12753,7 +12766,8 @@ export class Orchestrator {
     channel: ChannelRef,
     spec: DispatchSpec,
     text: string,
-    error?: string
+    error?: string,
+    errorKind?: string,
   ): Promise<void> {
     const label = spec.correlationId ? `${spec.id} · ${spec.correlationId}` : spec.id;
     const style = this.config.SEAM_DISPATCH_OUTPUT_STYLE ?? "messages";
@@ -12762,7 +12776,7 @@ export class Orchestrator {
         // Default: traditional plain assistant messages — like talking to the
         // bot directly. Errors stay a short visible plain line, not a big embed.
         if (error) {
-          await this.adapter.sendMessage(channel, `❌ ${error.slice(0, 1500)}`);
+          await this.adapter.sendMessage(channel, `❌ ${dispatchErrorText(spec, channel.platform, error, errorKind)}`);
         }
         const body = text.trim();
         if (!body) {
@@ -12784,7 +12798,7 @@ export class Orchestrator {
         await this.sendResultCard(
           channel,
           "📨 Dispatch failed",
-          `❌ ${error.slice(0, 1500)}`,
+          `❌ ${dispatchErrorText(spec, channel.platform, error, errorKind)}`,
           0xe74c3c
         );
       }
@@ -13221,7 +13235,8 @@ export class Orchestrator {
     // own visible plain line — same UX the quiet postDispatchOutput path gives.
     if (result.error) {
       try {
-        await this.adapter.sendMessage(target, `❌ ${result.error.slice(0, 1500)}`);
+        await this.adapter.sendMessage(target, `❌ ${dispatchErrorText(spec, target.platform, result.error,
+          readErrorClassification(result.cause)?.errorKind)}`);
       } catch (err) {
         this.logger.warn({ err, dispatch: spec.id }, "dispatch: stream error line failed");
       }
@@ -13418,7 +13433,8 @@ export class Orchestrator {
     result: InjectTurnResult
   ): Promise<void> {
     const body = (result.text ?? "").trim();
-    if (result.error) streamState.error = result.error;
+    if (result.error) streamState.error = dispatchErrorText(spec, target.platform, result.error,
+      readErrorClassification(result.cause)?.errorKind);
     streamState.fullText = body;
     const label = spec.correlationId ? `${spec.id} · ${spec.correlationId}` : spec.id;
 
@@ -13453,7 +13469,8 @@ export class Orchestrator {
       text,
       done: true,
       elapsedMs: Date.now() - startedAt,
-      ...(result.error ? { error: result.error } : {}),
+      ...(result.error ? { error: dispatchErrorText(spec, target.platform, result.error,
+        readErrorClassification(result.cause)?.errorKind) } : {}),
       rollingMaxChars: DISPATCH_CARD_WINDOW_CHARS,
     });
     try {
@@ -15732,7 +15749,13 @@ export class Orchestrator {
         return { ok: false, error };
       }
       const applied = nextLevel === INHERIT_VALUE ? this.router.describeConfig(this.store.get(record.id) ?? record).effort : null;
-      const timing = this.router.hasPendingRuntimeTransition(record.id)
+      const pending = this.router.hasPendingRuntimeTransition(record.id);
+      const offline = pending ? this.router.offlineWaitNote(record) : undefined;
+      if (offline) {
+        await replyToInteraction(i, offline);
+        return { ok: true };
+      }
+      const timing = pending
         ? "saved; applies when the current reply finishes."
         : "applies on your next message.";
       await replyToInteraction(i, applied
@@ -15969,6 +15992,8 @@ export class Orchestrator {
       // A message sent meanwhile must not attach to the agent being stopped.
       const left = await this.router.holdStarts(record.id, () => this.retireUnattachedSlots(record, true));
       const unchecked = left.unreadable[0] ?? this.disconnectedHost(record);
+      const stillWaiting = unchecked && this.router.hasPendingRuntimeTransition(record.id)
+        ? " A waiting change applies once the old agent finishes." : "";
       const stoppedNote = left.stopped.length
         ? `🛑 Stopped this thread's agent on \`${left.stopped.join("`, `")}\`, which was still running with nothing attached to it.`
         : left.unconfirmed.length ? `⚠️ Couldn't confirm that the agent stopped on \`${left.unconfirmed[0]}\`.`
@@ -15977,7 +16002,7 @@ export class Orchestrator {
       const queue = this.inspectChannelQueue(record.channelRef);
       await replyToInteraction(i, {
         content: stoppedNote
-          ? `${stoppedNote}${cancelled.cancelled ? " Turn cancelled." : ""}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
+          ? `${stoppedNote}${cancelled.cancelled ? " Turn cancelled." : ""}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}${stillWaiting}`
           : cancelled.cancelled
           ? `🛑 ${cancelled.starting ? "Cancelled the turn while it was still starting." : "Turn cancelled."}${parked ? ` Also cancelled ${theWaiting(parked)}.` : ""}`
           : parked
@@ -15993,7 +16018,9 @@ export class Orchestrator {
     }
 
     const outcome = await this.router.abortTurn(record.id, { force: true, byPerson: true });
-    const parkedNote = parked ? ` ${this.parkedCancelMessage(parked)}` : "";
+    const parkedNote = (parked ? ` ${this.parkedCancelMessage(parked)}` : "")
+      + (this.disconnectedHost(record) && this.router.hasPendingRuntimeTransition(record.id)
+        ? " A waiting change applies once the old agent finishes." : "");
     await replyToInteraction(i,
       outcome === "idle"
         ? cancelled.cancelled
@@ -16910,7 +16937,7 @@ export class Orchestrator {
       if (adoptedRenderer) {
         const texts = [...adoptedChunks];
         if (failed) {
-          const text = `❌ ${error}`;
+          const text = `❌ ${dispatchErrorText(current.spec, target.platform, error!, result.errorKind)}`;
           this.store.turnAttempts.prepareStreamDelivery(current,
             this.deliveryForChannel(target, current.source === "inbound" ? current.id.slice("inbound-".length) : undefined).channel.id, text);
           texts.push(text);
@@ -17195,7 +17222,8 @@ export class Orchestrator {
       const target: ChannelRef = { platform: this.platformForAttempt(prior), id: prior.spec.target };
       const output = outcome.output ?? "";
       const body = outcome.status === "failed"
-        ? `❌ ${outcome.error ?? "remote recovery failed"}${output.trim() ? `\n\n${output}` : ""}`
+        ? `❌ ${dispatchErrorText(prior.spec, target.platform, outcome.error ?? "remote recovery failed")}${
+          output.trim() ? `\n\n${output}` : ""}`
         : (output.trim() || "✅ Done — no output.");
       try {
         if (delivery !== null) {
@@ -17546,6 +17574,7 @@ export class Orchestrator {
   /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it.
    * True while a turn runs, including one that recovery has still to attach. */
   private async reattachBusySlot(record: SessionRecord, beforeAttach?: () => void): Promise<boolean> {
+    if (this.offlineReplyHost(record)) return true;
     for (const { location, row } of await this.unattachedSlots(record)) {
       if (!this.router.retainedBusy(record, row)) continue;
       if (this.slotHasTurnOwner(location, row.slot)) return true;
@@ -17553,6 +17582,26 @@ export class Orchestrator {
       return !!this.router.rebindRetainedSlot(record, row, location)?.busy;
     }
     return false;
+  }
+
+  /** A disconnected host can't list its slots; the turn's attempt says a reply is still due.
+   * Only for the host the thread is on: a thread moved off it no longer waits. */
+  private offlineReplyHost(record: SessionRecord): string | undefined {
+    const host = this.disconnectedHost(record);
+    return host && (["active", "suspended"] as const).some(state => this.store.turnAttempts.list(state).some(attempt =>
+      !attempt.stalledReason && attempt.spec.target === record.channelRef
+      && attempt.remoteRecovery?.acpSessionId === record.acpSessionId
+      && normalizeLocation(attempt.remoteRecovery.location) === host)) ? host : undefined;
+  }
+
+  private noticeReplyLeftBehind(channelRef: string, settled: string[]): void {
+    const connected = this.bridgeHub?.connectedIds?.();
+    if (!connected) return;
+    const host = resolveThreadLocation(this.config, channelRef);
+    const left = settled.map(id => this.store.turnAttempts.get(id)?.remoteRecovery?.location)
+      .find(location => location && !connected.has(location) && location !== host);
+    if (left) this.trackContinuation(this.postResumeNotice(channelRef,
+      `Moved to \`${host}\`. The reply still running on \`${left}\` won't be posted.`));
   }
 
   /** What an attached runtime's disposal would have done, for the slots that have none. */
@@ -20849,12 +20898,13 @@ export class Orchestrator {
       return;
     }
     if (!id) {
+      // By id: Claude on Vertex shares Claude's harness but does not sign in this way.
+      const signIn = profile.id === "copilot" ? "copilot login" : profile.id === "claude" ? "claude /login" : undefined;
       await replyToInteraction(i, {
         content: ["codex", "agy", "grok"].includes(profile.harness) || ["codex", "agy", "grok"].includes(profile.id)
           ? `Agent \`${profile.id}\` (${profile.displayName}) does not expose account info.`
-          :
-          `Agent \`${profile.id}\` (${profile.displayName}) — no logged-in account found. ` +
-          `Run \`copilot login\` (set \`COPILOT_HOME\` for non-default profiles) on the host.`,
+          : `Agent \`${profile.id}\` (${profile.displayName}) — no logged-in account found.` +
+            (signIn ? ` Run \`${signIn}\` on the host.` : ""),
       });
       return;
     }

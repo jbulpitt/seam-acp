@@ -178,6 +178,8 @@ export interface DraftAgentCapabilities {
 }
 
 export interface HubRenderContext {
+  offlineMoveNote?: string;
+  repeatsOfflineMove?: boolean;
   modelHidden?: boolean;
   effortDisabled?: boolean;
   /** The current live session cannot advertise Fast for this selection. */
@@ -688,8 +690,8 @@ export function renderHub(
   const s = draft.snapshot;
   const o = draft.overlay;
   const w = s.withoutThread;
-  const dirty = isDirty(draft);
-  const reset = willResetSession(draft);
+  const dirty = isDirty(draft) || ctx.repeatsOfflineMove === true;
+  const reset = willResetSession(draft) || ctx.repeatsOfflineMove === true;
   const tooLong = riderTooLong(draft);
   const effortDisabled = ctx.effortDisabled === true;
 
@@ -777,7 +779,8 @@ export function renderHub(
     );
   }
   if (willEnableFastMode(draft)) footerParts.push(`⚡ ${fastModeCostWarning(s.fastModeDescriptor)}`);
-  if (!dirty) footerParts.push("no changes yet");
+  if (ctx.offlineMoveNote) footerParts.push(ctx.offlineMoveNote);
+  else if (!dirty) footerParts.push("no changes yet");
   if (s.effortIgnoredNote) footerParts.push(s.effortIgnoredNote);
   if (s.locked && channelScope) footerParts.push("channel is locked — admin-only");
 

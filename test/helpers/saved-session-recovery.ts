@@ -252,6 +252,12 @@ export async function savedSessionHost(options: {
     promptStillToDrop: () => dropAtPrompt !== undefined,
     /** The bridge socket drops and stays down until `reconnectController`. */
     disconnectBridge: () => socket.close(),
+    /** A partial update on the slot stream, without opening the agent's prompt gate. */
+    deliverPromptText(slot: number, text: string) {
+      socket.deliver({ slot, type: "data", data: JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+        params: { sessionId: SAVED_SESSION, update: { sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text } } } }) + "\n" });
+    },
     reconnectController(cold = false) {
       socket.close();
       if (cold) mux = makeMux({ id: "fixture" });

@@ -449,7 +449,7 @@ export class ConfigMutationService {
    * NOTHING (D5). Returns a refusal string on any validation failure so the
    * agent gets a clear reason rather than a thrown error.
    */
-  buildProposal(record: SessionRecord, input: ConfigMutationInput): BuildProposalResult {
+  buildProposal(record: SessionRecord, input: ConfigMutationInput, pendingMoveFrom?: string): BuildProposalResult {
     const tiers = [
       input.models ? "model-hide" : null,
       input.session ? "session" : null,
@@ -483,7 +483,7 @@ export class ConfigMutationService {
     if (tier === "model-hide") return this.buildModelHideProposal(input.models!);
     if (tier === "session") return this.buildSessionProposal(record, input.session!);
     if (tier === "preset") return this.buildPresetProposal(record, input.preset!);
-    if (tier === "thread-preset") return this.buildThreadPresetProposal(record, input.threadPreset!);
+    if (tier === "thread-preset") return this.buildThreadPresetProposal(record, input.threadPreset!, pendingMoveFrom);
     if (tier === "schedule") return this.buildScheduleProposal(record, input.schedule!);
     return this.buildChannelPresetProposal(record, input.channelPreset!);
   }
@@ -1884,13 +1884,14 @@ export class ConfigMutationService {
    */
   private buildThreadPresetProposal(
     record: SessionRecord,
-    changes: ThreadPresetChanges
+    changes: ThreadPresetChanges,
+    pendingMoveFrom?: string,
   ): BuildProposalResult {
     return this.buildThreadPresetProposalFor(
       record.channelRef,
       record.parentRef ?? undefined,
       changes,
-      { platform: record.platform }
+      { platform: record.platform, pendingMoveFrom }
     );
   }
 
@@ -1898,7 +1899,7 @@ export class ConfigMutationService {
     threadId: string,
     parentRef: string | undefined,
     changes: ThreadPresetChanges,
-    opts: { requireTierC?: boolean; platform?: string } = {}
+    opts: { requireTierC?: boolean; platform?: string; pendingMoveFrom?: string } = {}
   ): BuildProposalResult {
     try { changes = this.deps.configKeys?.parseChanges(changes) ?? changes; }
     catch (err) { return { ok: false, error: err instanceof Error ? err.message : String(err) }; }
@@ -2165,6 +2166,8 @@ export class ConfigMutationService {
       }
     }
 
+    const retryOnly = fields.length === 0 && changes.location !== undefined && opts.pendingMoveFrom;
+    if (retryOnly) fields.push({ label: "location", before: retryOnly, after: changes.location?.trim() || "local" });
     if (fields.length === 0) {
       return { ok: false, error: "No effective change to this thread's preset." };
     }
@@ -2205,9 +2208,10 @@ export class ConfigMutationService {
       restartsSession: !fields.every((f) =>
         ["detached", "tts", "ttsVoice", "ttsPace", "ttsStyle"].includes(f.label)
       ),
-      preview: { presets: presetMaps(parsed.data) },
+      ...(retryOnly ? { startsNewConversation: true } : { preview: { presets: presetMaps(parsed.data) } }),
       // location changes pin the session to a different host (D2) — restart.
       apply: (actor) => {
+        if (retryOnly) return { ok: true, message: "Saved move confirmed.", auditId: "" };
         const persisted = this.persistPresetsCandidate({
           file,
           candidate,

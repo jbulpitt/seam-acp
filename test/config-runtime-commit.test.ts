@@ -181,7 +181,8 @@ describe("committed agent and location selection follows a warm runtime", () => 
 
   it("applies a location-only config-set overlay through the saved-selection transition", async () => {
     const h = await fixture();
-    const applied = await h.plan.applyPreparedConfigSet(h.record(), channel, {} as never,
+    const request = namedRequest({ agent: "claude@remote" });
+    const applied = await h.plan.applyPreparedConfigSet(h.record(), channel, request,
       { kind: "overlay", changes: { location: "remote" } }, actor, { retireRuntime: true, applyName: false });
     expect(applied.ok).toBe(true);
     const next = await h.next();

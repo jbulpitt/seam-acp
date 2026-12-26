@@ -18,6 +18,7 @@ import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCar
 import { defaultMessagesWhileBusy, defaultSessionConfig, resolvePermissionMode } from "./types.js";
 import { makeSessionId } from "./session-store.js";
 import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
+import { formatAgentAtLocation } from "./location.js";
 import type { ChannelPreset, ThreadPreset } from "../config.js";
 import { retiredAgentMessage } from "./retired-agents.js";
 import { GROK_DISABLED_MESSAGE, assertGrokEnabled, isGrokDisabled } from "./parked-agents.js";
@@ -137,7 +138,7 @@ export type UnattachedSlots = {
   /** `beforeAttach` runs right before attaching, with nothing awaited in between. */
   reattachBusy(record: SessionRecord, beforeAttach?: () => void): Promise<boolean>;
   /** The thread's host, when it is disconnected and a reply is still due from it. */
-  offlineReplyHost(record: SessionRecord): string | undefined;
+  offlineReplyHost(record: SessionRecord, location?: string): string | undefined;
 };
 
 export type SessionInvalidationOptions = {
@@ -146,6 +147,8 @@ export type SessionInvalidationOptions = {
    * being replaced. Omitting it keeps timeout/finalizer/eviction work eligible
    * for recovery and warning; `clearAcpSession` alone is not this evidence. */
   operatorIntent?: "replace-session";
+  /** Release the controller side of an explicitly replaced reply on an absent host. */
+  leaveOfflineReply?: boolean;
   /** A person's switch or folder change: stop a slot nothing is attached to even mid-turn. */
   stopUnattached?: boolean;
   /** The conversation being left, when the thread already names the new one. */
@@ -537,8 +540,30 @@ export class SessionRouter {
 
   /** What to say about a change that waits for a reply on a disconnected host. */
   offlineWaitNote(record: SessionRecord): string | undefined {
+    const saved = this.describeConfig(record);
+    const destination = saved.location.value;
+    const movingFrom = this.waitingOfflineMoveSource(record, destination);
+    if (movingFrom) {
+      const agent = formatAgentAtLocation(saved.agent.value, destination);
+      return `\`${movingFrom}\` is offline, so the move to \`${destination}\` is waiting for the reply still running there. To move now and give up that reply, choose \`${agent}\` again.`;
+    }
     const host = this.unattached?.offlineReplyHost(record);
     return host && `Saved. \`${host}\` is offline. The change starts after its current reply finishes. To carry on now, move this thread to another host.`;
+  }
+
+  /** An explicit move supersedes a reply still attached to this controller on the old host. */
+  isLeavingOfflineReply(record: SessionRecord, previousLocation: string): boolean {
+    if (!this.runtimes.get(record.id)?.busy) return false;
+    const next = this.describeConfig(record).location.value;
+    const host = this.runtimeLocation(record.id) ?? previousLocation;
+    return next !== previousLocation && next !== host && this.unattached?.offlineReplyHost(record, host) === host;
+  }
+
+  waitingOfflineMoveSource(record: SessionRecord, destination: string): string | undefined {
+    const host = this.runtimeLocation(record.id);
+    if (host && this.hasPendingRuntimeTransition(record.id) && this.describeConfig(record).location.value === destination
+      && this.isLeavingOfflineReply(record, host)) return host;
+    return undefined;
   }
 
   private sessionReplaced?: (channel: { platform: string; id: string }, settled: string[]) => void;
@@ -1047,12 +1072,13 @@ export class SessionRouter {
 
   hasPendingRuntimeTransition(sessionId: string): boolean { return this.pendingRuntimeTransitions.has(sessionId); }
 
-  /** Keep a busy runtime's selection until its prompt ends; apply before reuse. */
-  async transitionWhenIdle(sessionId: string, apply: (keepSessionOnCwdChange?: boolean) => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean; cwdChanged?: boolean; keepSessionOnCwdChange?: boolean }): Promise<void> {
+  /** Apply before reuse, normally after a busy runtime finishes its prompt. */
+  async transitionWhenIdle(sessionId: string, apply: (keepSessionOnCwdChange?: boolean) => Promise<void>, opts?: { replacePending?: boolean; reload?: boolean; cwdChanged?: boolean; keepSessionOnCwdChange?: boolean; leaveOfflineReply?: boolean }): Promise<void> {
     const applying = this.pendingRuntimeTransitions.get(sessionId)?.applying;
     if (applying) await applying;
-    this.queueRuntimeTransition(sessionId, apply, opts);
-    if (!this.runtimes.get(sessionId)?.busy) await this.applyPendingRuntimeTransition(sessionId);
+    // The move resets the conversation and takes any earlier saved settings with it.
+    this.queueRuntimeTransition(sessionId, apply, opts?.leaveOfflineReply ? { ...opts, replacePending: true } : opts);
+    if (opts?.leaveOfflineReply || !this.runtimes.get(sessionId)?.busy) await this.applyPendingRuntimeTransition(sessionId);
   }
 
   /** Register a committed selection without touching its current execution. */
@@ -1138,7 +1164,7 @@ export class SessionRouter {
   }
 
   /** The shared idle transition for a saved selection, including retained adoption. */
-  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false): Promise<void> {
+  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false, leaveOfflineReply = false): Promise<void> {
     const after = this.describeConfig(record);
     const cwdChanged = before.cwd?.value !== after.cwd?.value;
     const agentChanged = before.agent.value !== after.agent.value;
@@ -1157,6 +1183,7 @@ export class SessionRouter {
         bindingChange: { source: "RuntimeTransition.applySavedSelection", cause: `saved selection requires ${reset.resetReason}` },
         clearStartFailure: true,
         operatorIntent: "replace-session",
+        ...(locationChanged && leaveOfflineReply ? { leaveOfflineReply: true } : {}),
       });
       const current = this.store.get(record.id) ?? record;
       this.store.upsert({ ...current, acpSessionId: "", updatedUtc: new Date().toISOString() }, {
@@ -1235,7 +1262,8 @@ export class SessionRouter {
     if (opts?.operatorIntent === "replace-session" && outgoing?.acpSessionId) {
       settled = this.store.turnAttempts.settleOperatorSessionReplacement(
         outgoing.channelRef,
-        outgoing.acpSessionId
+        outgoing.acpSessionId,
+        opts.leaveOfflineReply ? { leaveOfflineReply: true } : undefined,
       );
       if (settled.length > 0) {
         this.logger.info(
@@ -1255,14 +1283,17 @@ export class SessionRouter {
       this.queueRuntimeTransition(sessionId, reloadOnly, { reload: true });
     } else if (rt) {
       const record = this.store.get(sessionId);
+      const acpSessionId = rt.getSessionInfo()?.sessionId ?? "";
+      // Drop the old connection before waiting on card cleanup; it may reconnect.
+      const detached = opts?.leaveOfflineReply ? this.retireRuntime(sessionId, rt, "offline_move") : undefined;
       if (record) {
         await this.cancelElicitations?.(
-          { ...record, acpSessionId: rt.getSessionInfo()?.sessionId ?? "" },
+          { ...record, acpSessionId },
           "interrupted",
           "The agent session was replaced before this request completed."
         ).catch(() => {});
       }
-      await this.retireRuntime(sessionId, rt, "invalidate");
+      await (detached ?? this.retireRuntime(sessionId, rt, "invalidate"));
     } else if (outgoing && this.unattached) {
       const leaving = opts?.outgoingSessionId ?? outgoing.acpSessionId;
       if (leaving) await this.retireUnattached(this.unattached, { ...outgoing, acpSessionId: leaving }, stopBusy);
@@ -2249,7 +2280,7 @@ export class SessionRouter {
   private retireRuntime(
     sessionId: string,
     rt: AgentRuntime,
-    reason: "idle_ttl" | "invalidate" | "shutdown"
+    reason: "idle_ttl" | "invalidate" | "shutdown" | "offline_move"
   ): Promise<void> {
     const existing = this.retirements.get(sessionId);
     if (existing) return existing;
@@ -2258,10 +2289,10 @@ export class SessionRouter {
     // Claim retirement synchronously before dispose yields. getOrStartRuntime
     // sees the barrier and cannot overlap a new process with the old one.
     this.runtimes.delete(sessionId);
-    const detach = reason === "shutdown";
-    if (detach) this.logger.info({ sessionId }, "shutdown: detaching the retained session from this controller");
+    const detach = reason === "shutdown" || reason === "offline_move";
+    if (reason === "shutdown") this.logger.info({ sessionId }, "shutdown: detaching the retained session from this controller");
     let retirement!: Promise<void>;
-    retirement = (detach ? rt.detach() : rt.dispose())
+    retirement = (detach ? rt.detach(reason === "offline_move" ? { stopWhenReachable: true } : undefined) : rt.dispose())
       .catch((err) => {
         this.logger.warn({ err, sessionId, reason }, "runtime retirement failed");
       })

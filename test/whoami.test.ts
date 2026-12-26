@@ -1,5 +1,7 @@
 import { testSessionRouter } from "./helpers/session-fixture.js";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { makeClaudeProfile } from "../packages/adapters/src/profiles/claude.js";
+import { fetchCopilotUsage, makeCopilotProfile } from "../packages/adapters/src/profiles/copilot.js";
 import { asLocalAdapter } from "@seam/adapters";
 import { dispatchBridgeRpc } from "../packages/bridge/src/rpc.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
@@ -106,5 +108,76 @@ describe("/seam whoami", () => {
     const { orch, interaction } = fixture("copilot", "remote", async () => { throw new Error("EACCES: account file unreadable"); });
     await orch.cmdWhoami(interaction);
     expect(interaction.editReply).toHaveBeenCalledWith({ content: "EACCES: account file unreadable" });
+  });
+});
+
+describe("whoami through the real readers", () => {
+  let home: string;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "seam-whoami-home-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+  });
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); fs.rmSync(home, { recursive: true, force: true }); });
+
+  const write = (name: string, text: string) => fs.writeFileSync(path.join(home, name), text);
+  const copilot = () => makeCopilotProfile({ cliPath: "copilot", configDir: home, defaultModel: "default" });
+  const claude = () => makeClaudeProfile({ configDir: home, defaultModel: "default", directAnthropic: true });
+  // As Copilot CLI 1.0.129 writes it: comment lines, then values that hold `//`.
+  const signedIn = `// User settings belong in settings.json.
+  // This file is managed automatically.
+{ "lastLoggedInUser": { "host": "https://github.com", "login": "test-user" },
+  "copilotTokens": { "https://github.com:test-user": "not-a-real-token" } }
+`;
+
+  it("reads Copilot's account past its comment lines", async () => {
+    write("config.json", signedIn);
+    await expect(copilot().whoami!()).resolves.toEqual({ login: "test-user", host: "https://github.com" });
+  });
+
+  it("says the account couldn't be read, without quoting the file", async () => {
+    write("config.json", `// managed\n{ "copilotTokens": { "k": not-a-real-token } }`);
+    const profile = copilot();
+    const h = fixture("copilot", "remote", undefined, () => profile.whoami!());
+    await h.orch.cmdWhoami(h.interaction);
+    expect(h.interaction.editReply).toHaveBeenCalledWith({
+      content: "Couldn't read the Copilot account: config.json is not valid JSON.",
+    });
+    fs.rmSync(path.join(home, "config.json"));
+    fs.mkdirSync(path.join(home, "config.json"));
+    await expect(profile.whoami!()).rejects.toThrow("config.json could not be opened (EISDIR)");
+  });
+
+  it("still reports Copilot usage when the file can't be read", async () => {
+    write("config.json", "{ broken");
+    await expect(fetchCopilotUsage(home)).resolves.toMatchObject({ login: null, plan: null });
+  });
+
+  it.each([
+    ["copilot", copilot, "config.json", signedIn],
+    ["claude", claude, ".credentials.json", JSON.stringify({ email: "test-user@example.invalid" })],
+  ])("sees a %s sign-in made after it first answered", async (_agent, make, file, text) => {
+    const profile = make();
+    await expect(profile.whoami!()).resolves.toBeNull();
+    write(file, text);
+    await expect(profile.whoami!()).resolves.toMatchObject({ login: expect.stringContaining("test-user") });
+  });
+
+  it("says a token host signs in with a token, with no login hint and no value", async () => {
+    write(".credentials.json", JSON.stringify({ email: "stored@example.invalid" }));
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "not-a-real-token");
+    const profile = claude();
+    const h = fixture("claude", "remote", undefined, () => profile.whoami!());
+    await h.orch.cmdWhoami(h.interaction);
+    expect(h.interaction.editReply).toHaveBeenCalledWith({
+      content: "Agent `claude` signs in with a token on this host (`CLAUDE_CODE_OAUTH_TOKEN` is set).",
+    });
+  });
+
+  it("does not say that about Claude on Vertex, which does not use the token", async () => {
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "not-a-real-token");
+    const vertex = makeClaudeProfile({ id: "claude-vertex", configDir: home, defaultModel: "default",
+      extraEnv: { CLAUDE_CODE_USE_VERTEX: "1" } });
+    await expect(vertex.whoami!()).resolves.toBeNull();
   });
 });

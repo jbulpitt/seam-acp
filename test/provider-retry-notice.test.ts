@@ -9,8 +9,8 @@ const shown = `⚠️ ${warning.title} — ${warning.details}`;
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function start(kind: string, retry: { later?: { title: string; category: string }; fail?: string } = {}) {
-  const h = await savedSessionHost({ promptGate: true, retry: { warning, ...retry } });
+async function open(kind: string, options: Parameters<typeof savedSessionHost>[0]) {
+  const h = await savedSessionHost(options);
   cleanups.push(() => h.close());
   const cards: string[] = [];
   const card = (panel: unknown) => { cards.push(JSON.stringify(panel)); };
@@ -27,9 +27,14 @@ async function start(kind: string, retry: { later?: { title: string; category: s
         authorIsBot: false, text: "ORIGINAL-WORK", channel: { platform: "discord", id: h.record.channelRef } } as any);
   turn.catch(() => {});
   const last = () => cards.at(-1) ?? "";
-  const until = (check: () => void) => vi.waitFor(check, { timeout: 20_000 });
-  await until(() => expect(last()).toContain(shown));
+  const until = (check: () => unknown) => vi.waitFor(check, { timeout: 20_000 });
   return { h, turn, last, until };
+}
+
+async function start(kind: string, retry: { later?: { title: string; category: string }; fail?: string } = {}) {
+  const t = await open(kind, { promptGate: true, retry: { warning, ...retry } });
+  await t.until(() => expect(t.last()).toContain(shown));
+  return t;
 }
 
 describe.each(["a typed message", "a handoff"])("a provider retry during %s", kind => {
@@ -60,6 +65,41 @@ describe.each(["a typed message", "a handoff"])("a provider retry during %s", ki
     await t.until(() => expect(t.last()).toContain("Failed"));
     expect(t.last()).toContain("the provider refused this request");
     expect(t.last()).not.toContain(warning.title);
+  }, 60_000);
+});
+
+describe.each(["a typed message", "a handoff"])("the bridge's own retry during %s", kind => {
+  const line = "Retrying provider failure — attempt 1";
+
+  it("goes once the retried attempt answers", async () => {
+    const t = await open(kind, { flaky: {} });
+    await t.until(() => expect(t.last()).toContain(line));
+    await t.h.releaseRetry();
+    await t.turn;
+    await t.until(() => expect(t.last()).toContain("Done"));
+    expect(t.last()).not.toContain(line);
+  }, 60_000);
+
+  it("stays while Copilot writes its own lines during the retry", async () => {
+    const notice = "Info: Request failed due to a transient API error. Retrying...";
+    const t = await open(kind, { agentId: "copilot", flaky: { cliLine: notice } });
+    await t.until(async () => expect((await t.h.requests()).filter(row => row.method === "session/prompt")).toHaveLength(2));
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    expect(t.last()).toContain(line);
+    await t.h.releaseRetry();
+    await t.turn;
+    await t.until(() => expect(t.last()).toContain("Done"));
+    expect(t.last()).not.toContain(line);
+  }, 60_000);
+
+  it("gives way to the real error when the retried attempt fails for good", async () => {
+    const t = await open(kind, { flaky: { fail: "the provider refused this request" } });
+    await t.until(() => expect(t.last()).toContain(line));
+    await t.h.releaseRetry();
+    await t.turn.catch(() => {});
+    await t.until(() => expect(t.last()).toContain("Failed"));
+    expect(t.last()).toContain("the provider refused this request");
+    expect(t.last()).not.toContain(line);
   }, 60_000);
 });
 

@@ -197,9 +197,11 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
   const armed = new Map<number, ArmedRecovery>();
   const typedFailures = new Set<number>();
   const now = hooks.now ?? Date.now;
-  const notice = (slot: number, sessionId: string, title: string, description: string) => hooks.publishOutput?.(slot,
-    `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
-      update: { sessionUpdate: "notice", severity: "warning", title, description } } })}\n`);
+  /** `retry` lets the card drop the line once the retry is over. */
+  const notice = (slot: number, sessionId: string, title: string, description: string, retry = false) =>
+    hooks.publishOutput?.(slot, `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
+      update: { sessionUpdate: "notice", severity: "warning", title, description,
+        ...(retry ? { _meta: { seam: { retry: true } } } : {}) } } })}\n`);
 
   const publish = (slot: number, state: ArmedRecovery, patch: Partial<RemoteRecoverySnapshot>): void => {
     const kind = patch.errorKind ?? state.snapshot.errorKind;
@@ -289,7 +291,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
       disposition: "continue_same_session",
       errorKind: kind,
     });
-    notice(slot, state.acpSessionId, `Retrying provider failure — attempt ${state.retry} in ${delay / 1000}s`, error.message);
+    notice(slot, state.acpSessionId, `Retrying provider failure — attempt ${state.retry} in ${delay / 1000}s`, error.message, true);
     state.timer = setTimeout(() => {
       state.timer = undefined;
       if (window !== undefined && now() - state.failureStartedMs! >= window) {

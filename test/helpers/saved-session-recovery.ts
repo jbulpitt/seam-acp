@@ -38,6 +38,7 @@ export async function savedSessionHost(options: {
   finalText?: string;
   retry?: { warning: { title: string; details?: string };
     later?: { title: string; category: string }; fail?: string };
+  flaky?: { cliLine?: string; fail?: string };
   sessionGone?: boolean;
   /** Each new session has its own id, and cannot be loaded until it has had a prompt;
    * the refusal is worded as this agent words it. */
@@ -167,6 +168,7 @@ export async function savedSessionHost(options: {
       ...(options.newGate ? { FAKE_AGENT_NEW_GATE: path.join(root, "new.release") } : {}),
       ...(options.promptGate ? { FAKE_AGENT_PROMPT_GATE: path.join(root, "prompt.release") } : {}),
       ...(options.finalText ? { FAKE_AGENT_FINAL_TEXT: options.finalText } : {}),
+      ...(options.flaky ? { FAKE_AGENT_FLAKY: JSON.stringify({ ...options.flaky, gate: path.join(root, "retry.release") }) } : {}),
       ...(options.retry ? { FAKE_AGENT_RETRY: JSON.stringify({ ...options.retry, gate: path.join(root, "retry.release") }) } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
       ...(options.promptChunks ? { FAKE_AGENT_PROMPT_CHUNKS: JSON.stringify(options.promptChunks) } : {}),

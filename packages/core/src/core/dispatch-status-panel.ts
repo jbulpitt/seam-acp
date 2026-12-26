@@ -168,9 +168,9 @@ export class DispatchStatusPanel<TRef = unknown> {
   handleEvent(event: AgentEvent): void {
     if (this.finalized || !this.isLive) return;
     const s = this.status;
-    // Output means a provider retry is over.
-    const retried = (event.kind === "agent-text" || event.kind === "agent-thought" || event.kind === "tool-start")
-      && s.clearRetryNotice();
+    // Output means a retry is over. A CLI's own line is not output: Copilot writes them while retrying.
+    const retried = ((event.kind === "agent-text" && !event.fromCli) || event.kind === "agent-thought"
+      || event.kind === "tool-start") && s.clearRetryNotice();
     switch (event.kind) {
       case "notice":
         if (event.severity !== "warning") return;

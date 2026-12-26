@@ -2912,7 +2912,8 @@ export class AgentRuntime {
         };
         const level = update.severity === "error" ? "error" : update.severity === "warning" ? "warn" : "info";
         this.logger[level](notice, "ACP session notice");
-        await this.emit({ kind: "notice", ...notice });
+        const retry = (update._meta as { seam?: { retry?: unknown } } | undefined)?.seam?.retry === true;
+        await this.emit({ kind: "notice", ...notice, ...(retry ? { retry } : {}) });
         return;
       }
       case "agent_message_chunk": {

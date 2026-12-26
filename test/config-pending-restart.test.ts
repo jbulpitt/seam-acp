@@ -20,6 +20,19 @@ const logger = pino({ level: "silent" });
 const actor = { id: "fixture-user", name: "Fixture" };
 const changes = ["fresh-model", "reload-model", "live-model", "meta-effort", "live-effort"] as const;
 
+/** A finished slot's reply. Its phase reads `succeeded` before the result is retained. */
+async function finishedResult(h: Awaited<ReturnType<typeof savedSessionHost>>, slot: number) {
+  await vi.waitFor(async () => expect((await h.slots.listSlots()).health
+    .find(row => row.slot === slot)?.recovery?.phase).toBe("succeeded"));
+  return vi.waitFor(async () => {
+    const replay = await h.slots.replay(slot, 0);
+    replay.activate();
+    const frame = replay.result.frames.find(row => row.type === "recovery_result");
+    expect(frame).toBeDefined();
+    return frame!.recoveryResult as RemoteRecoveryResult;
+  });
+}
+
 it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, busyAtAttach }))))(
   "cold controller applies $change after retained reply (busy at attach=$busyAtAttach)", async ({ change, busyAtAttach }) => {
     const h = await savedSessionHost({ ...executables, promptGate: true, threadRef: "111111111111111111" });
@@ -108,16 +121,10 @@ it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, b
 
       const finishOriginal = async () => {
         await h.releasePrompt();
-        await vi.waitFor(async () => {
-          const listed = await h.slots.listSlots();
-          expect(listed.health.find(row => row.slot === slot)?.recovery?.phase).toBe("succeeded");
-        });
-        const replay = await h.slots.replay(slot, 0);
-        replay.activate();
+        const result = await finishedResult(h, slot);
         if (busyAtAttach && change.startsWith("live")) {
           expect((h.slots as any).bindings.get(slot)?.mode, "inspection replay must restore live output").toBe("live");
         }
-        const result = replay.result.frames.find(frame => frame.type === "recovery_result")?.recoveryResult as RemoteRecoveryResult;
         expect(result).toMatchObject({ status: "completed", stopReason: "end_turn" });
         expect(result.text).toContain("ORIGINAL_FINISHED");
         expect(h.store.turnAttempts.adoptRemoteResult(h.store.turnAttempts.get(attempt.id)!, result, {
@@ -328,11 +335,7 @@ it.each(["boot", "sweep"].flatMap(via => ["agent", "host", "model", "effort"].ma
       expect(h.commands.filter(row => row.type === "kill")).toHaveLength(0);
 
       await h.releasePrompt();
-      await vi.waitFor(async () => expect((await h.slots.listSlots()).health
-        .find(row => row.slot === slot)?.recovery?.phase).toBe("succeeded"));
-      const replay = await h.slots.replay(slot, 0);
-      replay.activate();
-      const result = replay.result.frames.find(frame => frame.type === "recovery_result")?.recoveryResult as RemoteRecoveryResult;
+      const result = await finishedResult(h, slot);
       expect(h.store.turnAttempts.adoptRemoteResult(h.store.turnAttempts.get(attempt.id)!, result, {
         id: attempt.id, target: h.record.channelRef, status: "completed", output: result.text,
         stopReason: "end_turn", finishedUtc: result.finishedUtc,
@@ -426,11 +429,7 @@ async function restartFixture(finalText?: string, harness?: "agy") {
     undefined, turn.submissionId, "fixture", turn.owner.session.agentId);
   const finish = async (router: SessionRouter, runtime: ReturnType<typeof attach>, turn: Turn) => {
     await h.releasePrompt();
-    await vi.waitFor(async () => expect((await h.slots.listSlots()).health
-      .find(row => row.slot === turn.slot)?.recovery?.phase).toBe("succeeded"));
-    const replay = await h.slots.replay(turn.slot, 0);
-    replay.activate();
-    const result = replay.result.frames.find(frame => frame.type === "recovery_result")?.recoveryResult as RemoteRecoveryResult;
+    const result = await finishedResult(h, turn.slot);
     expect(h.store.turnAttempts.adoptRemoteResult(h.store.turnAttempts.get(turn.attempt.id)!, result, {
       id: turn.attempt.id, target: h.record.channelRef, status: "completed", output: result.text,
       stopReason: "end_turn", finishedUtc: result.finishedUtc,

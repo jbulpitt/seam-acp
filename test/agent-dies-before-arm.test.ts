@@ -96,9 +96,10 @@ async function host(dies: (arm: number) => boolean,
       pinnedSessionId: null, ...own };
     h.store.upsertScheduled(row);
     const key = scheduledOccurrenceKey(row.id, "2026-12-25T12:00:00.000Z");
-    void orch.runScheduledPrompt(row.id, key).catch(() => {});
+    run = orch.runScheduledPrompt(row.id, key).catch(() => {});
     return key.id;
   }
+  let run: Promise<unknown> | undefined;
   async function ownFolder() {
     const cwd = path.join(h.root, "own");
     await fs.mkdir(cwd);
@@ -132,7 +133,7 @@ async function host(dies: (arm: number) => boolean,
     () => expect(attempt(id)?.outcome).toMatchObject({ status: "completed" }), { timeout: 40_000 });
   const watch = () => watcher.start({ waitForInitialDispatches: false });
   return { h, orch, channel, start, watch, schedule, ownFolder, queueMessage, sent, prompts, notices, attempt,
-    completed, killAgent, models, changeModel, arms: () => arms, slept: () => slept };
+    completed, ran: () => run, killAgent, models, changeModel, arms: () => arms, slept: () => slept };
 }
 
 describe.each(KINDS)("a %s turn whose agent dies before the arm", kind => {
@@ -320,21 +321,48 @@ describe("a schedule that loses its agent after the thread's model changed", () 
     }, 60_000);
 });
 
-it("retries a restarted schedule whose thread lookup failed for a moment", async () => {
-  const t = await host(arm => arm === 1);
-  const lookup = vi.fn(async () => ({ locked: false, archived: false }))
-    .mockResolvedValueOnce({ locked: false, archived: false })
-    .mockRejectedValueOnce(new Error("Discord is unavailable"));
-  (t.orch as any).adapter.getThreadLiveState = lookup;
+it.each(["isolated", "live"] as const)(
+  "retries a restarted %s schedule whose thread lookup failed for a moment", async mode => {
+    const t = await host(arm => arm === 1);
+    let failed = false;
+    let id = "";
+    (t.orch as any).adapter.getThreadLiveState = async () => {
+      if (!failed && (t.attempt(id)?.generation ?? 0) > 1) {
+        failed = true;
+        throw new Error("Discord is unavailable");
+      }
+      return { locked: false, archived: false };
+    };
+    await t.h.releasePrompt();
+    id = t.schedule(mode);
+    await vi.waitFor(() => expect(t.attempt(id)?.resumeLookupFailure?.waiting).toBe(true), { timeout: 30_000 });
+    // A live restart runs inside the first run; let that one finish too.
+    await t.ran();
+    expect(t.attempt(id)).toMatchObject({ resumeLookupFailure: { waiting: true },
+      stalledReason: expect.stringContaining("Discord is unavailable") });
+    expect(t.h.notices.filter(notice => notice.text.includes("is parked"))).toHaveLength(1);
+    // The next minute's check, now.
+    await vi.waitFor(() => expect((t.orch as any).resumeLookupRetries?.get(id)).toBeDefined());
+    (t.orch as any).resumeLookupRetries.get(id).nextCheck = 0;
+    await t.orch.reconcileRemoteRecoveries();
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+  }, 60_000);
+
+it("keeps the real reason when a restarted live schedule parks", async () => {
+  let folder = "";
+  const t = await host(arm => arm === 1, { beforeDeath: () => {
+    const record = t.h.store.get(t.h.record.id)!;
+    t.h.store.upsert({ ...record, repoPath: folder,
+      configJson: t.h.store.writeConfig({ ...t.h.store.readConfig(record), sessionCwdExplicit: true }) });
+  } });
+  folder = await t.ownFolder();
   await t.h.releasePrompt();
-  const id = t.schedule("isolated");
-  await vi.waitFor(() => expect(t.attempt(id)?.resumeLookupFailure?.waiting).toBe(true), { timeout: 30_000 });
-  // The next minute's check, now.
-  await vi.waitFor(() => expect((t.orch as any).resumeLookupRetries?.get(id)).toBeDefined());
-  (t.orch as any).resumeLookupRetries.get(id).nextCheck = 0;
-  await t.orch.reconcileRemoteRecoveries();
-  await t.completed(id);
-  expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK")]);
+  const id = t.schedule("live");
+  await vi.waitFor(() => expect(t.attempt(id)?.stalledReason).toBeTruthy(), { timeout: 30_000 });
+  await t.ran();
+  expect(t.attempt(id)?.stalledReason).toContain("working directory changed");
+  expect(t.h.notices.filter(notice => notice.text.includes("is parked"))).toHaveLength(1);
 }, 60_000);
 
 describe("an isolated dispatch that loses its agent after the thread's model changed", () => {

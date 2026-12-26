@@ -2895,6 +2895,11 @@ export class AgentRuntime {
   private async dispatchSessionUpdate(update: SessionUpdate): Promise<void> {
     const failure = readSessionFailure(update);
     if (failure) this.logger.warn({ agentId: this.profile.id, ...failure }, "ACP session failure update");
+    // A warning is the provider retrying: show its own text, or the turn just looks busy (#1519).
+    if (failure?.severity === "warning") {
+      await this.emit({ kind: "notice", agent: this.profile.id, severity: "warning",
+        title: failure.title, description: failure.details ?? null });
+    }
     switch (update.sessionUpdate) {
       case "notice": {
         const notice = {

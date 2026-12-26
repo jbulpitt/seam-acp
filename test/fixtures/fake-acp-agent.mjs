@@ -208,6 +208,11 @@ process.stdin.on("data", (chunk) => {
           } });
         } else finish();
       } else {
+        // A provider retry, shaped as codex-acp 2.7.0 reports it.
+        if (process.env.FAKE_AGENT_RETRY_WARNING) send({ method: "session/update", params: { sessionId: message.params.sessionId,
+          update: { sessionUpdate: "session_info_update", _meta: { jetbrains: { air: { version: 1, sessionFailure: {
+            id: "fixture:error", revision: 1, category: "service", severity: "warning", actions: [],
+            ...JSON.parse(process.env.FAKE_AGENT_RETRY_WARNING) } } } } } } });
         update("working on it");
         if (process.env.FAKE_AGENT_PROMPT_GATE) {
           const timer = setInterval(() => {

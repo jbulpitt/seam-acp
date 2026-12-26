@@ -1058,6 +1058,25 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     expect(h.adapter.sendMessage).toHaveBeenCalledWith(expect.anything(), expect.stringContaining(failure.message));
   });
 
+  it("posts nothing after a Stop ends a turn with no attempt", async () => {
+    const h = setup();
+    Object.assign(h.router, { abortTurn: vi.fn(async () => "cancelled") });
+    let fail!: (error: Error) => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => { entered = resolve; });
+    h.runtime.prompt.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; entered(); }));
+    const turn = (h.orch as any).handleIncomingMessageInner({ channel: { platform: "discord", id: "worker" },
+      authorId: "user", authorIsBot: false, text: "SYNTHETIC OPENING TURN" });
+    await waiting;
+
+    await h.orch.cancelChannel({ platform: "discord", id: "worker" });
+    // A Stop during a retry wait surfaces the error that was being retried.
+    fail(new Error("API Error: 529 overloaded"));
+    await turn;
+
+    expect(h.adapter.sendMessage.mock.calls.filter(([, text]) => text.includes("turn failed"))).toEqual([]);
+  });
+
   it("redacts the provider's text and keeps it from mentioning a Google Chat space", () => {
     const text = turnFailedMessage(new Error(
       "prompt is too long <users/all> at https://example.invalid/?key=abcdef123456"), "google-chat");

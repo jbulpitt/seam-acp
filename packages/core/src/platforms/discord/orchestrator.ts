@@ -5297,7 +5297,9 @@ export class Orchestrator {
       }
       status.setState("Failed");
       status.setAction(this.renderer.trimShort(isSessionGoneError(err) ? "Session lost — please resend your message." : errMsg, 120));
-      if (!humanDelivered && (humanAttempt ? humanOutcomeOwned : !this.restartCutoff)) {
+      // Stop drops the turn from the live map, and can still end a retry wait with the provider's error.
+      const stillLive = !this.restartCutoff && this.liveTurnByChannel.get(channel.id) === liveMarkerId;
+      if (!humanDelivered && (humanAttempt ? humanOutcomeOwned : stillLive)) {
         await this.adapter.sendMessage(channel, isGrokDisabled(described.agent.value, this.config.GROK_ENABLED)
           ? GROK_DISABLED_MESSAGE : turnFailedMessage(err, channel.platform));
         // A captured successful output must remain deliverable even if a

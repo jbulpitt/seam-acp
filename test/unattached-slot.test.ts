@@ -4,7 +4,11 @@ import path from "node:path";
 import { afterAll, expect, it, vi } from "vitest";
 import { MessageFlags } from "discord.js";
 import { pino } from "pino";
+import { CONFIG_SET_FIELD_NAMES, type ConfigSetRequest } from "../packages/core/src/core/config-apply-plan.js";
+import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
+import type { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { attachCompactedSession } from "../packages/core/src/core/session-actions.js";
+import { snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 
@@ -13,18 +17,42 @@ afterAll(() => executables.close());
 const THREAD = "111111111111111111";
 const REPLACEMENT = "seeded-conversation";
 
+/** The claim a dispatcher holds on a running turn. */
+function ownTurn(h: Awaited<ReturnType<typeof savedSessionHost>>, router: SessionRouter) {
+  const now = router.describeConfig(h.store.get(h.record.id)!);
+  h.store.turnAttempts.registerOwner("previous-controller");
+  const attempt = h.store.turnAttempts.claim({ id: "owned-turn", target: THREAD, targetPlatform: "discord",
+    prompt: "held synthetic reply", session: "live", kind: "parked" },
+  executionIdentity({ agent: now.agent.value, location: now.location.value, model: now.model.value,
+    effort: now.effort.value, cwd: now.cwd.value, config: h.store.get(h.record.id)!.configJson }),
+  "previous-controller");
+  h.store.turnAttempts.bind(attempt, SAVED_SESSION);
+  h.store.turnAttempts.startPrompt(attempt);
+  return { attempt, callbacks: {
+    onRemoteRecovery: (binding: any) => {
+      h.store.turnAttempts.recordRemoteRecovery(attempt, { ...binding, location: "fixture" });
+    },
+    onRemoteRecoveryReleased: (binding: any) => {
+      h.store.turnAttempts.releaseRemoteRecovery(attempt, { ...binding, location: "fixture" });
+    },
+  } };
+}
+
 /** A thread whose agent is running, then a new controller with nothing attached to it.
  * `replacement` also leaves an agent running on the conversation about to replace it. */
 async function restarted(options: { busy?: boolean; offline?: boolean; replacement?: boolean;
-  metaEffort?: boolean; config?: (root: string) => Record<string, unknown> } = {}) {
+  metaEffort?: boolean; fastMode?: boolean; config?: (root: string, router: SessionRouter) => Record<string, unknown>;
+  /** The running turn belongs to an attempt, so the next controller's recovery attaches it. */
+  owned?: boolean; agentId?: "codex" | "copilot"; models?: string[] } = {}) {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true,
-    metaEffort: options.metaEffort });
+    metaEffort: options.metaEffort, agentId: options.agentId, models: options.models, fastMode: options.fastMode });
   const previous = h.makeRouter();
   const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
   const slot = runtime.getSlot()!;
   let original: Promise<unknown> | undefined;
+  const owner = options.owned ? ownTurn(h, previous) : undefined;
   if (options.busy) {
-    original = runtime.prompt("held synthetic reply");
+    original = runtime.prompt("held synthetic reply", [], owner?.callbacks);
     void original.catch(() => {});
     await vi.waitFor(async () => expect((await h.requests()).some(row => row.method === "session/prompt")).toBe(true));
   }
@@ -40,9 +68,13 @@ async function restarted(options: { busy?: boolean; offline?: boolean; replaceme
     expect(replacement).not.toBe(slot);
   }
   await previous.disposeAll();
+  if (owner) {
+    expect(h.store.turnAttempts.suspend(owner.attempt.id, "previous-controller")).toBe(true);
+    expect(h.store.turnAttempts.get(owner.attempt.id)?.remoteRecovery).toMatchObject({ slot });
+  }
   h.reconnectController(true);
   const router = h.makeRouter();
-  const orch = h.makeOrchestrator(router, {}, options.config?.(h.root)) as any;
+  const orch = h.makeOrchestrator(router, {}, options.config?.(h.root, router)) as any;
   orch.config.threadPresets.set(THREAD, { location: "fixture" });
   orch.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
     connectedIds: () => new Set(options.offline ? [] : ["fixture"]) });
@@ -340,4 +372,113 @@ it("one slot that cannot be re-attached does not end the sweep", async () => {
     await vi.advanceTimersByTimeAsync(90_000);
     expect(rebind).toHaveBeenCalledTimes(2);
   } finally { vi.useRealTimers(); await f.close(); }
+}, 35_000);
+
+/** `/seam config set` with one value, as the slash command applies it. */
+async function configSet(f: Awaited<ReturnType<typeof restarted>>, values: Partial<ConfigSetRequest["values"]>) {
+  const request = { json: null, rebuild: false,
+    values: { ...Object.fromEntries(CONFIG_SET_FIELD_NAMES.map(key => [key, null])), ...values },
+    supplied: CONFIG_SET_FIELD_NAMES.filter(key => values[key] != null) } as ConfigSetRequest;
+  const channel = { platform: "discord", id: THREAD };
+  const plan = f.orch.getConfigApplyPlan();
+  const record = f.h.store.get(f.h.record.id)!;
+  const prepared = await plan.prepareConfigSet(record, channel, request);
+  if (!prepared.ok) throw new Error(prepared.message);
+  return plan.applyPreparedConfigSet(record, channel, request, prepared.prepared,
+    { id: "fixture-user", name: "Fixture" }, { retireRuntime: true, applyName: false });
+}
+
+/** The restarted controller's recovery attaches the turn once nothing holds the thread. */
+function recovery(f: Awaited<ReturnType<typeof restarted>>) {
+  let attached: Promise<any> | undefined;
+  return () => attached ??= (async () => {
+    for (let held; (held = f.router.retired(f.h.record.id));) await held;
+    const row = (await f.h.slots.listSlots()).health.find(slot => slot.slot === f.slot)!;
+    for (let held; (held = f.router.retired(f.h.record.id));) await held;
+    return f.router.rebindRetainedSlot(f.h.store.get(f.h.record.id)!, row, "fixture")!;
+  })();
+}
+
+/** The turn ends, then the next prompt's process is started. Returns what it was started with. */
+async function nextStart(f: Awaited<ReturnType<typeof restarted>>, running: any) {
+  await f.h.releasePrompt();
+  await vi.waitFor(() => expect(running.busy).toBe(false), { timeout: 10_000 });
+  const next = await f.router.getOrStartRuntime(f.h.store.get(f.h.record.id)!);
+  expect(next.getSlot()).not.toBe(f.slot);
+  return { next, spawn: f.h.commands.find(row => row.method === "spawn" && row.params.slot === next.getSlot()).params };
+}
+
+const presets = (root: string) => {
+  const file = path.join(root, "presets.json");
+  writeFileSync(file, JSON.stringify({ channels: {}, threads: { [THREAD]: { location: "fixture" } } }));
+  return { CHANNEL_PRESETS_FILE: file };
+};
+
+// Copilot's model and Claude-style effort need a reload; a Codex model needs a fresh conversation.
+it.each([
+  { name: "a model", agentId: "copilot" as const, changes: [{ model: "new" }], wanted: { model: "new" } },
+  { name: "an effort", agentId: "copilot" as const, changes: [{ effort: "high" }], wanted: { effort: "high" } },
+  { name: "a model, then an effort", agentId: "copilot" as const,
+    changes: [{ model: "new" }, { effort: "high" }], wanted: { model: "new", effort: "high" } },
+  { name: "a Codex model", agentId: "codex" as const, changes: [{ model: "new" }], wanted: { model: "new" } },
+])("$name saved before a running turn is re-attached applies to the next prompt", async ({ agentId, changes, wanted }) => {
+  const f = await restarted({ busy: true, owned: true, agentId, models: ["new"],
+    metaEffort: agentId === "copilot", config: presets });
+  try {
+    const recover = recovery(f);
+    // Recovery landing while a change asks about the slot is the order that lost the change.
+    const retire = f.orch.retireUnattachedSlots.bind(f.orch);
+    vi.spyOn(f.orch, "retireUnattachedSlots").mockImplementation((...args: any[]) => {
+      void recover();
+      return retire(...args);
+    });
+    for (const change of changes) expect(await configSet(f, change)).toMatchObject({ ok: true, pending: true });
+    const running = await recover();
+    expect(f.kills()).toBe(0);
+    expect(running.getSlot()).toBe(f.slot);
+    expect(running.busy).toBe(true);
+    const { next, spawn } = await nextStart(f, running);
+    expect(spawn).toMatchObject(wanted);
+    if (agentId === "codex") expect(next.getSessionInfo()?.sessionId).not.toBe(SAVED_SESSION);
+    else expect(next.getSessionInfo()?.sessionId).toBe(SAVED_SESSION);
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a change waiting for the re-attach does not hide what the running process started with", async () => {
+  const f = await restarted({ busy: true, owned: true, agentId: "copilot", models: ["new"], metaEffort: true });
+  try {
+    // Saved before the restart, and never applied.
+    f.h.store.upsert({ ...f.h.store.get(f.h.record.id)!, configJson: JSON.stringify({ model: "new" }) });
+    const later = vi.fn(async () => {});
+    await f.router.transitionWhenIdle(f.h.record.id, later);
+    const running = await recovery(f)();
+    const { spawn } = await nextStart(f, running);
+    expect(later).toHaveBeenCalled();
+    expect(spawn.model).toBe("new");
+  } finally { await f.close(); }
+}, 35_000);
+
+it("a card Fast change before a running reply is re-attached waits for that reply (#1516)", async () => {
+  const f = await restarted({ busy: true, owned: true, agentId: "copilot", fastMode: true,
+    // The card saves Fast only in the thread preset, so the router must see the reload.
+    config: (root, router) => ({ ...presets(root), threadPresets: (router as any).threadPresets }) });
+  try {
+    const d = f.router.describeConfig(f.h.store.get(f.h.record.id)!);
+    const saved = await f.orch.getConfigApplyPlan().saveEditor({ id: "card", threadId: THREAD,
+      userId: "fixture-user", createdAt: Date.now(), updatedAt: Date.now(), warnings: [],
+      overlay: { fastMode: true },
+      snapshot: snapshotFromDescribe(d, { location: d.location.value, agent: d.agent.value,
+        model: d.model.value, effort: d.effort.value, cwd: d.cwd.value, permission: d.permission.value,
+        detached: false, fastMode: false, statusCardStyle: "full", simpleCardGif: false, role: null,
+        disableThreadPrefix: false }) }, { id: "fixture-user", name: "Fixture" }, () => true);
+    expect(saved).toMatchObject({ ok: true, selectionPending: true });
+    expect(f.kills()).toBe(0);
+    expect(f.h.store.get(f.h.record.id)!.acpSessionId).toBe(SAVED_SESSION);
+    const running = await recovery(f)();
+    expect(running.getSlot()).toBe(f.slot);
+    expect(running.busy).toBe(true);
+    const { next } = await nextStart(f, running);
+    expect(next.getSessionInfo()?.sessionId).not.toBe(SAVED_SESSION);
+    expect(f.router.describeConfig(f.h.store.get(f.h.record.id)!).fastMode.value).toBe(true);
+  } finally { await f.close(); }
 }, 35_000);

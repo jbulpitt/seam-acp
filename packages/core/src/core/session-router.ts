@@ -520,7 +520,8 @@ export class SessionRouter {
     this.unattached = handlers;
   }
 
-  /** Attach to a turn still running where nothing is attached, so a change waits for it. */
+  /** Attach to a turn still running where nothing is attached, so a change waits for it.
+   * True also while recovery has still to attach it: there is no runtime yet, but don't apply. */
   async reattachBusy(sessionId: string): Promise<boolean> {
     const record = this.store.get(sessionId);
     if (!record || this.runtimes.has(sessionId)) return false;
@@ -1363,10 +1364,16 @@ export class SessionRouter {
     return ids.length;
   }
 
+  private shuttingDown = false;
+
+  /** This controller is letting go of its agents, so a write still waiting on one is cut off. */
+  get detaching(): boolean { return this.shuttingDown; }
+
   /** Detach all runtimes (graceful shutdown / SIGTERM).
    *  #76: MUST NOT clear turn-resume markers — shutdown is the event
    *  resume exists for. */
   async disposeAll(): Promise<void> {
+    this.shuttingDown = true;
     this.stopIdleReaper();
     const pending = [...this.retirements.values()];
     for (const [sessionId, rt] of [...this.runtimes]) {
@@ -1673,14 +1680,18 @@ export class SessionRouter {
         model: modelChanged ? { ...current.model, value: started.model } : current.model,
         effort: effortChanged ? { ...current.effort, value: started.effort || null } : current.effort,
       };
+      // Run this first and any change already waiting after it. Coalescing would drop this one,
+      // and only this one knows what the process started with.
+      const waiting = this.pendingRuntimeTransitions.get(record.id);
       this.queueRuntimeTransition(record.id, async keepSessionOnCwdChange => {
         const saved = this.store.get(record.id) ?? record;
         // A newer saved session (Migrate) is already the replacement: retire only the old process.
         if (saved.acpSessionId && saved.acpSessionId !== acpSessionId) {
           await this.invalidate(record.id, { clearAcpSession: false });
         } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange);
+        await waiting?.apply(waiting.keepSessionOnCwdChange);
       // The attempt does not say whether a folder save kept the conversation, so keep it.
-      }, { cwdChanged, keepSessionOnCwdChange: true });
+      }, { replacePending: true, reload: waiting?.reload, cwdChanged, keepSessionOnCwdChange: true });
     }
     if (capabilities?.sessionId !== acpSessionId) {
       this.logger.warn({ sessionId: record.id, acpSessionId },

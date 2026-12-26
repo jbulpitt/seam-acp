@@ -17525,10 +17525,12 @@ export class Orchestrator {
     return record.acpSessionId && connected && !connected.has(host) ? host : undefined;
   }
 
-  /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it. */
+  /** Attach to a running turn so that the usual wait-for-the-turn handling applies to it.
+   * True while a turn runs, including one that recovery has still to attach. */
   private async reattachBusySlot(record: SessionRecord, beforeAttach?: () => void): Promise<boolean> {
     for (const { location, row } of await this.unattachedSlots(record)) {
-      if (!this.router.retainedBusy(record, row) || this.slotHasTurnOwner(location, row.slot)) continue;
+      if (!this.router.retainedBusy(record, row)) continue;
+      if (this.slotHasTurnOwner(location, row.slot)) return true;
       beforeAttach?.();
       return !!this.router.rebindRetainedSlot(record, row, location)?.busy;
     }

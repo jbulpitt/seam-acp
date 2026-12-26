@@ -73,6 +73,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     getFastModeOutcome() { return { requested: this.fast, applied: this.fast }; }
     getConfigSelectValues(id: string) { return id === "fast-mode" ? ["off", "on"] : []; }
     async setFastMode(value: boolean) { this.fast = value; }
+    async applyPermissionMode() {}
   } };
 });
 
@@ -915,29 +916,6 @@ describe("saved settings during an active reply", () => {
     } finally { acquire.mockRestore(); await h.router.disposeAll(); }
   });
 
-  it("does not stop a running reply that is not yet re-attached on a card Fast change", async () => {
-    const h = await fixture();
-    // As after a redeploy: the reply runs in its slot and no runtime is attached.
-    await h.router.invalidate(h.record.id, { clearAcpSession: false });
-    let attached: any, running: Promise<unknown> | undefined;
-    const retire = vi.fn(async () => ({ busy: false }));
-    h.router.onUnattachedSlots({
-      reattachBusy: async record => {
-        attached = h.router.adoptRecoveryRuntime(record, {} as never, record.acpSessionId, { busy: true });
-        running = attached.prompt("running reply");
-        void running!.catch(() => {});
-        return true;
-      },
-      retire,
-    });
-    try {
-      expect(await h.save({ fastMode: true })).toMatchObject({ ok: true, selectionPending: true });
-      expect(retire).not.toHaveBeenCalled();
-      expect(attached.disposed).toBe(false);
-      expect(store.get(h.record.id)!.acpSessionId).toBe("existing-context");
-    } finally { attached?.finishPrompt?.(); await running?.catch(() => {}); await h.router.disposeAll(); }
-  });
-
   it("keeps strict original-session recovery separate from applying a saved selection", async () => {
     const h = await fixture(), running = h.warm.prompt("original request");
     void running.catch(() => {});
@@ -1174,4 +1152,101 @@ it("Messages while busy saves preserve active ACP work and a pending user batch"
     expect((h.warm as any).disposed).toBe(false);
     expect(h.warm.busy).toBe(true);
   } finally { (h.warm as any).finishPrompt(); await prompt; }
+});
+
+describe("a change still waiting on the agent when the controller shuts down", () => {
+  type Fixture = Awaited<ReturnType<typeof fixture>>;
+  const channel = { platform: "discord", id: threadId, parentId: parentRef };
+  const saved = (h: Fixture) => {
+    const d = h.router.describeConfig(store.get(h.record.id)!);
+    return { model: d.model.value, effort: d.effort.value, fast: d.fastMode.value };
+  };
+  const configure = (h: Fixture, change: { model?: string; effort?: string; fastMode?: boolean }) =>
+    h.runtime.configure(store.get(h.record.id)!, store.get(h.record.id)!, change, actor);
+
+  /** The write waits, as on an offline bridge, until shutdown's detach cuts it off. */
+  function waitingWrite(h: Fixture, method: "setModel" | "setConfigOption" | "setFastMode" | "applyPermissionMode") {
+    let reject!: (cause: Error) => void, entered!: () => void;
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    const write = vi.spyOn(h.warm as any, method).mockImplementationOnce(() =>
+      new Promise<void>((_resolve, fail) => { reject = fail; entered(); }));
+    const cut = () => reject(new Error("ACP connection closed"));
+    vi.spyOn(h.warm as any, "detach").mockImplementation(async () => { cut(); });
+    return { write, reached, cut };
+  }
+
+  async function duringShutdown<T>(h: Fixture, method: Parameters<typeof waitingWrite>[1], change: () => Promise<T>) {
+    const waiting = waitingWrite(h, method);
+    const result = change();
+    void result.catch(() => {});
+    await waiting.reached;
+    await h.router.disposeAll();
+    return { result: await result, write: waiting.write };
+  }
+
+  it.each(["configure", "config set", "card"] as const)("keeps an effort changed by %s", async entry => {
+    const h = await fixture("copilot");
+    try {
+      const { result } = await duringShutdown<unknown>(h, "setConfigOption", () => entry === "configure"
+        ? configure(h, { effort: "high" })
+        : entry === "config set" ? applySet(h, setRequest({ effort: "high" })) : saveCard(h, { effort: "high" }));
+      expect(result).toMatchObject(entry === "card" ? { result: { ok: true } } : { ok: true });
+      expect(saved(h).effort).toBe("high");
+      expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+    } finally { await h.close(); vi.restoreAllMocks(); }
+  });
+
+  it.each(["configure", "model command", "config set"] as const)("keeps a model changed by %s", async entry => {
+    const h = await fixture("copilot");
+    try {
+      const { result } = await duringShutdown<unknown>(h, "setModel", () => entry === "configure"
+        ? configure(h, { model: "new" })
+        : entry === "model command" ? h.runtime.applyModelChange(channel, store.get(h.record.id)!, "new", actor, async () => {})
+        : applySet(h, setRequest({ model: "new", effort: "low" })));
+      expect(result).toMatchObject({ ok: true });
+      expect(saved(h).model).toBe("new");
+      expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+    } finally { await h.close(); vi.restoreAllMocks(); }
+  });
+
+  it.each(["configure", "card"] as const)("keeps Fast turned off by %s, and writes nothing back", async entry => {
+    const h = await fixture("codex");
+    try {
+      await saveCard(h, { fastMode: true });
+      expect(saved(h).fast).toBe(true);
+      const { result, write } = await duringShutdown<any>(h, "setFastMode", () => entry === "configure"
+        ? configure(h, { fastMode: false, effort: "high" }) : saveCard(h, { fastMode: false }));
+      expect(write.mock.calls).toEqual([[false]]);
+      expect(saved(h)).toMatchObject({ fast: false, ...(entry === "configure" ? { effort: "high" } : {}) });
+      if (entry === "configure") {
+        expect(result.ok && result.warnings.join(" ")).toContain("controller is restarting");
+      } else {
+        expect(result.result).toMatchObject({ ok: true, fastRefusal: undefined });
+        expect(result.followUp).not.toHaveBeenCalled();
+      }
+    } finally { await h.close(); vi.restoreAllMocks(); }
+  });
+
+  it.each(["config set", "card"] as const)("keeps a permission changed by %s", async entry => {
+    const h = await fixture("codex");
+    try {
+      const { result } = await duringShutdown<unknown>(h, "applyPermissionMode", () => entry === "config set"
+        ? applySet(h, setRequest({ permissions: "always" })) : saveCard(h, { permission: "always" }));
+      expect(result).toMatchObject(entry === "card" ? { result: { ok: true } } : { ok: true });
+      expect(h.router.describeConfig(store.get(h.record.id)!).permission.value).toBe("always");
+    } finally { await h.close(); vi.restoreAllMocks(); }
+  });
+
+  it("puts the change back when the bridge drops while the controller stays up", async () => {
+    const h = await fixture("copilot");
+    try {
+      const waiting = waitingWrite(h, "setConfigOption");
+      const result = configure(h, { effort: "high" });
+      void result.catch(() => {});
+      await waiting.reached;
+      waiting.cut();
+      await expect(result).rejects.toThrow("ACP connection closed");
+      expect(saved(h).effort).toBe("low");
+    } finally { await h.close(); vi.restoreAllMocks(); }
+  });
 });

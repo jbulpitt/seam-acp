@@ -1254,9 +1254,9 @@ export class ConfigApplyPlan {
     // not read like an ordinary successful save.
     let fastRetireFailed = false;
     const fastNeedsFreshSession = fastModeWillResetSession(draft);
-    // After a redeploy a running turn may not be attached yet, and would look idle.
-    if (fastNeedsFreshSession && bound) await this.router.reattachBusy?.(bound.id);
-    if (fastNeedsFreshSession && bound && before && this.router.getRuntime(bound.id)?.busy) {
+    // After a restart a running turn may not be attached yet, and would look idle.
+    const running = fastNeedsFreshSession && bound ? await this.router.reattachBusy?.(bound.id) : false;
+    if (fastNeedsFreshSession && bound && before && (running || this.router.getRuntime(bound.id)?.busy)) {
       await this.runtime.applySavedSelection(this.store.get(bound.id) ?? bound, before);
     } else if (fastNeedsFreshSession) {
       if (bound) {

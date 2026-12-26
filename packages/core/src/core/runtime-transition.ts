@@ -1047,7 +1047,7 @@ export class RuntimeTransition {
   }
 
   /** The saved model, effort and Fast around one change, so one the agent never got does not stay saved. */
-  private holdSaved(target: SessionRecord) {
+  holdSaved(target: SessionRecord) {
     const key = threadPresetKey(target.platform, target.channelRef);
     const row = () => this.deps.store.get(target.id) ?? target;
     const read = () => ({
@@ -1075,7 +1075,7 @@ export class RuntimeTransition {
         const restored = this.deps.router.describeConfig(row());
         if (sessionCleared && (["agent", "model", "location"] as const).every(field => restored[field].value === described[field].value)) {
           this.deps.store.compareAndSwapAcpSession(target.id, "", sessionId,
-            { source: "RuntimeTransition.configure", cause: "change did not reach the agent" });
+            { source: "RuntimeTransition.holdSaved", cause: "change did not reach the agent" });
         }
         return undefined;
       },

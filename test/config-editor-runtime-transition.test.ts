@@ -904,6 +904,17 @@ describe("saved settings during an active reply", () => {
     } finally { acquire.mockRestore(); (h.warm as any).finishPrompt?.(); await running.catch(() => {}); await h.router.disposeAll(); }
   });
 
+  it("keeps the conversation when the card's fresh Fast session cannot start", async () => {
+    const h = await fixture();
+    const acquire = vi.spyOn(h.router, "getOrStartRuntime").mockRejectedValue(new Error("Remote bridge is offline."));
+    try {
+      const saved = await h.save({ fastMode: true });
+      expect(saved).toMatchObject({ ok: true, fastRefusal: expect.stringContaining("Remote bridge is offline.") });
+      expect(store.get(h.record.id)!.acpSessionId).toBe("existing-context");
+      expect(h.router.describeConfig(store.get(h.record.id)!).fastMode.value).toBe(false);
+    } finally { acquire.mockRestore(); await h.router.disposeAll(); }
+  });
+
   it("keeps strict original-session recovery separate from applying a saved selection", async () => {
     const h = await fixture(), running = h.warm.prompt("original request");
     void running.catch(() => {});

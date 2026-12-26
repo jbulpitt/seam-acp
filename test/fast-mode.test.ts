@@ -1146,6 +1146,11 @@ function saveHarness(opts: {
       readConfig: () => ({}),
       writeConfig: (value: SessionConfigState) => JSON.stringify(value),
       upsert: (value: SessionRecord) => { Object.assign(rec, value); },
+      compareAndSwapAcpSession: (_id: string, expected: string, next: string) => {
+        if (rec.acpSessionId !== expected) return false;
+        rec.acpSessionId = next;
+        return true;
+      },
     }),
     modelCatalog: fixtureModelCatalog([{
       id: "claude", defaultModel: "claude-opus-5",
@@ -1194,8 +1199,12 @@ function saveHarness(opts: {
       },
       applyChannelOverlay: () => ({ ok: true, message: "ok", auditId: "a2" }),
       // Save snapshots the overlay so a failed write can be undone.
-      readThreadPresetEntry: () => undefined,
-      restoreThreadPresetEntry: () => ({ ok: true }),
+      readThreadPresetEntry: () => ({ fastMode: fastPreset, model }),
+      restoreThreadPresetEntry: (_key: string, value?: { fastMode?: boolean; model?: string }) => {
+        fastPreset = value?.fastMode === true;
+        model = value?.model ?? model;
+        return { ok: true };
+      },
     },
     configEditor: { delete: () => {} },
     identityEffects: { flush: async () => {} },
@@ -1230,6 +1239,8 @@ function saveHarness(opts: {
     ephemerals,
     started,
     fastPresetNow: () => fastPreset,
+    modelNow: () => model,
+    sessionNow: () => rec.acpSessionId,
     run: (d: ThreadConfigDraft) => orch.saveConfigEditorDraft.call(orch, d, evt),
   };
 }
@@ -1261,12 +1272,28 @@ describe("#37 — /seam config edit Save transaction", () => {
     expect(card.fields.find((f: any) => f.name === "Fast").value).toMatch(/`off`/);
   });
 
-  it("a replacement session that fails to start refuses instead of silently succeeding", async () => {
+  it("a replacement session that fails to start puts Fast and the conversation back", async () => {
     const h = saveHarness({ failFreshStart: true });
     await h.run(applyPickerValue(draft(), "fast", FAST_MODE_ON, caps));
-    expect(h.ephemerals.join(" ")).toMatch(/could not be verified/i);
-    expect(h.overlays).toContainEqual({ fastMode: false });
+    expect(h.ephemerals.join(" ")).toMatch(/failed to start: replacement unavailable/);
+    expect(h.ephemerals.join(" ")).toMatch(/conversation is kept/);
     expect(h.fastPresetNow()).toBe(false);
+    expect(h.sessionNow()).toBe("acp-old");
+    expect(h.editedPanels.at(-1)!.panel.footer).not.toMatch(/will reset/);
+  });
+
+  it("a model change with Fast on that fails to start puts the model and conversation back", async () => {
+    const h = saveHarness({ fastMode: true, failFreshStart: true });
+    const started = draft({
+      snapshot: snapshot({
+        fastMode: setting(true, "thread preset"),
+        model: setting("claude-opus-5", "session config"),
+      }),
+    });
+    await h.run({ ...started, overlay: { model: "claude-sonnet-5" } });
+    expect(h.modelNow()).toBe("claude-opus-5");
+    expect(h.fastPresetNow()).toBe(true);
+    expect(h.sessionNow()).toBe("acp-old");
   });
 
   it("BLOCKER regression: a model-only change with Fast already on re-verifies and rolls back", async () => {

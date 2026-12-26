@@ -1161,6 +1161,8 @@ export class ConfigApplyPlan {
       threadOverrides: this.threadOverrideFields(bound!),
     } } : draft);
     const hasPreset = Object.keys(plan.threadPreset).length > 0;
+    const held = bound ? this.runtime.holdSaved(bound) : undefined;
+    const priorSessionId = bound?.acpSessionId;
     if (hasPreset) {
       const original = bound ? { ...bound } : undefined;
       const overlayBefore = this.readThreadPresetEntry(draft.threadId);
@@ -1187,6 +1189,7 @@ export class ConfigApplyPlan {
         }` };
       }
     }
+    held?.saved();
     if (plan.channelPreset && Object.keys(plan.channelPreset).length > 0) {
       if (!draft.parentRef) {
         return { ok: false as const, error: "Could not save: this thread has no parent channel to pin a channel-wide setting on." };
@@ -1267,9 +1270,11 @@ export class ConfigApplyPlan {
             this.logger.warn({ err, threadId: draft.threadId }, "fast-mode session reset failed")
           );
         if (willVerifyFastMode(draft)) {
+          let started = false;
           try {
             const fresh = this.store.get(bound.id) ?? bound;
             const runtime = await this.router.getOrStartRuntime(fresh);
+            started = true;
             const described = this.router.describeConfig(fresh);
             const settled = settleFastMode({
               outcome: runtime.getFastModeOutcome(),
@@ -1287,7 +1292,17 @@ export class ConfigApplyPlan {
               `${err instanceof Error ? err.message : String(err)}`;
             this.logger.warn({ err, threadId: draft.threadId }, "fast-mode verification failed");
           }
-          if (fastRefusal) {
+          // As configure_thread does: a change that never started goes back, conversation
+          // included. A new agent, host or folder stays saved.
+          const now = this.router.describeConfig(this.store.get(bound.id) ?? bound);
+          if (fastRefusal && !started && priorSessionId &&
+              (["agent", "location", "cwd"] as const).every(field => now[field].value === before![field].value)) {
+            const unsaved = held!.restore(["model", "effort", "fastMode"], true);
+            fastRefusal += unsaved ? `; the saved settings could not be restored: ${unsaved}`
+              : "\nModel, effort and Fast are unchanged, and the conversation is kept.";
+            const { model: _model, effort: _effort, fastMode: _fast, ...overlay } = draft.overlay;
+            draft = { ...draft, overlay };
+          } else if (fastRefusal) {
             // Roll back both the saved flag and the card draft.
             const reverted = this.configMutation.applyThreadOverlay({
               threadId: draft.threadId,

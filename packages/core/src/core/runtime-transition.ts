@@ -796,8 +796,8 @@ export class RuntimeTransition {
     }
     held.saved();
     const currentSelection = this.deps.store.get(target.id) ?? target;
-    await this.router.reattachBusy?.(target.id);
-    if (this.router.getRuntime(target.id)?.busy && (
+    const running = await this.router.reattachBusy?.(target.id);
+    if ((running || this.router.getRuntime(target.id)?.busy) && (
       reset.sessionReset ||
       (modelChanged && (catalogModel?.applicationMode ?? "reload") === "reload") ||
       (plannedChanges.effort.changed && (!catalogModel || effortMechanism === "meta" ||
@@ -814,7 +814,7 @@ export class RuntimeTransition {
     const cwdChanged = before.cwd.value !== this.deps.router.describeConfig(currentSelection).cwd.value;
     if (input.cwd !== undefined && !agentChanged && !locationChanged && !fastModeChanged
       && (cwdChanged || (!modelChanged && !plannedChanges.effort.changed))) {
-      const wasBusy = this.router.getRuntime(target.id)?.busy === true;
+      const wasBusy = running === true || this.router.getRuntime(target.id)?.busy === true;
       await this.applySavedSelection(currentSelection, before);
       const current = this.deps.store.get(target.id) ?? currentSelection;
       const sessionReset = cwdChanged && Boolean(target.acpSessionId) && !current.acpSessionId;

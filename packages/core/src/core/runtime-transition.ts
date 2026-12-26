@@ -260,6 +260,7 @@ export class RuntimeTransition {
   /** Revert a failed live Fast change without discarding the conversation. */
   async applyLiveFastMode(record: SessionRecord, requested: boolean, previous: boolean, actor: MutationActor,
     runtime?: SessionControlRuntime): Promise<void> {
+    if (this.deps.router.detaching) return;
     let live = runtime;
     try {
       live ??= await this.deps.router.getOrStartRuntime(record);

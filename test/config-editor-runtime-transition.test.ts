@@ -73,6 +73,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     getFastModeOutcome() { return { requested: this.fast, applied: this.fast }; }
     getConfigSelectValues(id: string) { return id === "fast-mode" ? ["off", "on"] : []; }
     async setFastMode(value: boolean) { this.fast = value; }
+    async applyPermissionMode() {}
   } };
 });
 
@@ -1153,7 +1154,7 @@ describe("a change still waiting on the agent when the controller shuts down", (
     h.runtime.configure(store.get(h.record.id)!, store.get(h.record.id)!, change, actor);
 
   /** The write waits, as on an offline bridge, until shutdown's detach cuts it off. */
-  function waitingWrite(h: Fixture, method: "setModel" | "setConfigOption" | "setFastMode") {
+  function waitingWrite(h: Fixture, method: "setModel" | "setConfigOption" | "setFastMode" | "applyPermissionMode") {
     let reject!: (cause: Error) => void, entered!: () => void;
     const reached = new Promise<void>(resolve => { entered = resolve; });
     const write = vi.spyOn(h.warm as any, method).mockImplementationOnce(() =>
@@ -1212,6 +1213,16 @@ describe("a change still waiting on the agent when the controller shuts down", (
         expect(result.result).toMatchObject({ ok: true, fastRefusal: undefined });
         expect(result.followUp).not.toHaveBeenCalled();
       }
+    } finally { await h.close(); vi.restoreAllMocks(); }
+  });
+
+  it.each(["config set", "card"] as const)("keeps a permission changed by %s", async entry => {
+    const h = await fixture("codex");
+    try {
+      const { result } = await duringShutdown<unknown>(h, "applyPermissionMode", () => entry === "config set"
+        ? applySet(h, setRequest({ permissions: "always" })) : saveCard(h, { permission: "always" }));
+      expect(result).toMatchObject(entry === "card" ? { result: { ok: true } } : { ok: true });
+      expect(h.router.describeConfig(store.get(h.record.id)!).permission.value).toBe("always");
     } finally { await h.close(); vi.restoreAllMocks(); }
   });
 

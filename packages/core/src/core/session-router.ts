@@ -353,6 +353,9 @@ export function simpleCardGifForRender(d: ConfigDescription): boolean {
  */
 export const CANCEL_SIGNAL_TIMEOUT_MS = 2000;
 
+/** The step of a waiting change that only restarts the process. */
+const reloadOnly = async (): Promise<void> => {};
+
 export class SessionRouter {
   private readonly logger: Logger;
   private readonly store: SessionStore;
@@ -1060,6 +1063,8 @@ export class SessionRouter {
         ...(opts?.cwdChanged ? { keepSessionOnCwdChange: opts.keepSessionOnCwdChange === true } : {}) });
     } else {
       const pending = this.pendingRuntimeTransitions.get(sessionId)!;
+      // A queued restart has no step of its own to keep.
+      if (pending.apply === reloadOnly) pending.apply = apply;
       if (opts?.reload) pending.reload = true;
       if (opts?.cwdChanged) pending.keepSessionOnCwdChange = pending.keepSessionOnCwdChange !== false && opts.keepSessionOnCwdChange === true;
     }
@@ -1247,7 +1252,7 @@ export class SessionRouter {
     const rt = this.runtimes.get(sessionId);
     if (rt && unattached && !stopBusy && rt.busy) {
       // Attached while this change waited: its turn is not this change's to end.
-      this.queueRuntimeTransition(sessionId, async () => {}, { reload: true });
+      this.queueRuntimeTransition(sessionId, reloadOnly, { reload: true });
     } else if (rt) {
       const record = this.store.get(sessionId);
       if (record) {
@@ -1289,7 +1294,7 @@ export class SessionRouter {
       // A running turn is attached like any other, and replaced once it ends.
       const waiting = (!stopBusy && await slots.reattachBusy(record, lift))
         || (await slots.retire(record, stopBusy)).busy;
-      if (waiting) this.queueRuntimeTransition(record.id, async () => {}, { reload: true });
+      if (waiting) this.queueRuntimeTransition(record.id, reloadOnly, { reload: true });
     });
   }
 

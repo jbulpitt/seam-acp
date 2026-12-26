@@ -7,6 +7,7 @@ import { pino } from "pino";
 import { createRuntimeDispatchWatcher } from "../packages/core/src/core/dispatch/watcher.js";
 import { enqueueDispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { CONFIG_SET_FIELD_NAMES, type ConfigSetRequest } from "../packages/core/src/core/config-apply-plan.js";
+import { snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
@@ -39,6 +40,7 @@ async function restartedBeforeItsBridge(work: "message" | "handoff" = "message")
 
   const posted: string[] = [];
   let card: any;
+  let cards = 0;
   let footer = "";
   const post = async (channel: unknown, content: unknown) => {
     posted.push(typeof content === "string" ? content : JSON.stringify(content));
@@ -63,10 +65,12 @@ async function restartedBeforeItsBridge(work: "message" | "handoff" = "message")
       sendMessage: post, sendPanel: post,
       editMessage: async (ref: unknown, content: unknown) => { await post(ref, content); },
       findMessageByNonce: async () => ({ status: "absent" }),
-      sendElicitationCard: async (channel: unknown, value: unknown) => { card = value; return { channel, id: "proposal-card" }; },
+      sendElicitationCard: async (channel: unknown, value: unknown) => { card = value; return { channel, id: `proposal-card-${++cards}` }; },
       editElicitationCard: async (_ref: unknown, value: any) => { footer = value.panel.footer; },
     }, { CHANNEL_PRESETS_FILE: presets, SEAM_TURN_RESUME_ENABLED: true,
-      SEAM_CONFIG_MUTATION_TIER_C_ENABLED: true }) as any;
+      SEAM_CONFIG_MUTATION_TIER_C_ENABLED: true,
+      // Production's default. A shorter one fires for a lost turn after its test has closed the store.
+      TURN_TIMEOUT_SECONDS: 900 }) as any;
     // Production gives the router and the orchestrator one preset map.
     orch.config.threadPresets = (router as any).threadPresets;
     orch.setBridgeHub(hub);
@@ -127,7 +131,7 @@ async function restartedBeforeItsBridge(work: "message" | "handoff" = "message")
   /** The agent proposes, and a person clicks Apply. */
   const approve = async (change: Record<string, unknown>) => {
     expect(await next.orch.proposeConfig(record(), change)).toMatchObject({ ok: true });
-    await next.orch.actionCards.handleProposal({ customId: card.buttons[0].customId, messageId: "proposal-card",
+    await next.orch.actionCards.handleProposal({ customId: card.buttons[0].customId, messageId: `proposal-card-${cards}`,
       channel: { platform: "discord", id: THREAD }, userId: "fixture-user", userName: "Fixture", kind: "button",
       replyEphemeral: async () => {}, followUpEphemeral: async () => {}, deferUpdate: async () => {} });
   };
@@ -222,25 +226,36 @@ it.each(["cmdAbort", "cmdReset"] as const)("%s ends the wait when the host has n
   expect(t.h.commands.findLast(row => row.method === "spawn")!.params).toMatchObject({ agentId: "claude" });
 }, 60_000);
 
-/** The ways a thread is moved to another host. */
+/** The ways a thread is moved to another host, keeping the agent it has. */
 const moves = {
-  "configure_thread": (t: Restarted) => t.orch.getRuntimeTransition().configure(t.record(), t.record(), { agent: "codex@other" }),
-  "the slash command": (t: Restarted) => t.orch.getRuntimeTransition()
-    .applyAgentChange(channel, t.record(), "codex@other", actor, async () => {}),
-  "config set": (t: Restarted) => paths["config set"](t, { agent: "codex@other" }),
+  "configure_thread": (t: Restarted, agent = "codex") =>
+    t.orch.getRuntimeTransition().configure(t.record(), t.record(), { agent: `${agent}@other` }),
+  "the slash command": (t: Restarted, agent = "codex") => t.orch.getRuntimeTransition()
+    .applyAgentChange(channel, t.record(), `${agent}@other`, actor, async () => {}),
+  "config set": (t: Restarted, agent = "codex") => paths["config set"](t, { agent: `${agent}@other` }),
   "a proposal card": async (t: Restarted) => {
     await t.approve({ threadPreset: { location: "other" } });
     return { ok: true };
   },
-  "an agent switch to the other host": (t: Restarted) =>
-    t.orch.getRuntimeTransition().configure(t.record(), t.record(), { agent: "claude@other" }),
+  "the settings card": (t: Restarted) => {
+    const d = t.router.describeConfig(t.record());
+    return t.orch.getConfigApplyPlan().saveEditor({ id: "1518-settings", threadId: THREAD, userId: actor.id,
+      createdAt: Date.now(), updatedAt: Date.now(), warnings: [], overlay: { location: "other" },
+      snapshot: snapshotFromDescribe(d, { location: d.location.value, agent: d.agent.value, model: d.model.value,
+        effort: d.effort.value, cwd: d.cwd.value, permission: d.permission.value, detached: d.detached.value,
+        fastMode: false, statusCardStyle: "full", simpleCardGif: false, role: null, disableThreadPrefix: false }),
+    }, actor, () => true);
+  },
 };
+const agentSwitchElsewhere = (t: Restarted) =>
+  t.orch.getRuntimeTransition().configure(t.record(), t.record(), { agent: "claude@other" });
 const movedNotice = "Moved to `other`. The reply still running on `fixture` won't be posted.";
 
-it.each(Object.keys(moves) as Array<keyof typeof moves>)(
+it.each([...Object.keys(moves) as Array<keyof typeof moves>, "an agent switch to the other host" as const])(
   "moving off a host that never returns through %s applies at once", async via => {
     const t = await restartedBeforeItsBridge();
-    expect(await moves[via](t)).toMatchObject({ ok: true });
+    expect(await (via === "an agent switch to the other host" ? agentSwitchElsewhere : moves[via])(t))
+      .toMatchObject({ ok: true });
     await vi.waitFor(() => expect(t.posted).toContain(movedNotice), { timeout: 10_000 });
     expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
 
@@ -298,3 +313,49 @@ it.each([
   // Nothing went to the lost host.
   expect(await t.prompted()).toHaveLength(1);
 }, 90_000);
+
+// A card change that waits must not swallow the move made after it.
+const sameHostCards = [
+  { card: "a model", change: { session: { model: "new" } }, agent: "codex", runs: { agentId: "codex", model: "new" } },
+  { card: "an agent", change: { session: { agent: "claude" } }, agent: "claude", runs: { agentId: "claude" } },
+];
+it.each(sameHostCards.flatMap(row => (["handoff", "message"] as const).flatMap(work =>
+  (Object.keys(moves) as Array<keyof typeof moves>).map(via => ({ ...row, work, via })))))(
+  "$card card, then a move by $via, with a $work running", async ({ change, agent, runs, work, via }) => {
+    const t = await restartedBeforeItsBridge(work);
+    await t.approve(change);
+    expect(t.footer).toContain("`fixture` is offline");
+    expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(true);
+
+    expect(await moves[via](t, agent)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(t.posted).toContain(movedNotice), { timeout: 10_000 });
+
+    await t.orch.submitUserMessage(t.message("1518-next", "NEXT-WORK"));
+    await t.completed("inbound-1518-next");
+    const asked = await t.other.requests();
+    const prompt = asked.filter(row => row.method === "session/prompt").at(-1)!;
+    expect(prompt.params.prompt.map((part: any) => part.text).join("")).toContain("NEXT-WORK");
+    expect(prompt.params.sessionId).not.toBe(SAVED_SESSION);
+    expect(asked.filter(row => row.method === "session/load")).toEqual([]);
+    expect(t.other.commands.findLast(row => row.method === "spawn")!.params).toMatchObject(runs);
+
+    t.connect();
+    await t.h.releasePrompt();
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    expect(t.posted.join("\n")).not.toContain("HELD-REPLY");
+  }, 90_000);
+
+// Any restart that finds the reply still running queues an empty step. A later move must take its place.
+it.each(["the slash command", "config set", "the settings card"] as const)(
+  "a restart left waiting does not swallow a move by %s", async via => {
+    const t = await restartedBeforeItsBridge("handoff");
+    await t.router.invalidate(t.h.record.id, { clearAcpSession: false });
+    expect(t.router.hasPendingRuntimeTransition(t.h.record.id)).toBe(true);
+
+    expect(await moves[via](t)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(t.posted).toContain(movedNotice), { timeout: 10_000 });
+    await t.orch.submitUserMessage(t.message("1518-next", "NEXT-WORK"));
+    await t.completed("inbound-1518-next");
+    const prompt = (await t.other.requests()).filter(row => row.method === "session/prompt").at(-1)!;
+    expect(prompt.params.sessionId).not.toBe(SAVED_SESSION);
+  }, 90_000);

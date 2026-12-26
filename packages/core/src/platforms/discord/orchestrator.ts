@@ -16603,6 +16603,8 @@ export class Orchestrator {
       if (attempt.spec.session === "live") {
         recoveryRecord = this.recordForChannel(attempt.spec.target, this.platformForAttempt(attempt)) ?? undefined;
         if (!recoveryRecord) throw new Error("the recovered thread session no longer exists");
+        // A change may be holding the thread while it asks the hosts about a leftover slot.
+        await this.router.retired?.(recoveryRecord.id);
         const cached = this.router.getRuntime(recoveryRecord.id);
         if (cached?.getSlot() === binding.slot && cached.getSessionInfo()?.sessionId === binding.acpSessionId) {
           // Transfer this controller's failed invocation, not the bridge's work.

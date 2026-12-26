@@ -1268,6 +1268,11 @@ export class SessionRouter {
     } finally { lift(); }
   }
 
+  /** Resolves once nothing is holding this thread, so attaching to it won't be refused. */
+  async retired(sessionId: string): Promise<void> {
+    await this.retirements.get(sessionId);
+  }
+
   /** Cleanly abort the active turn for a session without terminating the agent process. */
   /** Abort the active turn for a session. Graceful by default (ACP cancel only,
    *  which a healthy turn honors). With `force`, escalate: if the turn is still

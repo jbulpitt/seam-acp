@@ -38,7 +38,9 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
     watchdogSeconds?: number; hangProbe?: () => unknown; kind?: "handoff"; restricted?: boolean; responderUserId?: string;
     /** Update types the previous controller had already read. */
     observed?: string[];
-    stream?: { texts: string[]; delivered: number; visible?: number } } = {}) {
+    stream?: { texts: string[]; delivered: number; visible?: number };
+    /** A change is holding the thread until this resolves. */
+    held?: Promise<void> } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "seam-adopt-reconnect-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   let store = new SessionStore(path.join(dir, "test.db"));
@@ -167,7 +169,10 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
   socket.deliver({ type: "hello", instanceId: "first", capabilities: { durableSlots: true } });
   let runtime!: AgentRuntime;
   let adoptionUnavailable = options.adoptionUnavailable ?? false;
+  let holding = !!options.held;
+  void options.held?.then(() => { holding = false; });
   const router = testSessionRouter({
+    retired: async () => { await options.held; },
     getProfile: () => ({ id: "codex", displayName: "Codex", defaultModel: "test",
       harness: "codex", provider: "openai", account: { provenance: "configured-context" } }) as AgentAdapter,
     isBusy: () => runtime?.busy ?? false,
@@ -176,6 +181,7 @@ async function setup(source: "inbound" | "dispatch" | "schedule" = "inbound", st
       location: { value: "remote" }, cwd: { value: "/synthetic" } }),
     adoptRecoveryRuntime: (_record: unknown, child: any, session: string) => {
       if (adoptionUnavailable) throw new Error("fixture bridge catalog not ready");
+      if (holding) throw new Error("thread runtime is already owned by this controller");
       runtime = new AgentRuntime({ profile: { id: "codex" } as AgentAdapter,
         logger: pino({ level: "silent" }) as any, spawnFn: () => { throw new Error("must not spawn"); },
         ...(options.hangProbe ? { bridgeHealth: { sendCmd: mux.sendCmd }, hangSilenceMs: 20 } : {}),
@@ -270,6 +276,19 @@ it("logs a slot exit that is handled after the store closed (#1462)", async () =
   expect(warn).toHaveBeenCalledWith({ attempt: "inbound-1",
     err: expect.objectContaining({ message: "The database connection is not open" }) },
   "remote recovery exit handling failed");
+});
+
+it("waits for a change that is holding the thread, then re-attaches its running turn (#1492)", async () => {
+  let release!: () => void;
+  const h = await setup("inbound", "full", { held: new Promise<void>(resolve => { release = resolve; }) });
+  await drain();
+  expect(h.runtime()).toBeUndefined();
+  release();
+  await drain();
+  expect(h.runtime()?.busy).toBe(true);
+  h.complete("final");
+  await h.run;
+  expect(h.visible).toEqual(["final"]);
 });
 
 describe("adoption preserves recorded stream delivery", () => {

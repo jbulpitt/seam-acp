@@ -3,6 +3,7 @@ import {
   FAST_MODE_CONFIG_ID,
   FAST_MODE_OFF,
   FAST_MODE_ON,
+  fastModeOnValue,
   type FastModeDescriptor,
 } from "@seam/adapters";
 
@@ -84,6 +85,10 @@ export function fastModeUnsupportedRefusal(
   advertised: ReadonlyArray<string> = [],
   configId = FAST_MODE_CONFIG_ID
 ): string {
+  if (advertised.length && !fastModeOnValue(advertised)) {
+    return `Refused: the live ${agentId}/${model} session offers ${advertised.join(", ")} for "${configId}", ` +
+      `and Seam can't tell which of those turns Fast on, so Fast mode is unavailable.`;
+  }
   if (configId !== FAST_MODE_CONFIG_ID) {
     return `Refused: the live ${agentId}/${model} session does not advertise config id "${configId}" for this model, so Fast mode is unavailable.`;
   }

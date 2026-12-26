@@ -7,11 +7,17 @@ export const FAST_MODE_ON = "on";
 /** Value that disables Fast. */
 export const FAST_MODE_OFF = "off";
 
+/** The advertised value that turns Fast on: `on`, or `fast` from codex-acp 2.17.
+ *  Never another tier. Any value but `offValue` reads as on. */
+export function fastModeOnValue(advertised: ReadonlyArray<string>): string | undefined {
+  return ["on", "fast"].find((value) => advertised.includes(value));
+}
+
 /** Eligibility is not proof: the current model must advertise this option. */
 export interface FastModeDescriptor {
   /** ACP session config id. */
   readonly configId: string;
-  /** Value that enables it (`on`). */
+  /** Value that enables it, when the session offers it: see `fastModeOnValue`. */
   readonly onValue: string;
   /** Value that disables it (`off`). */
   readonly offValue: string;

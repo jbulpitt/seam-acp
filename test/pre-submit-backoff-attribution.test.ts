@@ -30,7 +30,8 @@ describe("positively unsent recovery-arm backoff attribution", () => {
       expect(error).toBe(signal.reason);
       expect(h.prompt).not.toHaveBeenCalled();
       expect(h.sendCmd.mock.calls.filter(([a]) => a === "armRung1Recovery")).toHaveLength(1);
-      expect(h.sendCmd.mock.calls.filter(([a]) => a === "listSlots")).toHaveLength(0);
+      // The one look after the refusal; none once stopped.
+      expect(h.sendCmd.mock.calls.filter(([a]) => a === "listSlots")).toHaveLength(1);
       expect(h.owner.snapshot(h.slot)).toBeUndefined();
       expect(h.bind).not.toHaveBeenCalled();
       expect(h.release).not.toHaveBeenCalled();

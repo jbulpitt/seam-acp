@@ -3,7 +3,7 @@ import type { SubmissionEvidence } from "../../agents/submission-evidence.js";
 import type { RemoteRecoveryBinding, RemoteRecoveryResult } from "@seam/adapters";
 import { reportBatchPrompt, type DispatchResult, type DispatchSpec } from "./types.js";
 import type { TurnStatusSnapshot } from "../status-panel.js";
-import { compareExecutionIdentity, executionIdentity, parseExecutionIdentity, type IdentityComparison } from "./execution-identity.js";
+import { compareExecutionIdentity, executionIdentity, onlySelectionChanged, parseExecutionIdentity, type IdentityComparison } from "./execution-identity.js";
 import { deliveryChunkNonce, deliveryNonce, type DurableDeliveryPayload } from "./delivery-proof.js";
 import { isProcessOwner, processOwner, provenDead, type ProcessOwner } from "./process-owner.js";
 import { isAwaitingReauth, REAUTH_WAITING_PREFIX, REAUTH_CHECKING_TEXT, REAUTH_COMPLETED_PREFIX, REAUTH_COMPLETED_TEXT, REAUTH_PROVEN_REPLY_TEXT } from "./recovery-story.js";
@@ -182,7 +182,7 @@ const NEVER_SENT = `json_array_length(runtime_json, '$.submissions') > 0
   AND json_extract(runtime_json, '$.remoteRecovery') IS NULL
   AND json_extract(runtime_json, '$.stdoutFallback') IS NULL
   AND (generation <= 1 OR EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
-    WHERE json_extract(value, '$.generation') < turn_attempts.generation))
+    WHERE json_extract(value, '$.generation') < turn_attempts.generation OR json_extract(value, '$.original')))
   AND NOT EXISTS (SELECT 1 FROM json_each(runtime_json, '$.submissions')
     WHERE json_extract(value, '$.outcome') IS NOT 'not_sent' OR json_extract(value, '$.outputGap'))`;
 
@@ -468,7 +468,8 @@ export class TurnAttemptStore {
     };
   }
 
-  claim(spec: DispatchSpec, identity: string, ownerBoot: string, source: TurnAttempt["source"] = "dispatch", operatorResume = false): TurnAttempt {
+  claim(spec: DispatchSpec, identity: string, ownerBoot: string, source: TurnAttempt["source"] = "dispatch", operatorResume = false,
+    selectionMayChange = false): TurnAttempt {
     const claimed = this.db.transaction(() => {
       const old = this.get(spec.id);
       if (old?.state === "suspended" && isAwaitingReauth(old.stalledReason)) {
@@ -498,11 +499,13 @@ export class TurnAttemptStore {
         // the field. The previous opaque digest also folded in rotating
         // credentials and provider env values, so an unrelated token refresh
         // stranded the attempt permanently (#302).
-        const drift = compareExecutionIdentity(runningIdentity(old, parseExecutionIdentity(identity)?.effort), identity, {
+        const recorded = runningIdentity(old, parseExecutionIdentity(identity)?.effort);
+        const drift = compareExecutionIdentity(recorded, identity, {
           promptStarted: old.promptStarted,
           acpSessionId: old.acpSessionId,
         });
-        if (!operatorResume && !drift.match && !signInClickAccepts(old, drift)) {
+        if (!operatorResume && !drift.match && !signInClickAccepts(old, drift)
+          && !(selectionMayChange && onlySelectionChanged(recorded, identity))) {
           throw DispatchSuspendedError.defect(spec.id, drift.reason);
         }
         // `startPrompt` only sets prompt_started when a session id is already
@@ -898,8 +901,7 @@ export class TurnAttemptStore {
     if (!sessionId) throw new Error("cannot bind an empty ACP session");
     const n = this.db.prepare(`UPDATE turn_attempts SET acp_session_id=?, updated_utc=?
       WHERE id=? AND generation=? AND owner_boot=? AND state='active'
-      AND (acp_session_id IS NULL OR acp_session_id=?
-        OR (prompt_started=0 AND json_extract(spec_json, '$.kind')='migrate_self'))`)
+      AND (acp_session_id IS NULL OR acp_session_id=? OR prompt_started=0)`)
       .run(sessionId, new Date().toISOString(), a.id, a.generation, a.ownerBoot, sessionId).changes;
     if (n !== 1) {
       // The extra WHERE term is a session-id conflict, and that is a different
@@ -915,9 +917,17 @@ export class TurnAttemptStore {
     a.acpSessionId = sessionId;
   }
 
+  /** Whether any turn has sent a prompt to this ACP session. */
+  sessionPrompted(sessionId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM turn_attempts WHERE acp_session_id=? AND prompt_started=1 LIMIT 1")
+      .get(sessionId);
+  }
+
   /** Written immediately BEFORE prompt submission. A crash in that tiny gap is
-   * ambiguous; continuation is safe, replay of the original task is not. */
-  startPrompt(a: TurnAttempt): void {
+   * ambiguous; continuation is safe, replay of the original task is not.
+   * Returns true when nothing had been sent before, so this send is the original. */
+  startPrompt(a: TurnAttempt): boolean {
+    const original = !a.promptStarted;
     const n = this.db.prepare(`UPDATE turn_attempts SET prompt_started=1,
       stalled_utc=NULL, stalled_reason=NULL, stall_notice_utc=NULL,
       stall_notice_reason=NULL, updated_utc=?
@@ -934,6 +944,7 @@ export class TurnAttemptStore {
       throw this.notCurrent(a, "attempt");
     }
     a.promptStarted = true;
+    return original;
   }
 
   complete(a: TurnAttempt, outcome: DispatchResult): boolean {
@@ -1287,8 +1298,8 @@ export class TurnAttemptStore {
 
   /** Synchronous cutoff, before any transport/runtime teardown can reject. */
   /** A prompt whose recorded sends are all `not_sent` never arrived, so it is
-   * unstarted and the next boot sends it whole. Sign-in parking's rule: a later
-   * generation also needs an earlier one on record. */
+   * unstarted and the next boot sends it whole. A later generation also needs an
+   * earlier send on record, or this one marked as the original. */
   suspendBoot(ownerBoot: string): number {
     return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?,
       prompt_started=CASE WHEN ${NEVER_SENT} THEN 0 ELSE prompt_started END
@@ -1297,7 +1308,8 @@ export class TurnAttemptStore {
 
   /** Match executing claims by generation; keep boot-based operator recovery. */
   suspend(id: string, ownerBoot: string, generation?: number): boolean {
-    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?
+    return this.db.prepare(`UPDATE turn_attempts SET state='suspended', updated_utc=?,
+      prompt_started=CASE WHEN ${NEVER_SENT} THEN 0 ELSE prompt_started END
       WHERE id=? AND owner_boot=? AND state='active' AND (? IS NULL OR generation=?)`)
       .run(new Date().toISOString(), id, ownerBoot, generation ?? null, generation ?? null).changes === 1;
   }

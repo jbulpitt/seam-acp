@@ -78,6 +78,34 @@ describe("saved conversations survive load failures and settlement", () => {
     }, 20_000);
   });
 
+  describe("Copilot's \"Session <id> not found\"", () => {
+    const acquire = (h: Awaited<ReturnType<typeof savedSessionHost>>) =>
+      (h.makeOrchestrator(h.makeRouter()) as any).acquireRecordedRuntime(h.record, "fixture-turn");
+
+    it("starts fresh and says so when it names the session being loaded", async () => {
+      const h = await savedSessionHost({ ...executables, notFound: { status: "unsupported", copilot: "this" } });
+      try {
+        await acquire(h);
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe("replacement-conversation");
+        expect(h.notices.map(notice => notice.text)).toEqual([
+          expect.stringMatching(/no longer exists\. Starting a fresh conversation without the earlier context/)]);
+      } finally { await h.close(); }
+    }, 20_000);
+
+    it("keeps the conversation when it names another session", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const sleep = vi.fn(async (ms: number) => { vi.setSystemTime(Date.now() + ms); });
+      const h = await savedSessionHost({ ...executables, notFound: { status: "unsupported", copilot: "another" },
+        recoverySleep: sleep });
+      try {
+        await expect(acquire(h)).rejects.toThrow(/Resource not found/);
+        expect(h.store.get(h.record.id)!.acpSessionId).toBe(NOT_FOUND_SESSION);
+        expect((await h.requests()).filter(r => r.method === "session/new")).toEqual([]);
+        expect(h.notices.filter(notice => notice.text.includes("fresh conversation"))).toEqual([]);
+      } finally { await h.close(); }
+    }, 30_000);
+  });
+
   describe("a configuration change that reloads the session (#1364)", () => {
     const setup = async (status: "saved" | "missing") => {
       const h = await savedSessionHost({ ...executables, notFound: { status }, metaEffort: true });

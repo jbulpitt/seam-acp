@@ -312,7 +312,7 @@ describe.each(["typed", "dispatch"] as const)("a %s prompt when the bridge drops
     expect(later.length).toBeGreaterThan(0);
     expect(later).not.toContain(dead);
     expect(t.h.notices.map(notice => notice.text)).toContain(
-      "⚠️ the agent process exited (SIGKILL) before it was sent this prompt\nSending the message again in its recorded session.");
+      "⚠️ the agent process exited (SIGKILL) before it was sent this prompt\nSending the message again.");
     if (kind === "typed") expect(JSON.stringify(sent[0]!.params.prompt)).toContain("notes.txt");
     else {
       await vi.waitFor(() => expect(reports).toHaveBeenCalledTimes(1), { timeout: 5_000 });

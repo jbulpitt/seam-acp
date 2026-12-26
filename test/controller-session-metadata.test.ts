@@ -196,7 +196,7 @@ describe("known Claude codec preserves payload and global spread precedence", ()
       const factory = adapters.makeClaudeProfile({ id: "workbench", defaultModel: model, thinkingDisplay: "omitted" });
       const p = router({ host: { profile: factory, metadata: published(factory) } }, { thinkingDisplay: "summarized" })
         .getProfile(factory.id, "host")!;
-      expect((await request(p, method, { effort })).params._meta).toEqual({ claudeCode: { options,
+      expect((await request(p, method, { effort })).params._meta).toEqual({ claudeCode: { options: { ...options, promptSuggestions: false },
         emitRawSDKMessages: [{ type: "command_lifecycle" }, { type: "stream_event" }] } });
     }
   });
@@ -207,14 +207,14 @@ describe("known Claude codec preserves payload and global spread precedence", ()
     meta({ sessionMetaCodec: "claude", defaultModel: "default", claudeSessionOptions: { thinkingDisplay: "summarized" } }),
     catalog, { thinkingDisplay: global });
     const options = (await request(p, "load")).params._meta.claudeCode.options;
-    expect(options).toEqual(global ? { thinking: { type: "adaptive", display: global } } : {});
+    expect(options).toEqual({ ...(global ? { thinking: { type: "adaptive", display: global } } : {}), promptSuggestions: false });
   });
 
   it("preserves explicit model precedence, host options and new caller shallow meta override", async () => {
     const p = controllerMetadataAdapter({ id: "arbitrary", catalog, defaultModel: "claude-haiku-4-5",
       claudeSessionOptions: { thinkingDisplay: "omitted" } },
     meta({ sessionMetaCodec: "claude", defaultModel: "default", claudeSessionOptions: { thinkingDisplay: "summarized" } }));
-    expect((await request(p, "new", { model: "claude-haiku-4-5" })).params._meta.claudeCode.options).toEqual({});
+    expect((await request(p, "new", { model: "claude-haiku-4-5" })).params._meta.claudeCode.options).toEqual({ promptSuggestions: false });
     expect((await request(p, "load")).params._meta.claudeCode.options.thinking.display).toBe("summarized");
     const ownMeta = { claudeCode: { callerOwned: true }, unrelated: "preserved" };
     expect((await request(p, "new", { meta: ownMeta })).params._meta).toEqual(ownMeta);

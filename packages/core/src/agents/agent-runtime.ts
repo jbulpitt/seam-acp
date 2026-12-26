@@ -59,7 +59,9 @@ import {
   resolveError,
   unclassified,
   isRemoteRecoverySnapshot,
+  fastModeOnValue,
   type AgentAdapter,
+  type FastModeDescriptor,
   type AdapterErrorClassification,
   type BridgeSlotHealth,
   type CatalogEffort,
@@ -1128,13 +1130,21 @@ export class AgentRuntime {
       });
   }
 
-  /** Claude's wrapper says "Resource not found" for a missing conversation and
-   * also when Claude exits cleanly while starting (#1308). `session/status`
-   * looks for the transcript on the agent's host, so only its answer counts. */
+  /** Recognizes a "not found" load answer about the session being loaded.
+   *
+   * Copilot names it in the message, which is enough. Claude's wrapper says
+   * "Resource not found" for a missing conversation and also when Claude exits
+   * cleanly while starting (#1308); `session/status` looks for the transcript on
+   * the agent's host, so there only its answer counts. */
   private async checkMissingSession(error: unknown, sessionId: string): Promise<void> {
     const { code, message } = error as { code?: unknown; message?: string };
-    if (code !== -32002
-      || (errorData(error)?.sessionId !== sessionId && message !== `Resource not found: ${sessionId}`)) return;
+    if (code !== -32002) return;
+    if (message === `Resource not found: Session ${sessionId} not found`) {
+      attachErrorClassification(error as object,
+        classified(this.profile.id, "session_gone", { details: message }));
+      return;
+    }
+    if (errorData(error)?.sessionId !== sessionId && message !== `Resource not found: ${sessionId}`) return;
     let missing = false;
     try {
       await Promise.race([
@@ -1344,6 +1354,31 @@ export class AgentRuntime {
     return new Promise<never>(() => {});
   }
 
+  /** A refused arm is not worth repeating once the slot's process has exited (#1480). */
+  private async throwIfAgentGone(send: BridgeHealthSource["sendCmd"], slot: number, refusal: unknown): Promise<void> {
+    const code = (refusal as { code?: unknown } | null)?.code;
+    if (code !== "slot_not_alive" && code !== "slot_not_found") return;
+    let listed: { health?: BridgeSlotHealth[] } | undefined;
+    try {
+      listed = await send("listSlots", {}) as { health?: BridgeSlotHealth[] } | undefined;
+    } catch (error) {
+      if (error instanceof BridgeUnreachableError) throw error;
+      this.logger.warn({ err: error, slot }, "could not check whether the refused slot is still alive");
+      return;
+    }
+    if (!listed?.health) return;
+    // `alive: false` without an exit record can be a process that could not be identified just now.
+    const row = listed.health.find(row => row.slot === slot);
+    if (row && (row.alive !== false || (row.exitCode === undefined && row.signal === undefined))) return;
+    try { this.child?.kill(); } catch { /* already gone */ }
+    // The exit may not have been reported, so evict here too.
+    this.onDead?.();
+    const error = new Error(`the agent process exited before this message was sent (${errorMessage(refusal)})`,
+      { cause: refusal });
+    attachErrorClassification(error, { agentId: this.profile.id, errorKind: "agent_exit", details: error.message });
+    throw error;
+  }
+
   private async armUnsentRecovery(
     send: BridgeHealthSource["sendCmd"], slot: number, sid: string,
     evidence: SubmissionEvidence, signal: AbortSignal,
@@ -1357,6 +1392,8 @@ export class AgentRuntime {
         signal,
         windowMs: error => error instanceof BridgeUnreachableError
           ? BRIDGE_RECONNECT_WAIT_MS : providerRetryWindow("unclassified"),
+        // Polls for the bridge do not use up the refusal schedule.
+        kind: error => error instanceof BridgeUnreachableError ? "bridge_lost" : "refused",
         delays: error => {
           if (error instanceof BridgeUnreachableError) {
             bridgeLost ??= error;
@@ -1382,7 +1419,12 @@ export class AgentRuntime {
                 { cause: firstRefusal ?? bridgeLost });
             }
           }
-          return this.armRemoteRecovery(send, slot, sid, evidence.id);
+          try {
+            return await this.armRemoteRecovery(send, slot, sid, evidence.id);
+          } catch (refusal) {
+            await this.throwIfAgentGone(send, slot, refusal);
+            throw refusal;
+          }
         },
         onRetry: async (error, retry, delayMs) => {
           const away = error instanceof BridgeUnreachableError;
@@ -2167,7 +2209,7 @@ export class AgentRuntime {
       };
       return;
     }
-    const on = current === spec.onValue;
+    const on = current !== spec.offValue;
     this.fastModeOutcome = {
       requested,
       applied: on,
@@ -2301,13 +2343,23 @@ export class AgentRuntime {
     const spec = this.profile.fastMode;
     const eligibility = checkFastModeEligibility({ requested: true, agentId: this.profile.id, descriptor: spec });
     if (!eligibility.ok) return { available: false, reason: eligibility.error };
+    // A re-attached session has advertised nothing yet; `setFastMode` asks it.
+    if (spec!.applicationMode === "live" && !this.sessionConfigOptions.length) return { available: true };
     const values = this.getConfigSelectValues(spec!.configId);
-    return values.includes(spec!.onValue) ? { available: true } : { available: false,
+    return fastModeOnValue(values) ? { available: true } : { available: false,
       reason: fastModeUnsupportedRefusal(this.profile.id, this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel, values, spec!.configId) };
   }
 
   /** Live-capable profiles keep their ACP; setters must echo the applied state. */
   async setFastMode(requested: boolean): Promise<void> {
+    const spec = this.profile.fastMode;
+    // A re-attached session has advertised nothing, and a model without Fast omits the option
+    // while codex-acp keeps the tier it had. Neither means off: write off and read the reply.
+    if (spec?.applicationMode === "live" && (requested
+      ? !this.sessionConfigOptions.length
+      : !this.getConfigSelectValues(spec.configId).length)) {
+      await this.writeFastOff(spec, requested);
+    }
     if (requested) {
       const available = this.getFastModeAvailability();
       if (!available.available) throw new Error(available.reason);
@@ -2315,6 +2367,20 @@ export class AgentRuntime {
     await this.applyFastMode(requested);
     if (this.fastModeOutcome?.applied !== requested || this.fastModeOutcome?.error) {
       throw new Error(this.fastModeOutcome?.error ?? "The live session did not report its applied Fast state.");
+    }
+  }
+
+  private async writeFastOff(spec: FastModeDescriptor, requested: boolean): Promise<void> {
+    try {
+      await this.setConfigOption(spec.configId, spec.offValue);
+      if (!this.lastConfigOptionRefreshed) {
+        throw new Error(`The session did not report its options after "${spec.configId}" was set to ` +
+          `"${spec.offValue}", so Fast mode is not confirmed off.`);
+      }
+    } catch (error) {
+      this.fastModeOutcome = { requested, applied: null,
+        error: error instanceof Error ? error.message : String(error) };
+      throw error;
     }
   }
 
@@ -2336,8 +2402,8 @@ export class AgentRuntime {
     }
 
     const advertised = this.getConfigSelectValues(spec.configId);
-    const wanted = want ? spec.onValue : spec.offValue;
-    if (!advertised.includes(wanted)) {
+    const wanted = want ? fastModeOnValue(advertised) : spec.offValue;
+    if (!wanted || !advertised.includes(wanted)) {
       // The environment kill switch and unsupported models both land here: the
       // wrapper simply omits the option. Off is the backend default, so a
       // not-requested Fast on a session without the option is plain `off`.
@@ -2372,7 +2438,7 @@ export class AgentRuntime {
     // Default/off must be SILENT on the wire: a thread that never asked for Fast
     // issues no `set_config_option` at all. `off` is the backend default, so the
     // only case that needs an explicit write is a session that came up `on`.
-    if (!want && current !== spec.onValue && !unconfirmed) {
+    if (!want && (current === undefined || current === spec.offValue) && !unconfirmed) {
       this.fastModeOutcome = { requested: false, applied: false };
       return;
     }
@@ -2407,7 +2473,7 @@ export class AgentRuntime {
             : {}),
         };
       } else {
-        const actual = echoed === spec.onValue;
+        const actual = echoed !== spec.offValue;
         this.fastModeOutcome = {
           requested: want,
           applied: actual,
@@ -2456,7 +2522,7 @@ export class AgentRuntime {
       this.fastModeOutcome = requested ? { requested: true, applied: null } : undefined;
       return;
     }
-    const on = current === spec.onValue;
+    const on = current !== spec.offValue;
     this.fastModeOutcome = {
       requested: requested || on,
       applied: on,

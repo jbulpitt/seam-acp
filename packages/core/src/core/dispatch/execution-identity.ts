@@ -186,3 +186,11 @@ export function compareExecutionIdentity(
   }
   return { match: true, legacy: false };
 }
+
+/** Nothing but the model or effort can differ, so the same work can carry on. */
+export function onlySelectionChanged(stored: string, current: string): boolean {
+  const before = parseExecutionIdentity(stored);
+  const after = parseExecutionIdentity(current);
+  return !!before && !!after
+    && (["agent", "location", "session", "cwd"] as const).every(field => before[field] === after[field]);
+}

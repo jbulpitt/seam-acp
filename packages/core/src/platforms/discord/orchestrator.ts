@@ -1311,6 +1311,8 @@ export class Orchestrator {
     });
     this.threadReconfigureReady = this.plugins.loadBuiltins([{ id: "thread-reconfigure", load: async () => createThreadReconfigurePlugin(threadReconfigure) }]);
 
+    // Settings as they were before a card that needs a fresh conversation, by card id.
+    const replacing = new Map<string, ReturnType<SessionRouter["describeConfig"]>>();
     this.actionCards = new ActionCardManager({
       store: this.store.actionCards, adapter: this.adapter, logger: this.logger,
       binding: (record, acpSessionId) => {
@@ -1340,13 +1342,23 @@ export class Orchestrator {
         const service = this.getConfigApplyPlan();
         const built = service.prepare(record, row.input, actor);
         if (!built.ok) throw new Error(built.error);
+        const before = this.router.describeConfig(record);
         const result = service.apply(built.plan);
+        if (result.ok && built.plan.consequence === "reset") replacing.set(row.id, before);
         return { auditId: result.auditId, message: result.message };
       },
       afterApply: async row => {
+        // A new agent or Codex model starts a fresh conversation, through the same step as
+        // `/seam agent`.
+        const before = replacing.get(row.id);
+        replacing.delete(row.id);
+        const record = before && this.store.get(row.sessionId);
+        if (record) await this.getRuntimeTransition().applySavedSelection(record, before);
         if (row.proposal.restartsSession) await this.getRuntimeTransition().retire(row.sessionId);
         await this.identityEffects.flush(row.sessionId);
-        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}`);
+        const fresh = record?.acpSessionId && !this.store.get(row.sessionId)?.acpSessionId
+          ? " The next message starts a fresh conversation." : "";
+        await this.adapter.sendMessage(row.channel, `✅ ${row.detail}${fresh}`);
       },
     });
     this.store.turnAttempts.onSettled(id => {

@@ -174,7 +174,7 @@ export interface ThreadSessionControlDeps {
   };
   router: Pick<SessionRouter, "getRuntime" | "transitionWhenIdle" | "queueRuntimeTransition" |
     "applySavedRuntimeSelection" | "reattachBusy" | "hasPendingRuntimeTransition" | "holdRuntimeTransition" | "planRuntimeSpawn" |
-    "bindRecordLocation" | "detaching"> & {
+    "applyPendingRuntimeTransition" | "bindRecordLocation" | "detaching"> & {
     describeConfig(record: SessionRecord, selection?: ConfigResolution): ConfigDescription;
     getProfile(agentId: string, location?: string): AgentAdapter | undefined;
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
@@ -771,6 +771,7 @@ export class RuntimeTransition {
       });
     }
 
+    await this.applyWaiting(target);
     const selectionBefore = locationChanged ? this.captureSelection(target, {
       platform: target.platform, id: target.channelRef, ...(target.parentRef ? { parentId: target.parentRef } : {}),
     }, before, "agent") : undefined;
@@ -1012,18 +1013,14 @@ export class RuntimeTransition {
         warnings.push(settled.refusal);
         let retireFailure: string | undefined;
         const sameBinding = !agentChanged && !locationChanged && !cwdChanged;
-        // Turning Fast on was all that was asked, so a session without it is not kept.
-        const onlyFastRefused = !settled.retireSession && sameBinding && !modelChanged
-          && before.fastMode?.value !== true && Boolean(held.sessionId);
-        if (settled.retireSession || onlyFastRefused) {
+        if (settled.retireSession) {
+          // Discard a fresh session whose Fast state could not be confirmed.
           try {
             await this.retire(target.id, { clearAcpSession: true,
               bindingChange: { source: "RuntimeTransition.configure", cause: settled.refusal } });
             discardedSession = true;
           } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            if (settled.retireSession) retireFailure = detail;
-            else warnings.push(`The new session could not be discarded (${detail}), so the earlier conversation was not restored.`);
+            retireFailure = err instanceof Error ? err.message : String(err);
           }
         }
         // The discarded session never took over, so the change goes back.
@@ -1088,6 +1085,14 @@ export class RuntimeTransition {
     actor: MutationActor
   ): { ok: true } | { ok: false; error: string } {
     return new ConfigApplyPlan({ mutation: this.deps.mutation, store: this.deps.store }).applyTargetIdentity(target, changes, actor);
+  }
+
+  /** Apply a change left waiting by a finished reply, so a hold records the
+   * conversation of the agent and host now saved. A running reply still finishes first. */
+  async applyWaiting(target: SessionRecord): Promise<void> {
+    if (this.router.getRuntime(target.id)?.busy) return;
+    await this.router.applyPendingRuntimeTransition(target.id);
+    Object.assign(target, this.deps.store.get(target.id) ?? target);
   }
 
   /** The saved model, effort and Fast around one change, so one the agent never got does not stay saved. */

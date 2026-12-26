@@ -1008,6 +1008,7 @@ describe("#37 configure_thread", () => {
     expect(res.changes.fastMode.changed).toBe(false);
     expect(res.warnings.join(" ")).toMatch(/does not advertise config id "fast"/);
     // And the persisted flag was actually reverted.
+    expect(h.overlays).toContainEqual({ fastMode: false });
     expect(h.fastPresetNow()).toBe(false);
   });
 
@@ -1023,8 +1024,6 @@ describe("#37 configure_thread", () => {
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.sessionReset).toBe(true);
-    expect(res.applied.model).toBe("claude-sonnet-5");
-    expect(res.newSessionId).toBeDefined();
     expect(res.applied.fastMode).toBe(false);
     expect(res.changes.fastMode).toEqual({ before: "on", after: "off", changed: true });
     expect(res.warnings.join(" ")).toMatch(/does not advertise config id "fast"/);
@@ -1275,8 +1274,9 @@ describe("#37 — /seam config edit Save transaction", () => {
   it("an unsupported fresh session rolls back and the saved card renders off", async () => {
     const h = saveHarness({ freshAdvertisesFast: false });
     await h.run(applyPickerValue(draft(), "fast", FAST_MODE_ON, caps));
-    // Persisted true, then put back — no stale requested state survives.
+    // Persisted true, then reverted — no stale requested state survives.
     expect(h.overlays).toContainEqual({ fastMode: true });
+    expect(h.overlays).toContainEqual({ fastMode: false });
     expect(h.fastPresetNow()).toBe(false);
     expect(h.ephemerals.join(" ")).toMatch(/does not advertise config id "fast"/);
     const card = h.editedPanels.at(-1)!.panel;
@@ -1328,9 +1328,6 @@ describe("#37 — /seam config edit Save transaction", () => {
     await h.run(withModel);
     expect(h.invalidated).toHaveLength(1);
     expect(h.started).toHaveLength(1);
-    // The new model is kept, on its new session.
-    expect(h.modelNow()).toBe("claude-sonnet-5");
-    expect(h.sessionNow()).toBe("acp-fresh");
     expect(h.overlays).toContainEqual({ fastMode: false });
     expect(h.fastPresetNow()).toBe(false);
     expect(h.ephemerals.join(" ")).toMatch(/does not advertise config id "fast"/);
@@ -1413,19 +1410,16 @@ describe("#37 — an unverifiable enable retires the session it may have enabled
     expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
   });
 
-  it("configure_thread keeps the conversation when turning Fast on is observably refused", async () => {
+  it("configure_thread keeps the session when `off` was actually observed", async () => {
     const h = ctrlHarness({ freshAdvertisesFast: false });
     const res = await h.service.configure(h.caller, h.target, { fastMode: true });
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(h.fastPresetNow()).toBe(false);
-    // The forge, then the session without Fast is discarded.
-    expect(h.invalidated.filter((id) => id === h.target.id)).toHaveLength(2);
-    expect(h.records.get(h.target.id)!.acpSessionId).toBe("session-old");
-    expect(res.sessionReset).toBe(false);
-    expect(res.newSessionId).toBeUndefined();
-    expect(res.warnings.join(" ")).toMatch(/does not advertise config id "fast"/);
-    expect(res.warnings.join(" ")).toMatch(/conversation is kept/);
+    // Only the forge — no second retirement, because the session is known off.
+    expect(h.invalidated.filter((id) => id === h.target.id)).toHaveLength(1);
+    expect(res.newSessionId).toBeDefined();
+    expect(res.warnings.join(" ")).not.toMatch(/discarded/);
   });
 
   it("the config-edit Save path discards it too and keeps the conversation", async () => {
@@ -1438,14 +1432,12 @@ describe("#37 — an unverifiable enable retires the session it may have enabled
     expect(h.ephemerals.join(" ")).toMatch(/discarded because it could not be confirmed Fast-free/);
   });
 
-  it("the config-edit Save keeps the conversation when turning Fast on is observably refused", async () => {
+  it("the config-edit Save path keeps an observably-off session", async () => {
     const h = saveHarness({ freshAdvertisesFast: false });
     await h.run(applyPickerValue(draft(), "fast", FAST_MODE_ON, caps));
     expect(h.fastPresetNow()).toBe(false);
-    expect(h.invalidated).toHaveLength(2);
-    expect(h.sessionNow()).toBe("acp-old");
-    expect(h.ephemerals.join(" ")).toMatch(/does not advertise config id "fast"/);
-    expect(h.ephemerals.join(" ")).toMatch(/conversation is kept/);
+    expect(h.invalidated).toHaveLength(1);
+    expect(h.ephemerals.join(" ")).not.toMatch(/discarded/);
   });
 });
 

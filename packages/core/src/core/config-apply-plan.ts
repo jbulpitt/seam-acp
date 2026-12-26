@@ -1153,7 +1153,9 @@ export class ConfigApplyPlan {
   > {
     const channel: ChannelRef = { platform: "discord", id: draft.threadId,
       ...(!draft.channelOnly && draft.parentRef ? { parentId: draft.parentRef } : {}) };
+    const fastNeedsFreshSession = fastModeWillResetSession(draft);
     const bound = draft.channelOnly ? null : this.settings!.store.getByChannel("discord", draft.threadId);
+    if (fastNeedsFreshSession && bound) await this.runtime.applyWaiting(bound);
     const before = bound ? this.router.describeConfig(bound) : undefined;
     // Compare touched fields with the latest save, so a revert cancels a pending selection.
     const plan = buildSavePlan(before ? { ...draft, snapshot: {
@@ -1253,7 +1255,6 @@ export class ConfigApplyPlan {
     // Set when a possibly-Fast session could NOT be discarded — the card must
     // not read like an ordinary successful save.
     let fastRetireFailed = false;
-    const fastNeedsFreshSession = fastModeWillResetSession(draft);
     // After a restart a running turn may not be attached yet, and would look idle.
     const running = fastNeedsFreshSession && bound ? await this.router.reattachBusy?.(bound.id) : false;
     if (fastNeedsFreshSession && bound && before && (running || this.router.getRuntime(bound.id)?.busy)) {
@@ -1297,11 +1298,9 @@ export class ConfigApplyPlan {
             const now = this.router.describeConfig(this.store.get(bound.id) ?? bound);
             const sameBinding = (["agent", "location", "cwd"] as const)
               .every(field => now[field].value === before![field].value);
-            // Turning Fast on was all that was asked, so a session without it is not kept.
-            const onlyFastRefused = started && !retireUnverifiedSession && sameBinding &&
-              before!.fastMode.value !== true && now.model.value === before!.model.value && Boolean(held!.sessionId);
             let discarded = false;
-            if (retireUnverifiedSession || onlyFastRefused) {
+            if (retireUnverifiedSession) {
+              // Retire the fresh session if its Fast state is unconfirmed.
               try {
                 await this.runtime.retire(bound.id, {
                   clearAcpSession: true,
@@ -1311,14 +1310,9 @@ export class ConfigApplyPlan {
                 discarded = true;
               } catch (err) {
                 this.logger.error({ err, threadId: draft.threadId }, "could not discard the fresh fast-mode session");
-                const detail = err instanceof Error ? err.message : String(err);
-                if (retireUnverifiedSession) {
-                  // It may be serving Fast, so report it in the saved card.
-                  fastRefusal = fastModeRetirementFailure(detail);
-                  fastRetireFailed = true;
-                } else {
-                  fastRefusal += ` The new session could not be discarded (${detail}), so the earlier conversation was not restored.`;
-                }
+                // It may be serving Fast, so report it in the saved card.
+                fastRefusal = fastModeRetirementFailure(err instanceof Error ? err.message : String(err));
+                fastRetireFailed = true;
               }
             }
             // As configure_thread does: if no fresh session took over, the change goes

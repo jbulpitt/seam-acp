@@ -852,9 +852,9 @@ export class RuntimeTransition {
     let runtime: SessionControlRuntime;
     let runtimeReloaded = false;
     let newSessionId: string | undefined;
-    // Set when an unverifiable Fast enable forced us to throw the replacement
+    // Set when a Fast enable that did not take made us throw the replacement
     // session away — the reported session id would otherwise be a dead id.
-    let retiredUnverifiedSession = false;
+    let discardedSession = false;
     let keptConversation = false;
     let replacedMissing = false;
     const missingNotice = "The saved conversation was missing, so a fresh conversation was started without the earlier context.";
@@ -983,19 +983,24 @@ export class RuntimeTransition {
       if (!settled.ok) {
         warnings.push(settled.refusal);
         let retireFailure: string | undefined;
-        if (settled.retireSession) {
-          // Discard a fresh session whose Fast state could not be confirmed.
+        const sameBinding = !agentChanged && !locationChanged && !cwdChanged;
+        // Turning Fast on was all that was asked, so a session without it is not kept.
+        const onlyFastRefused = !settled.retireSession && sameBinding && !modelChanged
+          && before.fastMode?.value !== true && Boolean(held.sessionId);
+        if (settled.retireSession || onlyFastRefused) {
           try {
             await this.retire(target.id, { clearAcpSession: true,
               bindingChange: { source: "RuntimeTransition.configure", cause: settled.refusal } });
-            retiredUnverifiedSession = true;
+            discardedSession = true;
           } catch (err) {
-            retireFailure = err instanceof Error ? err.message : String(err);
+            const detail = err instanceof Error ? err.message : String(err);
+            if (settled.retireSession) retireFailure = detail;
+            else warnings.push(`The new session could not be discarded (${detail}), so the earlier conversation was not restored.`);
           }
         }
         // The discarded session never took over, so the change goes back.
         // A new agent, location or folder stays saved.
-        if (retiredUnverifiedSession && !agentChanged && !locationChanged && !cwdChanged) {
+        if (discardedSession && sameBinding) {
           const unsaved = held.restore(["model", "effort", "fastMode"], true);
           if (unsaved) warnings.push(`The saved settings could not be restored: ${unsaved}`);
           keptConversation = Boolean(held.sessionId)
@@ -1013,7 +1018,7 @@ export class RuntimeTransition {
           if (retireFailure !== undefined) return { ok: false, error: fastModeRetirementFailure(retireFailure) };
           if (!reverted.ok) return reverted;
           nextFastMode = false;
-          if (retiredUnverifiedSession) warnings.push("The next turn starts a clean session with Fast off.");
+          if (discardedSession) warnings.push("The next turn starts a clean session with Fast off.");
         }
       } else {
         warnings.push(fastModeCostWarning(profile.fastMode));
@@ -1034,7 +1039,7 @@ export class RuntimeTransition {
       sessionReset: sessionReset && !keptConversation,
       ...(reset.resetReason && !keptConversation ? { resetReason: reset.resetReason } : {}),
       ...(sessionReset &&
-      !retiredUnverifiedSession &&
+      !discardedSession &&
       (newSessionId ?? runtime.getSessionInfo()?.sessionId)
         ? { newSessionId: newSessionId ?? runtime.getSessionInfo()!.sessionId }
         : {}),

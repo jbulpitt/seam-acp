@@ -1294,33 +1294,37 @@ export class ConfigApplyPlan {
             this.logger.warn({ err, threadId: draft.threadId }, "fast-mode verification failed");
           }
           if (fastRefusal) {
-            if (retireUnverifiedSession) {
-              // Retire the fresh session if its Fast state is unconfirmed.
+            const now = this.router.describeConfig(this.store.get(bound.id) ?? bound);
+            const sameBinding = (["agent", "location", "cwd"] as const)
+              .every(field => now[field].value === before![field].value);
+            // Turning Fast on was all that was asked, so a session without it is not kept.
+            const onlyFastRefused = started && !retireUnverifiedSession && sameBinding &&
+              before!.fastMode.value !== true && now.model.value === before!.model.value && Boolean(held!.sessionId);
+            let discarded = false;
+            if (retireUnverifiedSession || onlyFastRefused) {
               try {
                 await this.runtime.retire(bound.id, {
                   clearAcpSession: true,
                   bindingChange: { source: "ConfigApplyPlan.saveEditor", cause: fastRefusal },
                   clearStartFailure: true,
                 });
+                discarded = true;
               } catch (err) {
-                // Report failed retirement in the saved card.
-                this.logger.error(
-                  { err, threadId: draft.threadId },
-                  "could not retire unverified fast-mode session"
-                );
-                fastRefusal = fastModeRetirementFailure(
-                  err instanceof Error ? err.message : String(err)
-                );
-                fastRetireFailed = true;
+                this.logger.error({ err, threadId: draft.threadId }, "could not discard the fresh fast-mode session");
+                const detail = err instanceof Error ? err.message : String(err);
+                if (retireUnverifiedSession) {
+                  // It may be serving Fast, so report it in the saved card.
+                  fastRefusal = fastModeRetirementFailure(detail);
+                  fastRetireFailed = true;
+                } else {
+                  fastRefusal += ` The new session could not be discarded (${detail}), so the earlier conversation was not restored.`;
+                }
               }
             }
             // As configure_thread does: if no fresh session took over, the change goes
             // back, conversation included. A new agent, host or folder stays saved.
-            const discarded = retireUnverifiedSession && !fastRetireFailed;
             let kept = false;
-            const now = this.router.describeConfig(this.store.get(bound.id) ?? bound);
-            if ((!started || discarded) &&
-                (["agent", "location", "cwd"] as const).every(field => now[field].value === before![field].value)) {
+            if ((!started || discarded) && sameBinding) {
               const unsaved = held!.restore(["model", "effort", "fastMode"], true);
               if (unsaved) fastRefusal += `; the saved settings could not be restored: ${unsaved}`;
               kept = Boolean(held!.sessionId) && this.store.get(bound.id)?.acpSessionId === held!.sessionId;

@@ -167,6 +167,15 @@ export class ConfigApplyPlan {
       runtimeTouched: proposal.restartsSession || input.session?.permission !== undefined || input.session?.mode !== undefined,
       rebuild: intent.rebuild,
     });
+    if (proposal.preview && proposal.restartsSession) {
+      const { record: saved = record, presets } = proposal.preview;
+      const after = this.router.describeConfig(saved, { presets });
+      if (record.acpSessionId) proposal.startsNewConversation = this.router.startsNewConversation(before, after);
+      if ((input.session || input.threadPreset) && after.agent.value !== before.agent.value) {
+        this.leavePinnedSelection(record, proposal, input.threadPreset);
+      }
+    }
+    delete proposal.preview;
     return { ok: true, plan: {
       diff: proposal.fields,
       target: { kind: proposal.tier, id: proposal.scope },
@@ -174,6 +183,28 @@ export class ConfigApplyPlan {
       consequence,
       proposal,
     } };
+  }
+
+  /** Another agent's pinned model and effort don't follow the thread, as in `configure_thread`. */
+  private leavePinnedSelection(record: SessionRecord, proposal: ConfigProposal, pinned?: ThreadPresetChanges): void {
+    // A session card saves what it names in the session config; a thread-preset card pins it.
+    const pins = this.configMutation.readThreadPresetEntry(threadPresetKey(record.platform, record.channelRef)) as
+      { model?: unknown; effort?: unknown } | undefined;
+    if (!pinned && !pins?.model && !pins?.effort) return;
+    const write = proposal.apply;
+    const clear = (actor: MutationActor) => this.applyTargetIdentity(this.store.get(record.id) ?? record,
+      { inheritSelection: true, ...(pinned?.model ? { model: pinned.model } : {}),
+        ...(pinned?.effort ? { effort: pinned.effort } : {}) }, actor);
+    proposal.apply = actor => {
+      // Before a session write, so the reply names what takes effect.
+      if (!pinned) {
+        const cleared = clear(actor);
+        return cleared.ok ? write(actor) : { ok: false, message: cleared.error, auditId: "" };
+      }
+      const result = write(actor);
+      const cleared = result.ok ? clear(actor) : undefined;
+      return cleared && !cleared.ok ? { ok: false, message: cleared.error, auditId: "" } : result;
+    };
   }
 
   buildProposal(record: SessionRecord, input: ConfigMutationInput) {
@@ -286,8 +317,9 @@ export class ConfigApplyPlan {
       const latest = this.router.describeConfig(after);
       const resetPending = changed && wasBusy && Boolean(original.acpSessionId) && Boolean(after.acpSessionId);
       const sessionReset = changed && Boolean(original.acpSessionId) && !after.acpSessionId;
+      const offline = this.router.hasPendingRuntimeTransition(record.id) ? this.router.offlineWaitNote(after) : undefined;
       return { ok: true, sessionReset, resetPending,
-        message: `Repo set to \`${latest.cwd.value}\`. ${resetPending
+        message: offline ?? `Repo set to \`${latest.cwd.value}\`. ${resetPending
           ? "Session reset pending; the current turn finishes unchanged, then the next turn starts a fresh session."
           : sessionReset ? "Session reset; the next turn starts a fresh session." : "Session not reset."}` };
     } catch (err) {
@@ -798,7 +830,7 @@ export class ConfigApplyPlan {
     actor: { id: string; name: string },
     opts: { retireRuntime: boolean; applyName: boolean }
   ): Promise<
-    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean; hiddenNote?: string }
+    | { ok: true; record: SessionRecord; effective: ReturnType<SessionRouter["describeConfig"]>; restartRequested: boolean; pending?: boolean; offlineNote?: string; hiddenNote?: string }
     | { ok: false; message: string; rollbackError: string }
   > {
     if (prepared.kind === "overlay") {
@@ -839,7 +871,7 @@ export class ConfigApplyPlan {
         if (opts.applyName) await this.identityEffects.flush(record.id);
         const committed = this.store.get(record.id) ?? current;
         return { ok: true, record: committed, effective: this.router.describeConfig(committed), restartRequested: false,
-          pending: this.selectionPending(committed, before) };
+          pending: this.selectionPending(committed, before), offlineNote: this.router.offlineWaitNote(committed) };
       } catch (err) {
         const restored = hasPreset ? this.restoreThreadPresetEntry(threadPresetKey(channel.platform, channel.id), overlay) : { ok: true as const };
         this.store.upsert(source, { source: "ConfigApplyPlan.applyPreparedConfigSet",
@@ -963,6 +995,7 @@ export class ConfigApplyPlan {
         ? this.hiddenJsonSettingsNote(request.json!, prepared.cfg, effective) : "";
       return { ok: true, record: committed, effective, restartRequested,
         pending: restartRequested && this.router.hasPendingRuntimeTransition(committed.id),
+        offlineNote: this.router.offlineWaitNote(committed),
         ...(hiddenNote ? { hiddenNote } : {}) };
     } catch (err) {
       let rollbackError = "";
@@ -1130,7 +1163,8 @@ export class ConfigApplyPlan {
     }
 
     await this.runtime.applySavedSelection(this.store.get(record.id) ?? record, before, { reload: true, keepSessionOnCwdChange: true });
-    if (this.router.hasPendingRuntimeTransition(record.id)) notes.push("Settings saved; applies when the current reply finishes.");
+    if (this.router.hasPendingRuntimeTransition(record.id)) notes.push(this.router.offlineWaitNote(record)
+      ?? "Settings saved; applies when the current reply finishes.");
 
     this.settings!.store.presets.recordApplication(record.id, preset);
     await this.identityEffects.flush(record.id);
@@ -1149,7 +1183,7 @@ export class ConfigApplyPlan {
   async saveEditor(draft: ThreadConfigDraft, actor: MutationActor, canEditChannelPreset: (parent: string) => boolean): Promise<
     | { ok: false; error: string }
     | { ok: true; draft: ThreadConfigDraft; snapshot: ReturnType<ConfigApplyPlan["snapshot"]>;
-        fastRefusal?: string; fastRetireFailed: boolean; selectionPending?: boolean }
+        fastRefusal?: string; fastRetireFailed: boolean; selectionPending?: boolean; offlineNote?: string }
   > {
     const channel: ChannelRef = { platform: "discord", id: draft.threadId,
       ...(!draft.channelOnly && draft.parentRef ? { parentId: draft.parentRef } : {}) };
@@ -1362,7 +1396,8 @@ export class ConfigApplyPlan {
 
     await this.identityEffects.flush(`discord:${draft.threadId}`);
     return { ok: true as const, draft, snapshot: this.snapshot(channel), fastRefusal, fastRetireFailed,
-      selectionPending: bound && before ? this.selectionPending(this.store.get(bound.id) ?? bound, before) : false };
+      selectionPending: bound && before ? this.selectionPending(this.store.get(bound.id) ?? bound, before) : false,
+      offlineNote: bound ? this.router.offlineWaitNote(this.store.get(bound.id) ?? bound) : undefined };
   }
 }
 

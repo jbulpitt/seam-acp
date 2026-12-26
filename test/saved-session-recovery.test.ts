@@ -115,7 +115,8 @@ describe("saved conversations survive load failures and settlement", () => {
         return row && { ...row, applicationMode: "reload" as const };
       } };
       const transition = new RuntimeTransition({ store: h.store, router: h.makeRouter(), modelCatalog,
-        mutation: { applyThreadOverlay: () => ({ ok: true, message: "", auditId: "fixture" }) } as never });
+        mutation: { applyThreadOverlay: () => ({ ok: true, message: "", auditId: "fixture" }),
+          readThreadPresetEntry: () => undefined, restoreThreadPresetEntry: () => ({ ok: true }) } as never });
       const row = () => h.store.get(h.record.id)!;
       return { h, configure: (input: { model?: string; effort: string }) => transition.configure(row(), row(), input) };
     };

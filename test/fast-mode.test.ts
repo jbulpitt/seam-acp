@@ -929,6 +929,8 @@ function ctrlHarness(opts: {
       },
     }),
     mutation: {
+      readThreadPresetEntry: () => undefined,
+      restoreThreadPresetEntry: () => ({ ok: true }),
       applyThreadOverlay: ({ changes }) => {
         overlays.push(changes);
         if (changes.fastMode !== undefined) fastPreset = changes.fastMode === true;

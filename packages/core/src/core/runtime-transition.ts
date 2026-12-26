@@ -145,6 +145,7 @@ export interface SessionControlRuntime {
   setFastMode?(requested: boolean): Promise<void>;
   getSessionInfo(): { sessionId: string; availableModels: ReadonlyArray<{ modelId: string }> } | undefined;
   getConfigSelectValues(configId: string): ReadonlyArray<string>;
+  getConfigCurrentValue?(configId: string): string | undefined;
   /** #37: what Fast actually resolved to on the live session, if determined. */
   getFastModeOutcome?(): FastModeOutcome | undefined;
   getLastModelFallbackNotice?(): string | undefined;
@@ -758,6 +759,7 @@ export class RuntimeTransition {
     const selectionBefore = locationChanged ? this.captureSelection(target, {
       platform: target.platform, id: target.channelRef, ...(target.parentRef ? { parentId: target.parentRef } : {}),
     }, before, "agent") : undefined;
+    const held = this.holdSaved(target);
     const persisted = this.applyTargetIdentity(
       target,
       {
@@ -789,6 +791,7 @@ export class RuntimeTransition {
           : " Previous ACP session was not restored because the effective agent/model/location no longer match.") };
       }
     }
+    held.saved();
     const currentSelection = this.deps.store.get(target.id) ?? target;
     if (this.router.getRuntime(target.id)?.busy && (
       reset.sessionReset ||
@@ -853,6 +856,26 @@ export class RuntimeTransition {
     // A later failure must still say the conversation was replaced.
     const lead = () => replacedMissing ? `${missingNotice} ` : "";
     const rethrow = (error: Error): never => { if (replacedMissing) error.message = lead() + error.message; throw error; };
+    // A start applies the saved effort but attaching to a running agent does not, so ask the agent.
+    const agentHasEffort = () => {
+      const option = catalogModel?.effort.mechanism === "configOption" ? catalogModel.effort : undefined;
+      if (!option?.configId || !desiredEffort) return false;
+      const raw = option.choices.find(choice => choice.id === desiredEffort)?.raw ?? desiredEffort;
+      return runtime?.getConfigCurrentValue?.(option.configId) === raw;
+    };
+    // Puts back the saved settings the agent did not take. Returns what to add to the error if that fails.
+    const restoreUnsent = (settings: readonly SavedSetting[]): string => {
+      // A new agent, location or folder stays saved, with the settings chosen for it.
+      if (agentChanged || locationChanged || cwdChanged) return "";
+      const unsent = agentHasEffort() ? settings.filter(setting => setting !== "effort") : settings;
+      const unsaved = held.restore(unsent, reset.sessionReset);
+      return unsaved ? `; the saved settings could not be restored: ${unsaved}` : "";
+    };
+    const putBack = (error: unknown, settings: readonly SavedSetting[]): unknown => {
+      const unsaved = restoreUnsent(settings);
+      if (unsaved && error instanceof Error) error.message += unsaved;
+      return error;
+    };
 
     try {
       if (reset.sessionReset) {
@@ -893,12 +916,7 @@ export class RuntimeTransition {
         }
       }
     } catch (error) {
-      // The running agent keeps its speed, so the saved one must too. A reset session takes the saved one.
-      if (fastModeChanged && profile.fastMode?.applicationMode === "live" && !reset.sessionReset) {
-        const unsaved = this.restoreFastMode(target, before.fastMode.value, actor);
-        if (unsaved) throw new Error(`${error instanceof Error ? error.message : String(error)}; Fast rollback failed: ${unsaved}`, { cause: error });
-      }
-      throw error;
+      throw putBack(error, ["model", "effort", "fastMode"]);
     }
 
     if (replacedMissing) warnings.push(missingNotice);
@@ -909,7 +927,10 @@ export class RuntimeTransition {
 
     if (fastModeChanged && profile.fastMode?.applicationMode === "live" && !reset.sessionReset) {
       try { await this.applyLiveFastMode(this.deps.store.get(target.id) ?? target, nextFastMode, before.fastMode.value, actor, runtime); }
-      catch (error) { return { ok: false, error: lead() + (error instanceof Error ? error.message : String(error)) }; }
+      catch (error) {
+        return { ok: false, error: lead() + (error instanceof Error ? error.message : String(error))
+          + restoreUnsent(["effort", "fastMode"]) };
+      }
       if (nextFastMode) warnings.push(fastModeCostWarning(profile.fastMode));
     }
 
@@ -918,26 +939,30 @@ export class RuntimeTransition {
     // this branch: its effort is `_meta` and was applied by the reload above.
     if (catalogModel && effortTouched && desiredEffort && effortMechanism === "configOption") {
       const configId = catalogModel.effort.configId;
-      if (!configId) {
-        return { ok: false, error: `${lead()}Catalog is missing the config id for ${nextAgentId}/${nextModel}.` };
-      }
+      // A refused level left saved would be refused again at every start.
+      const refuse = (error: string) => ({ ok: false as const,
+        error: lead() + error + (reset.sessionReset ? "" : restoreUnsent(["effort"])) });
+      if (!configId) return refuse(`Catalog is missing the config id for ${nextAgentId}/${nextModel}.`);
       const rawEffort = this.deps.modelCatalog.resolve(
         { agentId: nextAgentId, location },
         { model: nextModel, effort: desiredEffort }
       ).raw.effort;
       const liveValues = runtime.getConfigSelectValues(configId);
-      if (!rawEffort || liveValues.includes(rawEffort)) {
+      // A re-attached agent has listed nothing yet, so send it and let the agent answer.
+      if (!rawEffort || !liveValues.length || liveValues.includes(rawEffort)) {
         if (!reset.sessionReset || plannedChanges.effort.changed) {
-          if (rawEffort) await runtime.setConfigOption(configId, rawEffort).catch(rethrow);
+          if (rawEffort) {
+            await runtime.setConfigOption(configId, rawEffort).catch((error: Error) => {
+              // A fresh session already runs the saved model, so only a live one is put back.
+              if (!reset.sessionReset) putBack(error, ["effort"]);
+              return rethrow(error);
+            });
+          }
         }
       } else {
-        return {
-          ok: false,
-          error: lead() +
-            `Runtime/catalog drift: effort "${desiredEffort}" is not advertised by the live ` +
-            `${nextAgentId}/${nextModel} session. Valid runtime values: ` +
-            `${liveValues.length ? liveValues.join(", ") : "none"}.`,
-        };
+        return refuse(
+          `Runtime/catalog drift: effort "${desiredEffort}" is not advertised by the live ` +
+          `${nextAgentId}/${nextModel} session. Valid runtime values: ${liveValues.join(", ")}.`);
       }
     }
 
@@ -1015,6 +1040,42 @@ export class RuntimeTransition {
     actor: MutationActor
   ): { ok: true } | { ok: false; error: string } {
     return new ConfigApplyPlan({ mutation: this.deps.mutation, store: this.deps.store }).applyTargetIdentity(target, changes, actor);
+  }
+
+  /** The saved model, effort and Fast around one change, so one the agent never got does not stay saved. */
+  private holdSaved(target: SessionRecord) {
+    const key = threadPresetKey(target.platform, target.channelRef);
+    const row = () => this.deps.store.get(target.id) ?? target;
+    const read = () => ({
+      preset: (this.deps.mutation.readThreadPresetEntry(key) ?? {}) as SavedValues,
+      config: { ...this.deps.store.readConfig(row()) } as SavedValues,
+    });
+    const sessionId = row().acpSessionId;
+    const described = this.deps.router.describeConfig(row());
+    const before = read();
+    let written = before;
+    return {
+      saved: () => { written = read(); },
+      /** Returns why the settings could not be put back, if they could not. */
+      restore: (settings: readonly SavedSetting[], sessionCleared: boolean): string | undefined => {
+        // With no conversation yet, the choice is kept for the thread's first start.
+        if (!sessionId) return undefined;
+        const now = read();
+        const preset = revertSaved(now.preset, before.preset, written.preset, settings);
+        const overlay = this.deps.mutation.restoreThreadPresetEntry(key, Object.keys(preset).length ? preset : undefined);
+        if (!overlay.ok) return overlay.error;
+        const config = revertSaved(now.config, before.config, written.config,
+          settings.flatMap(setting => CONFIG_KEYS[setting])) as SessionConfigState;
+        this.deps.store.upsert({ ...row(), configJson: this.deps.store.writeConfig(config), updatedUtc: new Date().toISOString() });
+        // A newer agent, model or location keeps its own conversation.
+        const restored = this.deps.router.describeConfig(row());
+        if (sessionCleared && (["agent", "model", "location"] as const).every(field => restored[field].value === described[field].value)) {
+          this.deps.store.compareAndSwapAcpSession(target.id, "", sessionId,
+            { source: "RuntimeTransition.configure", cause: "change did not reach the agent" });
+        }
+        return undefined;
+      },
+    };
   }
 
   private captureSelection(record: SessionRecord, channel: ChannelRef, describedBefore: ConfigDescription, kind: "agent" | "model") {
@@ -1389,6 +1450,24 @@ export class RuntimeTransition {
     await this.deps.identityCommitted?.(record.id);
     return this.deps.store.get(record.id)?.namePrefix != null;
   }
+}
+
+type SavedValues = Record<string, unknown>;
+type SavedSetting = "model" | "effort" | "fastMode";
+const CONFIG_KEYS: Record<SavedSetting, string[]> = {
+  model: ["model", "lastContextUsage"], effort: ["reasoningEffort"], fastMode: [],
+};
+
+/** Undoes what `written` changed from `before`, except where something newer has replaced it. */
+function revertSaved(current: SavedValues, before: SavedValues, written: SavedValues, keys: readonly string[]): SavedValues {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const next = { ...current };
+  for (const key of keys) {
+    if (same(before[key], written[key]) || !same(current[key], written[key])) continue;
+    if (before[key] === undefined) delete next[key];
+    else next[key] = before[key];
+  }
+  return next;
 }
 
 function unverifiedModelWarning(model: string, binding: CatalogBinding): string {

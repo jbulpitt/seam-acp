@@ -172,10 +172,18 @@ export type AgentEvent =
     }
   | { kind: "mode-changed"; modeId: string }
   | { kind: "model-changed"; modelId: string }
+  /** The level the agent is on, when it refused the saved one. */
+  | { kind: "effort-changed"; effort: string | undefined }
   | { kind: "config-options"; options: unknown }
   | { kind: "agent-state"; state: string }
   | { kind: "error"; message: string }
   | { kind: "usage-update"; used: number; size: number };
+
+/** The effort refusal this thread was last told about, kept across agent restarts. */
+export type EffortRefusalMemory = {
+  get(): string | undefined;
+  set(key: string | undefined): void;
+};
 
 export type AgentEventHandler = (event: AgentEvent) => void | Promise<void>;
 export type PermissionPolicy = (
@@ -432,6 +440,9 @@ export class AgentRuntime {
   private lastModelFallbackNotice?: string;
   private readonly pendingModelNotices: string[] = [];
   private startNotice?: { message: string; sent: () => void };
+  private readonly effortRefusals?: EffortRefusalMemory;
+  private refusedEffort?: { value: string; running?: string };
+  private effortNotice?: { message: string; sent: () => void };
   private readonly betweenTurns?: BetweenTurnsOutput;
   /** The turn this runtime is running, for whoever is waiting on it. */
   private turn?: object;
@@ -600,6 +611,7 @@ export class AgentRuntime {
     mcpServers?: McpServer[];
     /** Model-specific transport declaration from the pinned catalog generation. */
     effortDescriptor?: CatalogEffort;
+    effortRefusals?: EffortRefusalMemory;
     /** Bridge child owner; absent only in narrow test/embedding shims. */
     bridgeHealth?: Partial<BridgeHealthSource>;
     isAbandonedRecoveryArm?: (sessionId: string, submissionId: string) => boolean;
@@ -635,6 +647,7 @@ export class AgentRuntime {
     this.profile = opts.profile;
     this.permissionMode = opts.permissionMode;
     this.chosenMode = opts.chosenMode;
+    this.effortRefusals = opts.effortRefusals;
     this.onSessionModes = opts.onSessionModes;
     this.onCommands = opts.onCommands;
     this.logger = opts.logger.child({ agent: opts.profile.id });
@@ -1632,6 +1645,13 @@ export class AgentRuntime {
       await this.emit({ kind: "recovery", message });
       sent();
     }
+    if (this.effortNotice) {
+      const { message, sent } = this.effortNotice;
+      this.effortNotice = undefined;
+      await this.emit({ kind: "recovery", message });
+      sent();
+    }
+    if (this.refusedEffort) await this.emit({ kind: "effort-changed", effort: this.refusedEffort.running });
 
     const prompt: Array<import("@agentclientprotocol/sdk").ContentBlock> = [];
     if (text) prompt.push({ type: "text", text });
@@ -2317,9 +2337,8 @@ export class AgentRuntime {
       catch (error) { await this.reportUnapplied(name, value, error); }
     };
     if (model) await send("model", "model", model, () => this.setModel(model, { allowFallback: false }));
-    if (effort) await send("effort", effort.configId, effort.value,
-      () => this.withClassifiedErrors("session/set_config_option:effort",
-        () => this.setConfigOption(effort.configId, effort.value)));
+    if (effort && this.refusedEffort?.value !== effort.value) await send("effort", effort.configId, effort.value,
+      () => this.applyEffort(effort.configId, effort.value));
     if (fast) await fastWrite(true).catch(error => this.reportUnapplied("Fast mode", "on", error));
     this.unsentSettings = undefined;
   }
@@ -2353,6 +2372,12 @@ export class AgentRuntime {
     if (result?.configOptions) {
       this.sessionConfigOptions = result.configOptions;
     }
+    // A level the agent took ends an earlier refusal, and a later one is news again.
+    if (configId === this.catalogEffort?.configId) {
+      this.refusedEffort = undefined;
+      this.effortNotice = undefined;
+      if (this.effortRefusals?.get()) this.effortRefusals.set(undefined);
+    }
   }
 
   /** Apply reasoning effort for agents that take it as an ACP config option
@@ -2364,13 +2389,29 @@ export class AgentRuntime {
     if (!eff || eff.mechanism !== "configOption" || !eff.configId) return;
     const declared = eff.choices.map((choice) => choice.raw ?? choice.id);
     if (!effort || effort === "default" || !declared.includes(effort)) return;
-    const runtimeValues = this.getConfigSelectValues(eff.configId);
-    if (runtimeValues.length > 0 && !runtimeValues.includes(effort)) {
-      throw new Error(
-        `runtime/catalog drift: config option ${eff.configId} does not advertise pinned effort ${effort}`
-      );
+    await this.applyEffort(eff.configId, effort);
+  }
+
+  /** A refused level is reported, not thrown: the message runs on what the agent has. */
+  async applyEffort(configId: string, value: string, running?: string): Promise<void> {
+    const key = `${this.profile.id}:${value}`;
+    this.effortNotice = undefined;
+    try {
+      await this.withClassifiedErrors("session/set_config_option:effort",
+        () => this.setConfigOption(configId, value));
+    } catch (error) {
+      // Only the agent's own answer is a refusal; a lost connection is retried as before.
+      if (typeof (error as { code?: unknown } | null)?.code !== "number") throw error;
+      const actual = this.getConfigCurrentValue(configId) ?? running;
+      this.refusedEffort = { value, running: actual };
+      this.logger.warn({ err: error, value }, "agent refused the saved effort");
+      if (this.effortRefusals?.get() === key) return;
+      this.effortNotice = {
+        message: `⚠️ Could not apply the saved effort \`${value}\`: ${errorMessage(error) || String(error)}. ` +
+          `Continuing with ${actual ? `\`${actual}\`` : "the agent's current effort"}.`,
+        sent: () => this.effortRefusals?.set(key),
+      };
     }
-    await this.setConfigOption(eff.configId, effort);
   }
 
   /** Live current value of one ACP select option (e.g. `fast` → `"on"`). */

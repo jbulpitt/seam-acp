@@ -4717,6 +4717,10 @@ export class Orchestrator {
             status.setModel(event.modelId);
             await refresh();
             return;
+          case "effort-changed":
+            status.setEffort(event.effort);
+            await refresh();
+            return;
           case "agent-file": {
             // Flush pending text first so the file shows up after the
             // assistant's narration in the thread.
@@ -16731,6 +16735,7 @@ export class Orchestrator {
           case "agent-thought":
           case "agent-state":
           case "model-changed":
+          case "effort-changed":
           case "mode-changed":
           case "usage-update":
           case "config-options":

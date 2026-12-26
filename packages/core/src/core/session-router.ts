@@ -1162,7 +1162,7 @@ export class SessionRouter {
       });
       if (modelChanged) await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
       if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
-        await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
+        await runtime.applyEffort(model!.effort.configId!, selection.raw.effort, before.effort.value ?? undefined);
       }
     }
   }
@@ -2111,6 +2111,16 @@ export class SessionRouter {
       },
       ...this.clientOptions(record),
       chosenMode: () => this.store.readConfig(this.store.get(record.id) ?? record).mode,
+      effortRefusals: {
+        get: () => this.store.readConfig(this.store.get(record.id) ?? record).effortRefusalTold,
+        set: key => {
+          const live = this.store.get(record.id);
+          if (!live) return;
+          const configJson = this.store.writeConfig({ ...this.store.readConfig(live), effortRefusalTold: key });
+          this.store.upsert({ ...live, configJson });
+          record.configJson = configJson;
+        },
+      },
       onSessionModes: info => {
         if (profile.id !== "codex") return;
         const live = this.store.get(record.id) ?? record;

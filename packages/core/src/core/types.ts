@@ -48,6 +48,8 @@ export interface SessionConfigState {
   reasoningEffort?: string;
   /** The unavailable-effort note already posted, so it is said once. */
   effortNoteSent?: string;
+  /** The refused-effort notice already posted, so it is said once. */
+  effortRefusalTold?: string;
   /** Vendor-specific MCP server configuration (passed via ACP `_meta`). */
   mcpServers?: unknown;
   /**

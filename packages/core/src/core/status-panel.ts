@@ -252,6 +252,10 @@ export class TurnStatus {
     this.model = model;
   }
 
+  setEffort(effort: string | undefined): void {
+    this.effort = effort;
+  }
+
   setRepo(repoDisplay: string): void {
     this.repoDisplay = repoDisplay;
   }

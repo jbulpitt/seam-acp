@@ -18,12 +18,15 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 
 export const REDACTED = "[redacted]";
 
+// "token authentication" is prose: no secret is one ordinary word after a space.
+const PROSE = /\s[A-Z]?[a-z]+\.?$/;
+
 /** Strip secrets and nothing else. */
 export function redactSecrets(message: string): string {
   let clean = message;
   for (const pattern of SECRET_PATTERNS) {
     clean = clean.replace(pattern, (match, prefix?: string) =>
-      typeof prefix === "string" ? `${prefix}${REDACTED}` : REDACTED
+      typeof prefix === "string" ? `${prefix}${REDACTED}` : PROSE.test(match) ? match : REDACTED
     );
   }
   return clean;

@@ -6,6 +6,9 @@ it.each([
   ["sk-ant-api03-FixtureKey_0123456789-abcdef rejected", "[redacted] rejected"],
   [`{"api_key": "fixture-value", "model": "m"}`, `{"api_key": "[redacted]", "model": "m"}`],
   [`{"apiKey":"fixture-value"}`, `{"apiKey":"[redacted]"}`],
+  ["Bearer FixtureToken rejected", "[redacted] rejected"],
+  ["bearer fixture-token-value rejected", "[redacted] rejected"],
+  ["token fixture0123456789.", "[redacted]"],
   [`body: "{\\"apiKey\\":\\"fixture-value\\"}"`, `body: "{\\"apiKey\\":\\"[redacted]\\"}"`],
 ])("redacts %s", (input, output) => expect(redactSecrets(input)).toBe(output));
 
@@ -16,4 +19,7 @@ it.each([
   "the sk-learn-compatible-mode flag",
   `missing field "api_key" in request`,
   `{"apiKey": null}`,
+  "token authentication failed",
+  "Bearer Authentication is required.",
+  "token expiration.",
 ])("leaves %s alone", text => expect(redactSecrets(text)).toBe(text));

@@ -14,7 +14,7 @@ import { DEFAULT_ERROR_RULES } from "../core/error-resolution-rules.js";
 import { CONTINUE_PROMPT } from "../core/dispatch/turn-resume.js";
 import { recoveryStory } from "../core/dispatch/recovery-story.js";
 import type { ModelFallbackPlan } from "../core/model-fallback.js";
-import type { PermissionPolicyMode } from "../core/types.js";
+import type { KeptSettings, PermissionPolicyMode } from "../core/types.js";
 import {
   client,
   methods,
@@ -172,10 +172,31 @@ export type AgentEvent =
     }
   | { kind: "mode-changed"; modeId: string }
   | { kind: "model-changed"; modelId: string }
+  /** The level the agent is on, when it refused the saved one. */
+  | { kind: "effort-changed"; effort: string | undefined }
   | { kind: "config-options"; options: unknown }
   | { kind: "agent-state"; state: string }
   | { kind: "error"; message: string }
   | { kind: "usage-update"; used: number; size: number };
+
+/** What a thread remembers about refused settings, across controller restarts. */
+export type RefusalMemory = {
+  /** The thread's saved model: each model's effort refusal is its own news. */
+  model(): string;
+  /** The effort refusal this thread was last told about. */
+  get(): string | undefined;
+  set(key: string | undefined): void;
+  /** What the current agent process runs where it refused a saved setting. */
+  kept(): KeptSettings;
+  keep(change: KeptSettings): void;
+};
+
+/** Codex refuses a setting with -32602, Copilot with -32603. A lost connection has no
+ * code, and "session not found" is -32002. */
+function isRefusal(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === -32602 || code === -32603;
+}
 
 export type AgentEventHandler = (event: AgentEvent) => void | Promise<void>;
 export type PermissionPolicy = (
@@ -208,6 +229,8 @@ export interface NewSessionOptions {
    * live Discord threads must not.
    */
   strictModel?: boolean;
+  /** For a caller that shows the notice: a refused effort is reported instead of failing. */
+  reportRefusedEffort?: boolean;
 }
 
 export interface SessionInfo {
@@ -432,6 +455,11 @@ export class AgentRuntime {
   private lastModelFallbackNotice?: string;
   private readonly pendingModelNotices: string[] = [];
   private startNotice?: { message: string; sent: () => void };
+  private readonly refusals?: RefusalMemory;
+  private refusedEffort?: { value: string; running?: string };
+  private effortNotice?: { message: string; sent: () => void };
+  private refusedModel?: { value: string; running?: string };
+  private modelNotice?: { message: string; sent: () => void };
   private readonly betweenTurns?: BetweenTurnsOutput;
   /** The turn this runtime is running, for whoever is waiting on it. */
   private turn?: object;
@@ -600,6 +628,7 @@ export class AgentRuntime {
     mcpServers?: McpServer[];
     /** Model-specific transport declaration from the pinned catalog generation. */
     effortDescriptor?: CatalogEffort;
+    refusals?: RefusalMemory;
     /** Bridge child owner; absent only in narrow test/embedding shims. */
     bridgeHealth?: Partial<BridgeHealthSource>;
     isAbandonedRecoveryArm?: (sessionId: string, submissionId: string) => boolean;
@@ -635,6 +664,7 @@ export class AgentRuntime {
     this.profile = opts.profile;
     this.permissionMode = opts.permissionMode;
     this.chosenMode = opts.chosenMode;
+    this.refusals = opts.refusals;
     this.onSessionModes = opts.onSessionModes;
     this.onCommands = opts.onCommands;
     this.logger = opts.logger.child({ agent: opts.profile.id });
@@ -1116,7 +1146,7 @@ export class AgentRuntime {
     }
 
     // Apply reasoning effort for agents that take it as a config option (Copilot).
-    await this.applyConfigOptionEffort(opts.effort);
+    await this.applyConfigOptionEffort(opts.effort, opts.reportRefusedEffort);
 
     // #37: Fast mode is a session-start dimension — this is the ONLY place it
     // is applied, and only against the options this fresh session advertised.
@@ -1140,6 +1170,7 @@ export class AgentRuntime {
     fastMode?: boolean;
     /** Isolated ingest: fail the load instead of warning on setModel. */
     strictModel?: boolean;
+    reportRefusedEffort?: boolean;
   }): Promise<SessionInfo> {
     return this.withClassifiedErrors("session/load", () => this.loadSessionUnclassified(opts))
       .catch(error => {
@@ -1271,7 +1302,7 @@ export class AgentRuntime {
     }
 
     // Reapply effort because session settings can be lost on subprocess restart.
-    await this.applyConfigOptionEffort(opts.effort);
+    await this.applyConfigOptionEffort(opts.effort, opts.reportRefusedEffort);
 
     // Claude resumes observe only; live descriptors can restore the saved flag.
     if (this.profile.fastMode?.applicationMode === "live") await this.applyFastMode(opts.fastMode);
@@ -1626,11 +1657,19 @@ export class AgentRuntime {
     for (const message of this.pendingModelNotices.splice(0)) {
       await this.emit({ kind: "recovery", message });
     }
-    if (this.startNotice) {
-      const { message, sent } = this.startNotice;
-      this.startNotice = undefined;
-      await this.emit({ kind: "recovery", message });
-      sent();
+    for (const slot of ["startNotice", "modelNotice", "effortNotice"] as const) {
+      const notice = this[slot];
+      if (!notice) continue;
+      this[slot] = undefined;
+      await this.emit({ kind: "recovery", message: notice.message });
+      notice.sent();
+    }
+    // The card starts from what is saved; correct it to what is running.
+    const model = this.refusedModel?.running;
+    if (model) await this.emit({ kind: "model-changed", modelId: model });
+    if (this.refusedEffort || model) {
+      await this.emit({ kind: "effort-changed",
+        effort: this.refusals?.kept().effort ?? this.refusedEffort?.running });
     }
 
     const prompt: Array<import("@agentclientprotocol/sdk").ContentBlock> = [];
@@ -2316,10 +2355,15 @@ export class AgentRuntime {
       try { await write(); }
       catch (error) { await this.reportUnapplied(name, value, error); }
     };
-    if (model) await send("model", "model", model, () => this.setModel(model, { allowFallback: false }));
-    if (effort) await send("effort", effort.configId, effort.value,
-      () => this.withClassifiedErrors("session/set_config_option:effort",
-        () => this.setConfigOption(effort.configId, effort.value)));
+    if (model && this.refusedModel?.value !== model) {
+      await send("model", "model", model, () => this.applySavedModel(model, { allowFallback: false }));
+    }
+    // An effort saved with a refused model is not sent to the one still running.
+    const held = model !== undefined && this.refusedModel?.value === model;
+    if (effort && !held && this.refusedEffort?.value !== effort.value) {
+      await send("effort", effort.configId, effort.value,
+        () => this.applyEffort(effort.configId, effort.value));
+    }
     if (fast) await fastWrite(true).catch(error => this.reportUnapplied("Fast mode", "on", error));
     this.unsentSettings = undefined;
   }
@@ -2353,17 +2397,31 @@ export class AgentRuntime {
     if (result?.configOptions) {
       this.sessionConfigOptions = result.configOptions;
     }
+    const kept = this.refusals?.kept();
+    if (configId === "model") {
+      this.refusedModel = undefined;
+      this.modelNotice = undefined;
+      if (kept?.refusedModel || kept?.model) this.refusals?.keep({ refusedModel: undefined, model: undefined });
+    }
+    // A level the agent took ends an earlier refusal, and a later one is news again.
+    if (configId === this.catalogEffort?.configId) {
+      this.refusedEffort = undefined;
+      this.effortNotice = undefined;
+      if (this.refusals?.get()) this.refusals.set(undefined);
+      if (kept && Object.keys(kept).length > 0) this.refusals?.keep({ effort: String(value) });
+    }
   }
 
   /** Apply reasoning effort for agents that take it as an ACP config option
    *  (e.g. Copilot's "reasoning_effort"). Claude folds effort into `_meta` via
    *  newSessionMeta instead; modelBaked/none agents have nothing to set. Must
    *  run after the session exists — config options require a live session. */
-  private async applyConfigOptionEffort(effort?: string): Promise<void> {
+  private async applyConfigOptionEffort(effort?: string, report?: boolean): Promise<void> {
     const eff = this.catalogEffort;
     if (!eff || eff.mechanism !== "configOption" || !eff.configId) return;
     const declared = eff.choices.map((choice) => choice.raw ?? choice.id);
     if (!effort || effort === "default" || !declared.includes(effort)) return;
+    if (report) return this.applyEffort(eff.configId, effort);
     const runtimeValues = this.getConfigSelectValues(eff.configId);
     if (runtimeValues.length > 0 && !runtimeValues.includes(effort)) {
       throw new Error(
@@ -2371,6 +2429,55 @@ export class AgentRuntime {
       );
     }
     await this.setConfigOption(eff.configId, effort);
+  }
+
+  /** A saved model sent to a re-attached agent: a refusal is reported, not thrown, so
+   * the message runs on what the process has. */
+  async applySavedModel(modelId: string, opts: { effort?: string; allowFallback?: boolean },
+    running: { model?: string; effort?: string } = {}): Promise<void> {
+    try {
+      await this.setModel(modelId, opts);
+    } catch (error) {
+      if (!isRefusal(error) && readErrorClassification(error)?.errorKind !== "model_not_found") throw error;
+      const kept = this.refusals?.kept();
+      const model = kept?.model ?? running.model;
+      this.refusedModel = { value: modelId, running: model };
+      this.refusals?.keep({ model, effort: kept?.effort ?? running.effort });
+      this.logger.warn({ err: error, modelId }, "agent refused the saved model");
+      if (kept?.refusedModel === modelId) return;
+      this.modelNotice = {
+        message: `⚠️ Could not apply the saved model \`${modelId}\`: ${errorMessage(error) || String(error)}. ` +
+          `Continuing with ${model ? `\`${model}\`` : "the model the agent already had"}.`,
+        sent: () => this.refusals?.keep({ refusedModel: modelId }),
+      };
+    }
+  }
+
+  /** Whether this process kept another model in place of `modelId`. */
+  refusesModel(modelId: string): boolean {
+    return this.refusedModel?.value === modelId || this.refusals?.kept().refusedModel === modelId;
+  }
+
+  /** A refused level is reported, not thrown: the message runs on what the agent has. */
+  async applyEffort(configId: string, value: string, running?: string): Promise<void> {
+    const key = `${this.profile.id}:${this.refusals?.model()}:${value}`;
+    this.effortNotice = undefined;
+    try {
+      await this.withClassifiedErrors("session/set_config_option:effort",
+        () => this.setConfigOption(configId, value));
+    } catch (error) {
+      if (!isRefusal(error)) throw error;
+      const actual = this.getConfigCurrentValue(configId) ?? this.refusals?.kept().effort ?? running;
+      this.refusedEffort = { value, running: actual };
+      this.refusals?.keep({ effort: actual });
+      this.logger.warn({ err: error, value }, "agent refused the saved effort");
+      if (this.refusals?.get() === key) return;
+      this.effortNotice = {
+        message: `⚠️ Could not apply the saved effort \`${value}\`: ${errorMessage(error) || String(error)}. ` +
+          `Continuing with ${actual ? `\`${actual}\`` : "the agent's current effort"}.`,
+        sent: () => this.refusals?.set(key),
+      };
+    }
   }
 
   /** Live current value of one ACP select option (e.g. `fast` → `"on"`). */

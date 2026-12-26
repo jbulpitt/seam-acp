@@ -1327,7 +1327,7 @@ export class ConfigApplyPlan {
           let started = false;
           try {
             const fresh = this.store.get(bound.id) ?? bound;
-            const runtime = await this.router.getOrStartRuntime(fresh);
+            const runtime = await this.router.getOrStartRuntime(fresh, undefined, undefined, true);
             started = true;
             const described = this.router.describeConfig(fresh);
             const settled = settleFastMode({

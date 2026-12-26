@@ -14,7 +14,7 @@ import {
 } from "@seam/adapters";
 import type { Logger } from "../lib/logger.js";
 import type { SessionStore, SessionBindingChange } from "./session-store.js";
-import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCardStyle } from "./types.js";
+import type { SessionRecord, SessionConfigState, PermissionPolicyMode, StatusCardStyle, KeptSettings } from "./types.js";
 import { defaultMessagesWhileBusy, defaultSessionConfig, resolvePermissionMode } from "./types.js";
 import { makeSessionId } from "./session-store.js";
 import { resolveChannelPreset, resolveThreadLocation } from "../config.js";
@@ -971,6 +971,8 @@ export class SessionRouter {
     record: SessionRecord,
     recovery?: { resumeSessionId: string },
     beforeCache?: () => void,
+    /** A change waits on this start: a refused effort fails it, as it fails on a live agent. */
+    requireEffort?: boolean,
   ): Promise<AgentRuntime> {
     // Strict recovery still belongs to the original turn, not the next selection.
     if (!recovery && this.pendingRuntimeTransitions.has(record.id) && !this.runtimes.get(record.id)?.busy) {
@@ -1005,7 +1007,7 @@ export class SessionRouter {
     const retiring = this.retirements.get(record.id);
     if (retiring) {
       await retiring;
-      return this.getOrStartRuntime(record, recovery, beforeCache);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
     }
 
     const cached = this.runtimes.get(record.id);
@@ -1022,7 +1024,7 @@ export class SessionRouter {
     const inflight = this.creationLocks.get(record.id);
     if (inflight) {
       await inflight;
-      return this.getOrStartRuntime(record, recovery, beforeCache);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
     }
 
     const lastFail = this.lastStartFailure.get(record.id);
@@ -1035,7 +1037,7 @@ export class SessionRouter {
       );
     }
 
-    const promise = this.startRuntime(record, recovery).then(
+    const promise = this.startRuntime(record, recovery, requireEffort).then(
       async (rt) => {
         try {
           // A cancelled acquisition may finish loading, but must not become a warm runtime.
@@ -1065,7 +1067,7 @@ export class SessionRouter {
     if (!recovery && this.pendingRuntimeTransitions.has(record.id) && !runtime.busy) {
       await this.applyPendingRuntimeTransition(record.id);
       Object.assign(record, this.store.get(record.id) ?? record);
-      return this.getOrStartRuntime(record, recovery, beforeCache);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
     }
     return runtime;
   }
@@ -1164,7 +1166,9 @@ export class SessionRouter {
   }
 
   /** The shared idle transition for a saved selection, including retained adoption. */
-  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false, leaveOfflineReply = false): Promise<void> {
+  async applySavedRuntimeSelection(record: SessionRecord, before: ConfigDescription, keepSessionOnCwdChange = false, leaveOfflineReply = false,
+    /** After a restart, a refusal of what was already saved then is reported instead of thrown. */
+    report?: { model: string; effort: string | null }): Promise<void> {
     const after = this.describeConfig(record);
     const cwdChanged = before.cwd?.value !== after.cwd?.value;
     const agentChanged = before.agent.value !== after.agent.value;
@@ -1173,6 +1177,7 @@ export class SessionRouter {
     const effortChanged = before.effort.value !== after.effort.value;
     const fastModeChanged = before.fastMode.value !== after.fastMode.value;
     if (!cwdChanged && !agentChanged && !locationChanged && !modelChanged && !effortChanged && !fastModeChanged) return;
+    if (effortChanged) this.forgetEffortRefusal(record);
 
     const binding = { agentId: after.agent.value, location: after.location.value };
     const model = this.modelCatalog.model(binding, after.model.value);
@@ -1218,9 +1223,20 @@ export class SessionRouter {
         model: after.model.value,
         effort: after.effort.value ?? undefined,
       });
-      if (modelChanged) await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
+      if (modelChanged) {
+        if (after.model.value === report?.model) {
+          await runtime.applySavedModel(selection.raw.model, { effort: selection.raw.effort },
+            { model: before.model.value, effort: before.effort.value ?? undefined });
+        } else await runtime.setModel(selection.raw.model, { effort: selection.raw.effort });
+      }
       if ((modelChanged || effortChanged) && mechanism === "configOption" && selection.raw.effort) {
-        await runtime.setConfigOption(model!.effort.configId!, selection.raw.effort);
+        const configId = model!.effort.configId!;
+        if (!report || after.effort.value !== report.effort) {
+          await runtime.setConfigOption(configId, selection.raw.effort);
+        } else if (!runtime.refusesModel(selection.raw.model)) {
+          // An effort saved with a refused model is not sent to the one still running.
+          await runtime.applyEffort(configId, selection.raw.effort, before.effort.value ?? undefined);
+        }
       }
     }
   }
@@ -1750,7 +1766,8 @@ export class SessionRouter {
         // A newer saved session (Migrate) is already the replacement: retire only the old process.
         if (saved.acpSessionId && saved.acpSessionId !== acpSessionId) {
           await this.invalidate(record.id, { clearAcpSession: false });
-        } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange);
+        } else await this.applySavedRuntimeSelection(saved, before, keepSessionOnCwdChange, false,
+          { model: current.model.value, effort: current.effort.value });
         await waiting?.apply(waiting.keepSessionOnCwdChange);
       // The attempt does not say whether a folder save kept the conversation, so keep it.
       }, { replacePending: true, reload: waiting?.reload, cwdChanged, keepSessionOnCwdChange: true });
@@ -2018,7 +2035,7 @@ export class SessionRouter {
     };
   }
 
-  private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }): Promise<AgentRuntime> {
+  private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }, requireEffort?: boolean): Promise<AgentRuntime> {
     const plan = this.planRuntimeSpawn(record);
     const mux = this.executionBridge?.muxForLocation(plan.location);
     if (record.acpSessionId && mux?.adopt && plan.bridgeHealth?.sendCmd) {
@@ -2084,7 +2101,7 @@ export class SessionRouter {
         this.store.upsert(updated, { source: "SessionRouter.startRuntime", cause: `model acquisition ${state.phase}` });
         Object.assign(record, updated);
       },
-      acquire: (model, effort) => this.startRuntimeCandidate(record, recovery, plan, model, effort),
+      acquire: (model, effort) => this.startRuntimeCandidate(record, recovery, plan, model, effort, requireEffort),
       sessionId: result => result.sessionId,
       notice: (result, notice) => result.runtime.queueModelFallbackNotice(notice),
       discard: result => result.runtime.dispose(),
@@ -2130,6 +2147,26 @@ export class SessionRouter {
       });
   }
 
+  private patchConfig(record: SessionRecord, patch: Partial<SessionConfigState>): void {
+    const live = this.store.get(record.id);
+    if (!live) return;
+    const configJson = this.store.writeConfig({ ...this.store.readConfig(live), ...patch });
+    this.store.upsert({ ...live, configJson });
+    record.configJson = configJson;
+  }
+
+  private keptSettings(record: SessionRecord): KeptSettings {
+    return this.store.readConfig(this.store.get(record.id) ?? record).keptSettings ?? {};
+  }
+
+  /** Back on the default, so a refusal of the same level later is news again. */
+  private forgetEffortRefusal(record: SessionRecord): void {
+    const live = this.store.get(record.id) ?? record;
+    const saved = this.describeConfig(live).effort.value;
+    if (saved && saved !== "default") return;
+    if (this.store.readConfig(live).effortRefusalTold) this.patchConfig(record, { effortRefusalTold: undefined });
+  }
+
   private makeRuntime(
     record: SessionRecord,
     plan: RuntimeSpawnPlan,
@@ -2138,6 +2175,7 @@ export class SessionRouter {
     executionLocation = plan.location,
   ): AgentRuntime {
     const { agentId, location, profile, effortDescriptor, mcpServers } = plan;
+    this.forgetEffortRefusal(record);
     const betweenTurns = this.betweenTurnsOutput?.(record);
     const runtime = new AgentRuntime({
       profile,
@@ -2173,6 +2211,16 @@ export class SessionRouter {
       },
       ...this.clientOptions(record),
       chosenMode: () => this.store.readConfig(this.store.get(record.id) ?? record).mode,
+      refusals: {
+        model: () => this.describeConfig(this.store.get(record.id) ?? record).model.value,
+        get: () => this.store.readConfig(this.store.get(record.id) ?? record).effortRefusalTold,
+        set: key => this.patchConfig(record, { effortRefusalTold: key }),
+        kept: () => this.keptSettings(record),
+        keep: change => {
+          const kept = { ...this.keptSettings(record), ...change };
+          this.patchConfig(record, { keptSettings: Object.values(kept).some(Boolean) ? kept : undefined });
+        },
+      },
       onSessionModes: info => {
         if (profile.id !== "codex") return;
         const live = this.store.get(record.id) ?? record;
@@ -2200,7 +2248,7 @@ export class SessionRouter {
   }
 
   private async startRuntimeCandidate(record: SessionRecord, recovery: { resumeSessionId: string } | undefined,
-    plan: RuntimeSpawnPlan, model: string, effort: string | undefined): Promise<{ runtime: AgentRuntime; sessionId: string }> {
+    plan: RuntimeSpawnPlan, model: string, effort: string | undefined, requireEffort?: boolean): Promise<{ runtime: AgentRuntime; sessionId: string }> {
     // Channel/thread presets are the source of truth for locked-down
     // channels: re-resolved on every runtime start (not just session
     // creation) so a stored record can never drift from the config file —
@@ -2208,6 +2256,10 @@ export class SessionRouter {
     // DB. See resolveChannelPreset in config.ts.
     const { fastMode, cwd } = plan;
 
+    // A new process runs what it is started with.
+    if (Object.keys(this.keptSettings(record)).length > 0) {
+      this.patchConfig(record, { keptSettings: undefined });
+    }
     const runtime = this.makeRuntime(record, plan, model, effort);
     const preserveSession = recovery || (model !== plan.model && record.acpSessionId
       ? { resumeSessionId: record.acpSessionId } : undefined);
@@ -2226,6 +2278,7 @@ export class SessionRouter {
           model,
           acquisitionModelFallback: true,
           ...(effort ? { effort } : {}),
+          ...(requireEffort ? {} : { reportRefusedEffort: true }),
           // #37: the persisted REQUEST, for reporting only. loadSession
           // never applies Fast — re-enabling it on a session that already
           // has history is the repricing case the design forbids.
@@ -2256,6 +2309,7 @@ export class SessionRouter {
         // then prompt whichever default the provider happened to retain.
         ...(model !== plan.model ? { strictModel: true } : {}),
         ...(effort ? { effort } : {}),
+        ...(requireEffort ? {} : { reportRefusedEffort: true }),
         // #37: Fast is a session-start dimension, so it is passed HERE only.
         // The resume branch above deliberately omits it — re-enabling Fast on a
         // loaded session is the repricing case the design forbids.

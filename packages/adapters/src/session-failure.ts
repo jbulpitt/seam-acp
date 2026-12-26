@@ -100,6 +100,11 @@ export interface ReplyGate {
   flush(): string;
 }
 
+/** The unnamed Copilot agent or a `COPILOT_PROFILES` one. */
+export function isCopilotAgentId(id: string | undefined): boolean {
+  return id === "copilot" || !!id?.startsWith("copilot-");
+}
+
 /** Copilot writes its own `Info:` and `Error:` lines into the reply, without the `messageId` every
  *  chunk of a model's reply carries. */
 export function isCopilotCliLine(value: unknown): boolean {

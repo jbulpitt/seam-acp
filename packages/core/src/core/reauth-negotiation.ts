@@ -10,7 +10,7 @@
  * A sign-in confirmation or the schedule's next tick permits one retry.
  * Timers, boot recovery and bridge hellos do not confirm authentication.
  */
-import { readErrorClassification } from "@seam/adapters";
+import { isCopilotAgentId, readErrorClassification } from "@seam/adapters";
 import type { SubmissionEvidence } from "../agents/submission-evidence.js";
 import { DispatchSuspendedError } from "./dispatch/attempt-store.js";
 import {
@@ -183,9 +183,11 @@ export interface ReauthNoticeContext {
 }
 
 export function reauthWaitNotice(park: ReauthPark, context?: ReauthNoticeContext): string {
+  const signIn = context?.agentId === "codex" ? "codex login"
+    : isCopilotAgentId(context?.agentId) ? "copilot login" : undefined;
   const lines = [
     context
-      ? `${context.agentId === "codex" ? "Codex" : context.agentId} on ${context.host} needs to sign in again${context.agentId === "codex" ? " (`codex login`)" : ""}; this turn is parked.`
+      ? `${context.agentId === "codex" ? "Codex" : context.agentId} on ${context.host} needs to sign in again${signIn ? ` (\`${signIn}\`)` : ""}; this turn is parked.`
       : "Provider authentication expired while this turn was in flight. The turn is parked and its prompt will not be replayed.",
   ];
   if (context?.cause) lines.push(`Cause: ${context.cause}`);

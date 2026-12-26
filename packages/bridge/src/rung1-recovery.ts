@@ -8,6 +8,7 @@ import {
   supportsSessionFailures,
   CodexReplyGate,
   CopilotReplyGate,
+  isCopilotAgentId,
   isCopilotCliLine,
   type ReplyGate,
   isSessionRecoveryProgress,
@@ -229,7 +230,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
   const progress = (slot: number, state: ArmedRecovery, update: unknown): void => {
     if (state.snapshot.phase !== "retrying" || !isSessionRecoveryProgress(update)) return;
     // Copilot's retry notices would otherwise refill the budget on every attempt.
-    if (hooks.agentId === "copilot" && isCopilotCliLine(update)) return;
+    if (isCopilotAgentId(hooks.agentId) && isCopilotCliLine(update)) return;
     resetEpisode(state);
     publish(slot, state, { phase: "executing", disposition: "none" });
   };
@@ -283,7 +284,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
     }
     state.retry += 1;
     state.kindRetries.set(kind, kindRetry + 1);
-    if (state.replyGate) state.replyGate = hooks.agentId === "copilot" ? new CopilotReplyGate() : new CodexReplyGate();
+    if (state.replyGate) state.replyGate = isCopilotAgentId(hooks.agentId) ? new CopilotReplyGate() : new CodexReplyGate();
     publish(slot, state, {
       phase: "backoff",
       disposition: "continue_same_session",
@@ -381,7 +382,7 @@ export function createRung1Recovery(hooks: Rung1RecoveryHooks) {
         promptMayBeWritten: resumed,
         resumed,
         ...(input.promptHash ? { promptHash: input.promptHash } : {}),
-        ...(hooks.agentId === "copilot" ? { replyGate: new CopilotReplyGate() }
+        ...(isCopilotAgentId(hooks.agentId) ? { replyGate: new CopilotReplyGate() }
           : hooks.agentId === "codex" && !typedFailures.has(slot) ? { replyGate: new CodexReplyGate() } : {}),
         snapshot,
       };

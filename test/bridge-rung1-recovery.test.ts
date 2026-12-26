@@ -21,14 +21,14 @@ function line(value: unknown): string {
   return `${JSON.stringify(value)}\n`;
 }
 
-function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; codex?: boolean; claude?: boolean; copilot?: boolean; clock?: () => number; write?: () => boolean } = {}) {
+function harness(opts: { kind?: AdapterErrorKind; policy?: RemoteRung1Policy; codex?: boolean; claude?: boolean; copilot?: boolean; agentId?: string; clock?: () => number; write?: () => boolean } = {}) {
   const writes: string[] = [];
   const snapshots: RemoteRecoverySnapshot[] = [];
   const results: RemoteRecoveryResult[] = [];
   const output: string[] = [];
   const recovery = createRung1Recovery({
     policyFor: () => opts.policy ?? policy,
-    agentId: opts.codex ? "codex" : opts.claude ? "claude" : opts.copilot ? "copilot" : undefined,
+    agentId: opts.agentId ?? (opts.codex ? "codex" : opts.claude ? "claude" : opts.copilot ? "copilot" : undefined),
     classify: (_slot, error) => opts.codex ? classifyCodexError(error).errorKind
       : opts.claude ? classifyClaudeError(error).errorKind
       : opts.copilot ? classifyCopilotError(error).errorKind : opts.kind ?? "timeout",
@@ -779,6 +779,13 @@ describe("#1497 Copilot's own error line", () => {
     await vi.advanceTimersByTimeAsync(25);
     expect(JSON.parse(fail(JSON.parse(h.writes[0]!).id)!)).toMatchObject({ id: 17, error: { message: failed } });
     expect(h.writes).toHaveLength(1);
+  });
+
+  it("holds the line for a named profile too", () => {
+    const h = armed({ agentId: "copilot-work" });
+    const rejected = "Error: 400 injected provider failure";
+    expect(h.recovery.observeOutput(4, chunk(rejected)).forward).toBeNull();
+    expect(JSON.parse(h.recovery.observeOutput(4, end(17)).forward!)).toMatchObject({ id: 17, error: { message: rejected } });
   });
 
   it("forwards a model reply that reads like one", () => {

@@ -53,6 +53,7 @@ import {
   supportsSessionFailures,
   CodexReplyGate,
   CopilotReplyGate,
+  isCopilotAgentId,
   isCopilotCliLine,
   type ReplyGate,
   isSessionRecoveryProgress,
@@ -1737,7 +1738,7 @@ export class AgentRuntime {
       const sendPrompt = (): Promise<{ stopReason: string }> =>
         new Promise<{ stopReason: string }>((resolve, reject) => {
           this.rejectInFlightPrompt = reject;
-          this.providerReplyGate = this.profile.id === "copilot" ? new CopilotReplyGate()
+          this.providerReplyGate = isCopilotAgentId(this.profile.id) ? new CopilotReplyGate()
             : this.profile.id === "codex" && !this.sessionFailuresSupported ? new CodexReplyGate() : undefined;
           const context = (this.profile.harness === "agy" || this.profile.id === "agy") ? this.catalogContext?.(
             this.sessionInfo?.currentModelId ?? this.modelOverride ?? this.profile.defaultModel ?? "default") : undefined;
@@ -2912,7 +2913,7 @@ export class AgentRuntime {
         const content = update.content.type === "text" && this.providerReplyGate
           ? { ...update.content, text: this.providerReplyGate.push(update.content.text, update.messageId) } : update.content;
         if (content.type === "text" && !content.text) return;
-        const fromCli = this.profile.id === "copilot" && isCopilotCliLine(update);
+        const fromCli = isCopilotAgentId(this.profile.id) && isCopilotCliLine(update);
         if (!fromCli && isSessionRecoveryProgress({ ...update, content })) this.recoveryProgress?.();
         await this.handleContentBlock(content, "message", {
           messageId: update.messageId ?? undefined,

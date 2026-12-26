@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RequestError } from "@agentclientprotocol/sdk";
 import { classifyAgyError, classifyClaudeError, classifyCodexError, readErrorClassification, resolveError, type AgentAdapter } from "@seam/adapters";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
+import { classifyCopilotError } from "../packages/adapters/src/profiles/copilot.js";
 import { ReauthParked } from "../packages/core/src/core/reauth-negotiation.js";
 import type { ClaudeCredentialFacts } from "../packages/core/src/core/claude-oauth-contention.js";
 import { DEFAULT_ERROR_RULES } from "../packages/core/src/core/error-resolution-rules.js";
@@ -24,6 +25,16 @@ function fixture(error: unknown, classifyError?: AgentAdapter["classifyError"], 
 }
 
 describe("#441 real runtime boundary to pure resolver (no providers)", () => {
+  it.each(["copilot", "copilot-work"])("fails a %s turn with the CLI's own error line (#1497)", async agentId => {
+    const rejected = "Error: 400 injected provider failure";
+    const { runtime, prompt } = fixture(new Error("unused"), classifyCopilotError, agentId);
+    prompt.mockImplementation(async () => {
+      await (runtime as any).handleSessionUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: rejected } });
+      return { stopReason: "end_turn" };
+    });
+    await expect(runtime.prompt("fixture")).rejects.toThrow(rejected);
+  });
+
   it("keeps an unbound AGY failure and its reason without sending continue or replay", async () => {
     const reason = "AGY never bound a native conversation for this prompt, so it can't be continued.";
     const original = new RequestError(-32603, `native AGY exited_early\n${reason}`, {

@@ -2736,12 +2736,12 @@ export class AgentRuntime {
     this.child = undefined;
   }
 
-  async dispose(): Promise<void> {
-    await this.disposeWithOutcome();
+  async dispose(forceAfterGrace = true): Promise<void> {
+    await this.disposeWithOutcome(forceAfterGrace);
   }
 
-  async disposeWithOutcome(): Promise<"clean" | "sigterm" | "sigkill"> {
-    let outcome: "clean" | "sigterm" | "sigkill" = "clean";
+  async disposeWithOutcome(forceAfterGrace = true): Promise<"clean" | "sigterm" | "sigkill" | "unconfirmed"> {
+    let outcome: "clean" | "sigterm" | "sigkill" | "unconfirmed" = "clean";
     if (this.sessionId) {
       try {
         await Promise.race([
@@ -2763,29 +2763,33 @@ export class AgentRuntime {
       // A bridge slot reports a stop asked for here as "killed", not as an exit,
       // so nothing that watches for a crash hears it.
       let killed = false;
+      const remote = child as { onKilled?: (done: (signal: NodeJS.Signals | null) => void) => () => void };
       let unwatch: (() => void) | undefined;
       const exitPromise = new Promise<void>((resolve) => {
         child.once("exit", () => resolve());
         child.once("error", () => resolve());
-        unwatch = (child as { onKilled?: (done: () => void) => () => void })
-          .onKilled?.(() => { killed = true; resolve(); });
+        unwatch = remote.onKilled?.((signal) => {
+          killed = true;
+          if (signal === "SIGKILL") outcome = "sigkill";
+          resolve();
+        });
       });
 
       // Production children are bridge slots; the bridge's sessiond owns the
       // real process group, so a kill here is a request to it (#593).
       try {
-        child.kill("SIGTERM");
+        child.kill(forceAfterGrace ? "SIGTERM" : undefined);
         outcome = "sigterm";
       } catch {
         /* ignore */
       }
 
-      // Wait up to 3 seconds for graceful exit
+      // Remote stops allow five seconds for session writes, then group cleanup.
       let limit: ReturnType<typeof setTimeout> | undefined;
       if (!exited) {
         await Promise.race([
           exitPromise,
-          new Promise((resolve) => { limit = setTimeout(resolve, 3000); })
+          new Promise((resolve) => { limit = setTimeout(resolve, remote.onKilled && forceAfterGrace ? 10_000 : 3_000); })
         ]);
       }
       clearTimeout(limit);
@@ -2793,10 +2797,13 @@ export class AgentRuntime {
 
       // Force kill if still alive
       if (!killed && child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill("SIGKILL");
-          outcome = "sigkill";
-        } catch { /* ignore */ }
+        if (remote.onKilled) outcome = "unconfirmed";
+        else {
+          try {
+            child.kill("SIGKILL");
+            outcome = "sigkill";
+          } catch { /* ignore */ }
+        }
       } else if (child.exitCode !== null && child.signalCode === null) {
         outcome = "clean";
       }

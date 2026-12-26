@@ -1309,7 +1309,7 @@ export class SessionRouter {
           "The agent session was replaced before this request completed."
         ).catch(() => {});
       }
-      await (detached ?? this.retireRuntime(sessionId, rt, "invalidate"));
+      await (detached ?? this.retireRuntime(sessionId, rt, "invalidate", stopBusy || !rt.busy));
     } else if (outgoing && this.unattached) {
       const leaving = opts?.outgoingSessionId ?? outgoing.acpSessionId;
       if (leaving) await this.retireUnattached(this.unattached, { ...outgoing, acpSessionId: leaving }, stopBusy);
@@ -1424,7 +1424,7 @@ export class SessionRouter {
     // the next message can resume cleanly).
     this.logger.warn({ sessionId }, "turn did not cancel; force-killing runtime");
     if (opts.byPerson) rt.holdKill?.();
-    await this.invalidate(sessionId, { clearAcpSession: false });
+    await this.invalidate(sessionId, { clearAcpSession: false, stopUnattached: opts.byPerson === true });
     return "killed";
   }
 
@@ -1435,7 +1435,7 @@ export class SessionRouter {
     const ids = Array.from(this.runtimes.keys()).filter((id) => id !== opts?.exceptId);
     for (const id of ids) {
       this.runtimes.get(id)?.holdKill?.();
-      await this.invalidate(id, { clearAcpSession: false }).catch((err) =>
+      await this.invalidate(id, { clearAcpSession: false, stopUnattached: true }).catch((err) =>
         this.logger.warn({ err, id }, "killAll: invalidate failed")
       );
     }
@@ -1709,8 +1709,9 @@ export class SessionRouter {
   rebindRetainedSlot(record: SessionRecord, slot: BridgeSlotHealth, location: string): AgentRuntime | undefined {
     const cached = this.runtimes.get(record.id);
     if (cached || this.creationLocks.has(record.id) || this.retirements.has(record.id)) return cached;
+    if (slot.stopping) return undefined;
     const mux = this.executionBridge?.muxForLocation(location);
-    if (!mux?.adopt || mux.isBound?.(slot.slot)) return undefined;
+    if (!mux?.adopt || mux.isBound?.(slot.slot) || mux.killHeld?.(slot.slot)) return undefined;
     const busy = this.retainedBusy(record, slot);
     const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
     try {
@@ -2044,12 +2045,13 @@ export class SessionRouter {
         return reply.health?.find(row => row.alive && this.retainedSlotSession(plan.location, row)?.id === record.id);
       };
       let slot = await retained();
-      // A kill sent as the bridge returned takes a moment to end the process.
-      for (let check = 0; check < 20 && slot && mux.killHeld?.(slot.slot); check += 1) {
+      // Let the holder finish stopping the previous writer before loading the session.
+      for (let check = 0; check < 20 && slot && (slot.stopping || mux.killHeld?.(slot.slot)); check += 1) {
         await new Promise((resolve) => setTimeout(resolve, 500));
         slot = await retained();
       }
-      if (slot && !mux.killHeld?.(slot.slot)) {
+      if (slot) {
+        if (slot.stopping || mux.killHeld?.(slot.slot)) throw new Error("The previous agent is still stopping");
         const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
         const busy = this.retainedBusy(record, slot);
         try {
@@ -2334,7 +2336,8 @@ export class SessionRouter {
   private retireRuntime(
     sessionId: string,
     rt: AgentRuntime,
-    reason: "idle_ttl" | "invalidate" | "shutdown" | "offline_move"
+    reason: "idle_ttl" | "invalidate" | "shutdown" | "offline_move",
+    forceAfterGrace = false,
   ): Promise<void> {
     const existing = this.retirements.get(sessionId);
     if (existing) return existing;
@@ -2346,7 +2349,7 @@ export class SessionRouter {
     const detach = reason === "shutdown" || reason === "offline_move";
     if (reason === "shutdown") this.logger.info({ sessionId }, "shutdown: detaching the retained session from this controller");
     let retirement!: Promise<void>;
-    retirement = (detach ? rt.detach(reason === "offline_move" ? { stopWhenReachable: true } : undefined) : rt.dispose())
+    retirement = (detach ? rt.detach(reason === "offline_move" ? { stopWhenReachable: true } : undefined) : rt.dispose(forceAfterGrace))
       .catch((err) => {
         this.logger.warn({ err, sessionId, reason }, "runtime retirement failed");
       })

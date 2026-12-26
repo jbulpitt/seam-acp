@@ -132,7 +132,7 @@ export async function savedSessionHost(options: {
         if (drop === "delivered") this.close();
         return;
       }
-      if (frame.type === "kill") { await slots.kill(frame.slot); return; }
+      if (frame.type === "kill") { await slots.kill(frame.slot, frame.forceAfterGrace); return; }
       if (frame.type === "ping") { this.deliver({ type: "pong" }); return; }
       if (frame.type === "rpc" && frame.method === "spawn") {
         slots.configure(frame.params.slot, frame.params);

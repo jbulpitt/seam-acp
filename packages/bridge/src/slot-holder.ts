@@ -23,6 +23,8 @@ if (!socketPath) process.exit(2);
 const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 /** After the child exits, stay reachable this long for sessiond to collect the exit. */
 const EXIT_LINGER_MS = 60_000;
+// Give an agent time to flush its session before the holder forces it down.
+const STOP_GRACE_MS = 5_000;
 
 let child: ChildProcessWithoutNullStreams | undefined;
 let seq = 0;
@@ -34,6 +36,8 @@ let lingerTimer: ReturnType<typeof setTimeout> | undefined;
 const stdoutFramer = createLineFramer();
 const groups = new Map<number, ProcessIdentity>();
 let finalizing: Promise<void> | undefined;
+let stopping: true | undefined;
+let stopTimer: ReturnType<typeof setTimeout> | undefined;
 
 function send(socket: net.Socket | undefined, message: SlotHolderOutput): boolean {
   if (!socket || socket.destroyed || !socket.writable) return false;
@@ -107,6 +111,7 @@ function startChild(message: Extract<SlotHolderInput, { type: "spawn" }>, socket
   const ownershipDrained = new Promise<void>(resolve => ownershipPipe.once("end", resolve));
   ownershipPipe.on("data", (chunk: Buffer) => ownershipReader.push(chunk));
   spawned.on("exit", (code, signal) => {
+    clearTimeout(stopTimer);
     finalizing ??= (async () => {
       // Registration bytes can still be buffered when the direct child exits.
       await ownershipDrained;
@@ -138,7 +143,7 @@ function handle(socket: net.Socket, message: SlotHolderInput): void {
     if (connection && connection !== socket) connection.destroy();
     connection = socket;
     send(socket, { v: SLOT_HOLDER_PROTOCOL_VERSION, type: "hello_ack",
-      ...(child?.pid ? { pid: child.pid } : {}), ...(exitSeq !== undefined ? { exited: true } : {}) });
+      ...(child?.pid ? { pid: child.pid } : {}), ...(stopping ? { stopping } : {}), ...(exitSeq !== undefined ? { exited: true } : {}) });
     for (const { frame } of buffered) {
       if (frame.seq > message.afterSeq) send(socket, { v: SLOT_HOLDER_PROTOCOL_VERSION, type: "frame", frame });
     }
@@ -157,7 +162,15 @@ function handle(socket: net.Socket, message: SlotHolderInput): void {
   } else if (message.type === "ack") {
     ack(message.throughSeq);
   } else if (message.type === "signal") {
-    if (child && child.exitCode === null && child.signalCode === null) child.kill(message.signal);
+    const target = child;
+    if (!target || target.exitCode !== null || target.signalCode !== null) return;
+    if (stopping && message.signal !== "SIGKILL") return;
+    target.kill(message.signal);
+    if (message.forceAfterGrace) {
+      stopping = true;
+      // The exit handler reaps detached agent groups before publishing the exit.
+      stopTimer = setTimeout(() => target.kill("SIGKILL"), STOP_GRACE_MS);
+    }
   }
 }
 

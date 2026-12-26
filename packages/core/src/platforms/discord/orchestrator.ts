@@ -6424,11 +6424,11 @@ export class Orchestrator {
             "runtime-teardown",
             async () => {
               const detailed = rt as AgentRuntime & {
-                disposeWithOutcome?: () => Promise<"clean" | "sigterm" | "sigkill">;
+                disposeWithOutcome?: () => Promise<"clean" | "sigterm" | "sigkill" | "unconfirmed">;
               };
               const outcome = typeof detailed.disposeWithOutcome === "function"
-                ? await detailed.disposeWithOutcome().catch(() => "sigkill" as const)
-                : await rt!.dispose().then(() => "clean" as const, () => "sigkill" as const);
+                ? await detailed.disposeWithOutcome().catch(() => "unconfirmed" as const)
+                : await rt!.dispose().then(() => "clean" as const, () => "unconfirmed" as const);
               if (sid && (!opts.lifecycle || opts.lifecycle.mayDeleteSession())) {
                 // #466/#575: the execution host owns the session for every
                 // location. Never delete a same-named controller-side session.
@@ -16578,9 +16578,9 @@ export class Orchestrator {
     let snapshot;
     try {
       const reply = await mux.sendCmd("listSlots", {}) as { health?: Array<{
-        slot?: unknown; alive?: unknown; attached?: unknown; recovery?: unknown; outputAckedThrough?: number;
+        slot?: unknown; alive?: unknown; attached?: unknown; stopping?: true; recovery?: unknown; outputAckedThrough?: number;
       }> };
-      snapshot = reply.health?.find(row => row.slot === binding.slot
+      snapshot = reply.health?.find(row => row.slot === binding.slot && !row.stopping
         && isRemoteRecoverySnapshot(row.recovery)
         && row.recovery.submissionId === binding.submissionId
         && row.recovery.acpSessionId === binding.acpSessionId
@@ -17555,7 +17555,7 @@ export class Orchestrator {
           const running = row.session?.acpSessionId
             ?? (isRemoteRecoverySnapshot(row.recovery) ? row.recovery.acpSessionId : undefined);
           // A slot already being stopped, or attached to something, is not ours to take.
-          if (row.alive !== true || running !== sessionId || mux.isBound(row.slot) || mux.killHeld?.(row.slot)) return false;
+          if (row.alive !== true || row.stopping || running !== sessionId || mux.isBound(row.slot) || mux.killHeld?.(row.slot)) return false;
           const thread = row.session?.threadId;
           if (thread ? thread === record.channelRef
             : this.store.findByAcpSessionId(sessionId).every((other) => other.id === record.id)) return true;
@@ -17624,14 +17624,14 @@ export class Orchestrator {
         continue;
       }
       this.logger.info({ location, slot: row.slot, sessionId: record.id }, "stopping this thread's unattached slot");
-      (await this.stopLingeringSlot(location, row.slot) ? stopped : unconfirmed).push(location);
+      (await this.stopLingeringSlot(location, row.slot, undefined, true) ? stopped : unconfirmed).push(location);
     }
     return { stopped, unconfirmed, unreadable, busy };
   }
 
   /** Stop a slot this controller no longer owns, and wait until it is gone. */
   private async stopLingeringSlot(location: string, slot: number,
-    mayStop: () => boolean = () => true): Promise<boolean> {
+    mayStop: () => boolean = () => true, forceAfterGrace?: true): Promise<boolean> {
     const mux = this.bridgeHub?.muxFor(location);
     if (!mux) return false;
     const alive = async () => ((await mux.sendCmd("listSlots", {}) as { health?: Array<{ slot?: unknown; alive?: unknown }> })
@@ -17639,7 +17639,7 @@ export class Orchestrator {
     try {
       if (!await alive()) return true;
       if (!mayStop()) return false;
-      mux.sendFrame({ slot, type: "kill" });
+      mux.sendFrame({ slot, type: "kill", ...(forceAfterGrace ? { forceAfterGrace } : {}) });
       for (let check = 0; check < 20; check += 1) {
         await new Promise((resolve) => setTimeout(resolve, 500));
         if (!await alive()) return true;

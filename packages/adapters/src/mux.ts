@@ -89,6 +89,7 @@ export interface BridgeSessionSnapshot {
 export interface BridgeSlotHealth {
   slot: number;
   alive: boolean;
+  stopping?: true;
   pid: number | null;
   /** Present once sessiond has recorded the process's exit. */
   exitCode?: number | null;
@@ -173,6 +174,7 @@ interface MuxMsg {
     | "pong"
     | "bridge_hello";
   data?: string;
+  forceAfterGrace?: true;
   code?: number;
   signal?: string | null;
   hostOom?: RemoteHostOomEvidence;
@@ -257,7 +259,7 @@ export type MuxChild = ChildProcessByStdio<NodeWritable, NodeReadable, NodeReada
    *  bridge. A later controller re-attaches through the slot id. */
   detach(): void;
   /** Hear that the bridge stopped a killed child. Returns a cancel. */
-  onKilled(done: () => void): () => void;
+  onKilled(done: (signal: NodeJS.Signals | null) => void): () => void;
 };
 
 type FakeProcess = EventEmitter & {
@@ -271,7 +273,7 @@ type FakeProcess = EventEmitter & {
   kill(): void;
   detach(): void;
   /** Hear that the bridge stopped a killed child. Returns a cancel. */
-  onKilled(done: () => void): () => void;
+  onKilled(done: (signal: NodeJS.Signals | null) => void): () => void;
 };
 
 function remoteHostOom(value: unknown): RemoteHostOomEvidence | undefined {
@@ -409,13 +411,13 @@ export function makeMux(opts: {
   }
 
   /** Who is waiting to hear that a killed slot's child is gone. */
-  const killWaiters = new Map<number, () => void>();
+  const killWaiters = new Map<number, (signal: NodeJS.Signals | null) => void>();
 
   function applySlotFrame(msg: MuxMsg): void {
     if (msg.slot === undefined) return;
     // The slot is no longer bound, and no "exit" is raised: this controller asked for it.
     if (msg.type === "killed") {
-      killWaiters.get(msg.slot)?.();
+      killWaiters.get(msg.slot)?.(exitSignal(msg.signal));
       return;
     }
     if (typeof msg.seq === "number" && heldSlots.has(msg.slot)) return;
@@ -467,7 +469,8 @@ export function makeMux(opts: {
 
   function send(msg: MuxMsg) {
     if (bridgeWs?.readyState === WebSocket.OPEN) {
-      bridgeWs.send(JSON.stringify(msg));
+      bridgeWs.send(JSON.stringify(msg.type === "kill" && msg.slot !== undefined && stoppedSlots.has(msg.slot)
+        ? { ...msg, forceAfterGrace: true } : msg));
     } else if (msg.type === "kill" && msg.slot !== undefined && stoppedSlots.has(msg.slot)) {
       unsentKills.add(msg.slot);
     }
@@ -890,8 +893,9 @@ export function makeMux(opts: {
       // ChildProcess contract: null while running; applyRemoteExit sets them.
       exitCode: null as number | null,
       signalCode: null as NodeJS.Signals | null,
-      kill() {
+      kill(signal?: NodeJS.Signals) {
         if (killed) return;
+        if (signal === "SIGTERM") holdKill(slot);
         killed = true;
         const entry = slots.get(slot);
         if (entry?.fake === fake) {
@@ -902,7 +906,7 @@ export function makeMux(opts: {
         stdinPT.destroy();
         stdoutPT.push(null);
       },
-      onKilled(done: () => void) {
+      onKilled(done: (signal: NodeJS.Signals | null) => void) {
         killWaiters.set(slot, done);
         return () => { if (killWaiters.get(slot) === done) killWaiters.delete(slot); };
       },

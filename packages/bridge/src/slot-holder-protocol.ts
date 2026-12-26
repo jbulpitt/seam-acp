@@ -27,10 +27,10 @@ export type SlotHolderInput =
     }
   | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "write"; id: string; dataBase64: string }
   | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "ack"; throughSeq: number }
-  | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "signal"; signal: NodeJS.Signals };
+  | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "signal"; signal: NodeJS.Signals; forceAfterGrace?: true };
 
 export type SlotHolderOutput =
-  | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "hello_ack"; pid?: number; exited?: boolean }
+  | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "hello_ack"; pid?: number; exited?: boolean; stopping?: true }
   | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "spawn_result"; ok: boolean; pid?: number; code?: string }
   | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "write_result"; id: string; ok: boolean }
   | { v: typeof SLOT_HOLDER_PROTOCOL_VERSION; type: "frame"; frame: SlotHolderFrame };

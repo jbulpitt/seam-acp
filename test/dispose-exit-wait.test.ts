@@ -1,9 +1,10 @@
-/** Disposing a bridge-hosted runtime ends when its child is gone, not after the whole 3s.
+/** Disposing a bridge-hosted runtime waits for the holder to confirm the process is gone.
  *  Real router, sessiond and adapter-child; the provider is a fixture. */
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { readSessiondProcessIdentity } from "../packages/bridge/src/sessiond-server.js";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 
@@ -14,9 +15,10 @@ afterAll(async () => { await executables?.close(); });
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0)) await close(); });
 
+const ignoreTermAgent = fileURLToPath(new URL("./fixtures/ignore-term-acp-agent.mjs", import.meta.url));
 const slowExitAgent = fileURLToPath(new URL("./fixtures/slow-exit-acp-agent.mjs", import.meta.url));
 
-async function running(options: { agentFixture?: string } = {}) {
+async function running(options: Pick<NonNullable<Parameters<typeof savedSessionHost>[0]>, "agentFixture" | "writerLock"> = {}) {
   const h = await savedSessionHost({ ...executables, ...options });
   cleanups.push(() => h.close());
   const runtime = await h.makeRouter().getOrStartRuntime(h.record);
@@ -30,7 +32,6 @@ describe("disposing a bridge-hosted runtime", () => {
   it("ends when the bridge says the child is gone, without raising an exit", async () => {
     const { runtime, exit } = await running();
 
-    // "sigkill" means the limit passed with nothing heard.
     expect(await runtime.disposeWithOutcome()).toBe("sigterm");
 
     expect(exit).not.toHaveBeenCalled();
@@ -39,24 +40,59 @@ describe("disposing a bridge-hosted runtime", () => {
   it("returns only once a slow agent's process is gone", async () => {
     const { h, runtime } = await running({ agentFixture: slowExitAgent });
     const pid = Number((await fs.readFile(path.join(h.root, "agent.pids"), "utf8")).trim().split("\n").at(-1));
-    const started = Date.now();
 
-    // "sigterm": the bridge said it was gone before the 3s limit.
     expect(await runtime.disposeWithOutcome()).toBe("sigterm");
 
-    expect(Date.now() - started).toBeGreaterThanOrEqual(1_500);
+    expect(await fs.readFile(path.join(h.root, "agent.pids.saved"), "utf8")).toBe("session saved");
     expect(() => process.kill(pid, 0)).toThrow("ESRCH");
-  });
+  }, 20_000);
+
+  it("force-stops a TERM-ignoring process before restarting the saved session", async () => {
+    const { h, runtime, child } = await running({ agentFixture: ignoreTermAgent });
+    const pidFile = path.join(h.root, "agent.pids");
+    const pid = Number((await fs.readFile(pidFile, "utf8")).trim());
+    try {
+      const started = Date.now();
+      const outcome = await runtime.disposeWithOutcome();
+      const replacement = await h.makeRouter().getOrStartRuntime(h.record);
+      const rows = (await h.client.listSlots()).health;
+      expect(await fs.readFile(pidFile + ".term", "utf8")).toContain(String(pid));
+      expect({ oldAlive: rows.find(row => row.slot === child.slot)?.alive, reattached: replacement.getSlot() === child.slot })
+        .toEqual({ oldAlive: false, reattached: false });
+      expect(outcome).toBe("sigkill");
+      expect(Date.now() - started).toBeLessThan(12_000);
+      expect(readSessiondProcessIdentity(pid)).toBeUndefined();
+    } finally {
+      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  }, 25_000);
+
+  it("waits for a stopping writer even after a fresh controller and bridge bind", async () => {
+    const { h, runtime, child } = await running({ agentFixture: slowExitAgent, writerLock: true });
+    const stop = runtime.dispose();
+    // Once the stop is recorded, replace both control-plane bindings.
+    await vi.waitFor(async () => {
+      expect((await h.client.listSlots()).health.find(row => row.slot === child.slot))
+        .toMatchObject({ alive: true, stopping: true });
+    });
+    h.reconnectController(true);
+    await h.restartBridge();
+    const replacement = await h.makeRouter().getOrStartRuntime(h.record);
+    expect(replacement.getSlot()).not.toBe(child.slot);
+    expect(await fs.readFile(path.join(h.root, "agent.pids.saved"), "utf8")).toBe("session saved");
+    expect((await h.requests()).filter(row => row.method === "session/load")).toHaveLength(2);
+    await stop;
+  }, 25_000);
 
   it("still waits out the limit when the bridge can't answer", async () => {
     const { h, runtime } = await running();
     h.disconnectBridge();
     const started = Date.now();
 
-    expect(await runtime.disposeWithOutcome()).toBe("sigkill");
+    expect(await runtime.disposeWithOutcome()).toBe("unconfirmed");
 
-    expect(Date.now() - started).toBeGreaterThanOrEqual(3_000);
-  });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(10_000);
+  }, 20_000);
 
   it("does not wait for a child that had already exited", async () => {
     const { h, runtime, exit } = await running();

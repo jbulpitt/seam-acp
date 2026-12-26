@@ -46,6 +46,7 @@ export interface SessiondSubscribeParams {
 export interface SessiondKillParams {
   slot: number;
   signal?: NodeJS.Signals;
+  forceAfterGrace?: true;
 }
 
 export interface SessiondReplayOutputParams {
@@ -127,6 +128,8 @@ export interface SessiondSlotHealth {
   slot: number;
   /** Stronger than entry presence: whether the recorded child still exists. */
   alive: boolean;
+  /** An explicit stop is in progress; this slot cannot be adopted. */
+  stopping?: true;
   pid: number | null;
   lastStdoutMsAgo: number | null;
   lastStdinMsAgo: number | null;

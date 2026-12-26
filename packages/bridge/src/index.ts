@@ -236,7 +236,7 @@ async function makeSlotManager(opts: {
       return;
     }
     if (frame.type === "killed") {
-      wsSend({ slot: frame.slot, type: "killed" });
+      wsSend({ slot: frame.slot, type: "killed", signal: frame.signal });
       return;
     }
     if (frame.type !== "exit") return;
@@ -656,7 +656,8 @@ async function makeSlotManager(opts: {
       });
     } else if (msg.type === "kill") {
       console.error(`[bridge] Slot ${msg.slot}: kill received — terminating supervised agent`);
-      void supervised.kill(msg.slot).catch(() => undefined);
+      void supervised.kill(msg.slot, msg.forceAfterGrace === true ? true : undefined).catch(error =>
+        console.error(`[bridge] Slot ${msg.slot}: stop failed: ${String(error)}`));
       // #456: a deliberate kill must not surface a stale diagnostic tail.
       stderrRegistry.drop(msg.slot);
       oomEvidence.drop(msg.slot);

@@ -75,6 +75,7 @@ interface SlotEntry {
   attached: boolean;
   /** The holder reported the child's exit. */
   exited?: boolean;
+  stopping?: true;
   exitedAt?: number;
   lastSeq: number;
   exitSeq?: number;
@@ -228,7 +229,8 @@ function parseKillParams(raw: unknown): SessiondKillParams {
   if (typeof signal !== "string" || !ALLOWED_SIGNALS.has(signal as NodeJS.Signals)) {
     throw new SessiondError("invalid_request", "kill signal is not allowed");
   }
-  return { slot: safeInteger(value.slot, "slot"), signal: signal as NodeJS.Signals };
+  return { slot: safeInteger(value.slot, "slot"), signal: signal as NodeJS.Signals,
+    ...(signal === "SIGTERM" && value.forceAfterGrace === true ? { forceAfterGrace: true } : {}) };
 }
 
 function sameIdentity(left: ProcessIdentity | undefined, right: ProcessIdentity | undefined): boolean {
@@ -599,6 +601,7 @@ export class SessiondServer {
           { v: SLOT_HOLDER_PROTOCOL_VERSION, type: "hello", afterSeq: entry.lastSeq }).catch(() => undefined);
         if (ack?.type === "hello_ack") {
           if (ack.pid) entry.pid = ack.pid;
+          if (ack.stopping) entry.stopping = true;
           entry.attached = true;
           entry.orphanReason = undefined;
           if (entry.exitSeq !== undefined && (entry.outputAckedThrough ?? 0) >= entry.exitSeq) {
@@ -843,7 +846,9 @@ export class SessiondServer {
       throw new SessiondError("slot_not_alive", "kill could not reconnect to the live slot holder");
     }
     // Even SIGKILL goes through the holder: it must reap the native groups first.
-    entry.link.write(holderMessage({ v: SLOT_HOLDER_PROTOCOL_VERSION, type: "signal", signal }));
+    if (params.forceAfterGrace) entry.stopping = true;
+    entry.link.write(holderMessage({ v: SLOT_HOLDER_PROTOCOL_VERSION, type: "signal", signal,
+      ...(params.forceAfterGrace ? { forceAfterGrace: true } : {}) }));
     return { slot: params.slot, signalled: true, alreadyDead: false };
   }
 
@@ -853,6 +858,7 @@ export class SessiondServer {
     const health = [...this.slots.values()].map((entry): SessiondSlotHealth => ({
       slot: entry.slot,
       alive: this.entryAlive(entry),
+      ...(entry.stopping && !entry.exited ? { stopping: entry.stopping } : {}),
       pid: entry.pid,
       lastStdoutMsAgo: entry.lastStdoutAt === undefined ? null : Math.max(0, now - entry.lastStdoutAt),
       lastStdinMsAgo: entry.lastStdinAt === undefined ? null : Math.max(0, now - entry.lastStdinAt),

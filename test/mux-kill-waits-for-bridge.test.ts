@@ -54,7 +54,7 @@ describe("a kill while the bridge is away", () => {
     mux.attach(second.serverWs);
     await tick();
     expect(second.frames.filter((frame) => frame.slot !== undefined)).toMatchObject([
-      { slot: stopped.slot, type: "kill" },
+      { slot: stopped.slot, type: "kill", forceAfterGrace: true },
       { slot: next.slot, type: "data" },
     ]);
 

@@ -370,12 +370,12 @@ export class SupervisedSlots {
     await this.options.client.ack({ slot, throughSeq }).catch(() => {});
   }
 
-  async kill(slot: number): Promise<void> {
+  async kill(slot: number, forceAfterGrace?: true): Promise<void> {
     await this.serial(slot, async () => {
       // Marked first: the exit can arrive before the reply.
       this.killing.add(slot);
       try {
-        const reply = await this.options.client.kill({ slot });
+        const reply = await this.options.client.kill({ slot, forceAfterGrace });
         if (reply.alreadyDead && this.killing.delete(slot)) this.options.onFrame({ slot, seq: 0, type: "killed" });
       } catch (error) {
         // Nothing was stopped, so a later exit is the child's own.
@@ -520,7 +520,7 @@ export class SupervisedSlots {
       if (binding.exitSeen) return;
       binding.exitSeen = true;
       if (this.killing.delete(slot)) {
-        this.options.onFrame({ slot, seq: frame.seq, type: "killed" });
+        this.options.onFrame({ slot, seq: frame.seq, type: "killed", signal: frame.signal });
         return;
       }
     }

@@ -217,11 +217,8 @@ const Schema = z.object({
    */
   AGENT_LOCATION_DENY: z.string().default("").transform((v) => parseAgentLocationDeny(v)),
   /**
-   * Comma-separated list of additional Copilot profiles, each of the form
-   * `id:/abs/path/to/config-dir`. Each entry registers a separate agent
-   * profile with `--config-dir` pointed at its own directory, giving
-   * fully-isolated auth / MCP / sessions. Lets a single bot serve multiple
-   * GitHub accounts. Example:
+   * Extra Copilot config directories, `id:/abs/path`, comma-separated. Each
+   * adds a `copilot-<id>` usage reading; none registers an agent. Example:
    *   COPILOT_PROFILES=work:/Users/me/.copilot-work,personal:/Users/me/.copilot-personal
    * Each id must be unique and not collide with built-in profile ids
    * (`copilot`, `agy`, `claude`).
@@ -280,10 +277,8 @@ const Schema = z.object({
    */
   AGY_AUTO_COMPACT_THRESHOLD: z.coerce.number().min(0).max(1).default(0.8),
   /**
-   * Same shape as COPILOT_PROFILES — register additional Claude profiles
-   * each pinned to its own --config-dir (auth / settings). Format:
-   *   id1:/abs/dir1,id2:/abs/dir2
-   * Each becomes an agent profile named `claude-<id>` in /seam config agent.
+   * Same shape as COPILOT_PROFILES: each adds a `claude-<id>` usage reading;
+   * none registers an agent.
    */
   CLAUDE_PROFILES: z
     .string()

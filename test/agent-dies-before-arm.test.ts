@@ -365,8 +365,9 @@ describe("an isolated dispatch that loses its agent after the thread's model cha
 });
 
 describe("an isolated dispatch whose old run is still shutting down when it is lost (#1503)", () => {
-  /** The bridge stops mid-turn, the agent dies, and the old run's teardown hangs until `finishTeardown`. */
-  async function lostDuringTeardown() {
+  /** The agent dies mid-turn, with the bridge stopped or up, and the old run's teardown hangs until
+   *  `finishTeardown`. */
+  async function lostDuringTeardown(bridge: "stopped" | "up" = "stopped") {
     const t = await host(() => false);
     const dispose = AgentRuntime.prototype.disposeWithOutcome;
     let finishTeardown!: () => void;
@@ -378,10 +379,10 @@ describe("an isolated dispatch whose old run is still shutting down when it is l
     const asked = vi.spyOn(t.orch as any, "requestLostRemoteContinuation");
     const id = await t.start("isolated");
     await vi.waitFor(async () => expect(await t.prompts()).toHaveLength(1), { timeout: 30_000 });
-    t.h.disconnectBridge();
+    if (bridge === "stopped") t.h.disconnectBridge();
     await t.killAgent();
     await t.h.releasePrompt();
-    await t.h.restartBridge();
+    if (bridge === "stopped") await t.h.restartBridge();
     await vi.waitFor(() => expect(asked).toHaveBeenCalled(), { timeout: 30_000 });
     await new Promise(resolve => setTimeout(resolve, 3_000));
     const said = () => t.h.notices.map(notice => notice.text).join("\n");
@@ -400,6 +401,15 @@ describe("an isolated dispatch whose old run is still shutting down when it is l
     expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK"), expect.stringMatching(/^continue\b/)]);
     expect(said()).not.toContain("could not continue on its own");
   }, 120_000);
+
+  it("continues when only the agent dies and the bridge stays up", async () => {
+    const { t, id, finishTeardown, said } = await lostDuringTeardown("up");
+    expect(said()).not.toContain("could not continue on its own");
+    expect(t.attempt(id)?.state).toBe("suspended");
+    finishTeardown();
+    await t.completed(id);
+    expect(await t.prompts()).toEqual([expect.stringContaining("ORIGINAL-WORK"), expect.stringMatching(/^continue\b/)]);
+  }, 90_000);
 
   // A run lost before its session was bound still reads `dispatched`, which the ledger branch of Cancel
   // does not cover.

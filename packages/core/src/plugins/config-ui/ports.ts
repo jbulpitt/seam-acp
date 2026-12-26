@@ -33,6 +33,7 @@ export interface ConfigUiPorts {
   bind(channel: ChannelRef): void;
   readConfig(channel: ChannelRef): unknown;
   snapshot(channel: ChannelRef): { desc: ConfigDescription; withoutThread: InheritedConfig; channelPins: ChannelPresetPins; threadOverrides?: readonly ConfigDefaultField[] };
+  waitingOfflineMove?(channel: ChannelRef): { destination: string; note: string } | undefined;
   canEditChannelPreset(user: string, parent?: string): boolean;
   fastModeStatus(channel: ChannelRef, binding: { agentId: string; location: string }, model: string): {
     descriptor?: FastModeDescriptor; available: boolean; reason?: string;

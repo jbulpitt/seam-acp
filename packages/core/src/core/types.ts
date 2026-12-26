@@ -28,6 +28,9 @@ export function defaultMessagesWhileBusy(mode: "queue" | "abort" | "inbox" | und
   return !mode || mode === "abort" ? "interrupt" : mode;
 }
 
+/** What an agent process runs in place of a saved setting it refused. */
+export type KeptSettings = { refusedModel?: string; model?: string; effort?: string };
+
 /**
  * Per-session, agent-specific settings. Stored as JSON in `sessions.config_json`.
  * Mostly mirrors the C# `SessionConfigState`, generalized for multi-agent use.
@@ -56,6 +59,10 @@ export interface SessionConfigState {
   reasoningEffort?: string;
   /** The unavailable-effort note already posted, so it is said once. */
   effortNoteSent?: string;
+  /** The refused-effort notice already posted, so it is said once. */
+  effortRefusalTold?: string;
+  /** What the current agent process runs where it refused a saved setting. */
+  keptSettings?: KeptSettings;
   /** Vendor-specific MCP server configuration (passed via ACP `_meta`). */
   mcpServers?: unknown;
   /**

@@ -270,18 +270,23 @@ export type CompletedWorkflowAttempt = Pick<TurnAttempt, "id" | "source" | "acpS
   | "deliveryDone" | "deliveryChannel" | "deliveryAbandonedReason" | "deliveryUncertainReason">
   & { spec: Pick<DispatchSpec, "target" | "correlationId"> };
 
+type Settlement = { leaveOfflineReply: true };
+
 export class TurnAttemptStore {
   /** Per claim not yet running, the attempts settled since it was last known not superseded. */
   private readonly settledSinceClaim = new Map<string, Set<string>>();
-  private readonly settledListeners = new Set<(id: string) => void>();
-  onSettled(listener: (id: string) => void): () => void {
+  private readonly settledListeners = new Set<(id: string, settlement?: Settlement) => void>();
+  onSettled(listener: (id: string, settlement?: Settlement) => void): () => void {
     this.settledListeners.add(listener);
     return () => { this.settledListeners.delete(listener); };
   }
-  private settled(id: string, changed: boolean): boolean {
+  private settled(id: string, changed: boolean, settlement?: Settlement): boolean {
     if (changed) {
       for (const since of this.settledSinceClaim.values()) since.add(id);
-      for (const listener of this.settledListeners) listener(id);
+      for (const listener of this.settledListeners) {
+        if (settlement) listener(id, settlement);
+        else listener(id);
+      }
     }
     return changed;
   }
@@ -1412,7 +1417,7 @@ export class TurnAttemptStore {
   }
 
   /** Explicit cancellation may win against suspension, never against captured completion. */
-  cancel(id: string, reason = "cancelled by operator", suppressedOnward = true, expectedSuspension?: TurnAttempt): boolean {
+  cancel(id: string, reason = "cancelled by operator", suppressedOnward = true, expectedSuspension?: TurnAttempt, settlement?: Settlement): boolean {
     return this.settled(id, this.db.transaction(() => {
       const a = this.get(id);
       if (!a || (a.state !== "pending" && a.state !== "active" && a.state !== "suspended")) return false;
@@ -1429,7 +1434,7 @@ export class TurnAttemptStore {
       return this.db.prepare(`UPDATE turn_attempts SET state='cancelled', reply_audio_json=NULL, outcome_json=?, updated_utc=?
         WHERE id=? AND state IN ('pending','active','suspended')`)
         .run(JSON.stringify(outcome), outcome.finishedUtc, id).changes === 1;
-    }).immediate());
+    }).immediate(), settlement);
   }
 
   /**
@@ -1440,7 +1445,7 @@ export class TurnAttemptStore {
    * reused an id. Both predicates are required. Runtime failures never call
    * this method, so timeout and warm-eviction recovery remain visible.
    */
-  settleOperatorSessionReplacement(target: string, acpSessionId: string): string[] {
+  settleOperatorSessionReplacement(target: string, acpSessionId: string, settlement?: Settlement): string[] {
     if (!target || !acpSessionId) return [];
     const rows = this.db.prepare(`SELECT id FROM turn_attempts
       WHERE state IN ('pending','active','suspended')
@@ -1452,7 +1457,7 @@ export class TurnAttemptStore {
       // The reset ends the work, not a caller's wait for it: a requested report is still owed.
       const spec = this.get(id)?.spec;
       const owed = Boolean(spec && (spec.chainId || (spec.returnTo && spec.reportBack !== false)));
-      if (this.cancel(id, OPERATOR_SESSION_REPLACED_REASON, !owed)) settled.push(id);
+      if (this.cancel(id, OPERATOR_SESSION_REPLACED_REASON, !owed, undefined, settlement)) settled.push(id);
     }
     return settled;
   }

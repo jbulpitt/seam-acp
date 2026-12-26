@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { AttachmentBuilder, EmbedBuilder, MessageFlags } from "discord.js";
 import type { ComponentEvent, IncomingMessage, ChannelRef } from "../../platforms/chat-adapter.js";
 import type { CatalogBinding } from "../../core/model-catalog/service.js";
-import { LOCAL_LOCATION, parseAgentAtLocation } from "../../core/location.js";
+import { LOCAL_LOCATION, normalizeLocation, parseAgentAtLocation } from "../../core/location.js";
 import { configSetRequestError, CONFIG_SET_FIELD_NAMES, type ConfigSetFieldName, type ConfigSetRequest } from "../../core/config-apply-plan.js";
 import { configTarget, configOverrideFields, formatOverrideCounts, type ConfigDefaultField } from "../../core/config-target.js";
 import { FAST_MODE_RESET_NOTICE, fastModeCostWarning } from "../../core/fast-mode.js";
@@ -209,6 +209,7 @@ export class ConfigUi {
       await this.editConfigEditorCard(channel, evicted.messageId, renderExpiredHub(evicted));
     }
     const panel = renderHub(draft, {
+      ...this.waitingOfflineMove(draft),
       modelHidden: this.ports.catalog.isHidden?.(this.catalogBindingForDraft(draft), this.catalogModelForDraft(draft)),
       effortDisabled: this.effortDisabledFor(draft),
       fastDisabled: this.fastDisabledFor(draft),
@@ -292,9 +293,20 @@ export class ConfigUi {
     }
   }
 
+  private waitingOfflineMove(draft: ThreadConfigDraft) {
+    if (editScopeOf(draft) === "channel") return;
+    const waiting = this.ports.waitingOfflineMove?.({ platform: "discord", id: draft.threadId });
+    if (!waiting) return;
+    return {
+      offlineMoveNote: waiting.note,
+      repeatsOfflineMove: draft.overlay.location !== undefined && normalizeLocation(draft.overlay.location) === waiting.destination,
+    };
+  }
+
   private async refreshConfigEditorHub(draft: ThreadConfigDraft): Promise<void> {
     if (!draft.messageId) return;
     const panel = renderHub(draft, {
+      ...this.waitingOfflineMove(draft),
       modelHidden: this.ports.catalog.isHidden?.(this.catalogBindingForDraft(draft), this.catalogModelForDraft(draft)),
       effortDisabled: this.effortDisabledFor(draft),
       fastDisabled: this.fastDisabledFor(draft),
@@ -427,7 +439,7 @@ export class ConfigUi {
       draft = this.configEditor.get(draft.id) ?? draft;
     }
     if (action === "save") {
-      if (!isDirty(draft)) {
+      if (!isDirty(draft) && !this.waitingOfflineMove(draft)?.repeatsOfflineMove) {
         await evt.replyEphemeral("Nothing to save.");
         return;
       }

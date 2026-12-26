@@ -19,7 +19,7 @@ afterEach(async () => {
 /** An idle Codex thread on a model of its own, and a person who clicks Apply. */
 async function idleThread({ inheritsFolder = false } = {}) {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, models: ["new", "other"], otherAgent: true,
-    promptGate: true });
+    metaEffort: true, promptGate: true });
   cleanups.push(() => h.close());
   // The fixture agent finishes a turn only once its gate is open.
   await h.releasePrompt();
@@ -66,7 +66,8 @@ async function idleThread({ inheritsFolder = false } = {}) {
   const approveThenSay = async (change: Record<string, unknown>) => {
     const seen = (await h.requests()).length;
     expect(await orch.proposeConfig(record(), change)).toMatchObject({ ok: true });
-    const warned = card.panel.description.includes("This starts a new conversation.");
+    // A card that restarts nothing has no description.
+    const warned = card.panel.description?.includes("This starts a new conversation.") ?? false;
     await orch.actionCards.handleProposal({ customId: card.buttons[0].customId, messageId: "proposal-card",
       channel: { platform: "discord", id: THREAD }, userId: "fixture-user", userName: "Fixture", kind: "button",
       replyEphemeral: async () => {}, followUpEphemeral: async () => {}, deferUpdate: async () => {} });
@@ -118,7 +119,7 @@ it.each(["session", "threadPreset"])("a new folder (%s) starts a fresh conversat
 
 it("a change that keeps the conversation still loads it", async () => {
   const t = await idleThread();
-  const sent = await t.approveThenSay({ session: { role: "proof", mode: "agent" } });
+  const sent = await t.approveThenSay({ session: { role: "proof", effort: "high" } });
   expect(sent).toMatchObject({ warned: false, loaded: [SAVED_SESSION], opened: 0, prompted: [SAVED_SESSION] });
   expect(t.posted.join("\n")).not.toContain(said);
 }, 60_000);

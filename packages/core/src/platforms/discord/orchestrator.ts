@@ -1353,7 +1353,16 @@ export class Orchestrator {
         const immediate = restarts && (retryLocation !== undefined || this.router.isLeavingOfflineReply?.(saved, before.location.value));
         const offline = restarts && !immediate ? this.router.offlineWaitNote(saved) : undefined;
         const waits = restarts && !immediate && this.router.getRuntime(record.id)?.busy;
-        return { auditId: result.auditId, message: offline ? `✅ ${offline}` : waits ? changeWaits : result.message };
+        const mode = row.proposal.fields.find(field => field.label === "mode");
+        const message = mode ? (row.input.session?.mode?.trim() ? `Saved mode ${mode.after}.` : "Cleared the saved mode.")
+          : result.message;
+        return { auditId: result.auditId, message: offline ? `✅ ${offline}` : waits ? changeWaits : message };
+      },
+      applyMode: async row => {
+        const record = this.store.get(row.sessionId);
+        if (!record) return "The session is no longer available.";
+        const message = await this.getRuntimeTransition().applySavedMode(record, this.store.readConfig(record).mode);
+        return row.detail === changeWaits || row.detail?.startsWith("✅ ") ? `${message} ${row.detail}` : message;
       },
       afterApply: async row => {
         const { before, retryLocation } = prior.get(row.id)!;
@@ -1373,7 +1382,8 @@ export class Orchestrator {
           ? " The next message starts a fresh conversation." : "";
         // Approved before the running turn was re-attached: the card already reads as applied.
         const waiting = row.proposal.restartsSession && this.router.hasPendingRuntimeTransition(row.sessionId);
-        await this.adapter.sendMessage(row.channel, waiting ? changeWaits : `✅ ${row.detail}${fresh}`);
+        const marker = row.detail?.startsWith("Could not apply") ? "⚠️" : "✅";
+        await this.adapter.sendMessage(row.channel, waiting ? changeWaits : `${marker} ${row.detail}${fresh}`);
       },
     });
     this.store.turnAttempts.onSettled(id => {
@@ -15660,8 +15670,8 @@ export class Orchestrator {
       return;
     }
     const id = i.options.getString("id", true);
-    await this.getRuntimeTransition().setMode(record, id);
-    await replyToInteraction(i, { content: `Mode set to \`${id}\`.`, flags: MessageFlags.Ephemeral });
+    const message = await this.getRuntimeTransition().setMode(record, id);
+    await replyToInteraction(i, { content: message, flags: MessageFlags.Ephemeral });
   }
 
   private async cmdRole(i: ChatInputCommandInteraction): Promise<void> {

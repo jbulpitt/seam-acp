@@ -20,6 +20,7 @@ export interface ActionCardDependencies {
     response?: RequestPermissionResponse): Promise<OwnerState>;
   isAttemptOpen(id: string): boolean;
   apply(record: ProposalCardRecord, actor: { id: string; name: string }): { auditId: string; message: string };
+  applyMode?(record: ProposalCardRecord): Promise<string>;
   afterApply(record: ProposalCardRecord): Promise<void>;
 }
 
@@ -115,6 +116,10 @@ export class ActionCardManager {
       `Rejected by ${evt.userName}.`, Date.now(), action === "apply" ? record => this.deps.apply(record, { id: evt.userId, name: evt.userName }) : undefined);
     const current = decided ?? this.deps.store.getProposal(row.id)!;
     this.disarm(row.id);
+    if (decided?.status === "applied" && this.deps.applyMode && decided.proposal.fields.some(field => field.label === "mode")) {
+      current.detail = await this.deps.applyMode(decided);
+      this.deps.store.save(current);
+    }
     await this.edit(current);
     await evt.followUpEphemeral(decided ? current.detail! : `This proposal was already ${current.status}. ${current.detail ?? ""}`);
     if (decided?.status === "applied") await this.deps.afterApply(decided);
@@ -235,10 +240,17 @@ export class ActionCardManager {
     };
   }
   private proposalCard(row: ProposalCardRecord): ElicitationCardPost {
+    const description: string[] = [];
+    if (row.proposal.fields.some(field => field.label === "mode")) {
+      description.push("The mode applies immediately, including to a reply in progress.");
+    }
+    if (row.proposal.restartsSession) {
+      description.push("Applying this restarts the session so the change takes effect.");
+      if (row.proposal.startsNewConversation) description.push("This starts a new conversation.");
+    }
     return {
       panel: { color: 0x5865f2, title: `🧩 ${row.proposal.title}`,
-        description: row.proposal.restartsSession ? "Applying this restarts the session so the change takes effect."
-          + (row.proposal.startsNewConversation ? "\nThis starts a new conversation." : "") : undefined,
+        description: description.join("\n") || undefined,
         fields: [...row.proposal.fields.slice(0, 20).map(field => ({ name: field.label, value: `\`${field.before}\` → \`${field.after}\``.slice(0, 1024) })),
           ...(row.proposal.warnings.length ? [{ name: "⚠ Notes", value: row.proposal.warnings.join("\n").slice(0, 1024) }] : [])],
         footer: row.detail ?? `Nothing changes until you click Apply · expires at ${row.expiresUtc}.` },

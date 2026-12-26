@@ -1,5 +1,9 @@
 # Remote agent profiles
 
+> **Out of date:** nothing reads `REMOTE_COPILOT_PROFILES` any more, so the
+> setup below adds no agent. Each host now runs its own bridge; see
+> [deploying](agent-guides/deploying.md).
+
 > This document describes the legacy topology and initial bootstrap. For updates
 > to an existing PM2-managed bridge, use the dry-run-first
 > [remote bridge rollout runbook](./bridge-rollout.md). Do not update an active

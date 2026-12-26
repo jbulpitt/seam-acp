@@ -41,8 +41,8 @@ Copy `.env.example` to `.env` and fill it in.
 | `REPOS_ROOT` | yes | Root folder containing repos the agent can touch |
 | `ATTACH_ROOTS` | no | Comma-separated extra absolute directories the `/seam attach` command (and the agent-side fence-to-file shortcut) can read from. `REPOS_ROOT` is always allowed. |
 | `DATA_DIR` | no | Defaults to `./data` (sqlite lives here) |
-| `DEFAULT_AGENT` | no | `copilot` (default), `agy`, or `claude`. Plus any `copilot-<id>` / `agy-<id>` / `claude-<id>` registered via the `*_PROFILES` vars. |
-| `DEFAULT_MODEL` | no | Defaults to `gpt-6.1-sol` for **all** Copilot profiles (including extras from `COPILOT_PROFILES`). Select overrides from the host's live catalog. |
+| `DEFAULT_AGENT` | no | `claude` (default), or another agent id a connected bridge offers, such as `copilot` or `agy`. |
+| `DEFAULT_MODEL` | no | Defaults to `gpt-6.1-sol` for Copilot. Select overrides from the host's live catalog. |
 | `AGENT_LOCATION_DENY` | no | Comma-separated `agentId@location` pairs withheld from pickers and spawn. The profile stays registered. Empty = nobody is withheld. Example: `copilot@local`. |
 | `COPILOT_ENABLED` | no | Host entitlement. `false` removes Copilot only from the bridge reading this flag; the controller ignores it. Other bridges keep serving Copilot. Default `true`. |
 | `COPILOT_CMD` | no | Bridge environment: Copilot command, default `copilot` |
@@ -54,12 +54,12 @@ Copy `.env.example` to `.env` and fill it in.
 | `MODEL_VALUE_STD_CACHE_WRITE_TOKENS` | no | Cache-write token count for value comparisons. Default `0`. |
 | `MODEL_VALUE_STD_OUTPUT_TOKENS` | no | Output-token count for value comparisons. Default `2000`. |
 | `MODEL_VALUE_LONG_CONTEXT_THRESHOLD_TOKENS` | no | Total input threshold selecting explicit long-context pricing. Default `200000`. Missing required tier rates remain unranked. |
-| `COPILOT_PROFILES` | no | Register additional Copilot profiles, each with its own auth / config dir. Format: `id1:/abs/dir1,id2:/abs/dir2`. Each becomes an agent profile named `copilot-<id>` in `/seam config agent`. Lets one bot serve multiple GitHub accounts; see "Multiple Copilot accounts" below. |
+| `COPILOT_PROFILES` | no | Extra GitHub accounts to show usage for. Format: `id1:/abs/dir1,id2:/abs/dir2`. Does **not** add agents; see "Extra accounts" below. |
 | `AGY_ENABLED` / `AGY_CLI_PATH` | no | Enables native Seam `agy` with an exact managed CLI path, release pins, and explicit default model. Default `false`. |
 | `AGY_BIN` / `AGY_VERSION` / `AGY_SHA256` / `AGY_RUNTIME_ROOT` | with AGY, unless `AGY_PIN=unpinned` | Exact authenticated `agy` executable, coupled version/digest, and non-writable content-addressed root outside the auto-updater. See `docs/agy-native-runtime.md`. `AGY_PIN=unpinned` runs the ordinary `agy` on PATH with no digest check. Leaving these unset is not that mode. |
 | `CLAUDE_CLI_PATH` | no | If `claude-agent-acp` is not on `PATH` |
 | `CLAUDE_DEFAULT_MODEL` | no | Default Claude model — applied even when `DEFAULT_AGENT` is `copilot`. Default `claude-sonnet-4.5`. |
-| `CLAUDE_PROFILES` | no | Same shape as `COPILOT_PROFILES`. Each entry registers a `claude-<id>` profile pinned to its own `CLAUDE_CONFIG_DIR`. See "Multiple Claude accounts" below. |
+| `CLAUDE_PROFILES` | no | Same shape and effect as `COPILOT_PROFILES`, for Claude. |
 | `TURN_TIMEOUT_SECONDS` | no | Default 900 |
 | `SHUTDOWN_QUIESCE_TIMEOUT_MS` | no | Per-stage ceiling on the SIGTERM quiesce — how long each shutdown drain waits for in-flight work while the adapter and store are still open. Default 10000. The whole shutdown also draws from a fixed 20s budget, so larger values are capped by it. Work left outstanding is repaired at the next boot. |
 | `LOG_LEVEL` | no | `fatal` / `error` / `warn` / `info` / `debug` / `trace` |
@@ -257,30 +257,32 @@ The bot also auto-uploads two adjacent cases:
   are followed and the realpath is re-validated. Useful for "give me back
   that doc as an attachment" prompts.
 
-### Multiple Copilot accounts
-
-You can register more than one Copilot profile, each authenticated as a
-different GitHub account, by setting `COPILOT_PROFILES`:
+### Extra accounts (`COPILOT_PROFILES`, `CLAUDE_PROFILES`)
 
 ```sh
 COPILOT_PROFILES=work:/Users/me/.copilot-work,personal:/Users/me/.copilot-personal
+CLAUDE_PROFILES=work:/Users/me/.claude-work
 ```
 
-For each entry the bot spawns `copilot --acp --config-dir <dir>`. Copilot
-keeps **all** of its state per `--config-dir` — auth tokens, MCP config,
-session history — so the two profiles are fully isolated CLIs sharing
-one binary. They show up in `/seam config agent` as `copilot-work` and
-`copilot-personal` alongside the default `copilot` profile.
+These add **usage readings only**. Each entry gets a `copilot-<id>` or
+`claude-<id>` row in `/seam usage` and `agent_quota`, read from the sign-in
+files in that directory on the controller host.
 
-One-time setup per account on the host (or inside the container):
+They do not add agents. Each host's bridge decides which agents exist, and it
+does not read these variables: `copilot-work` is not offered in
+`/seam config agent`, and a bridge asked to start it refuses. Turns run as
+`copilot` or `claude` with the running host's own sign-in.
+
+Sign in to a directory with:
 
 ```sh
 COPILOT_HOME=/Users/me/.copilot-work copilot login
-COPILOT_HOME=/Users/me/.copilot-personal copilot login
+CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude /login
 ```
 
-Verify in a thread with `/seam info whoami` — the bot reads
-`<config-dir>/config.json` and reports the GitHub login.
+The Copilot row needs the token in that directory's `config.json`. Where a
+system credential store is available, `copilot login` keeps it there instead,
+and the row shows no quota.
 
 ### Antigravity account scope
 
@@ -292,32 +294,7 @@ label. Seam does not copy credentials between hosts or accept an account email
 as the scope. Multiple accounts on one host require separately isolated bridge
 services/HOMEs; automatic profile multiplexing is intentionally not provided.
 
-### Multiple Claude accounts
-
-Same pattern as Copilot, using `CLAUDE_PROFILES`:
-
-```sh
-CLAUDE_PROFILES=work:/Users/me/.claude-work,personal:/Users/me/.claude-personal
-```
-
-For each entry the bot spawns `claude-agent-acp` with
-`CLAUDE_CONFIG_DIR=<dir>` in the child env. Each dir holds its own
-auth and settings. Profiles show up in `/seam config agent` as `claude-work`
-and `claude-personal` alongside the default `claude` profile.
-
-One-time setup per account on the host:
-
-```sh
-CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude /login
-CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude /login
-```
-
-`/seam info whoami` is best-effort for Claude — it tries to read the email /
-account from `<config-dir>/.credentials.json` (and a couple of fallbacks).
-If that fails (file format changes upstream, etc.) the command still
-reports which profile id you're on.
-
-#### ⚠️ Claude model verification
+### ⚠️ Claude model verification
 
 Claude choices come from the selected host's operational catalog: direct
 Anthropic uses `/v1/models` when a catalog credential is configured, otherwise

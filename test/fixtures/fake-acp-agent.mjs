@@ -208,12 +208,23 @@ process.stdin.on("data", (chunk) => {
           } });
         } else finish();
       } else {
-        // A provider retry, shaped as codex-acp 2.7.0 reports it.
-        if (process.env.FAKE_AGENT_RETRY_WARNING) send({ method: "session/update", params: { sessionId: message.params.sessionId,
-          update: { sessionUpdate: "session_info_update", _meta: { jetbrains: { air: { version: 1, sessionFailure: {
-            id: "fixture:error", revision: 1, category: "service", severity: "warning", actions: [],
-            ...JSON.parse(process.env.FAKE_AGENT_RETRY_WARNING) } } } } } } });
-        update("working on it");
+        if (process.env.FAKE_AGENT_RETRY) {
+          // A provider retry as codex-acp reports it: silent until the retry gate opens.
+          const { warning, later, fail, gate } = JSON.parse(process.env.FAKE_AGENT_RETRY);
+          const failure = (fields) => ({ id: "fixture:error", revision: 1, category: "service", severity: "warning",
+            actions: [], ...fields });
+          const warn = (fields) => send({ method: "session/update", params: { sessionId: message.params.sessionId,
+            update: { sessionUpdate: "session_info_update", _meta: { jetbrains: { air: { version: 1, sessionFailure: failure(fields) } } } } } });
+          warn(warning);
+          const retry = setInterval(() => {
+            if (!fs.existsSync(gate)) return;
+            clearInterval(retry);
+            if (later) warn(later);
+            if (fail) send({ id: message.id, error: { code: -32603, message: fail, data: { sessionFailure:
+              failure({ category: "request", severity: "error", title: fail }) } } });
+            else update("working again");
+          }, 20);
+        } else update("working on it");
         if (process.env.FAKE_AGENT_PROMPT_GATE) {
           const timer = setInterval(() => {
             if (!fs.existsSync(process.env.FAKE_AGENT_PROMPT_GATE)) return;

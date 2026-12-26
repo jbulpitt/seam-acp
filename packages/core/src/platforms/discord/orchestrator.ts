@@ -4571,12 +4571,13 @@ export class Orchestrator {
         // after it goes quiet, back to Done. Display-only — no session state
         // touched. A tool title is not evidence of pending work.
         if (event.kind === "agent-text" || event.kind === "agent-thought" || event.kind === "tool-start") {
+          if (status.clearRetryNotice()) void refresh();
           noteResumedActivity();
         }
         switch (event.kind) {
           case "notice":
             if (event.severity === "warning") {
-              status.notice = formatAgentNotice(event);
+              status.setNotice(formatAgentNotice(event), event.retry);
               void refresh();
             } else if (event.severity === "error") {
               await this.adapter.sendMessage(channel, `❗ ${formatAgentNotice(event)}`);

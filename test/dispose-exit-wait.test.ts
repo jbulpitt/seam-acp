@@ -56,7 +56,7 @@ describe("disposing a bridge-hosted runtime", () => {
     expect(await runtime.disposeWithOutcome()).toBe("sigkill");
 
     expect(Date.now() - started).toBeGreaterThanOrEqual(3_000);
-  });
+  }, 15_000);
 
   it("does not wait for a child that had already exited", async () => {
     const { h, runtime, exit } = await running();

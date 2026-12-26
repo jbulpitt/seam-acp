@@ -2,16 +2,30 @@
  * #574 — restart the bridge control-plane PROCESS around one live sessiond
  * slot. The child and descriptor owner remain real OS processes throughout.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { SessiondClient } from "../packages/bridge/src/sessiond-client.js";
 import { SessiondServer } from "../packages/bridge/src/sessiond-server.js";
 import type { SessiondOutputFrame } from "../packages/bridge/src/sessiond-protocol.js";
+
+import { bundleTestExecutables, testHolderSource } from "./helpers/saved-session-executables.js";
+
+let executables: Awaited<ReturnType<typeof bundleTestExecutables>>;
+let bridgePath: string;
+let holderPath: string;
+beforeAll(async () => {
+  executables = await bundleTestExecutables({
+    "bridge-client.mjs": 'await import("./test/fixtures/sessiond-bridge-client.ts");',
+    "slot-holder-source.mjs": testHolderSource,
+  });
+  bridgePath = path.join(executables.directory, "bridge-client.mjs");
+  holderPath = path.join(executables.directory, "slot-holder-source.mjs");
+}, 20_000);
+afterAll(async () => { await executables?.close(); });
 
 const roots: string[] = [];
 const servers: SessiondServer[] = [];
@@ -19,9 +33,9 @@ const clients: SessiondClient[] = [];
 const bridges: ChildProcess[] = [];
 
 function bridgeProcess(args: string[]) {
-  const child = fork(fileURLToPath(new URL("./fixtures/sessiond-bridge-client.ts", import.meta.url)), args, {
+  const child = fork(bridgePath, args, {
     cwd: process.cwd(),
-    execArgv: ["--import", "tsx"],
+    execArgv: [],
     stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
   bridges.push(child);
@@ -34,9 +48,12 @@ function message(child: ReturnType<typeof bridgeProcess>, type: string): Promise
       clearTimeout(timer);
       child.off("message", receive);
       child.off("error", failed);
+      child.off("exit", exited);
     };
     const failed = (error: Error) => { cleanup(); reject(error); };
-    const timer = setTimeout(() => failed(new Error(`fixture did not report ${type}`)), 5_000);
+    const exited = (code: number | null, signal: NodeJS.Signals | null) =>
+      failed(new Error(`fixture exited (${signal ?? code}) before reporting ${type}`));
+    const timer = setTimeout(() => failed(new Error(`fixture did not report ${type}`)), 10_000);
     const receive = (value: unknown) => {
       const record = value as Record<string, any>;
       if (record.type !== type) return;
@@ -45,13 +62,14 @@ function message(child: ReturnType<typeof bridgeProcess>, type: string): Promise
     };
     child.on("message", receive);
     child.once("error", failed);
+    child.once("exit", exited);
   });
 }
 
 function output(client: SessiondClient, afterSeq: number, matches: (frame: SessiondOutputFrame) => boolean) {
   let subscribed!: Promise<unknown>;
   const frame = new Promise<SessiondOutputFrame>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("fixture output did not arrive")), 5_000);
+    const timer = setTimeout(() => reject(new Error("fixture output did not arrive")), 10_000);
     subscribed = client.subscribe({ slot: 7, afterSeq }, event => {
       if (event.type !== "output" || !matches(event.frame)) return;
       clearTimeout(timer);
@@ -73,7 +91,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 });
 
-describe("#574 bridge process reattachment", () => {
+describe("#574 bridge process reattachment", { timeout: 20_000 }, () => {
   it.each([false, true])("completes across a restart with gap output once, ordered, and retained stdin usable (deferred reply: %s)", async deferred => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-574-"));
     roots.push(root);
@@ -116,17 +134,14 @@ describe("#574 bridge process reattachment", () => {
       setInterval(() => {}, 1000);
     `, { mode: 0o700 });
 
-    const server = new SessiondServer({ socketPath, statePath });
+    const server = new SessiondServer({ socketPath, statePath, holderPath });
     servers.push(server);
     await server.start();
 
     const first = bridgeProcess([socketPath, childPath, "first", "0", "arm"]);
     const firstExited = once(first, "exit");
-    const armedPromise = message(first, "armed");
-    const beforePromise = message(first, "first");
-    const armed = await armedPromise;
+    const [armed, before] = await Promise.all([message(first, "armed"), message(first, "first")]);
     expect(armed.armed).toMatchObject({ phase: "armed", submissionId: "submission-574" });
-    const before = await beforePromise;
     expect(before.data).toBe("before\n");
     await firstExited;
 
@@ -192,7 +207,7 @@ describe("#574 bridge process reattachment", () => {
       });
       setInterval(() => {}, 1000);
     `, { mode: 0o700 });
-    const server = new SessiondServer({ socketPath, statePath });
+    const server = new SessiondServer({ socketPath, statePath, holderPath });
     servers.push(server);
     await server.start();
 

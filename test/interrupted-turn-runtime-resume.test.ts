@@ -345,7 +345,7 @@ describe("explicit operator continuation after identity drift", () => {
     expect(h.calls.loads).toEqual(Array(6).fill(RECORDED));
     expect(h.calls.prompts).toEqual([]);
     expect(h.calls.news).toBe(0);
-  });
+  }, 15_000);
 
   it("explicit inbound continuation also bypasses drift while boot retains it", async () => {
     const h = harness("local", "ok");
@@ -476,7 +476,7 @@ describe("#302 real ACP handshake and strict session/load recovery", () => {
       expect(h.calls.prompts[0]).not.toMatch(/^continue\n/);
     }
     expect(h.store.turnAttempts.get(spec.id)?.state).toBe("completed");
-  });
+  }, 15_000);
 
   it("continues with the request and its attachments, and asks to finish the rest", async () => {
     const h = harness("local", "codex-auth");

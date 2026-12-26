@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, rmSync } from "node:fs";
-import { afterAll, afterEach, beforeEach, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, inject, vi } from "vitest";
 import { createTestHolderScope } from "./helpers/test-slot-holders.mjs";
 
 // Production imports must not read the operator's .env in non-live tests.
@@ -26,9 +26,14 @@ process.env.VITEST = "true";
 process.env.NODE_ENV = "test";
 process.env.PATH = [path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
 process.env.TZ = "UTC";
-const home = mkdtempSync(path.join(os.tmpdir(), "seam-test-home-"));
+const directory = mkdtempSync(path.join(inject("temporaryFiles"), "t-"));
+process.env.TMPDIR = directory;
+process.env.TMP = directory;
+process.env.TEMP = directory;
+const home = path.join(directory, "home");
+mkdirSync(home);
 process.env.HOME = home;
-afterAll(() => rmSync(home, { recursive: true, force: true }));
+afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
 let holderScope: Awaited<ReturnType<typeof createTestHolderScope>> | undefined;
 beforeEach(async () => {

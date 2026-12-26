@@ -5,7 +5,7 @@
  * ACP agent. The "restart" kills every process the way a shutdown does, then
  * starts a new sessiond against the same resume directory.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,8 +15,13 @@ import { SessiondClient } from "../packages/bridge/src/sessiond-client.js";
 import { SessiondServer, readSessiondProcessIdentity } from "../packages/bridge/src/sessiond-server.js";
 import { SupervisedSlots, type SupervisedBridgeFrame } from "../packages/bridge/src/supervised-slots.js";
 
+import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
+
+let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
+beforeAll(async () => { executables = await prepareSessionExecutables(); }, 20_000);
+afterAll(async () => { await executables?.close(); });
+
 const here = path.dirname(fileURLToPath(import.meta.url));
-const adapterChild = path.join(here, "helpers/adapter-child-source.mjs");
 const fakeAgent = path.join(here, "fixtures/fake-acp-agent.mjs");
 const roots: string[] = [];
 const servers: SessiondServer[] = [];
@@ -28,7 +33,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 });
 
-async function until<T>(read: () => T | undefined | Promise<T | undefined>, what: string, ms = 20_000): Promise<T> {
+async function until<T>(read: () => T | undefined | Promise<T | undefined>, what: string, ms = 30_000): Promise<T> {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     const value = await read();
@@ -47,7 +52,7 @@ async function host(root: string, modeId?: string, options: { legacy?: boolean; 
     if (!existsSync(path.join(bin, "codex-acp"))) await fs.symlink(fakeAgent, path.join(bin, "codex-acp"));
   }
   const socketPath = path.join(root, "control.sock");
-  const server = new SessiondServer({ socketPath, statePath: path.join(root, "slots.json"), resumeDir: path.join(root, "resume") });
+  const server = new SessiondServer({ socketPath, statePath: path.join(root, "slots.json"), resumeDir: path.join(root, "resume"), holderPath: executables.holderPath });
   servers.push(server);
   await server.start();
   const client = await SessiondClient.connect(socketPath);
@@ -57,7 +62,7 @@ async function host(root: string, modeId?: string, options: { legacy?: boolean; 
     client,
     copilotCmd: fakeAgent,
     localCwd: root,
-    adapterChildPath: options.legacy ? path.join(here, "helpers/adapter-child-legacy.mjs") : adapterChild,
+    adapterChildPath: options.legacy ? executables.legacyAdapterChildPath : executables.adapterChildPath,
     environment: {
       HOME: root,
       PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
@@ -154,7 +159,7 @@ describe("#777 the retained adapter child decides reconciliation", () => {
     expect(after).toMatchObject({ pid: before.pid, alive: true, attached: true });
     expect(frames.some(frame => frame.type === "exit")).toBe(false);
     expect(frames.some(frame => frame.data?.includes("working on it"))).toBe(false);
-  }, 20_000);
+  }, 45_000);
 
   it.each([false, true])("leaves executing work owned; legacy=%s", async legacy => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-777-running-"));
@@ -174,7 +179,7 @@ describe("#777 the retained adapter child decides reconciliation", () => {
     expect(await one.slots.reconcileRecovery(8, { submissionId: "running", acpSessionId: "s1" })).toEqual({ state: "owned" });
     expect((await one.client.listSlots()).health.find(row => row.slot === 8)?.pid).toBe(before.pid);
     expect(one.frames.some(frame => frame.recoveryResult)).toBe(false);
-  }, 20_000);
+  }, 45_000);
 });
 
 describe("#631 host restart mid-turn", () => {

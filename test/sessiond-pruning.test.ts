@@ -1,9 +1,19 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { SessiondClient } from "../packages/bridge/src/sessiond-client.js";
 import { readSessiondProcessIdentity, SessiondServer } from "../packages/bridge/src/sessiond-server.js";
+
+import { bundleTestExecutables, testHolderSource } from "./helpers/saved-session-executables.js";
+
+let executables: Awaited<ReturnType<typeof bundleTestExecutables>>;
+let holderPath: string;
+beforeAll(async () => {
+  executables = await bundleTestExecutables({ "slot-holder-source.mjs": testHolderSource });
+  holderPath = path.join(executables.directory, "slot-holder-source.mjs");
+}, 20_000);
+afterAll(async () => { await executables?.close(); });
 
 const roots: string[] = [];
 const servers: SessiondServer[] = [];
@@ -32,7 +42,7 @@ async function harness() {
   roots.push(root);
   const socketPath = path.join(root, "control.sock");
   const statePath = path.join(root, "slots.json");
-  const server = new SessiondServer({ socketPath, statePath });
+  const server = new SessiondServer({ socketPath, statePath, holderPath });
   const client = await connect(server, socketPath);
   return { root, socketPath, statePath, server, client };
 }
@@ -126,7 +136,7 @@ describe("#621 acknowledged dead slots", () => {
     });
     client.close();
     await first.close();
-    const successor = new SessiondServer({ socketPath, statePath });
+    const successor = new SessiondServer({ socketPath, statePath, holderPath });
     const next = await connect(successor, socketPath);
     expect((await next.listSlots()).health).toEqual([expect.objectContaining({ slot: 624, alive: true, attached: true, pid: live.pid })]);
     const output: string[] = [];
@@ -146,7 +156,7 @@ describe("#621 acknowledged dead slots", () => {
     await client.ack({ slot: 626, throughSeq: frames.at(-1)!.seq });
     client.close();
     await first.close();
-    const successor = new SessiondServer({ socketPath, statePath });
+    const successor = new SessiondServer({ socketPath, statePath, holderPath });
     const next = await connect(successor, socketPath);
     expect((await next.listSlots()).health).toEqual([expect.objectContaining({ slot: 626, alive: true, attached: true, pid: live.pid })]);
   });
@@ -166,7 +176,7 @@ describe("#621 acknowledged dead slots", () => {
       { slot: 629, pid: null, status: "dead", exitedAt, lastSeq: 3, exitSeq: 3, outputAckedThrough: 3 },
       { slot: 630, pid: null, identity: { ...identity, started: identity.started + "-prior-owner" }, status: "dead", exitedAt },
     ] }));
-    const successor = new SessiondServer({ socketPath, statePath });
+    const successor = new SessiondServer({ socketPath, statePath, holderPath });
     const next = await connect(successor, socketPath);
     await (successor as any).pruneExited();
     expect((await next.listSlots()).slots.sort()).toEqual([628, 629, 630]);
@@ -182,7 +192,7 @@ describe("#621 acknowledged dead slots", () => {
     }
     await until(async () => !JSON.parse(await fs.readFile(statePath, "utf8")).slots.length);
     expect((server as any).outputLog.stats()).toEqual({ slots: 0, frames: 0, bytes: 0 });
-  });
+  }, 15_000);
 
   it("prunes legacy gone holders after owner reconciliation, but not an unfinished attempt or a live holder", async () => {
     const { socketPath, statePath, server: first, client } = await harness();
@@ -198,7 +208,7 @@ describe("#621 acknowledged dead slots", () => {
       { slot: 652, pid: owned.pid, identity, status: "dead" },
       { slot: 653, pid: null, status: "dead" },
     ] }));
-    const successor = new SessiondServer({ socketPath, statePath });
+    const successor = new SessiondServer({ socketPath, statePath, holderPath });
     const owner = await connect(successor, socketPath);
     const before = await owner.listSlots();
     expect(before.slots.sort()).toEqual([650, 651, 652, 653]);

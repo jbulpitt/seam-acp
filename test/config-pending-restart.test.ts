@@ -163,6 +163,38 @@ it.each(changes.flatMap(change => [true, false].map(busyAtAttach => ({ change, b
   }, 35_000);
 
 
+it("cold controller sends the saved effort to a running agent that has another", async () => {
+  const h = await savedSessionHost({ ...executables, threadRef: "111111111111111111" });
+  const profile = { id: "codex", defaultModel: "old", staticModels: [{ modelId: "old", name: "old" }],
+    effort: { mechanism: "configOption", configId: "effort", levels: ["low", "high"] },
+    spawn() { throw new Error("only the owned bridge fixture may spawn"); },
+  } as unknown as AgentAdapter;
+  const catalog = fixtureModelCatalog([profile]);
+  const threadPresets = new Map<string, ThreadPreset>([[h.record.channelRef, { location: "fixture" }]]);
+  const makeRouter = () => new SessionRouter({ store: h.store, logger, profiles: [profile], modelCatalog: catalog,
+    defaultAgentId: "codex", defaultModel: "old", defaultCwd: h.root, threadPresets,
+    seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,
+      bindSessionLocation: () => {}, muxForLocation: () => h.mux } });
+  const previous = makeRouter();
+  const cold = makeRouter();
+  try {
+    h.store.upsert({ ...h.record, configJson: JSON.stringify({ model: "old", reasoningEffort: "low" }) });
+    const old = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
+    // Saved low, running high: what a change back to low leaves when it never arrives.
+    await old.setConfigOption("effort", "high");
+    const before = (await h.requests()).length;
+    h.reconnectController(true);
+    const next = await cold.getOrStartRuntime(h.store.get(h.record.id)!);
+    expect(await next.prompt("continue with the next message")).toMatchObject({ stopReason: "end_turn" });
+    const sent = (await h.requests()).slice(before).filter(row => ["session/set_config_option", "session/prompt"].includes(row.method));
+    expect(sent.map(row => row.params.value ?? row.method)).toEqual(["low", "session/prompt"]);
+  } finally {
+    await cold.disposeAll();
+    await previous.disposeAll();
+    await h.close();
+  }
+}, 35_000);
+
 it.each(["unchanged-default", "wrong-slot", "wrong-submission", "wrong-session"] as const)(
   "cold controller queues nothing for %s identity", async mismatch => {
     const h = await savedSessionHost({ ...executables, promptGate: true });

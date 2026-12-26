@@ -39,7 +39,7 @@ function fixture(mode: "valid" | "unparseable" | "failure") {
       await feed({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "synthetic probe event" } });
       if (mode === "failure") throw new RequestError(-32602, "Synthetic context failure", { agentId: "copilot", errorKind: "invalid_request" });
     } else {
-      await feed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Reply: ${text}` } });
+      await feed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Reply: ${text}` }, messageId: "reply" });
     }
     return { stopReason: "end_turn" };
   });
@@ -90,15 +90,15 @@ describe("Copilot post-turn context probe receipt ownership", () => {
     expect(refresh).toHaveBeenCalledTimes(mode === "valid" ? 1 : 0);
     expect(h.events.filter(event => event.kind === "agent-thought")).toHaveLength(1);
     expect(h.events.filter(event => event.kind === "agent-text")).toEqual([
-      { kind: "agent-text", text: "Reply: ordinary-before" },
+      { kind: "agent-text", text: "Reply: ordinary-before", messageId: "reply" },
     ]);
     // Verify restoration before rebinding the next ordinary turn.
     await h.feed({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "restored event" } });
     expect(h.events.filter(event => event.kind === "agent-thought")).toHaveLength(2);
-    await h.feed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Restored ordinary text" } });
+    await h.feed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Restored ordinary text" }, messageId: "reply" });
     expect(h.events.filter(event => event.kind === "agent-text")).toEqual([
-      { kind: "agent-text", text: "Reply: ordinary-before" },
-      { kind: "agent-text", text: "Restored ordinary text" },
+      { kind: "agent-text", text: "Reply: ordinary-before", messageId: "reply" },
+      { kind: "agent-text", text: "Restored ordinary text", messageId: "reply" },
     ]);
     const after = h.primary("primary-after");
     const afterEvidence = newSubmissionEvidence("fixture-acp");
@@ -108,9 +108,9 @@ describe("Copilot post-turn context probe receipt ownership", () => {
       { id: afterEvidence.id, adapterId: "copilot", outcome: "completed" },
     ]);
     expect(h.events.filter(event => event.kind === "agent-text")).toEqual([
-      { kind: "agent-text", text: "Reply: ordinary-before" },
-      { kind: "agent-text", text: "Restored ordinary text" },
-      { kind: "agent-text", text: "Reply: ordinary-after" },
+      { kind: "agent-text", text: "Reply: ordinary-before", messageId: "reply" },
+      { kind: "agent-text", text: "Restored ordinary text", messageId: "reply" },
+      { kind: "agent-text", text: "Reply: ordinary-after", messageId: "reply" },
     ]);
     // Exercise the real receipt-captured callback after the probe wrapper is restored away.
     await (h.runtime as any).publishSubmission(probe);

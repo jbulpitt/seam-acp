@@ -93,8 +93,44 @@ export function codexReplyFailure(text: string): Error | undefined {
     code: record(response.error)?.code } });
 }
 
+/** Holds back reply text that is really a failure, until the turn's result says which it was. */
+export interface ReplyGate {
+  push(text: string, messageId?: unknown): string;
+  failure(): Error | undefined;
+  flush(): string;
+}
+
+/** Copilot writes its own `Info:` and `Error:` lines into the reply, without the `messageId` every
+ *  chunk of a model's reply carries. */
+export function isCopilotCliLine(value: unknown): boolean {
+  const update = record(value);
+  return update?.sessionUpdate === "agent_message_chunk" && !update.messageId;
+}
+
+/** A Copilot `Error:` line that no reply follows is how the turn failed. */
+export class CopilotReplyGate implements ReplyGate {
+  private held = "";
+
+  push(text: string, messageId?: unknown): string {
+    if (messageId) return this.flush() + text;
+    if (!text.startsWith("Error: ")) return text;
+    this.held += (this.held ? "\n" : "") + text;
+    return "";
+  }
+
+  failure(): Error | undefined {
+    if (!this.held) return undefined;
+    const status = /(?:^Error: |Last error: |\(HTTP )(\d{3})\b/.exec(this.held)?.[1];
+    return Object.assign(new Error(this.held), {
+      data: { copilotCliError: true, ...(status ? { status: Number(status) } : {}) },
+    });
+  }
+
+  flush(): string { const text = this.held; this.held = ""; return text; }
+}
+
 /** Hold only a leading legacy error candidate; ordinary replies still stream. */
-export class CodexReplyGate {
+export class CodexReplyGate implements ReplyGate {
   private held = "";
   private streaming = false;
 

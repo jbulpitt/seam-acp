@@ -2,6 +2,7 @@
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import type { ConfigMutationInput } from "../packages/core/src/core/config-mutation.js";
 import { savedSessionHost } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
@@ -16,8 +17,10 @@ const cleanups: Array<() => unknown> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 
 /** `held`: the first reply runs until `release`. */
-async function claudeThread({ held = false, fresh = false } = {}) {
-  const h = await savedSessionHost({ ...executables, threadRef: THREAD, agentId: "claude",
+async function claudeThread({ held = false, fresh = false, agentId = "claude" }: {
+  held?: boolean; fresh?: boolean; agentId?: "claude" | "codex";
+} = {}) {
+  const h = await savedSessionHost({ ...executables, threadRef: THREAD, agentId, strictModes: true, otherAgent: true,
     ...(held ? { promptGate: true } : { promptChunks: [{ text: "done", messageId: "reply" }] }) });
   cleanups.push(() => h.close());
   cleanups.push(() => h.releasePrompt());
@@ -45,7 +48,7 @@ async function claudeThread({ held = false, fresh = false } = {}) {
     }, { CHANNEL_PRESETS_FILE: presets, SEAM_CONFIG_MUTATION_TIER_C_ENABLED: true, SEAM_TURN_RESUME_ENABLED: true }) as any;
     controller.config.threadPresets = (own as any).threadPresets;
     controller.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
-      connectedIds: () => new Set(["fixture"]), slotHealthFor: () => [], markSessionBridge: () => {},
+      connectedIds: () => new Set(["fixture", "other"]), slotHealthFor: () => [], markSessionBridge: () => {},
       get: () => ({ host: { workspaceRoot: h.root } }) });
     await controller.loadPlugins();
     cleanups.push(async () => { controller.actionCards.detach(); await own.disposeAll(); });
@@ -83,8 +86,8 @@ async function claudeThread({ held = false, fresh = false } = {}) {
     h.store.upsert({ ...record(), configJson: JSON.stringify({ ...config(), mode, permissionPolicy, modeCarried: undefined }) });
   };
   const loadInAuto = () => writeFileSync(path.join(h.root, "requests.jsonl.mode"), "auto");
-  const approve = async (mode: string | null) => {
-    expect(await orch.proposeConfig(record(), { session: { mode } })).toMatchObject({ ok: true });
+  const confirm = async (input: ConfigMutationInput) => {
+    expect(await orch.proposeConfig(record(), input)).toMatchObject({ ok: true });
     const shown = card.panel;
     const confirmations: string[] = [];
     await orch.actionCards.handleProposal({ customId: card.buttons[0].customId, messageId: "card", channel,
@@ -92,13 +95,19 @@ async function claudeThread({ held = false, fresh = false } = {}) {
       followUpEphemeral: async (text: string) => { confirmations.push(text); }, deferUpdate: async () => {} });
     return { shown, footer: edited?.panel.footer, confirmations };
   };
+  const approve = (mode: string | null, agent?: string) => confirm({ session: { mode, ...(agent ? { agent } : {}) } });
   /** What the agent processes were sent, in order: session starts, modes and prompts. */
   const sent = async (): Promise<string[]> => (await h.requests().catch(() => [] as any[])).flatMap((row: any) =>
     row.method === "session/set_mode" ? [`mode ${row.params.modeId}`]
       : ["session/new", "session/load", "session/prompt"].includes(row.method) ? [row.method.slice(8)] : []);
   const stopAgent = () => router.invalidate(h.record.id);
   const seamMode = (mode: string) => orch.getRuntimeTransition().setMode(record(), mode);
-  return { say, approve, sent, stopAgent, seamMode, startHeld, restartController, release,
+  const switchAgent = async (agent: string) => {
+    expect(await orch.getRuntimeTransition().configure(record(), record(), { agent })).toMatchObject({ ok: true });
+  };
+  const reset = () => orch.resetChannel(channel);
+  const rejectMode = (mode: string) => writeFileSync(path.join(h.root, "requests.jsonl.mode.reject"), mode);
+  return { say, approve, confirm, rejectMode, sent, stopAgent, seamMode, startHeld, restartController, release, switchAgent, reset,
     config, saveLegacyMode, loadInAuto, posted };
 }
 
@@ -277,4 +286,76 @@ it("allows a card to request plan again after the agent leaves plan", async () =
   await t.approve("plan");
   await t.say();
   expect(await t.sent()).toEqual(["load", "mode plan", "prompt", "mode plan", "prompt"]);
+}, 60_000);
+
+it("drops Claude's mode on a switch to Codex and stays clear after reset, restart and switching back", async () => {
+  const t = await claudeThread();
+  await t.approve("bypassPermissions");
+  await t.say();
+  const start = (await t.sent()).length;
+  await t.switchAgent("codex");
+  expect.soft(t.config().mode).toBeUndefined();
+  expect.soft(t.config().modeCarried).toBeUndefined();
+  await t.say();
+  await t.reset();
+  await t.say();
+  await t.stopAgent();
+  await t.say();
+  await t.switchAgent("claude");
+  await t.say();
+  expect.soft((await t.sent()).slice(start).filter(row => row.startsWith("mode "))).toEqual([]);
+  expect.soft(t.posted.filter(line => line.includes("Could not apply mode bypassPermissions"))).toEqual([]);
+}, 60_000);
+
+it("ignores a legacy Codex record carrying Claude bypassPermissions across reset and restart", async () => {
+  const t = await claudeThread({ agentId: "codex" });
+  t.saveLegacyMode("bypassPermissions");
+  await t.say();
+  expect(await t.sent()).toEqual(["load", "prompt"]);
+  await t.reset();
+  await t.say();
+  await t.stopAgent();
+  await t.say();
+  expect.soft(await t.sent()).toEqual(["load", "prompt", "new", "prompt", "load", "prompt"]);
+  expect.soft(t.posted.filter(line => line.includes("Could not apply mode bypassPermissions"))).toEqual([]);
+}, 60_000);
+
+it("sends a mode picked with a switch only to the new agent", async () => {
+  const t = await claudeThread({ agentId: "codex" });
+  await t.say();
+  await t.approve("plan", "claude");
+  await t.say();
+  expect(t.config().mode).toBe("plan");
+  expect(await t.sent()).toEqual(["load", "prompt", "new", "mode plan", "prompt"]);
+}, 60_000);
+
+it("keeps a saved mode when moving the same agent to another host", async () => {
+  const t = await claudeThread();
+  await t.approve("bypassPermissions");
+  await t.say();
+  await t.switchAgent("claude@other");
+  await t.say();
+  expect(t.config().mode).toBe("bypassPermissions");
+  expect(await t.sent()).toEqual(["load", "mode bypassPermissions", "prompt", "new", "mode bypassPermissions", "prompt"]);
+}, 60_000);
+
+it.each(["session", "threadPreset"] as const)("drops the old mode when a %s card switches agents", async tier => {
+  const t = await claudeThread();
+  await t.approve("bypassPermissions");
+  await t.say();
+  await t.confirm({ [tier]: { agent: "codex" } });
+  expect(t.config().mode).toBeUndefined();
+  expect(t.config().modeCarried).toBeUndefined();
+  await t.say();
+  expect(await t.sent()).toEqual(["load", "mode bypassPermissions", "prompt", "new", "prompt"]);
+}, 60_000);
+
+it("reports when Claude refuses an advertised mode and continues the reply", async () => {
+  const t = await claudeThread();
+  t.rejectMode("bypassPermissions");
+  await t.approve("bypassPermissions");
+  await t.say();
+  await t.say();
+  expect(await t.sent()).toEqual(["load", "mode bypassPermissions", "prompt", "prompt"]);
+  expect(t.posted.filter(line => line.includes("fixture refused bypassPermissions"))).toHaveLength(1);
 }, 60_000);

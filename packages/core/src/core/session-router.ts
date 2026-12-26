@@ -2177,6 +2177,13 @@ export class SessionRouter {
     const { agentId, location, profile, effortDescriptor, mcpServers } = plan;
     this.forgetEffortRefusal(record);
     const betweenTurns = this.betweenTurnsOutput?.(record);
+    const modeRecord = () => {
+      const live = this.store.get(record.id);
+      if (!live) return;
+      const selected = resolveChannelPreset({ channelPresets: this.channelPresets, threadPresets: this.threadPresets },
+        live.parentRef ?? undefined, live.channelRef).agent?.value ?? live.agentId;
+      return selected === agentId ? live : undefined;
+    };
     const runtime = new AgentRuntime({
       profile,
       ...(betweenTurns ? { betweenTurns } : {}),
@@ -2210,7 +2217,10 @@ export class SessionRouter {
           observedAt: observation?.observedAt, runtimeVersion: observation?.runtimeVersion } : undefined;
       },
       ...this.clientOptions(record),
-      chosenMode: () => this.store.readConfig(this.store.get(record.id) ?? record).mode,
+      chosenMode: () => {
+        const selected = modeRecord();
+        return selected && this.store.readConfig(selected).mode;
+      },
       refusals: {
         model: () => this.describeConfig(this.store.get(record.id) ?? record).model.value,
         get: () => this.store.readConfig(this.store.get(record.id) ?? record).effortRefusalTold,
@@ -2222,9 +2232,12 @@ export class SessionRouter {
         },
       },
       carriedMode: {
-        get: () => this.store.readConfig(this.store.get(record.id) ?? record).modeCarried,
+        get: () => {
+          const selected = modeRecord();
+          return selected && this.store.readConfig(selected).modeCarried;
+        },
         set: modeCarried => {
-          const live = this.store.get(record.id);
+          const live = modeRecord();
           if (!live) return;
           const cfg = this.store.readConfig(live);
           if (JSON.stringify(cfg.modeCarried) === JSON.stringify(modeCarried)) return;

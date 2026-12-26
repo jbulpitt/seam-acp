@@ -43,6 +43,7 @@ import { legacyAttachmentQuarantine } from "./scheduled-prompts/quarantine.js";
 import { FAST_MODE_COST_WARNING, FAST_MODE_RESET_NOTICE } from "./fast-mode.js";
 import type { ScheduledPrompt } from "./scheduled-prompts/types.js";
 import {
+  clearSavedMode,
   parseSimpleCardGif,
   parseStatusCardStyle,
   type ConfigAuditEntry,
@@ -1100,6 +1101,9 @@ export class ConfigMutationService {
 
     const cfg = this.deps.store.readConfig(record);
     const nextCfg: SessionConfigState = { ...cfg };
+    if (nextAgentId !== record.agentId && this.deps.describeConfig({ ...record, agentId: nextAgentId }).agent.value !== before.agent.value) {
+      clearSavedMode(nextCfg);
+    }
     // Another agent's model and level don't carry over, as with `/seam agent`.
     const leavingAgent = nextAgentId !== record.agentId && nextAgentId !== before.agent.value;
     if (leavingAgent) {
@@ -1253,16 +1257,16 @@ export class ConfigMutationService {
       const policy = changes.permission ?? before.permission.value;
       const beforeMode = cfg.mode ?? "(none)";
       if (changes.mode === null || changes.mode === "") {
-        delete nextCfg.mode;
-        if (cfg.mode !== undefined) {
+        if (nextCfg.mode !== undefined) {
           fields.push({ label: "mode", before: beforeMode, after: "(none)" });
           nextCfg.modeCarried = { sessionId: record.acpSessionId, modeId: "" };
+          delete nextCfg.mode;
         }
       } else {
         const m = changes.mode.trim();
         if (!m) return { ok: false, error: "`mode` must be a non-empty string." };
-        nextCfg.mode = m;
-        if (m !== cfg.mode || m === "plan") {
+        if (m !== nextCfg.mode || m === "plan") {
+          nextCfg.mode = m;
           nextCfg.modeCarried = { sessionId: record.acpSessionId, modeId: "" };
           fields.push({ label: "mode", before: beforeMode, after: m });
           if ((m === "acceptEdits" || m === "bypassPermissions") && policy !== "always") {

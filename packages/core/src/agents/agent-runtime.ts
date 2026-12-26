@@ -418,7 +418,8 @@ function bridgeCloseCode(error: unknown): number | undefined {
 export const slashCommandName = (text: string): string | undefined => /^\/(\S+)/.exec(text)?.[1];
 
 /** Claude Code's permission modes, as the ACP wrapper names them. */
-const CLAUDE_MODES: ReadonlySet<string> = new Set(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]);
+const CLAUDE_ONLY_MODES: ReadonlySet<string> = new Set(["acceptEdits", "dontAsk", "bypassPermissions"]);
+const CLAUDE_MODES: ReadonlySet<string> = new Set(["default", "plan", "auto", ...CLAUDE_ONLY_MODES]);
 
 /** What a re-attached agent should be running; an absent field is left alone. */
 export interface SavedSettings {
@@ -2301,6 +2302,8 @@ export class AgentRuntime {
     };
   }
 
+  get agentId(): string { return this.profile.id; }
+
   applyPermissionMode(approved?: { mode: string | undefined }): Promise<string | undefined> {
     return this.modeWrites.run(() => this.applyMode(approved));
   }
@@ -2364,10 +2367,14 @@ export class AgentRuntime {
 
   private unsentPick(): string | undefined {
     if (!this.carriedMode) return undefined;
-    const last = [this.sentMode, this.carriedMode.get()].find(mode => mode && mode.sessionId === this.sessionId);
+    const saved = this.carriedMode.get();
+    const chosen = this.chosenMode?.();
+    // Old rows have no owner. These Claude IDs are distinct from the shared ACP IDs.
+    if (chosen && (!saved || saved.legacy) && this.profile.harness !== "claude" && CLAUDE_ONLY_MODES.has(chosen)) return;
+    const last = [this.sentMode, saved].find(mode => mode && mode.sessionId === this.sessionId);
     const held = last?.modeId;
     const cleared = this.profile.harness === "claude" && held !== undefined && held !== "default";
-    const pick = this.chosenMode?.() || (cleared ? "default" : undefined);
+    const pick = chosen || (cleared ? "default" : undefined);
     return pick === held || pick === this.rejectedMode ? undefined : pick;
   }
 

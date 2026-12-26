@@ -11,7 +11,7 @@ import type { ThreadSessionControlDeps } from "./runtime-transition.js";
 import { RuntimeTransition, normalizeStoredEffort, type RuntimeSettingsDeps } from "./runtime-transition.js";
 import { type ConfigMutationService, type ConfigMutationInput, type ConfigProposal, type MutationActor, type ConfigMutationTier, type ProposedField, type ChannelPresetChanges, type ThreadPresetChanges, REMOVED_TOOL_LIST_FIELDS, toolListRemoved } from "./config-mutation.js";
 import { configTarget, configOverrideFields, CONFIG_DEFAULT_FIELDS, type ConfigDefaultField, type OverrideCounts } from "./config-target.js";
-import { parseStatusCardStyle, parseSimpleCardGif, type SessionRecord, type SessionConfigState, type PermissionPolicyMode, type StatusCardStyle, type Preset } from "./types.js";
+import { clearSavedMode, parseStatusCardStyle, parseSimpleCardGif, type SessionRecord, type SessionConfigState, type PermissionPolicyMode, type StatusCardStyle, type Preset } from "./types.js";
 import { normalizeLocation, parseAgentAtLocation } from "./location.js";
 import { isWithinRoot, resolveRepoPath } from "./path-utils.js";
 import path from "node:path";
@@ -241,7 +241,14 @@ export class ConfigApplyPlan {
       const record = this.store.get(previous.record.id) ?? previous.record;
       const next = this.router.describeConfig(record);
       if (previous.config.agent.value === next.agent.value && previous.config.location.value === next.location.value) continue;
-      this.runtime.queueSavedSelection(record, previous.config);
+      if (previous.config.agent.value !== next.agent.value) {
+        const cfg = this.store.readConfig(record);
+        if (cfg.mode !== undefined || cfg.modeCarried !== undefined) {
+          clearSavedMode(cfg);
+          this.persistConfig(record, cfg);
+        }
+      }
+      this.runtime.queueSavedSelection(this.store.get(record.id) ?? record, previous.config);
       this.logger.info({ sessionId: record.id, previousAgent: previous.config.agent.value,
         agent: next.agent.value, previousLocation: previous.config.location.value, location: next.location.value },
       "committed preset binding transition queued for next turn");
@@ -389,7 +396,7 @@ export class ConfigApplyPlan {
   }
 
   clearLegacyOverrides(record: SessionRecord, changes: ChannelPresetChanges): SessionRecord {
-    const cfg = this.store.readConfig(record);
+    const cfg = this.store.readConfig(this.store.get(record.id) ?? record);
     const next = { ...record };
     for (const [field, value] of Object.entries(changes)) {
       if (field === "agent") next.agentId = value as string ?? this.router.describeConfig(record, { inherit: true }).agent.value;
@@ -397,6 +404,9 @@ export class ConfigApplyPlan {
       else if (value === null || field === "role" || field === "disableThreadPrefix") {
         delete (cfg as Record<string, unknown>)[field === "effort" ? "reasoningEffort" : field];
       }
+    }
+    if (next.agentId !== record.agentId && this.router.describeConfig(next).agent.value !== this.router.describeConfig(record).agent.value) {
+      clearSavedMode(cfg);
     }
     next.configJson = this.store.writeConfig(cfg);
     this.store.upsert(next);
@@ -488,7 +498,8 @@ export class ConfigApplyPlan {
   applyTargetIdentity(
     target: SessionRecord,
     changes: TargetIdentityChanges,
-    actor: { id: string | null; name: string | null }
+    actor: { id: string | null; name: string | null },
+    previousAgent = this.settings?.router.describeConfig(target).agent.value ?? target.agentId,
   ): { ok: true } | { ok: false; error: string } {
     const overlay = this.mutation.applyThreadOverlay({
       threadId: target.channelRef,
@@ -519,6 +530,7 @@ export class ConfigApplyPlan {
 
     const current = this.store.get(target.id) ?? target;
     const cfg = this.store.readConfig(current);
+    if (changes.agent !== undefined && changes.agent !== previousAgent) clearSavedMode(cfg);
     if (changes.inheritSelection) {
       delete cfg.model;
       delete cfg.reasoningEffort;
@@ -918,6 +930,7 @@ export class ConfigApplyPlan {
         }
         const cfg = this.store.readConfig(live);
         const agentChanged = appliedAgentId !== liveDescription.agent.value;
+        if (agentChanged) clearSavedMode(cfg);
         const locationChanged = prepared.nextLocation !== liveDescription.location.value;
         if (prepared.inheritSelection) {
           delete cfg.model;
@@ -1061,6 +1074,7 @@ export class ConfigApplyPlan {
           identityChanges.agent = preset.agentId;
           if (preset.agentId !== before.agent.value) {
             const cfg = this.store.readConfig(record);
+            clearSavedMode(cfg);
             delete cfg.model;
             delete cfg.reasoningEffort;
             identityChanges.model = null;

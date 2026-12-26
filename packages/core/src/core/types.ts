@@ -7,6 +7,12 @@ export interface CarriedMode {
   legacy?: true;
 }
 
+/** A saved ACP mode belongs to the agent selected when it was picked. */
+export function clearSavedMode(config: SessionConfigState): void {
+  delete config.mode;
+  delete config.modeCarried;
+}
+
 /** Per-turn status-card layout (#96). Omit / unset = `"full"`. */
 export type StatusCardStyle = "full" | "simple";
 

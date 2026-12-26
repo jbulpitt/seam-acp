@@ -74,6 +74,7 @@ export async function savedSessionHost(options: {
   effortLevels?: string[];
   /** A second agent, `claude`, on the same fixture. */
   otherAgent?: boolean;
+  strictModes?: boolean;
   /** The saved session's agent. The bridge picks its adapter by this id. */
   agentId?: "codex" | "copilot" | "claude";
   /** What every prompt streams back before ending. */
@@ -138,7 +139,10 @@ export async function savedSessionHost(options: {
       if (frame.type === "kill") { await slots.kill(frame.slot); return; }
       if (frame.type === "ping") { this.deliver({ type: "pong" }); return; }
       if (frame.type === "rpc" && frame.method === "spawn") {
-        slots.configure(frame.params.slot, frame.params);
+        slots.configure(frame.params.slot, options.strictModes ? { ...frame.params, env: {
+          ...frame.params.env, FAKE_AGENT_STRICT_MODES: "1",
+          FAKE_AGENT_CLAUDE_MODES: frame.params.agentId === "claude" ? "1" : "",
+        } } : frame.params);
         this.deliver({ type: "rpc_reply", id: frame.id, ok: true,
           result: { projectMcpInjection: true, ...(options.olderBridge ? {} : { rung1RecoveryVersion: 1 }) } });
         return;
@@ -226,7 +230,7 @@ export async function savedSessionHost(options: {
     ...(options.configEffort ? { effort: { mechanism: "configOption", configId: "reasoning_effort",
       levels: ["low", "high"] } } : {}),
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
-  const profiles = options.otherAgent ? [profile, { ...profile, id: "claude" } as AgentAdapter] : [profile];
+  const profiles = options.otherAgent ? [profile, { ...profile, id: agentId === "claude" ? "codex" : "claude" } as AgentAdapter] : [profile];
   const catalog = fixtureModelCatalog(profiles);
   const routers: SessionRouter[] = [];
   const notices: Array<{ channel: unknown; text: string }> = [];
@@ -234,7 +238,7 @@ export async function savedSessionHost(options: {
     const router = new SessionRouter({ logger, store, profiles, modelCatalog: catalog,
       runtimeIdleTtlMs: options.runtimeIdleTtlMs,
       // The router only takes a harness from what the host reports.
-      ...(agentId === "claude" ? { profileMetadata: (id: string) => id === agentId ? { harness: "claude" } as never : undefined } : {}),
+      ...(agentId === "claude" || options.strictModes ? { profileMetadata: (id: string) => id === "claude" ? { harness: "claude" } as never : undefined } : {}),
       defaultAgentId: agentId, defaultModel: "default",
       threadPresets: new Map([record.channelRef, ...additionalThreads].map(thread => [thread, { location: "fixture" }])),
       seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,

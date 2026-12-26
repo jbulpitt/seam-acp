@@ -13,7 +13,7 @@ let currentModeId = "agent";
 const modeFile = () => `${process.env.FAKE_AGENT_REQUESTS}.mode`;
 const modes = () => process.env.FAKE_AGENT_CLAUDE_MODES ? { modes: { currentModeId,
   availableModes: ["default", "acceptEdits", "plan", "auto", "bypassPermissions"].map(id => ({ id, name: id })) } }
-  : process.env.FAKE_AGENT_REQUIRE_MODE ? { modes: { currentModeId, availableModes: [
+  : process.env.FAKE_AGENT_REQUIRE_MODE || process.env.FAKE_AGENT_STRICT_MODES ? { modes: { currentModeId, availableModes: [
   { id: "agent", name: "Auto review" }, { id: "agent-full-access", name: "Full access" },
 ] } } : {};
 process.stdin.on("data", (chunk) => {
@@ -151,7 +151,11 @@ process.stdin.on("data", (chunk) => {
           data: { sessionId: message.params.sessionId } } });
     } else if (message.method === "session/set_mode") {
       const mode = message.params.modeId;
-      if (process.env.FAKE_AGENT_CLAUDE_MODES && !modes().modes.availableModes.some(row => row.id === mode)) {
+      const refusal = `${modeFile()}.reject`;
+      if (process.env.FAKE_AGENT_STRICT_MODES && fs.existsSync(refusal) && fs.readFileSync(refusal, "utf8") === mode) {
+        send({ id: message.id, error: { code: -32602, message: `fixture refused ${mode}` } });
+      } else if ((process.env.FAKE_AGENT_CLAUDE_MODES || process.env.FAKE_AGENT_STRICT_MODES)
+        && !modes().modes.availableModes.some(row => row.id === mode)) {
         send({ id: message.id, error: { code: -32602, message: `fixture does not offer ${mode}` } });
       } else {
         currentModeId = mode;

@@ -559,11 +559,12 @@ it.each(["offline move", "connected move then reset"] as const)(
     const t = await withDisconnectedHost("message", "restart", true);
     t.connect();
     await vi.waitFor(() => expect(t.orch.remoteAdoptionFinishers.has(t.attemptId)).toBe(true), { timeout: 10_000 });
-    const runtime = t.router.getRuntime(t.h.record.id)!;
     const pending = t.orch.channelQueues.get(THREAD);
+    expect(pending).toBeDefined();
+    const heard = vi.spyOn(t.orch, "hearStreamText");
     t.h.deliverPromptText(t.slot, "HELD-OPENING");
-    await new Promise<void>(resolve => setImmediate(resolve));
-    await runtime.idle();
+    await vi.waitFor(() => expect(heard).toHaveBeenCalledWith(t.attemptId,
+      expect.objectContaining({ text: "HELD-OPENING" })), { timeout: 5_000 });
     expect(t.posted.join("\n")).not.toContain("HELD-OPENING");
 
     if (operation === "offline move") {

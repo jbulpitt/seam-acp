@@ -15,7 +15,7 @@ import { listLiveMarkers } from "../packages/core/src/core/dispatch/turn-resume.
 import type { DeliveryNonceLookup } from "../packages/core/src/platforms/chat-adapter.js";
 import { EventEmitter } from "node:events";
 import { RequestError } from "@agentclientprotocol/sdk";
-import { makeClaudeProfile, readErrorClassification } from "@seam/adapters";
+import { attachErrorClassification, classifyCodexError, makeClaudeProfile, readErrorClassification, sessionFailureError } from "@seam/adapters";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import {
   StreamingMessageRenderer,
@@ -1023,16 +1023,26 @@ describe("#250 human turn production pipeline, synthetic transport only", () => 
     // claimed turn active with no visible refusal until a future restart.
   });
 
-  it("tells a person what the provider said and how to get past a too-long conversation", async () => {
+  const CODEX_FULL = "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.";
+  it.each([
+    ["Claude", new Error("Internal error: Prompt is too long")],
+    // What codex-acp 2.7.0 and 2.17.0 report: a structured failure, classified by kind.
+    ["Codex", (() => {
+      const error = sessionFailureError({ _meta: { jetbrains: { air: { sessionFailure: {
+        id: "f", category: "limit", severity: "error", title: CODEX_FULL, actions: ["new_session"] } } } } })!;
+      attachErrorClassification(error, classifyCodexError(error));
+      return error;
+    })()],
+  ])("tells a person what %s said and how to get past a too-long conversation", async (_agent, failure) => {
     const h = setup();
     const repair = vi.fn();
     Object.assign(h.router, { invalidate: vi.fn(async () => {}), getProfile: () => ({ sessionManager: { repairSession: repair } }) });
-    h.runtime.prompt.mockRejectedValueOnce(new Error("Internal error: Prompt is too long"));
+    h.runtime.prompt.mockRejectedValueOnce(failure);
 
     await h.run();
 
     expect(h.adapter.sendMessage).toHaveBeenCalledWith(expect.anything(),
-      "The turn failed before its response was delivered. Internal error: Prompt is too long\n" +
+      `The turn failed before its response was delivered. ${failure.message}\n` +
       "This conversation is too long for the model. `/seam config reset` starts this thread over without its history.");
     expect(repair).not.toHaveBeenCalled();
     expect(h.router.invalidate).not.toHaveBeenCalled();

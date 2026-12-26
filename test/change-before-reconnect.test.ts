@@ -261,8 +261,8 @@ it("a proposal card on the same host says the host is offline, and waits", async
   const t = await restartedBeforeItsBridge();
   await t.approve({ session: { model: "new" } });
   const waits = "Saved. `fixture` is offline. The change starts after its current reply finishes. To move on now, use `/seam reset`.";
-  expect(t.footer).toBe(waits);
-  expect(t.posted).toContain(`✅ ${waits}`);
+  expect(t.footer).toBe(`✅ ${waits}`);
+  expect(t.posted).not.toContain(`✅ ${waits}`);
   expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("suspended");
 }, 60_000);
 

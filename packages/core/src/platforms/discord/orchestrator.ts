@@ -1343,13 +1343,15 @@ export class Orchestrator {
         const result = service.apply(built.plan);
         const offline = result.ok && row.proposal.restartsSession
           ? this.router.offlineWaitNote(this.store.get(record.id) ?? record) : undefined;
-        return { auditId: result.auditId, message: offline ?? result.message };
+        return { auditId: result.auditId, message: offline ? `✅ ${offline}` : result.message };
       },
       afterApply: async row => {
         if (row.proposal.restartsSession) await this.getRuntimeTransition().retire(row.sessionId);
         // A host move applies now: the next message may be waiting behind the reply left there.
         if (!this.router.getRuntime(row.sessionId)?.busy) await this.router.applyPendingRuntimeTransition(row.sessionId);
         await this.identityEffects.flush(row.sessionId);
+        // The card already says it is waiting.
+        if (row.detail?.startsWith("✅ ")) return;
         await this.adapter.sendMessage(row.channel, `✅ ${row.detail}`);
       },
     });

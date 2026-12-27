@@ -176,6 +176,10 @@ export class ConfigApplyPlan {
       const after = this.router.describeConfig(saved, { presets });
       if (record.acpSessionId) proposal.startsNewConversation = this.router.startsNewConversation(before, after);
       if ((input.session || input.threadPreset) && after.agent.value !== before.agent.value) {
+        const mode = this.store.readConfig(record).mode;
+        if (mode && !proposal.fields.some(field => field.label === "mode")) {
+          proposal.fields.push({ label: "mode", before: mode, after: "(none)" });
+        }
         this.leavePinnedSelection(record, proposal, input.threadPreset);
       }
     }

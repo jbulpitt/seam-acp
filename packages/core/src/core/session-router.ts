@@ -2217,6 +2217,7 @@ export class SessionRouter {
           observedAt: observation?.observedAt, runtimeVersion: observation?.runtimeVersion } : undefined;
       },
       ...this.clientOptions(record),
+      modeOwned: () => modeRecord() !== undefined,
       chosenMode: () => {
         const selected = modeRecord();
         return selected && this.store.readConfig(selected).mode;

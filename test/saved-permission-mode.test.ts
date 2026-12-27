@@ -18,7 +18,7 @@ afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await 
 
 /** `held`: the first reply runs until `release`. */
 async function claudeThread({ held = false, fresh = false, agentId = "claude" }: {
-  held?: boolean; fresh?: boolean; agentId?: "claude" | "codex";
+  held?: boolean; fresh?: boolean; agentId?: "claude" | "codex" | "copilot";
 } = {}) {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, agentId, strictModes: true, otherAgent: true,
     ...(held ? { promptGate: true } : { promptChunks: [{ text: "done", messageId: "reply" }] }) });
@@ -86,11 +86,11 @@ async function claudeThread({ held = false, fresh = false, agentId = "claude" }:
     h.store.upsert({ ...record(), configJson: JSON.stringify({ ...config(), mode, permissionPolicy, modeCarried: undefined }) });
   };
   const loadInAuto = () => writeFileSync(path.join(h.root, "requests.jsonl.mode"), "auto");
-  const confirm = async (input: ConfigMutationInput) => {
+  const confirm = async (input: ConfigMutationInput, action: "apply" | "reject" = "apply") => {
     expect(await orch.proposeConfig(record(), input)).toMatchObject({ ok: true });
     const shown = card.panel;
     const confirmations: string[] = [];
-    await orch.actionCards.handleProposal({ customId: card.buttons[0].customId, messageId: "card", channel,
+    await orch.actionCards.handleProposal({ customId: card.buttons[action === "apply" ? 0 : 1].customId, messageId: "card", channel,
       userId: "fixture-user", userName: "Fixture", kind: "button", replyEphemeral: async () => {},
       followUpEphemeral: async (text: string) => { confirmations.push(text); }, deferUpdate: async () => {} });
     return { shown, footer: edited?.panel.footer, confirmations };
@@ -106,9 +106,11 @@ async function claudeThread({ held = false, fresh = false, agentId = "claude" }:
     expect(await orch.getRuntimeTransition().configure(record(), record(), { agent })).toMatchObject({ ok: true });
   };
   const reset = () => orch.resetChannel(channel);
+  const setPermission = (policy: "always" | "ask") => orch.getRuntimeTransition().setPermission(record(), policy);
+  const reconcileMode = () => router.applyPermissionMode(record());
   const rejectMode = (mode: string) => writeFileSync(path.join(h.root, "requests.jsonl.mode.reject"), mode);
   return { say, approve, confirm, rejectMode, sent, stopAgent, seamMode, startHeld, restartController, release, switchAgent, reset,
-    config, saveLegacyMode, loadInAuto, posted };
+    config, saveLegacyMode, loadInAuto, posted, setPermission, reconcileMode };
 }
 
 it("sets a card's mode on the running agent, once, and lets the agent leave it", async () => {
@@ -343,7 +345,9 @@ it.each(["session", "threadPreset"] as const)("drops the old mode when a %s card
   const t = await claudeThread();
   await t.approve("bypassPermissions");
   await t.say();
-  await t.confirm({ [tier]: { agent: "codex" } });
+  const { shown } = await t.confirm({ [tier]: { agent: "codex" } });
+  expect(shown.fields).toContainEqual({ name: "mode", value: "`bypassPermissions` → `(none)`" });
+  expect(shown.description).not.toContain("The mode applies immediately");
   expect(t.config().mode).toBeUndefined();
   expect(t.config().modeCarried).toBeUndefined();
   await t.say();
@@ -358,4 +362,46 @@ it("reports when Claude refuses an advertised mode and continues the reply", asy
   await t.say();
   expect(await t.sent()).toEqual(["load", "mode bypassPermissions", "prompt", "prompt"]);
   expect(t.posted.filter(line => line.includes("fixture refused bypassPermissions"))).toHaveLength(1);
+}, 60_000);
+
+it.each([false, true])("leaves the retained Claude reply in bypass during an agent switch (destination mode: %s)", async picked => {
+  const t = await claudeThread({ held: true });
+  await t.seamMode("bypassPermissions");
+  await t.startHeld();
+  if (picked) await t.confirm({ session: { agent: "codex", mode: "agent-full-access", permission: "always" } });
+  else await t.switchAgent("codex");
+  expect(t.config().mode).toBe(picked ? "agent-full-access" : undefined);
+  await t.restartController();
+  await t.release();
+  expect(await t.sent()).toEqual(["load", "mode bypassPermissions", "prompt"]);
+  await t.say();
+  expect(await t.sent()).toEqual(["load", "mode bypassPermissions", "prompt", "new",
+    ...(picked ? ["mode agent-full-access"] : []), "prompt"]);
+}, 60_000);
+
+it.each(["codex", "copilot"] as const)("keeps the retained %s reply out of mode reconciliation after switching to Claude", async agentId => {
+  const t = await claudeThread({ held: true, agentId });
+  await t.setPermission("always");
+  await t.startHeld();
+  await t.confirm({ session: { agent: "claude", mode: "plan", permission: "ask" } });
+  await t.restartController();
+  // Permission changes can reconcile the mode of an already attached runtime.
+  await t.reconcileMode();
+  await t.release();
+  expect(await t.sent()).toEqual(["load", ...(agentId === "codex" ? ["mode agent-full-access"] : []), "prompt"]);
+  await t.say();
+  expect((await t.sent()).slice(-3)).toEqual(["new", "mode plan", "prompt"]);
+}, 60_000);
+
+it("keeps bypass when an agent-switch card is rejected during the reply", async () => {
+  const t = await claudeThread({ held: true });
+  await t.seamMode("bypassPermissions");
+  await t.startHeld();
+  await t.confirm({ session: { agent: "codex", mode: "agent-full-access" } }, "reject");
+  await t.restartController();
+  await t.release();
+  expect(t.config().mode).toBe("bypassPermissions");
+  expect(await t.sent()).not.toContain("mode default");
+  await t.say();
+  expect(await t.sent()).not.toContain("new");
 }, 60_000);

@@ -1353,7 +1353,7 @@ export class Orchestrator {
         const immediate = restarts && (retryLocation !== undefined || this.router.isLeavingOfflineReply?.(saved, before.location.value));
         const offline = restarts && !immediate ? this.router.offlineWaitNote(saved) : undefined;
         const waits = restarts && !immediate && this.router.getRuntime(record.id)?.busy;
-        const mode = row.proposal.fields.find(field => field.label === "mode");
+        const mode = row.input.session?.mode === undefined ? undefined : row.proposal.fields.find(field => field.label === "mode");
         const message = mode ? (row.input.session?.mode?.trim() ? `Saved mode ${mode.after}.` : "Cleared the saved mode.")
           : result.message;
         return { auditId: result.auditId, message: offline ? `✅ ${offline}` : waits ? changeWaits : message };

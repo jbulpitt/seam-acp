@@ -1545,9 +1545,14 @@ describe("portfolio MCP coordination across Discord guilds", () => {
       await watcher.start({ waitForInitialDispatches: false });
       expect(runtimeFor).toEqual([]);
       release(); await held;
-      await vi.waitFor(() => expect(store.turnAttempts.get(spec.id)?.state).toBe("completed"));
+      await watcher.initialDispatchesSettled();
       await watcher.tick();
-      await vi.waitFor(() => expect(messages.some(m => m.channel === origin && m.text === "PROJECT_RESULT_1149")).toBe(true));
+      await watcher.drain();
+      expect(store.turnAttempts.get(spec.id)?.state).toBe("completed");
+      // The report-back is enqueued when the dispatch settles, after its row completes.
+      await watcher.tick();
+      await watcher.drain();
+      expect(messages.some(m => m.channel === origin && m.text === "PROJECT_RESULT_1149")).toBe(true);
       expect(messages.filter(m => m.channel === worker && m.text === "PROJECT_RESULT_1149")).toHaveLength(1);
       const back = store.getReportBackByCorrelation(spec.correlationId!)!;
       expect(back).toMatchObject({ sourceRef: worker, targetRef: origin });

@@ -158,6 +158,9 @@ describe("bulk thread configuration production facade", () => {
   });
   it("uses the destination agent's inherited model when only agent and effort are supplied", async () => {
     const h = await fixture(1);
+    const row = h.row();
+    h.store.upsert({ ...row, configJson: h.store.writeConfig({ ...h.store.readConfig(row),
+      mode: "bypassPermissions", modeCarried: { sessionId: row.acpSessionId, modeId: "bypassPermissions" } }) });
     const expected = await h.runtime.prepareSelection(h.row(), { agent: "codex", effort: "high" });
     expect(expected.ok).toBe(true);
     const p = await h.preview({ scope: "all", targetAgent: "codex", targetEffort: "high" });
@@ -165,6 +168,8 @@ describe("bulk thread configuration production facade", () => {
       after: expected.ok ? expected.plannedIdentity : {} });
     expect((await h.service.apply(actor, p))[0]).toMatchObject({ status: "changed", saved: true });
     expect(h.router.describeConfig(h.row())).toMatchObject({ agent: { value: "codex" }, effort: { value: "high" } });
+    expect(h.store.readConfig(h.row()).mode).toBeUndefined();
+    expect(h.store.readConfig(h.row()).modeCarried).toBeUndefined();
   });
   it.each([undefined, "codex"])("keeps the saved effort across a model change without a target effort, target agent %s", async targetAgent => {
     const h = await fixture(1);

@@ -494,7 +494,7 @@ describe("preset mutation (Tier B)", () => {
 // -------------------------------------------------------------------------
 
 describe("session config new fields (Tier A, #72)", () => {
-  it("sets mode, restarts the session, and clears it", () => {
+  it("sets and clears mode without restarting the session", () => {
     const record = makeRecord();
     store.upsert(record);
     const svc = makeService();
@@ -502,7 +502,7 @@ describe("session config new fields (Tier A, #72)", () => {
     const set = svc.buildProposal(record, { session: { mode: "acp:plan" } });
     expect(set.ok).toBe(true);
     if (!set.ok) return;
-    expect(set.proposal.restartsSession).toBe(true);
+    expect(set.proposal.restartsSession).toBe(false);
     expect(set.proposal.fields.map((f) => f.label)).toEqual(["mode"]);
     set.proposal.apply({ id: "u", name: "U" });
     expect(store.readConfig(store.get(record.id)!).mode).toBe("acp:plan");

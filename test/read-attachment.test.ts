@@ -5,7 +5,6 @@ import path from "node:path";
 import {
   readAttachmentWithinRoot,
   resolveAttachmentPath,
-  AttachmentPathError,
   ATTACH_MAX_BYTES,
 } from "@seam/adapters";
 
@@ -33,10 +32,9 @@ describe("readAttachment path jail (§4.2)", () => {
     const outside = path.join(os.tmpdir(), `seam-attach-secret-${Date.now()}.txt`);
     fs.writeFileSync(outside, "secret");
     try {
-      await expect(
-        resolveAttachmentPath(cwd, path.relative(cwd, outside), root)
-      ).rejects.toThrow(AttachmentPathError);
-      await expect(readAttachmentWithinRoot(cwd, "../../etc/passwd", root)).rejects.toMatchObject({
+      const relative = path.relative(cwd, outside);
+      await expect(resolveAttachmentPath(cwd, relative, root)).rejects.toMatchObject({ code: "escape" });
+      await expect(readAttachmentWithinRoot(cwd, relative, root)).rejects.toMatchObject({
         code: "escape",
       });
     } finally {

@@ -74,8 +74,9 @@ export async function savedSessionHost(options: {
   effortLevels?: string[];
   /** A second agent, `claude`, on the same fixture. */
   otherAgent?: boolean;
+  strictModes?: boolean;
   /** The saved session's agent. The bridge picks its adapter by this id. */
-  agentId?: "codex" | "copilot";
+  agentId?: "codex" | "copilot" | "claude";
   /** What every prompt streams back before ending. */
   promptChunks?: Array<{ text: string; messageId?: string }>;
   /** A bridge that does not own turn recovery, so the controller reads the raw reply. */
@@ -93,7 +94,10 @@ export async function savedSessionHost(options: {
   const bin = path.join(root, "bin");
   await fs.mkdir(bin);
   await fs.symlink(options.agentFixture ?? fakeAgent, path.join(bin, "codex-acp"));
-  if (options.otherAgent) await fs.symlink(fakeAgent, path.join(bin, "claude-agent-acp"));
+  // Claude is the Claude harness, reporting its modes as `claude-agent-acp` does.
+  if (options.otherAgent || options.agentId === "claude") {
+    await fs.symlink(options.agentFixture ?? fakeAgent, path.join(bin, "claude-agent-acp"));
+  }
   const server = new SessiondServer({ socketPath: path.join(root, "control.sock"),
     statePath: path.join(root, "slots.json"), resumeDir: path.join(root, "resume"),
     holderPath: options.holderPath ?? process.env.SEAM_SLOT_HOLDER_PATH ?? path.join(here, "slot-holder-source.mjs") });
@@ -135,7 +139,10 @@ export async function savedSessionHost(options: {
       if (frame.type === "kill") { await slots.kill(frame.slot); return; }
       if (frame.type === "ping") { this.deliver({ type: "pong" }); return; }
       if (frame.type === "rpc" && frame.method === "spawn") {
-        slots.configure(frame.params.slot, frame.params);
+        slots.configure(frame.params.slot, options.strictModes ? { ...frame.params, env: {
+          ...frame.params.env, FAKE_AGENT_STRICT_MODES: "1",
+          FAKE_AGENT_CLAUDE_MODES: frame.params.agentId === "claude" ? "1" : "",
+        } } : frame.params);
         this.deliver({ type: "rpc_reply", id: frame.id, ok: true,
           result: { projectMcpInjection: true, ...(options.olderBridge ? {} : { rung1RecoveryVersion: 1 }) } });
         return;
@@ -177,6 +184,7 @@ export async function savedSessionHost(options: {
       ...(options.flaky ? { FAKE_AGENT_FLAKY: JSON.stringify({ ...options.flaky, gate: path.join(root, "retry.release") }) } : {}),
       ...(options.retry ? { FAKE_AGENT_RETRY: JSON.stringify({ ...options.retry, gate: path.join(root, "retry.release") }) } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
+      ...(options.agentId === "claude" ? { FAKE_AGENT_CLAUDE_MODES: "1" } : {}),
       ...(options.rejectConfig ? { FAKE_AGENT_REJECT_CONFIG: path.join(root, "reject.config") } : {}),
       ...(options.promptChunks ? { FAKE_AGENT_PROMPT_CHUNKS: JSON.stringify(options.promptChunks) } : {}),
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,
@@ -212,6 +220,7 @@ export async function savedSessionHost(options: {
     ? (error: unknown) => classifyCopilotError(error, "codex")
     : options.forgetsUnprompted === "claude" || options.notFound && !options.notFound.codex
     ? (error: unknown) => classifyClaudeError(error, "codex")
+    : agentId === "claude" ? classifyClaudeError
     : agentId === "copilot" ? (error: unknown) => classifyCopilotError(error) : classifyCodexError;
   const profile = { id: agentId, defaultModel: "default", classifyError,
     ...(options.fastMode ? { fastMode: { configId: "fast", onValue: "on", offValue: "off" } } : {}),
@@ -221,13 +230,15 @@ export async function savedSessionHost(options: {
     ...(options.configEffort ? { effort: { mechanism: "configOption", configId: "reasoning_effort",
       levels: ["low", "high"] } } : {}),
     spawn() { throw new Error("must use bridge"); } } as unknown as AgentAdapter;
-  const profiles = options.otherAgent ? [profile, { ...profile, id: "claude" } as AgentAdapter] : [profile];
+  const profiles = options.otherAgent ? [profile, { ...profile, id: agentId === "claude" ? "codex" : "claude" } as AgentAdapter] : [profile];
   const catalog = fixtureModelCatalog(profiles);
   const routers: SessionRouter[] = [];
   const notices: Array<{ channel: unknown; text: string }> = [];
   function makeRouter(additionalThreads: readonly string[] = []) {
     const router = new SessionRouter({ logger, store, profiles, modelCatalog: catalog,
       runtimeIdleTtlMs: options.runtimeIdleTtlMs,
+      // The router only takes a harness from what the host reports.
+      ...(agentId === "claude" || options.strictModes ? { profileMetadata: (id: string) => id === "claude" ? { harness: "claude" } as never : undefined } : {}),
       defaultAgentId: agentId, defaultModel: "default",
       threadPresets: new Map([record.channelRef, ...additionalThreads].map(thread => [thread, { location: "fixture" }])),
       seamMcp: { registry: {} as any, getPort: () => undefined, isBridgeSession: () => true,

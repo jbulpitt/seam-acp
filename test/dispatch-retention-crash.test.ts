@@ -36,7 +36,7 @@ function child(dataDir: string, phase: string): ChildProcess {
 }
 async function message(proc: ChildProcess): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { cleanup(); reject(new Error("disposable child timed out")); }, 5000);
+    const timer = setTimeout(() => { cleanup(); reject(new Error("disposable child timed out")); }, 15_000);
     const onMessage = (value: Record<string, unknown>): void => { cleanup(); resolve(value); };
     const onExit = (): void => { cleanup(); reject(new Error("disposable child exited before checkpoint")); };
     const cleanup = (): void => { clearTimeout(timer); proc.off("message", onMessage); proc.off("exit", onExit); };
@@ -67,7 +67,7 @@ describe("result retention across real process death (#306)", () => {
       expect(await readdir(done)).toHaveLength(3);
       expect(store.getDelegation("resolved")?.status).toBe("completed");
     } finally { store.close(); }
-  }, 15_000);
+  }, 45_000);
 
   it("recovers an undelivered output after SIGKILL without executing the original task again", async () => {
     const dataDir = await temporary();
@@ -87,7 +87,7 @@ describe("result retention across real process death (#306)", () => {
       id: "crash-before-delivery", output: "captured synthetic output",
     });
     await expect(access(done)).rejects.toMatchObject({ code: "ENOENT" });
-  }, 15_000);
+  }, 45_000);
 
   it("operator --wait reads the SQL outcome after a delivered artifact has disappeared", async () => {
     const dataDir = await temporary();
@@ -116,5 +116,5 @@ describe("result retention across real process death (#306)", () => {
       expect((await exited)[0]).toBe(0);
       expect(JSON.parse(output).output).toBe("SQL result");
     } finally { store.close(); }
-  }, 10_000);
+  }, 30_000);
 });

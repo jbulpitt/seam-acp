@@ -791,6 +791,10 @@ describe("saved settings during an active reply", () => {
     "configure", "configure-agent", "configure-effort", "configure-host"] as const)(
     "%s saves immediately and leaves the original prompt and binding intact", async entry => {
       const h = await fixture();
+      const current = store.get(h.record.id)!;
+      const mode = "bypassPermissions";
+      const modeCarried = { sessionId: current.acpSessionId, modeId: mode };
+      store.upsert({ ...current, configJson: store.writeConfig({ ...store.readConfig(current), mode, modeCarried }) });
       const running = h.warm.prompt("original request");
       void running.catch(() => {});
       try {
@@ -825,6 +829,13 @@ describe("saved settings during an active reply", () => {
         expect(h.warm.busy).toBe(true);
         expect((h.warm as any).disposed).toBe(false);
         expect(store.get(h.record.id)?.acpSessionId).toBe("existing-context");
+        const cfg = store.readConfig(store.get(h.record.id)!);
+        if (entry.includes("agent") || entry === "preset") {
+          expect(cfg.mode).toBeUndefined();
+          expect(cfg.modeCarried).toBeUndefined();
+        } else if (entry !== "json") {
+          expect(cfg).toMatchObject({ mode, modeCarried });
+        }
         const saved = h.router.describeConfig(store.get(h.record.id)!);
         if (entry.includes("host")) expect(saved.location.value).toBe("other");
         else if (entry.includes("agent")) expect(saved.agent.value).toBe("codex");

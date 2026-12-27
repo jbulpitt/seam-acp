@@ -1,6 +1,18 @@
 /** Per-session permission policy. */
 export type PermissionPolicyMode = "always" | "ask" | "deny";
 
+export interface CarriedMode {
+  sessionId: string;
+  modeId: string;
+  legacy?: true;
+}
+
+/** A saved ACP mode belongs to the agent selected when it was picked. */
+export function clearSavedMode(config: SessionConfigState): void {
+  delete config.mode;
+  delete config.modeCarried;
+}
+
 /** Per-turn status-card layout (#96). Omit / unset = `"full"`. */
 export type StatusCardStyle = "full" | "simple";
 
@@ -41,6 +53,8 @@ export interface SessionConfigState {
   model?: string;
   /** ACP mode id (e.g. agent / plan / autopilot URI). */
   mode?: string;
+  /** The mode carried into this conversation. An empty modeId marks a new approval. */
+  modeCarried?: CarriedMode;
   /** Runtime-advertised Codex modes survive controller adoption. */
   codexModes?: { sessionId: string; availableModes: ReadonlyArray<{ id: string; name: string }>; currentModeId?: string };
   /** Slash command names the agent advertised; an adopted session is not told again. */

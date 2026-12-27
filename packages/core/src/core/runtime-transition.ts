@@ -28,7 +28,7 @@ import {
   settleFastMode,
   type FastModeOutcome,
 } from "./fast-mode.js";
-import type { SessionConfigState, SessionRecord } from "./types.js";
+import { clearSavedMode, type SessionConfigState, type SessionRecord } from "./types.js";
 import { assessModelSelection, type CatalogBinding, type ModelCatalogService, type ModelVerification } from "./model-catalog/service.js";
 import { typedModelWarnings } from "./model-catalog/typed-model-advice.js";
 
@@ -354,18 +354,25 @@ export class RuntimeTransition {
     await this.applyPermissionMode(record);
   }
 
-  async setMode(record: SessionRecord, id: string): Promise<void> {
+  async applySavedMode(record: SessionRecord, mode: string | undefined): Promise<string> {
+    const runtime = this.router.getRuntime(record.id);
+    if (!runtime || this.router.detaching || runtime.agentId !== this.router.describeConfig(record).agent.value) {
+      return mode ? `Saved mode ${mode} for the next message.` : "Cleared the saved mode for the next message.";
+    }
+    try {
+      return await runtime.applyPermissionMode({ mode }) ?? (mode ? `Applied mode ${mode}.` : "Cleared the saved mode.");
+    } catch (error) {
+      const action = mode ? `apply mode ${mode}` : "clear the mode";
+      return `Could not ${action}. ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+
+  async setMode(record: SessionRecord, id: string): Promise<string> {
     const cfg = this.store.readConfig(record);
     cfg.mode = id;
+    cfg.modeCarried = { sessionId: record.acpSessionId, modeId: "" };
     this.persistConfig(record, cfg);
-    if (this.settings!.router.hasRuntime(record.id)) {
-      try {
-        const runtime = await this.settings!.router.getOrStartRuntime(record);
-        await runtime.setMode(id);
-      } catch (err) {
-        this.settings!.logger.warn({ err }, "live mode set failed");
-      }
-    }
+    return this.applySavedMode(record, id);
   }
 
   private get store() { return this.settings!.store; }
@@ -1119,7 +1126,8 @@ export class RuntimeTransition {
     changes: TargetIdentityChanges,
     actor: MutationActor
   ): { ok: true } | { ok: false; error: string } {
-    return new ConfigApplyPlan({ mutation: this.deps.mutation, store: this.deps.store }).applyTargetIdentity(target, changes, actor);
+    return new ConfigApplyPlan({ mutation: this.deps.mutation, store: this.deps.store }).applyTargetIdentity(
+      target, changes, actor, this.router.describeConfig(target).agent.value);
   }
 
   /** Apply a change left waiting by a finished reply, so a hold records the
@@ -1345,6 +1353,7 @@ export class RuntimeTransition {
       const nextBinding = { agentId: parsed.agentId, location: nextLocation };
       const inherited = this.router.describeConfig(record, { inherit: true, agent: parsed.agentId, location: nextLocation });
       if (!sameAgent) {
+        clearSavedMode(cfg);
         delete cfg.model;
         delete cfg.reasoningEffort;
         delete cfg.lastContextUsage;

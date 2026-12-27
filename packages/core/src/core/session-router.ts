@@ -1038,7 +1038,7 @@ export class SessionRouter {
     }
 
     const promise = this.startRuntime(record, recovery, requireEffort).then(
-      async (rt) => {
+      async ({ runtime: rt, adopted }) => {
         try {
           // A cancelled acquisition may finish loading, but must not become a warm runtime.
           beforeCache?.();
@@ -1046,7 +1046,8 @@ export class SessionRouter {
           this.lastStartFailure.delete(record.id);
           return rt;
         } catch (err) {
-          await rt.dispose();
+          if (adopted) await rt.detach();
+          else await rt.dispose();
           throw err;
         } finally {
           this.creationLocks.delete(record.id);
@@ -2035,7 +2036,8 @@ export class SessionRouter {
     };
   }
 
-  private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }, requireEffort?: boolean): Promise<AgentRuntime> {
+  private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }, requireEffort?: boolean):
+    Promise<{ runtime: AgentRuntime; adopted: boolean }> {
     const plan = this.planRuntimeSpawn(record);
     const mux = this.executionBridge?.muxForLocation(plan.location);
     if (record.acpSessionId && mux?.adopt && plan.bridgeHealth?.sendCmd) {
@@ -2053,8 +2055,9 @@ export class SessionRouter {
         const child = mux.adopt(slot.slot, { allowAppTraffic: true, afterSeq: slot.outputAckedThrough });
         const busy = this.retainedBusy(record, slot);
         try {
-          return this.makeAttachedRuntime(record, plan.location, child, record.acpSessionId, { busy },
+          const runtime = this.makeAttachedRuntime(record, plan.location, child, record.acpSessionId, { busy },
             slot.recovery?.submissionId, slot.session?.agentId);
+          return { runtime, adopted: true };
         }
         catch (error) { child.detach(); throw error; }
       }
@@ -2127,7 +2130,7 @@ export class SessionRouter {
       await runtime.dispose();
       throw error;
     }
-    return runtime;
+    return { runtime, adopted: false };
   }
 
   /** Says once that this thread's saved level is not the one the agent started with. */
@@ -2177,6 +2180,13 @@ export class SessionRouter {
     const { agentId, location, profile, effortDescriptor, mcpServers } = plan;
     this.forgetEffortRefusal(record);
     const betweenTurns = this.betweenTurnsOutput?.(record);
+    const modeRecord = () => {
+      const live = this.store.get(record.id);
+      if (!live) return;
+      const selected = resolveChannelPreset({ channelPresets: this.channelPresets, threadPresets: this.threadPresets },
+        live.parentRef ?? undefined, live.channelRef).agent?.value ?? live.agentId;
+      return selected === agentId ? live : undefined;
+    };
     const runtime = new AgentRuntime({
       profile,
       ...(betweenTurns ? { betweenTurns } : {}),
@@ -2210,7 +2220,11 @@ export class SessionRouter {
           observedAt: observation?.observedAt, runtimeVersion: observation?.runtimeVersion } : undefined;
       },
       ...this.clientOptions(record),
-      chosenMode: () => this.store.readConfig(this.store.get(record.id) ?? record).mode,
+      modeOwned: () => modeRecord() !== undefined,
+      chosenMode: () => {
+        const selected = modeRecord();
+        return selected && this.store.readConfig(selected).mode;
+      },
       refusals: {
         model: () => this.describeConfig(this.store.get(record.id) ?? record).model.value,
         get: () => this.store.readConfig(this.store.get(record.id) ?? record).effortRefusalTold,
@@ -2219,6 +2233,19 @@ export class SessionRouter {
         keep: change => {
           const kept = { ...this.keptSettings(record), ...change };
           this.patchConfig(record, { keptSettings: Object.values(kept).some(Boolean) ? kept : undefined });
+        },
+      },
+      carriedMode: {
+        get: () => {
+          const selected = modeRecord();
+          return selected && this.store.readConfig(selected).modeCarried;
+        },
+        set: modeCarried => {
+          const live = modeRecord();
+          if (!live) return;
+          const cfg = this.store.readConfig(live);
+          if (JSON.stringify(cfg.modeCarried) === JSON.stringify(modeCarried)) return;
+          this.store.upsert({ ...live, configJson: this.store.writeConfig({ ...cfg, modeCarried }) });
         },
       },
       onSessionModes: info => {

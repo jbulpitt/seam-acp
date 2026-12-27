@@ -43,6 +43,7 @@ import { legacyAttachmentQuarantine } from "./scheduled-prompts/quarantine.js";
 import { FAST_MODE_COST_WARNING, FAST_MODE_RESET_NOTICE } from "./fast-mode.js";
 import type { ScheduledPrompt } from "./scheduled-prompts/types.js";
 import {
+  clearSavedMode,
   parseSimpleCardGif,
   parseStatusCardStyle,
   type ConfigAuditEntry,
@@ -1100,6 +1101,9 @@ export class ConfigMutationService {
 
     const cfg = this.deps.store.readConfig(record);
     const nextCfg: SessionConfigState = { ...cfg };
+    if (nextAgentId !== record.agentId && this.deps.describeConfig({ ...record, agentId: nextAgentId }).agent.value !== before.agent.value) {
+      clearSavedMode(nextCfg);
+    }
     // Another agent's model and level don't carry over, as with `/seam agent`.
     const leavingAgent = nextAgentId !== record.agentId && nextAgentId !== before.agent.value;
     if (leavingAgent) {
@@ -1250,15 +1254,25 @@ export class ConfigMutationService {
     // mode — ACP mode id (`/seam mode`). Not layered by presets, so diff directly
     // against the stored config. `null`/"" clears the session-level override.
     if (changes.mode !== undefined) {
-      const before = cfg.mode ?? "(none)";
+      const policy = changes.permission ?? before.permission.value;
+      const beforeMode = cfg.mode ?? "(none)";
       if (changes.mode === null || changes.mode === "") {
-        delete nextCfg.mode;
-        if (before !== "(none)") fields.push({ label: "mode", before, after: "(none)" });
+        if (nextCfg.mode !== undefined) {
+          fields.push({ label: "mode", before: beforeMode, after: "(none)" });
+          nextCfg.modeCarried = { sessionId: record.acpSessionId, modeId: "" };
+          delete nextCfg.mode;
+        }
       } else {
         const m = changes.mode.trim();
         if (!m) return { ok: false, error: "`mode` must be a non-empty string." };
-        nextCfg.mode = m;
-        if (m !== cfg.mode) fields.push({ label: "mode", before, after: m });
+        if (m !== nextCfg.mode || m === "plan") {
+          nextCfg.mode = m;
+          nextCfg.modeCarried = { sessionId: record.acpSessionId, modeId: "" };
+          fields.push({ label: "mode", before: beforeMode, after: m });
+          if ((m === "acceptEdits" || m === "bypassPermissions") && policy !== "always") {
+            warnings.push(`${m} lets the agent act without asking, even though this thread's permission policy is ${policy}.`);
+          }
+        }
       }
     }
 
@@ -1316,7 +1330,6 @@ export class ConfigMutationService {
       changes.agent !== undefined ||
       changes.model !== undefined ||
       changes.cwd !== undefined ||
-      changes.mode !== undefined ||
       (changes.effort !== undefined && "reasoningEffort" in nextCfg) ||
       changes.effort === null;
 

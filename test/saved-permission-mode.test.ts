@@ -166,6 +166,21 @@ it("sets the mode during a reply, as `/seam mode` does, and keeps it across a co
   expect(await thread.sent()).toEqual(["load", "prompt", "mode plan", "prompt"]);
 }, 60_000);
 
+it("restores a saved mode only when a new agent process loads the same session", async () => {
+  const thread = await claudeThread({ agentId: "copilot" });
+  const settings = async () => (await thread.sent()).filter(request => request !== "prompt");
+  await thread.approve("agent-full-access");
+  await thread.say();
+  await thread.restartController(false);
+  await thread.say();
+  expect(await settings()).toEqual(["load", "mode agent-full-access"]);
+
+  await thread.stopAgent();
+  await thread.say();
+  await thread.say();
+  expect(await settings()).toEqual(["load", "mode agent-full-access", "load", "mode agent-full-access"]);
+}, 60_000);
+
 it("keeps a Claude reply that left plan out of plan across controller restart", async () => {
   const t = await claudeThread({ held: true });
   await t.approve("plan");

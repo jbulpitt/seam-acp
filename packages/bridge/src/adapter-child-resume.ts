@@ -22,6 +22,7 @@ export function createResumeRecorder(file: string | undefined, bootstrap: Adapte
     : undefined;
   let recorded: string | undefined;
   let modeId = bootstrap.resume?.modeId;
+  const restoreMode = bootstrap.config.agentId === "codex" || bootstrap.config.agentId === "agy-acp";
   const modeRequests = new Map<unknown, string | undefined>();
   // Model, effort and other options; `session/load` does not restore them on every agent.
   type Setting = NonNullable<AdapterChildResume["settings"]>[number];
@@ -38,10 +39,10 @@ export function createResumeRecorder(file: string | undefined, bootstrap: Adapte
           session = { cwd: message.params?.cwd, mcpServers: message.params?.mcpServers, _meta: message.params?._meta };
           settings.clear();
           settingRequests.clear();
-          if (bootstrap.config.agentId === "codex") modeRequests.set(message.id, undefined);
+          if (restoreMode) modeRequests.set(message.id, undefined);
         } else if (message.method === "session/set_config_option" && message.params?.configId !== "mode") {
           settingRequests.set(message.id, message.params as Setting);
-        } else if (bootstrap.config.agentId === "codex") {
+        } else if (restoreMode) {
           const selected = message.method === "session/set_mode" ? message.params?.modeId
             : message.method === "session/set_config_option" && message.params?.configId === "mode" ? message.params.value : undefined;
           if (typeof selected === "string") modeRequests.set(message.id, selected);

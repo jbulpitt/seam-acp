@@ -1746,13 +1746,15 @@ export class SessionRouter {
       cfg.advertisedCommands?.sessionId === acpSessionId ? cfg.advertisedCommands.names : undefined);
     runtime.sendBeforeNextPrompt(() => this.liveSettings(record, { agentId: plan.agentId, location }));
     const current = this.describeConfig(record);
-    // Compare explicit models and folders. Unset effort clears any earlier override.
+    // Compare explicit models and folders.
     const differs = (field: "model" | "cwd", was: string) =>
       current[field].source !== "default" && was !== (current[field].value ?? "");
     const startedCwd = started?.cwd || current.cwd.value;
     const cwdChanged = differs("cwd", startedCwd);
     const modelChanged = !!started && differs("model", started.model);
-    const effortChanged = !!started && (started.effort ?? "") !== (current.effort.value ?? "");
+    // An ignored preset can look unset while the catalog catches up.
+    const effortChanged = !!started && (current.effort.value !== null || !current.effortIgnoredNote)
+      && (started.effort ?? "") !== (current.effort.value ?? "");
     const startedFastMode = started?.fastModeAtStart;
     const fastChanged = startedFastMode !== undefined && startedFastMode !== current.fastMode.value;
     if (started && (cwdChanged || modelChanged || effortChanged || fastChanged

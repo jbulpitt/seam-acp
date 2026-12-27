@@ -114,6 +114,7 @@ export interface BetweenTurnsOutput {
 
 export interface RemoteRecoveryDelegation {
   modelFallbackNotice?: string;
+  fastModeAtStart?: boolean;
   version: 1;
   slot: number;
   submissionId: string;
@@ -502,6 +503,7 @@ export class AgentRuntime {
   /** What Fast mode (#37) actually resolved to on this session, if anything.
    *  Read by the status card so the runtime result is visible, never assumed. */
   private fastModeOutcome?: FastModeOutcome;
+  private readonly fastModeAtStart?: boolean;
   /** True when the last `setConfigOption` echoed a fresh option snapshot. A
    *  read-back is only meaningful when it did. */
   private lastConfigOptionRefreshed = false;
@@ -632,6 +634,7 @@ export class AgentRuntime {
 
   constructor(opts: {
     profile: AgentAdapter;
+    fastModeAtStart?: boolean;
     logger: Logger;
     permissionPolicy?: PermissionPolicy;
     permissionMode?: () => PermissionPolicyMode;
@@ -678,6 +681,8 @@ export class AgentRuntime {
     claudeCredentialFacts?: () => ClaudeCredentialFacts | undefined;
   }) {
     this.profile = opts.profile;
+    this.fastModeAtStart = opts.profile.fastMode && opts.profile.fastMode.applicationMode !== "live"
+      ? opts.fastModeAtStart : undefined;
     this.permissionMode = opts.permissionMode;
     this.chosenMode = opts.chosenMode;
     this.modeOwned = opts.modeOwned;
@@ -1763,6 +1768,7 @@ export class AgentRuntime {
             submissionId: receipt.submission.id,
             acpSessionId: sid,
             delegatedUtc: snapshot.updatedUtc,
+            ...(this.fastModeAtStart !== undefined ? { fastModeAtStart: this.fastModeAtStart } : {}),
             ...(this.lastModelFallbackNotice ? { modelFallbackNotice: this.lastModelFallbackNotice } : {}),
           };
           await opts!.onRemoteRecovery!(binding);

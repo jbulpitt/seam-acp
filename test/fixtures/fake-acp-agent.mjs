@@ -9,6 +9,11 @@ let buffer = "";
 let clientReply;
 let formReplyPending = false;
 let currentModeId = "agent";
+let fast = "off";
+const fastOption = () => process.env.FAKE_AGENT_FAST ? [{
+  id: "fast", name: "Fast", type: "select", currentValue: fast,
+  options: ["off", "on"].map(value => ({ value, name: value })),
+}] : [];
 // As `claude-agent-acp` does, a loaded session is back in its last prompt's mode.
 const modeFile = () => `${process.env.FAKE_AGENT_REQUESTS}.mode`;
 const modes = () => process.env.FAKE_AGENT_CLAUDE_MODES ? { modes: { currentModeId,
@@ -56,7 +61,7 @@ process.stdin.on("data", (chunk) => {
       const sessionId = process.env.FAKE_AGENT_FORGETS_UNPROMPTED
         ? `00000000-0000-4000-8000-${String(process.pid).padStart(12, "0")}`
         : process.env.FAKE_AGENT_NEW_SESSION_ID ?? "s1";
-      const reply = () => send({ id: message.id, result: { sessionId, ...modes() } });
+      const reply = () => send({ id: message.id, result: { sessionId, ...modes(), ...(process.env.FAKE_AGENT_FAST ? { configOptions: fastOption() } : {}) } });
       if (process.env.FAKE_AGENT_NEW_GATE && !fs.existsSync(process.env.FAKE_AGENT_NEW_GATE)) {
         const timer = setInterval(() => {
           if (fs.existsSync(process.env.FAKE_AGENT_NEW_GATE)) { clearInterval(timer); reply(); }
@@ -137,7 +142,7 @@ process.stdin.on("data", (chunk) => {
       if (history && fs.existsSync(history)) for (const entry of JSON.parse(fs.readFileSync(history, "utf8"))) {
         send({ method: "session/update", params: { sessionId: message.params.sessionId, update: entry } });
       } else update("replayed history");
-      const reply = () => send({ id: message.id, result: modes() });
+      const reply = () => send({ id: message.id, result: { ...modes(), ...(process.env.FAKE_AGENT_FAST ? { configOptions: fastOption() } : {}) } });
       if (process.env.FAKE_AGENT_LOAD_GATE && !fs.existsSync(process.env.FAKE_AGENT_LOAD_GATE)) {
         const timer = setInterval(() => {
           if (fs.existsSync(process.env.FAKE_AGENT_LOAD_GATE)) { clearInterval(timer); reply(); }
@@ -167,9 +172,10 @@ process.stdin.on("data", (chunk) => {
       const file = process.env.FAKE_AGENT_REJECT_CONFIG;
       const [configId, code = "-32602"] = file && fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(" ") : [];
       const rejected = configId === message.params.configId;
+      if (!rejected && process.env.FAKE_AGENT_FAST && message.params.configId === "fast") fast = message.params.value;
       if (rejected) fs.writeFileSync(`${file}.hit`, "rejected");
       send(rejected ? { id: message.id, error: { code: Number(code), message: "fixture rejected option" } }
-        : { id: message.id, result: { configOptions: [] } });
+        : { id: message.id, result: { configOptions: fastOption() } });
     } else if (message.method === "session/prompt") {
       const text = message.params.prompt.map((part) => part.text ?? "").join("");
       if (process.env.FAKE_AGENT_CLAUDE_MODES) {

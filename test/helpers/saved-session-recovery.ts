@@ -184,6 +184,7 @@ export async function savedSessionHost(options: {
       ...(options.flaky ? { FAKE_AGENT_FLAKY: JSON.stringify({ ...options.flaky, gate: path.join(root, "retry.release") }) } : {}),
       ...(options.retry ? { FAKE_AGENT_RETRY: JSON.stringify({ ...options.retry, gate: path.join(root, "retry.release") }) } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
+      ...(options.fastMode ? { FAKE_AGENT_FAST: "1" } : {}),
       ...(options.agentId === "claude" ? { FAKE_AGENT_CLAUDE_MODES: "1" } : {}),
       ...(options.rejectConfig ? { FAKE_AGENT_REJECT_CONFIG: path.join(root, "reject.config") } : {}),
       ...(options.promptChunks ? { FAKE_AGENT_PROMPT_CHUNKS: JSON.stringify(options.promptChunks) } : {}),

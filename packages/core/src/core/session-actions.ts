@@ -66,8 +66,8 @@ interface SessionActionServices {
     stats: PremiumCompactionResult["stats"]; analysisExecutor: PremiumCompactionResult["analysisExecutor"];
   }>;
   adoptMigration: RuntimeTransition["adoptMigratedSession"];
-  /** Runs `attach` once no turn is left on the thread. */
-  afterTurns<T>(record: SessionRecord, newSessionId: string, attach: () => Promise<T>, ifRestarted?: string): Promise<T>;
+  /** Runs the operation once no turn is left on the thread. */
+  afterTurns<T>(record: SessionRecord, sessionId: string, operation: () => Promise<T>, ifRestarted?: string | Error): Promise<T>;
 }
 
 export interface SessionBrowserCapabilities {
@@ -263,9 +263,21 @@ export class SessionActions {
   }
 
   async repair(sessionId: string): Promise<void> {
-    const { record, manager, cwd, router } = this.deps;
-    await manager.repairSession!(cwd, sessionId);
-    if (record.acpSessionId === sessionId) await router.invalidate(record.id);
+    const { record, store, manager, cwd, router, services } = this.deps;
+    const isAttached = () => store.get(record.id)?.acpSessionId === sessionId;
+    if (!isAttached()) return manager.repairSession!(cwd, sessionId);
+
+    const requireIdle = async () => {
+      if (isAttached() && (await router.reattachBusy(record.id) || router.getRuntime(record.id)?.busy)) {
+        throw new Error("A reply is still in progress for this session. Wait for it to finish or cancel it before repairing.");
+      }
+    };
+    await requireIdle();
+    await services.afterTurns(record, sessionId, async () => {
+      await requireIdle();
+      await manager.repairSession!(cwd, sessionId);
+      if (isAttached()) await router.invalidate(record.id);
+    }, new Error("Seam restarted before Repair ran. Open `/seam info sessions` to try again."));
   }
 
   summary(sessionId: string, complete: (summary: string) => Promise<void>, failed?: (error: unknown) => Promise<void>): Promise<void> {

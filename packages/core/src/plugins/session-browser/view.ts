@@ -519,7 +519,7 @@ export function createBrowser(ports: SessionBrowserFacade, actions: SessionActio
       if (session) {
         const confirmEmbed = new EmbedBuilder()
           .setTitle("⚠️ Repair Session?")
-          .setDescription(`This removes every image from the saved history of \`${session.sessionId}\`, and anything recorded after the agent's last reply. Proceed?`)
+          .setDescription(`This removes every image from the saved history of \`${session.sessionId}\`, and anything recorded after the agent's last reply. If a reply is still in progress for this session, wait for it to finish or cancel it first. Proceed?`)
           .setColor(0xe74c3c);
 
         const row = new ActionRowBuilder<ButtonBuilder>().addComponents(

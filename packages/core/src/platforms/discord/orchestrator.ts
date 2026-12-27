@@ -82,6 +82,7 @@ import type {
 import { AgentRuntime, slashCommandName, type AgentEventHandler, type BetweenTurnsOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
 import {
   isRemoteRecoverySnapshot,
+  CODEX_MAX_PROMPT_CHARS,
   type BridgeSlotHealth,
   attachErrorClassification,
   readErrorClassification,
@@ -7188,7 +7189,8 @@ export class Orchestrator {
       // Rebuild already includes the same resolved riders in its budgeted seed.
       const body = leadIn ? `${leadIn}\n\n${summary}` : summary;
       const prompt = args.leadIn === null ? body : withHarnessPreamble(body, riders);
-      await rt.prompt(prompt);
+      await rt.prompt(prompt, undefined, args.leadIn === null && profile.harness === "codex"
+        ? { retryOriginalOnly: true } : undefined);
       // Brief pause so Claude Code finishes flushing the new session's JSONL
       // before we tear down (the turn is the only content; it must land on disk).
       await new Promise((r) => setTimeout(r, 1000));
@@ -19808,6 +19810,7 @@ export class Orchestrator {
         sourceName,
         contextWindow,
         budgetTokens,
+        ...(profile.harness === "codex" ? { maxPromptChars: CODEX_MAX_PROMPT_CHARS } : {}),
         sourcePostCount: logical.reduce((n, message) => n + message.sourcePostIds.length, 0),
         ...(preset.riders.length ? { riders: preset.ridersByScope } : {}),
         onNormalizeError: ({ messageId }) => {

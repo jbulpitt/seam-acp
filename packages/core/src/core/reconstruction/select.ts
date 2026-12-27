@@ -28,6 +28,7 @@ export function selectReconstructionRanges(opts: {
   messages: readonly LogicalReconstructionMessage[];
   contextWindow: number;
   budgetTokens: number;
+  maxPromptChars?: number;
   riders?: ReconstructionRiders;
   sourcePostCount: number;
   sourceName?: string;
@@ -38,8 +39,8 @@ export function selectReconstructionRanges(opts: {
   const openingIds = new Set(opening.map((m) => m.id));
   const rest = messages.filter((m) => !openingIds.has(m.id));
 
-  const measure = (selection: ReconstructionSelection) =>
-    renderReconstructionSeed({
+  const exceededBudget = (selection: ReconstructionSelection): string | undefined => {
+    const seed = renderReconstructionSeed({
       selection,
       riders: opts.riders,
       contextWindow: opts.contextWindow,
@@ -47,7 +48,19 @@ export function selectReconstructionRanges(opts: {
       sourcePostCount: opts.sourcePostCount,
       sourceName: opts.sourceName,
       transformSavedTokens: opts.transformSavedTokens ?? 0,
-    }).estimatedTokens;
+    });
+    if (seed.estimatedTokens > opts.budgetTokens) {
+      return `${opts.budgetTokens}-token (60% of ${opts.contextWindow}) destination budget`;
+    }
+    const limit = opts.maxPromptChars;
+    if (limit !== undefined && seed.text.length > limit) {
+      // The app-server counts Unicode code points.
+      let chars = 0;
+      for (const _ of seed.text) {
+        if (++chars > limit) return `${limit}-character destination input limit`;
+      }
+    }
+  };
 
   const full: ReconstructionSelection = {
     opening,
@@ -55,7 +68,7 @@ export function selectReconstructionRanges(opts: {
     omitted: [],
     complete: true,
   };
-  if (measure(full) <= opts.budgetTokens) return full;
+  if (!exceededBudget(full)) return full;
 
   const emptyRecent: ReconstructionSelection = {
     opening,
@@ -63,10 +76,10 @@ export function selectReconstructionRanges(opts: {
     omitted: rest,
     complete: false,
   };
-  if (measure(emptyRecent) > opts.budgetTokens) {
+  const openingBudget = exceededBudget(emptyRecent);
+  if (openingBudget) {
     throw new ReconstructionBudgetError(
-      `Rebuild opening exchanges plus instructions exceed the ${opts.budgetTokens}-token ` +
-        `(60% of ${opts.contextWindow}) destination budget. Nothing was changed.`
+      `Rebuild opening exchanges plus instructions exceed the ${openingBudget}. Nothing was changed.`
     );
   }
 
@@ -81,7 +94,7 @@ export function selectReconstructionRanges(opts: {
       omitted: trialOmitted,
       complete: trialOmitted.length === 0,
     };
-    if (measure(trial) > opts.budgetTokens) break;
+    if (exceededBudget(trial)) break;
     recent = trialRecent;
     omitted = trialOmitted;
     if (trial.complete) return trial;

@@ -369,6 +369,54 @@ describe("reconstructSessionFromDiscord", () => {
     expect(t.bound.value).toBe("sess-new");
   });
 
+  it.each([
+    ["codex", false, true],
+    ["codex", true, false],
+    ["claude", true, true],
+  ] as const)("rebuild into %s with riders=%s retains complete history=%s", async (agentId, riders, complete) => {
+    const t = makeOrch({
+      recordOver: { agentId },
+      staticContextLimit: 475_000,
+      profiles: {
+        codex: { id: "codex", harness: "codex", defaultModel: "codex-fixture",
+          staticModels: [{ modelId: "codex-fixture", name: "Codex fixture", contextLimit: 475_000 }] },
+      },
+      posts: [
+        ...Array.from({ length: 10 }, (_, index) => post(String(index + 1), `opening ${index + 1}`)),
+        post("11", `older history ${"🚀".repeat(30_000)}${"text ".repeat(203_100)}`),
+        post("12", "newest history"),
+      ],
+      ...(riders ? {
+        channelPresets: new Map([["parent-r", { rider: { value: `channel rule ${"a".repeat(3_000)}` } }]]),
+        threadPresets: new Map([["thread-r", { rider: { value: "thread rule" } }]]),
+      } : {}),
+    });
+    const result = await (t.orch as any).reconstructSessionFromDiscord({
+      record: t.rec,
+      channel: { platform: "discord", id: "thread-r" },
+      observedAtStart: "acp-active",
+      attachIntent: "attach",
+    });
+    const sent: string = t.seedCalls[0].summary;
+    expect(sent).toBe(result.seed.text);
+    expect(sent).toContain("newest history");
+    expect(sent).toContain("opening 1");
+    expect(result.seed.budgetTokens).toBe(285_000);
+    expect(result.seed.complete).toBe(complete);
+    if (riders) {
+      expect(sent).toContain("channel rule");
+      expect(sent).toContain("thread rule");
+    }
+    if (complete) {
+      expect(sent).toContain("older history");
+      expect(sent.length).toBeGreaterThan(1_048_576);
+    } else {
+      expect(sent).not.toContain("older history");
+      expect(sent).toContain("1 logical messages");
+    }
+    if (agentId === "codex") expect(Array.from(sent).length).toBeLessThanOrEqual(1_048_576);
+  });
+
   it("fails closed when the Seam bot id is unknown", async () => {
     const t = makeOrch({ botId: undefined });
     await expect(
@@ -944,6 +992,8 @@ describe("reconstructSessionFromDiscord", () => {
     expect(t.panels[0]?.title).toBe("Rebuild");
     expect(t.panels.at(-1)?.title).toBe("Rebuild failed");
     expect(t.panels.at(-1)?.description).toBe("seed boom");
+    expect(t.attachCalls).toHaveLength(0);
+    expect(t.bound.value).toBe("acp-active");
     expect(t.panels.at(-1)?.description).not.toMatch(/at seedNewSession/);
   });
 

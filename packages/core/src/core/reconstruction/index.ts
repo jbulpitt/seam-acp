@@ -15,6 +15,7 @@ export function assembleReconstruction(opts: {
   messages: readonly LogicalReconstructionMessage[];
   contextWindow: number;
   budgetTokens: number;
+  maxPromptChars?: number;
   riders?: ReconstructionRiders;
   sourcePostCount: number;
   sourceName?: string;
@@ -46,6 +47,7 @@ export function assembleReconstruction(opts: {
     messages: prepared,
     contextWindow: opts.contextWindow,
     budgetTokens: opts.budgetTokens,
+    maxPromptChars: opts.maxPromptChars,
     riders: opts.riders,
     sourcePostCount: opts.sourcePostCount,
     sourceName: opts.sourceName,

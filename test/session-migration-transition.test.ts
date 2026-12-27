@@ -158,13 +158,18 @@ describe("seeded migration transition", () => {
     expect(h.identityCommitted).toHaveBeenCalledWith(h.record.id);
   }, 2_000);
 
-  it("publishes the restored name after a self migration rolls back", async () => {
+  it("restores the mode and publishes the restored name after a self migration rolls back", async () => {
     const h = await fixture();
+    const source = h.store.get(h.record.id)!;
+    const mode = "bypassPermissions";
+    const modeCarried = { sessionId: source.acpSessionId, modeId: mode };
+    h.store.upsert({ ...source, configJson: h.store.writeConfig({ ...h.store.readConfig(source), mode, modeCarried }) });
     const record = h.store.get(h.record.id)!;
     const staged = await h.runtime.prepareSelfMigration(record, { agent: "copilot", manifest: "continue" });
     if (!staged.ok) throw new Error(staged.error);
     vi.spyOn(h.router, "getOrStartRuntime").mockRejectedValueOnce(new Error("provider load failed"));
     expect(await h.runtime.executeSelfMigration(record, staged.migration)).toMatchObject({ ok: false });
+    expect(h.store.readConfig(h.store.get(h.record.id)!)).toMatchObject({ mode, modeCarried });
     expect(h.identityCommitted).toHaveBeenCalledWith(h.record.id);
   });
 

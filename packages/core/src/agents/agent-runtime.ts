@@ -434,6 +434,7 @@ export class AgentRuntime {
   private readonly permissionPolicy: PermissionPolicy;
   private readonly permissionMode?: () => PermissionPolicyMode;
   private readonly chosenMode?: () => string | undefined;
+  private readonly modeOwned?: () => boolean;
   private readonly carriedMode?: CarriedModeMemory;
   /** A mode this agent was given that no prompt has carried yet. */
   private sentMode?: CarriedMode;
@@ -634,6 +635,7 @@ export class AgentRuntime {
     permissionMode?: () => PermissionPolicyMode;
     /** The thread's `/seam config mode` pick, if it has one. */
     chosenMode?: () => string | undefined;
+    modeOwned?: () => boolean;
     carriedMode?: CarriedModeMemory;
     onSessionModes?: (info: SessionInfo) => void;
     onCommands?: (sessionId: string, names: string[]) => void;
@@ -676,6 +678,7 @@ export class AgentRuntime {
     this.profile = opts.profile;
     this.permissionMode = opts.permissionMode;
     this.chosenMode = opts.chosenMode;
+    this.modeOwned = opts.modeOwned;
     this.carriedMode = opts.carriedMode;
     this.refusals = opts.refusals;
     this.onSessionModes = opts.onSessionModes;
@@ -2309,7 +2312,7 @@ export class AgentRuntime {
   }
 
   private async applyMode(approved?: { mode: string | undefined }): Promise<string | undefined> {
-    if (!this.permissionMode) return;
+    if (!this.permissionMode || (!approved && this.modeOwned?.() === false)) return;
     const claude = this.profile.harness === "claude";
     if (approved) {
       this.sentMode = undefined;

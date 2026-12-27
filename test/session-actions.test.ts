@@ -79,7 +79,7 @@ function fixture(location = "local") {
       writeConfig: (config: unknown) => JSON.stringify(config),
     },
     router: {
-      invalidate, getProfile: (id: string) => id === "source" ? source : id === "target" ? target : undefined,
+      invalidate, reattachBusy: vi.fn(async () => false), getRuntime: () => undefined, getProfile: (id: string) => id === "source" ? source : id === "target" ? target : undefined,
       listProfiles: () => [source, target], assertAgentAllowedForRecord: vi.fn(), permissionOptions: () => ({}),
       describeConfig: (row: SessionRecord) => ({ model: { value: "chosen-model" }, effort: { value: "medium" },
         agent: { value: row.agentId }, location: { value: location }, cwd: { value: row.repoPath } }),
@@ -129,6 +129,20 @@ describe("SessionActions", () => {
       bindingChange: { source: "SessionActions.delete", cause: "operator deleted attached provider session" },
     });
     expect(h.record.acpSessionId).toBe("");
+  });
+
+  it("repairs an idle attached session and invalidates it for the next start", async () => {
+    const h = fixture();
+    await h.actions.repair("active");
+    expect(h.events).toEqual(["repair", "invalidate"]);
+  });
+
+  it("repairs the session selected on a stale card without invalidating the newer binding", async () => {
+    const h = fixture();
+    h.rebind("newer");
+    await h.actions.repair("active");
+    expect(h.events).toEqual(["repair"]);
+    expect(h.current().acpSessionId).toBe("newer");
   });
 
   it("attaches onto the current record, keeping settings saved since the card opened", async () => {

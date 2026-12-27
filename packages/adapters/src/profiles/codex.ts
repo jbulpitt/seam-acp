@@ -38,6 +38,8 @@ import {
 import { classifySessionFailure, providerResponse } from "../session-failure.js";
 import { CODEX_FAST_MODE } from "../fast-mode.js";
 
+export const CODEX_MAX_PROMPT_CHARS = 1_048_576;
+
 /**
  * Codex ACP collapses provider reasons to `Internal error` with `data: null`.
  * The usage-limit text in journal 2026-09-19 lived on DispatchTurnError.output,
@@ -50,6 +52,11 @@ export function classifyCodexError(error: unknown, agentId = "codex"): AdapterEr
 
 function matchCodexError(ctx: ClassifyContext): AdapterErrorClassification | AdapterErrorKind | null {
   const { haystack, agentId, message, data } = ctx;
+  // codex-acp can label app-server's input length refusal as a retryable service failure.
+  if (data?.input_error_code === "input_too_large"
+    || /^Input exceeds the maximum length of \d+ characters\.$/.test(message)) {
+    return "invalid_request";
+  }
   // Production 2026-10-05, codex@local session/new: a stale ChatGPT login (openai/codex#47456).
   if (ctx.errorCode === -32603 && message === "Internal error"
     && data?.details === "workspace routing discovery unauthorized (401)") {

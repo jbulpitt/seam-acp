@@ -19511,21 +19511,19 @@ export class Orchestrator {
     return { newSessionId, summary: summaryText };
   }
 
-  /**
-   * Attaching a compacted session replaces the thread's runtime, so it waits for
-   * the turns already running or queued. A cancel drops the wait, not the result.
-   */
-  private async afterThreadTurns<T>(record: SessionRecord, newSessionId: string, attach: () => Promise<T>,
-    ifRestarted = "Run `/seam info sessions` to attach it."): Promise<T> {
+  /** Run a session operation after the thread's queued turns. */
+  private async afterThreadTurns<T>(record: SessionRecord, sessionId: string, operation: () => Promise<T>,
+    ifRestarted: string | Error = "Run `/seam info sessions` to attach it."): Promise<T> {
     const queueRef = this.queueChannelRef(record.channelRef, record.platform);
     for (;;) {
       try {
         return await this.queueOnChannel(queueRef, async () => {
           // A restart detaches the turn and leaves it running.
           if (this.restartCutoff) {
-            throw new Error(`Seam restarted before \`${newSessionId}\` was attached. ${ifRestarted}`);
+            if (ifRestarted instanceof Error) throw ifRestarted;
+            throw new Error(`Seam restarted before \`${sessionId}\` was attached. ${ifRestarted}`);
           }
-          return attach();
+          return operation();
         });
       } catch (err) {
         if (!(err instanceof ChannelQueueFencedError)) throw err;
@@ -20074,8 +20072,8 @@ export class Orchestrator {
         rebuild: args => this.queueRebuild(args.channel, (record, beforeAttach) =>
           this.reconstructSessionFromDiscord({ ...args, record, beforeAttach })),
         compactFromThread: (channel, record) => this.compactSessionFromThread(channel, record),
-        afterTurns: (record, newSessionId, attach, ifRestarted) =>
-          this.afterThreadTurns(record, newSessionId, attach, ifRestarted),
+        afterTurns: (record, sessionId, operation, ifRestarted) =>
+          this.afterThreadTurns(record, sessionId, operation, ifRestarted),
         premium: (record, opts) => this.compactThread(record, opts),
         adoptMigration: (record, selection, actor) => this.getRuntimeTransition().adoptMigratedSession(record, selection, actor),
       },

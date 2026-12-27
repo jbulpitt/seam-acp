@@ -1,8 +1,8 @@
 import os from "node:os";
 import path from "node:path";
-import { rmSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import type { TestProject } from "vitest/node";
+import { removeTestTempDirectory } from "./helpers/test-temp-directory.js";
 
 declare module "vitest" {
   interface ProvidedContext {
@@ -35,7 +35,7 @@ export default async function setup(project: TestProject) {
   }
   const directory = await mkdtemp(path.join(os.tmpdir(), "seam-vitest-"));
   project.provide("temporaryFiles", directory);
-  const cleanup = () => rmSync(directory, { recursive: true, force: true });
+  const cleanup = () => removeTestTempDirectory(directory);
   // Vitest exits immediately on interrupt, skipping global teardown.
   process.once("exit", cleanup);
   return () => {

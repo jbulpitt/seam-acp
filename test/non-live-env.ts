@@ -1,7 +1,8 @@
 import os from "node:os";
 import path from "node:path";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { afterAll, afterEach, beforeEach, inject, vi } from "vitest";
+import { removeTestTempDirectory } from "./helpers/test-temp-directory.js";
 import { createTestHolderScope } from "./helpers/test-slot-holders.mjs";
 
 // Production imports must not read the operator's .env in non-live tests.
@@ -33,7 +34,7 @@ process.env.TEMP = directory;
 const home = path.join(directory, "home");
 mkdirSync(home);
 process.env.HOME = home;
-afterAll(() => rmSync(directory, { recursive: true, force: true }));
+afterAll(() => removeTestTempDirectory(directory));
 
 let holderScope: Awaited<ReturnType<typeof createTestHolderScope>> | undefined;
 beforeEach(async () => {

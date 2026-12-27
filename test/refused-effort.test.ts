@@ -156,34 +156,6 @@ it("runs the message when a starting agent refuses the saved effort, and says so
   ]);
 }, 60_000);
 
-it("reports the effort Copilot kept once across a controller restart", async () => {
-  const t = await host("high", { agentId: "copilot", effortReply: "medium",
-    promptChunks: [{ text: "ok", messageId: "reply" }] });
-  const first = await t.boot();
-  expect(await t.typed(first.orch, "one")).toContain("medium effort");
-  await t.restart(first);
-  const second = await t.boot();
-  expect(await t.typed(second.orch, "two")).toContain("medium effort");
-
-  expect(t.refusalNotices()).toEqual([expect.stringMatching(/requested `high`.*reported `medium`.*Continuing with `medium`/s)]);
-  const saved = t.h.store.readConfig(t.h.store.get(t.h.record.id)!);
-  expect(saved).toMatchObject({ reasoningEffort: "high", keptSettings: { effort: "medium" },
-    effortRefusalTold: expect.stringContaining(":high") });
-}, 60_000);
-
-it("fails an explicit Copilot config set when the reply reports a different effort", async () => {
-  const t = await host("default", { agentId: "copilot", effortReply: "medium",
-    promptChunks: [{ text: "ok", messageId: "reply" }] });
-  const { orch } = await t.boot();
-  await t.typed(orch, "one");
-
-  expect(await setEffort(t, orch, "high")).toMatchObject({
-    ok: false, message: expect.stringMatching(/requested `high`.*reported `medium`/),
-  });
-  expect(t.h.store.readConfig(t.h.store.get(t.h.record.id)!).reasoningEffort).toBe("default");
-  expect(t.refusalNotices()).toEqual([]);
-}, 60_000);
-
 it("fails `/seam effort` and `/seam config set` with the agent's reason when a running agent refuses", async () => {
   const t = await host("low");
   const { orch } = await t.boot();

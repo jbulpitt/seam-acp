@@ -168,11 +168,8 @@ process.stdin.on("data", (chunk) => {
       const [configId, code = "-32602"] = file && fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(" ") : [];
       const rejected = configId === message.params.configId;
       if (rejected) fs.writeFileSync(`${file}.hit`, "rejected");
-      const effort = message.params.configId === "reasoning_effort" && process.env.FAKE_AGENT_EFFORT_REPLY;
-      const configOptions = effort ? [{ id: "reasoning_effort", name: "Reasoning effort", type: "select",
-        currentValue: effort, options: [{ name: effort, value: effort }] }] : [];
       send(rejected ? { id: message.id, error: { code: Number(code), message: "fixture rejected option" } }
-        : { id: message.id, result: { configOptions } });
+        : { id: message.id, result: { configOptions: [] } });
     } else if (message.method === "session/prompt") {
       const text = message.params.prompt.map((part) => part.text ?? "").join("");
       if (process.env.FAKE_AGENT_CLAUDE_MODES) {

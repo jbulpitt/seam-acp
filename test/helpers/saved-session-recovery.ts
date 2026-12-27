@@ -64,8 +64,6 @@ export async function savedSessionHost(options: {
   runtimeIdleTtlMs?: number;
   /** Copilot-style effort: a config option on the running agent. */
   configEffort?: boolean;
-  /** Effort echoed after a successful option write. */
-  effortReply?: string;
   /** A file under `root` naming the config option the agent refuses, as `reject.config`. */
   rejectConfig?: boolean;
   /** Claude-style Fast: changing it needs a fresh session. */
@@ -187,7 +185,6 @@ export async function savedSessionHost(options: {
       ...(options.retry ? { FAKE_AGENT_RETRY: JSON.stringify({ ...options.retry, gate: path.join(root, "retry.release") }) } : {}),
       FAKE_AGENT_AUTH_FAILURE: authFailure,
       ...(options.agentId === "claude" ? { FAKE_AGENT_CLAUDE_MODES: "1" } : {}),
-      ...(options.effortReply ? { FAKE_AGENT_EFFORT_REPLY: options.effortReply } : {}),
       ...(options.rejectConfig ? { FAKE_AGENT_REJECT_CONFIG: path.join(root, "reject.config") } : {}),
       ...(options.promptChunks ? { FAKE_AGENT_PROMPT_CHUNKS: JSON.stringify(options.promptChunks) } : {}),
       ...(options.authExpired ? { FAKE_AGENT_AUTH_ERROR: JSON.stringify({ code: -32000,

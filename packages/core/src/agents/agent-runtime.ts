@@ -114,6 +114,7 @@ export interface BetweenTurnsOutput {
 
 export interface RemoteRecoveryDelegation {
   modelFallbackNotice?: string;
+  fastModeAtStart?: boolean;
   version: 1;
   slot: number;
   submissionId: string;
@@ -502,6 +503,7 @@ export class AgentRuntime {
   /** What Fast mode (#37) actually resolved to on this session, if anything.
    *  Read by the status card so the runtime result is visible, never assumed. */
   private fastModeOutcome?: FastModeOutcome;
+  private readonly fastModeAtStart?: boolean;
   /** True when the last `setConfigOption` echoed a fresh option snapshot. A
    *  read-back is only meaningful when it did. */
   private lastConfigOptionRefreshed = false;
@@ -632,6 +634,7 @@ export class AgentRuntime {
 
   constructor(opts: {
     profile: AgentAdapter;
+    fastModeAtStart?: boolean;
     logger: Logger;
     permissionPolicy?: PermissionPolicy;
     permissionMode?: () => PermissionPolicyMode;
@@ -678,6 +681,8 @@ export class AgentRuntime {
     claudeCredentialFacts?: () => ClaudeCredentialFacts | undefined;
   }) {
     this.profile = opts.profile;
+    this.fastModeAtStart = opts.profile.fastMode && opts.profile.fastMode.applicationMode !== "live"
+      ? opts.fastModeAtStart : undefined;
     this.permissionMode = opts.permissionMode;
     this.chosenMode = opts.chosenMode;
     this.modeOwned = opts.modeOwned;
@@ -1282,6 +1287,7 @@ export class AgentRuntime {
     } finally {
       this.loadReplayInProgress = false;
     }
+    const freshProcess = this.sessionId === undefined;
     this.sessionCwd = cwd;
     this.sessionId = opts.sessionId;
     this.sessionConfigOptions = result.configOptions ?? [];
@@ -1293,7 +1299,7 @@ export class AgentRuntime {
       currentModeId: this.toCurrentModeId(result.modes),
     };
     this.rememberLegacyMode();
-    await this.applyPermissionMode();
+    await this.modeWrites.run(() => this.applyMode(undefined, freshProcess));
 
     // Re-apply model preference on resume — Claude Code sessions don't persist
     // the model choice across subprocess restarts, so it would otherwise revert
@@ -1667,7 +1673,7 @@ export class AgentRuntime {
     const conn = this.requireConnection();
     const sid = this.requireSessionId();
     await this.applyPermissionMode();
-    // The agent resumes in its last prompt's mode, so from this prompt on the pick is delivered.
+    // Remember delivery so a controller can reattach without resending the pick.
     if (this.sentMode?.sessionId === sid) {
       this.carriedMode?.set(this.sentMode);
       this.sentMode = undefined;
@@ -1763,6 +1769,7 @@ export class AgentRuntime {
             submissionId: receipt.submission.id,
             acpSessionId: sid,
             delegatedUtc: snapshot.updatedUtc,
+            ...(this.fastModeAtStart !== undefined ? { fastModeAtStart: this.fastModeAtStart } : {}),
             ...(this.lastModelFallbackNotice ? { modelFallbackNotice: this.lastModelFallbackNotice } : {}),
           };
           await opts!.onRemoteRecovery!(binding);
@@ -2313,14 +2320,14 @@ export class AgentRuntime {
     return this.modeWrites.run(() => this.applyMode(approved));
   }
 
-  private async applyMode(approved?: { mode: string | undefined }): Promise<string | undefined> {
+  private async applyMode(approved?: { mode: string | undefined }, freshProcess = false): Promise<string | undefined> {
     if (!this.permissionMode || (!approved && this.modeOwned?.() === false)) return;
     const claude = this.profile.harness === "claude";
     if (approved) {
       this.sentMode = undefined;
       this.rejectedMode = undefined;
     }
-    const pick = approved ? approved.mode ?? (claude ? "default" : undefined) : this.unsentPick();
+    const pick = approved ? approved.mode ?? (claude ? "default" : undefined) : this.unsentPick(freshProcess);
     let refusal: string | undefined;
     if (pick) {
       try {
@@ -2370,13 +2377,15 @@ export class AgentRuntime {
     }
   }
 
-  private unsentPick(): string | undefined {
+  private unsentPick(freshProcess: boolean): string | undefined {
     if (!this.carriedMode) return undefined;
     const saved = this.carriedMode.get();
     const chosen = this.chosenMode?.();
     // Old rows have no owner. These Claude IDs are distinct from the shared ACP IDs.
     if (chosen && (!saved || saved.legacy) && this.profile.harness !== "claude" && CLAUDE_ONLY_MODES.has(chosen)) return;
-    const last = [this.sentMode, saved].find(mode => mode && mode.sessionId === this.sessionId);
+    // A new process has not received the pick. Claude keeps its reload rules.
+    const carried = freshProcess && this.profile.harness !== "claude" && !saved?.legacy ? undefined : saved;
+    const last = [this.sentMode, carried].find(mode => mode && mode.sessionId === this.sessionId);
     const held = last?.modeId;
     const cleared = this.profile.harness === "claude" && held !== undefined && held !== "default";
     const pick = chosen || (cleared ? "default" : undefined);

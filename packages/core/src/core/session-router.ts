@@ -1652,24 +1652,27 @@ export class SessionRouter {
 
   /** What a retained slot's turn was started with; saved settings may be newer. */
   private startedIdentity(record: SessionRecord, location: string, slot: number | undefined,
-    acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): ExecutionIdentity | null {
+    acpSessionId: string, submissionId: string | undefined, slotAgentId: string | undefined): (ExecutionIdentity & { fastModeAtStart?: boolean }) | null {
     if (slot === undefined) return null;
     // A sign-in park releases the attempt's link. The slot then reports no submission, or, from a
     // restarted bridge replaying its output, the released one.
-    const attempt = (submissionId
-      ? this.store.turnAttempts.findByRemoteSlot(location, slot, acpSessionId, submissionId) : null)
-      ?? this.store.turnAttempts.findReleasedSlot(location, slot, acpSessionId);
+    const delegated = submissionId
+      ? this.store.turnAttempts.findByRemoteSlot(location, slot, acpSessionId, submissionId) : null;
+    const attempt = delegated ?? this.store.turnAttempts.findReleasedSlot(location, slot, acpSessionId);
     if (!attempt || attempt.spec.target !== record.channelRef) return null;
     const identity = parseExecutionIdentity(attempt.identity);
     if (identity?.location !== location) return null;
     // The attempt is recorded before its process starts, and migrate_self switches after that.
     // The slot's agent wins; a stale record's model and effort give way to the migration target,
     // or to the saved ones without it.
-    if (attempt.spec.kind !== "migrate_self" && (slotAgentId ?? identity.agent) === identity.agent) return identity;
+    const fastModeAtStart = delegated?.remoteRecovery?.fastModeAtStart;
+    if (attempt.spec.kind !== "migrate_self" && (slotAgentId ?? identity.agent) === identity.agent) {
+      return { ...identity, fastModeAtStart };
+    }
     const saved = this.describeConfig(record);
     const target = attempt.spec.migration;
     const savedEffort = saved.effort.value ?? "";
-    return { ...identity, agent: slotAgentId ?? saved.agent.value, model: target?.model ?? saved.model.value,
+    return { ...identity, fastModeAtStart, agent: slotAgentId ?? saved.agent.value, model: target?.model ?? saved.model.value,
       // An inherited selection saves no effort, so an unset one still matches the process.
       effort: target?.inheritSelection && !savedEffort ? "" : target?.effort ?? savedEffort };
   }
@@ -1729,7 +1732,7 @@ export class SessionRouter {
     const started = this.startedIdentity(record, location, (child as { slot?: number }).slot, acpSessionId,
       submissionId, slotAgentId);
     const plan = this.planRuntimeSpawn(record, true, started ?? undefined);
-    const runtime = this.makeRuntime(record, plan, plan.model, plan.effort, location);
+    const runtime = this.makeRuntime(record, plan, plan.model, plan.effort, started?.fastModeAtStart, location);
     // Its turn may have timed out and finished while no controller was attached.
     const ended = retained && submissionId ? this.store.turnAttempts.findByRemoteSlot(
       location, (child as { slot?: number }).slot!, acpSessionId, submissionId)?.outcome?.error : undefined;
@@ -1743,14 +1746,18 @@ export class SessionRouter {
       cfg.advertisedCommands?.sessionId === acpSessionId ? cfg.advertisedCommands.names : undefined);
     runtime.sendBeforeNextPrompt(() => this.liveSettings(record, { agentId: plan.agentId, location }));
     const current = this.describeConfig(record);
-    // A changed default is nobody's choice, so only a set model, effort or folder is compared.
-    const differs = (field: "model" | "effort" | "cwd", was: string) =>
+    // Compare explicit models and folders.
+    const differs = (field: "model" | "cwd", was: string) =>
       current[field].source !== "default" && was !== (current[field].value ?? "");
     const startedCwd = started?.cwd || current.cwd.value;
     const cwdChanged = differs("cwd", startedCwd);
     const modelChanged = !!started && differs("model", started.model);
-    const effortChanged = !!started && differs("effort", started.effort);
-    if (started && (cwdChanged || modelChanged || effortChanged
+    // An ignored preset can look unset while the catalog catches up.
+    const effortChanged = !!started && (current.effort.value !== null || !current.effortIgnoredNote)
+      && (started.effort ?? "") !== (current.effort.value ?? "");
+    const startedFastMode = started?.fastModeAtStart;
+    const fastChanged = startedFastMode !== undefined && startedFastMode !== current.fastMode.value;
+    if (started && (cwdChanged || modelChanged || effortChanged || fastChanged
       || started.agent !== current.agent.value || started.location !== current.location.value)) {
       const before = { ...current,
         cwd: cwdChanged ? { ...current.cwd, value: startedCwd } : current.cwd,
@@ -1758,6 +1765,7 @@ export class SessionRouter {
         location: { ...current.location, value: started.location },
         model: modelChanged ? { ...current.model, value: started.model } : current.model,
         effort: effortChanged ? { ...current.effort, value: started.effort || null } : current.effort,
+        fastMode: fastChanged ? { ...current.fastMode, value: startedFastMode } : current.fastMode,
       };
       // Run this first and any change already waiting after it. Coalescing would drop this one,
       // and only this one knows what the process started with.
@@ -2175,6 +2183,7 @@ export class SessionRouter {
     plan: RuntimeSpawnPlan,
     model: string,
     effort: string | undefined,
+    fastModeAtStart: boolean | undefined,
     executionLocation = plan.location,
   ): AgentRuntime {
     const { agentId, location, profile, effortDescriptor, mcpServers } = plan;
@@ -2189,6 +2198,7 @@ export class SessionRouter {
     };
     const runtime = new AgentRuntime({
       profile,
+      fastModeAtStart,
       ...(betweenTurns ? { betweenTurns } : {}),
       logger: this.logger.child({ session: record.id }),
       mcpServers,
@@ -2287,7 +2297,7 @@ export class SessionRouter {
     if (Object.keys(this.keptSettings(record)).length > 0) {
       this.patchConfig(record, { keptSettings: undefined });
     }
-    const runtime = this.makeRuntime(record, plan, model, effort);
+    const runtime = this.makeRuntime(record, plan, model, effort, plan.fastMode);
     const preserveSession = recovery || (model !== plan.model && record.acpSessionId
       ? { resumeSessionId: record.acpSessionId } : undefined);
     try {

@@ -22,6 +22,7 @@ export interface RemoteRung1Policy {
 }
 
 export interface RemoteRecoveryBinding {
+  fastModeAtStart?: boolean;
   version: 1;
   location: string;
   slot: number;

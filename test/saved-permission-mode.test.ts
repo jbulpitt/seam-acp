@@ -17,10 +17,11 @@ const cleanups: Array<() => unknown> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 
 /** `held`: the first reply runs until `release`. */
-async function claudeThread({ held = false, fresh = false, agentId = "claude" }: {
-  held?: boolean; fresh?: boolean; agentId?: "claude" | "codex" | "copilot";
+async function claudeThread({ held = false, fresh = false, agentId = "claude", settings = false }: {
+  settings?: boolean; held?: boolean; fresh?: boolean; agentId?: "claude" | "codex" | "copilot";
 } = {}) {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, agentId, strictModes: true, otherAgent: true,
+    ...(settings ? { fastMode: true, metaEffort: true } : {}),
     ...(held ? { promptGate: true } : { promptChunks: [{ text: "done", messageId: "reply" }] }) });
   cleanups.push(() => h.close());
   cleanups.push(() => h.releasePrompt());
@@ -50,6 +51,7 @@ async function claudeThread({ held = false, fresh = false, agentId = "claude" }:
     controller.setBridgeHub({ isBridgeReady: () => true, muxFor: () => h.mux, onBridgeReady: () => () => {},
       connectedIds: () => new Set(["fixture", "other"]), slotHealthFor: () => [], markSessionBridge: () => {},
       get: () => ({ host: { workspaceRoot: h.root } }) });
+    if (settings) expect(controller.reloadPresets()).toMatchObject({ ok: true });
     await controller.loadPlugins();
     cleanups.push(async () => { controller.actionCards.detach(); await own.disposeAll(); });
   };
@@ -109,7 +111,7 @@ async function claudeThread({ held = false, fresh = false, agentId = "claude" }:
   const setPermission = (policy: "always" | "ask") => orch.getRuntimeTransition().setPermission(record(), policy);
   const reconcileMode = () => router.applyPermissionMode(record());
   const rejectMode = (mode: string) => writeFileSync(path.join(h.root, "requests.jsonl.mode.reject"), mode);
-  return { say, approve, confirm, rejectMode, sent, stopAgent, seamMode, startHeld, restartController, release, switchAgent, reset,
+  return { h, record, router: () => router, orch: () => orch, say, approve, confirm, rejectMode, sent, stopAgent, seamMode, startHeld, restartController, release, switchAgent, reset,
     config, saveLegacyMode, loadInAuto, posted, setPermission, reconcileMode };
 }
 
@@ -162,6 +164,21 @@ it("sets the mode during a reply, as `/seam mode` does, and keeps it across a co
   await thread.release();
   await thread.say();
   expect(await thread.sent()).toEqual(["load", "prompt", "mode plan", "prompt"]);
+}, 60_000);
+
+it("restores a saved mode only when a new agent process loads the same session", async () => {
+  const thread = await claudeThread({ agentId: "copilot" });
+  const settings = async () => (await thread.sent()).filter(request => request !== "prompt");
+  await thread.approve("agent-full-access");
+  await thread.say();
+  await thread.restartController(false);
+  await thread.say();
+  expect(await settings()).toEqual(["load", "mode agent-full-access"]);
+
+  await thread.stopAgent();
+  await thread.say();
+  await thread.say();
+  expect(await settings()).toEqual(["load", "mode agent-full-access", "load", "mode agent-full-access"]);
 }, 60_000);
 
 it("keeps a Claude reply that left plan out of plan across controller restart", async () => {
@@ -404,4 +421,57 @@ it("keeps bypass when an agent-switch card is rejected during the reply", async 
   expect(await t.sent()).not.toContain("mode default");
   await t.say();
   expect(await t.sent()).not.toContain("new");
+}, 60_000);
+
+async function turnRequests(t: Awaited<ReturnType<typeof claudeThread>>) {
+  return (await t.sent()).filter(request => !request.startsWith("mode "));
+}
+
+it("rejoins a held reply before applying a cleared session effort", async () => {
+  const t = await claudeThread({ held: true, settings: true });
+  await t.confirm({ session: { effort: "high" } });
+  await t.startHeld();
+  const savedSession = t.record().acpSessionId;
+  await t.confirm({ session: { effort: null } });
+  expect(t.config().reasoningEffort).toBeUndefined();
+  expect(t.router().hasPendingRuntimeTransition(t.record().id)).toBe(true);
+  await t.restartController();
+  expect(await turnRequests(t)).toEqual(["load", "prompt"]);
+  await t.release();
+  await t.say();
+  expect(await turnRequests(t)).toEqual(["load", "prompt", "load", "prompt"]);
+  expect(t.record().acpSessionId).toBe(savedSession);
+  const loads = (await t.h.requests()).filter(row => row.method === "session/load");
+  expect(loads[0].params._meta.claudeCode.options.effort).toBe("high");
+  expect(loads[1].params._meta?.claudeCode?.options?.effort).toBeUndefined();
+}, 60_000);
+
+it("opens a fresh Fast conversation after a retained reply when configure_thread saves Fast", async () => {
+  const t = await claudeThread({ held: true, settings: true });
+  await t.startHeld();
+  const savedSession = t.record().acpSessionId;
+  expect(await t.orch().getRuntimeTransition().configure(t.record(), t.record(), { fastMode: true }))
+    .toMatchObject({ ok: true, resetPending: true });
+  await t.restartController();
+  expect(await turnRequests(t)).toEqual(["load", "prompt"]);
+  expect(t.record().acpSessionId).toBe(savedSession);
+  await t.release();
+  await t.say();
+  expect(await turnRequests(t)).toEqual(["load", "prompt", "new", "prompt"]);
+  expect(t.record().acpSessionId).not.toBe(savedSession);
+  const fastWrites = (await t.h.requests()).filter(row =>
+    row.method === "session/set_config_option" && row.params.configId === "fast");
+  expect(fastWrites.map(row => row.params)).toMatchObject([
+    { sessionId: t.record().acpSessionId, value: "on" },
+  ]);
+}, 60_000);
+
+it("keeps the same agent when neither effort nor Fast changed", async () => {
+  const t = await claudeThread({ held: true, settings: true });
+  await t.startHeld();
+  await t.restartController();
+  await t.release();
+  await t.say();
+  expect(await turnRequests(t)).toEqual(["load", "prompt", "prompt"]);
+  expect(new Set((await t.h.requests()).map(row => row.pid)).size).toBe(1);
 }, 60_000);

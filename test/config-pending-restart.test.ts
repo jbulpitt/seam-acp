@@ -6,7 +6,7 @@ import type { AgentAdapter, RemoteRecoveryResult } from "@seam/adapters";
 import { PresetsFileSchema, type Config, type ThreadPreset } from "../packages/core/src/config.js";
 import { ConfigMutationService } from "../packages/core/src/core/config-mutation.js";
 import { createConfigFacades } from "../packages/core/src/core/config-apply-plan.js";
-import { executionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
+import { executionIdentity, parseExecutionIdentity } from "../packages/core/src/core/dispatch/execution-identity.js";
 import type { DispatchSpec } from "../packages/core/src/core/dispatch/types.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { snapshotFromDescribe } from "../packages/core/src/platforms/discord/config-editor.js";
@@ -397,7 +397,8 @@ async function restartFixture(finalText?: string, harness?: "agy") {
     const attempt = h.store.turnAttempts.claim({ id: "interrupted-original", target: h.record.channelRef,
       targetPlatform: "discord", prompt: "held synthetic reply", session: mode, kind,
       ...(migration ? { migration } : {}) },
-    executionIdentity({ agent: recorded.agent, location: "fixture", session: mode, model: recorded.model, effort: "low", cwd: h.root,
+    executionIdentity({ agent: recorded.agent, location: "fixture", session: mode, model: recorded.model,
+      effort: previous.describeConfig(h.store.get(h.record.id)!).effort.value, cwd: h.root,
       config: h.store.get(h.record.id)!.configJson }), "original-controller");
     switchBeforeStart?.();
     const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);
@@ -700,5 +701,31 @@ it("keeps a running reply's conversation when only the default model changes", a
     expect(cold.hasPendingRuntimeTransition(h.record.id)).toBe(false);
     await f.finish(cold, retained, turn);
     expect(h.store.get(h.record.id)?.acpSessionId).toBe(turn.session);
+  } finally { await f.close(); }
+}, 35_000);
+
+it.each([
+  { setting: "a preset effort missing from the catalog", preset: "high", started: "high", source: "default" },
+  { setting: "plain default effort", preset: undefined, started: "", source: "default" },
+  { setting: "an explicit auto effort preset", preset: "auto", started: "", source: "thread preset" },
+] as const)("keeps the retained process with $setting", async ({ preset, started, source }) => {
+  const f = await restartFixture();
+  const { h } = f;
+  try {
+    if (preset) f.threadPresets.set(h.record.channelRef, { location: "fixture", effort: { value: preset } });
+    const turn = await f.interrupt({ agent: "codex", model: "old" }, "parked");
+    expect(parseExecutionIdentity(turn.attempt.identity)?.effort).toBe(started);
+
+    // A cold catalog may serve fewer effort choices than the reply started with.
+    vi.spyOn(f.catalog, "effortChoices").mockReturnValue(["default", "low"]);
+    const cold = f.makeRouter();
+    const current = cold.describeConfig(h.store.get(h.record.id)!);
+    expect(current.effort).toEqual({ value: null, source });
+    expect(current.effortIgnoredNote).toEqual(preset === "high" ? expect.stringContaining('"high"') : undefined);
+
+    const retained = f.attach(cold, turn);
+    await f.finish(cold, retained, turn);
+    expect(cold.getRuntime(h.record.id)?.getSlot()).toBe(turn.slot);
+    expect(h.commands.filter(row => row.type === "kill")).toHaveLength(0);
   } finally { await f.close(); }
 }, 35_000);

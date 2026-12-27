@@ -397,7 +397,8 @@ async function restartFixture(finalText?: string, harness?: "agy") {
     const attempt = h.store.turnAttempts.claim({ id: "interrupted-original", target: h.record.channelRef,
       targetPlatform: "discord", prompt: "held synthetic reply", session: mode, kind,
       ...(migration ? { migration } : {}) },
-    executionIdentity({ agent: recorded.agent, location: "fixture", session: mode, model: recorded.model, effort: "low", cwd: h.root,
+    executionIdentity({ agent: recorded.agent, location: "fixture", session: mode, model: recorded.model,
+      effort: previous.describeConfig(h.store.get(h.record.id)!).effort.value, cwd: h.root,
       config: h.store.get(h.record.id)!.configJson }), "original-controller");
     switchBeforeStart?.();
     const runtime = await previous.getOrStartRuntime(h.store.get(h.record.id)!);

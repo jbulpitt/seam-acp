@@ -168,6 +168,27 @@ describe("#441 real runtime boundary to pure resolver (no providers)", () => {
     expect(isRetryableBootAcquisitionError(error)).toBe(false);
   });
 
+  it("surfaces Codex's oversized input refusal without continuing the conversation", async () => {
+    const title = "Input exceeds the maximum length of 1048576 characters.";
+    const { runtime, prompt } = fixture(new Error("unused"), classifyCodexError, "codex");
+    prompt.mockResolvedValueOnce({ stopReason: "end_turn", _meta: { jetbrains: { air: {
+      sessionFailure: { id: "fixture", category: "service", severity: "error", title, actions: ["retry", "new_session"] },
+    } } } }).mockResolvedValue({ stopReason: "end_turn" });
+    await expect(runtime.prompt("original message")).rejects.toThrow(title);
+    expect(prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces an unmapped seed failure without submitting a continuation", async () => {
+    const original = new RequestError(-32603, "Codex encountered an internal error.", {
+      errorKind: "server_error", agentId: "codex",
+    });
+    const { runtime, prompt } = fixture(original, classifyCodexError, "codex");
+    prompt.mockRejectedValueOnce(original).mockResolvedValue({ stopReason: "end_turn" });
+    // The seed's caller can only attach the session after the original seed succeeds.
+    await expect(runtime.prompt("reconstruction seed", undefined, { retryOriginalOnly: true })).rejects.toBe(original);
+    expect(prompt).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the load RPC cause and stderr through error classification", async () => {
     const original = new RequestError(-32603, "Internal error", { trace: "native-resume" });
     const { runtime } = fixture(original, undefined, "codex");

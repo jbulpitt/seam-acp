@@ -124,6 +124,8 @@ export interface RemoteRecoveryDelegation {
 interface PromptOptions {
   jsonSchema?: Record<string, unknown>;
   recoveryScope?: "conversation" | "ephemeral";
+  /** Seed turns must deliver the original input before their session can be attached. */
+  retryOriginalOnly?: boolean;
   submissionEvidence?: SubmissionEvidence;
   /** Must durably bind the attempt before the original prompt is written. */
   onRemoteRecovery?: (binding: RemoteRecoveryDelegation) => void | Promise<void>;
@@ -1951,7 +1953,7 @@ export class AgentRuntime {
           // #536/#467: unknown acceptance makes RESEND unsafe, not continue.
           // Only positive rpc_never_invoked evidence permits original replay.
           continuing = receipt.submission.acceptance.state !== "not_accepted";
-          if (continuing && errorData(error)?.continuationUnavailable) throw error;
+          if (continuing && (opts?.retryOriginalOnly || errorData(error)?.continuationUnavailable)) throw error;
           await this.publishSubmission(receipt.submission);
           const previousSubmissionId = receipt.submission.id;
           const sink = this.submissionSinks.get(receipt.submission);

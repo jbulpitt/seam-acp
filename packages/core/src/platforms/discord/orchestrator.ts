@@ -397,7 +397,7 @@ import type {
   PreparedSelfMigration,
 } from "../../core/thread-session-control.js";
 import { reloadChannelPresets } from "../../core/config-reload.js";
-import type { ConfigProposeOutcome, RebuildThreadOutcome } from "../../core/mcp/seam-mcp-server.js";
+import type { ConfigProposeOutcome, RebuildThreadOutcome, SpaceMaintenanceAction, SpaceMaintenanceOutcome } from "../../core/mcp/seam-mcp-server.js";
 import {
   formatCanaryResult,
   type CanaryRunResult,
@@ -688,6 +688,8 @@ interface ChannelQueueMeta {
   runtimeIdleSinceMs?: number;
   /** Includes post-release presentation and wrap-up until the handler settles. */
   executing?: number;
+  activeLink?: Promise<void>;
+  beforeWaiting?: Promise<void>;
 }
 
 interface QueueDiagnosticRows {
@@ -2882,7 +2884,9 @@ export class Orchestrator {
       }
     }
     const channelId = msg.channel.id;
-    const preemptive = msg.preemptive !== false;
+    // A message arriving during maintenance joins the queue.
+    const maintenance = this.channelQueueMeta?.get(this.queueChannelRef(channelId, msg.channel.platform))?.beforeWaiting;
+    const preemptive = msg.preemptive !== false && !maintenance;
     let admissionId = recovered?.messageId;
     let record = recovered ? this.store.get(recovered.sessionRecordId) ?? undefined : undefined;
     if (recovered) msg.onAdmitted?.();
@@ -3121,6 +3125,7 @@ export class Orchestrator {
     recovery?: { lastActivityAt: () => number; onWatchdog: (error: TurnWatchdogTimeoutError) => Promise<void> },
     prepare?: (fence: ChannelQueueFence) => Promise<void>,
     inboundMessageId?: string,
+    beforeWaiting = false,
   ): Promise<T> {
     channelId = this.queueChannelRef(channelId);
     this.channelQueueMeta ??= new Map<string, ChannelQueueMeta>();
@@ -3145,8 +3150,13 @@ export class Orchestrator {
     const released = new Promise<void>((resolve) => { releaseLink = resolve; });
     const fence: ChannelQueueFence = { channelId, epoch, release: () => releaseLink(),
       isLast: () => this.channelQueues.get(channelId) === link };
-    const result = existing.then(async () => {
+    const predecessor = beforeWaiting ? meta.beforeWaiting ?? meta.activeLink ?? Promise.resolve() : existing;
+    const result = predecessor.then(async () => {
+      if (!beforeWaiting) {
+        while (meta.beforeWaiting) await meta.beforeWaiting;
+      }
       this.assertQueueFence(fence);
+      meta.activeLink = link;
       meta.runtimeIdleSinceMs = undefined;
       // Tracked by the bounded shutdown barrier.
       const endTurn = this.beginTurn();
@@ -3227,7 +3237,15 @@ export class Orchestrator {
       ),
       released,
     ]);
-    this.channelQueues.set(channelId, link);
+    // Maintenance takes the next position without losing the existing FIFO tail.
+    if (beforeWaiting) meta.beforeWaiting = link;
+    void link.then(() => {
+      if (meta.activeLink === link) meta.activeLink = undefined;
+      if (meta.beforeWaiting === link) meta.beforeWaiting = undefined;
+    });
+    if (!beforeWaiting || !this.channelQueues.has(channelId) || existing === predecessor) {
+      this.channelQueues.set(channelId, link);
+    }
     this.releaseChannelQueue(channelId, link);
     return result;
   }
@@ -16097,7 +16115,7 @@ export class Orchestrator {
   private async clearTurnMarkersForChannel(
     channelRef: string,
     status: "cancelled",
-    opts?: { preserveDispatch?: boolean; cancelLiveOnly?: boolean; platform?: string }
+    opts?: { preserveDispatch?: boolean; cancelLiveOnly?: boolean; platform?: string; reason?: string }
   ): Promise<{ cancelled: boolean; starting: boolean }> {
     let cancelled = false;
     let starting = false;
@@ -16112,7 +16130,7 @@ export class Orchestrator {
       const attemptId = liveDispatchId ?? liveId;
       if (attemptId) {
         const attempt = this.store.turnAttempts.get(attemptId);
-        cancelled = this.store.turnAttempts.cancel(attemptId, REPLACED_BY_NEWER_MESSAGE_REASON);
+        cancelled = this.store.turnAttempts.cancel(attemptId, opts.reason ?? REPLACED_BY_NEWER_MESSAGE_REASON);
         starting = cancelled && attempt?.promptStarted === false;
       }
     } else if (!opts?.preserveDispatch) {
@@ -19616,9 +19634,10 @@ export class Orchestrator {
     }
   }
 
-  private queueRebuild<T>(channel: ChannelRef,
+  private queueSessionWork<T>(channel: ChannelRef,
     work: (record: SessionRecord, beforeAttach: () => void) => Promise<T>,
-    notifyWaiting: ((text: string) => Promise<unknown>) | null = text => this.adapter.sendMessage(channel, text)): Promise<T> {
+    notifyWaiting: ((text: string) => Promise<unknown>) | null = text => this.adapter.sendMessage(channel, text),
+    beforeWaiting = false): Promise<T> {
     const queueRef = this.queueChannelRef(channel.id, channel.platform);
     const busy = this.channelQueues.has(queueRef);
     let queueHeld = true;
@@ -19635,11 +19654,49 @@ export class Orchestrator {
       const record = this.store.get(bound.id);
       if (!record) throw new Error("No session record is bound to this thread.");
       return work(record, beforeAttach);
-    }).catch(error => { queueHeld = false; throw error; });
+    }, undefined, undefined, undefined, beforeWaiting).catch(error => { queueHeld = false; throw error; });
     if (busy && notifyWaiting) this.trackContinuation(Promise.resolve()
       .then(async () => { await notifyWaiting("The rebuild will start when the current reply finishes."); })
       .catch(err => this.logger.warn({ err, channel: channel.id }, "rebuild waiting notice failed")));
     return queued;
+  }
+
+  async maintainSpace(record: SessionRecord, action: SpaceMaintenanceAction, stopCurrentReply: boolean): Promise<SpaceMaintenanceOutcome> {
+    const channel = { platform: record.platform, id: record.channelRef };
+    const busy = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
+    let reply: SpaceMaintenanceOutcome["reply"] = stopCurrentReply ? "unacknowledged" : "not-requested";
+    const stopped = stopCurrentReply ? Promise.all([
+      this.clearTurnMarkersForChannel(channel.id, "cancelled", {
+        cancelLiveOnly: true, platform: channel.platform, reason: "Cancelled for Space maintenance.",
+      }),
+      this.router.getRuntime(record.id)?.busy
+        ? this.router.abortTurn(record.id, { force: true, byPerson: true })
+        : "idle" as const,
+    ]).then(([marked, outcome]) => { reply = outcome === "idle" && marked.cancelled ? "cancelled" : outcome; })
+      : Promise.resolve();
+    let card: RebuildCardSession<MessageRef> | undefined;
+    const work = this.queueSessionWork(channel, async (live, beforeAttach) => {
+      await stopped;
+      beforeAttach();
+      if (action === "reset") {
+        const reset = await this.getRuntimeTransition().reset(live);
+        if (!reset.ok) throw new Error(reset.error);
+      } else {
+        const rebuilt = await this.rebuildThreadInQueue(live, beforeAttach, undefined, posted => { card = posted; });
+        if (!rebuilt.attached) throw new Error(`Rebuild left the previous binding in place (${rebuilt.attachmentReason}).`);
+      }
+    }, null, true);
+    const result = Promise.all([stopped, work]).then<SpaceMaintenanceOutcome, SpaceMaintenanceOutcome>(
+      () => ({ status: "done", reply }),
+      error => ({ status: "failed", reply, error: firstErrorLine(error) })
+    );
+    if (!busy || stopCurrentReply) return result;
+    this.trackContinuation(result.then(async outcome => {
+      if (!card?.isLive) await this.adapter.sendMessage(channel, outcome.status === "failed"
+        ? `Queued Space ${action} failed: ${outcome.error}`
+        : `Queued Space ${action} done.`);
+    }).catch(() => this.logger.warn({ action }, "Space maintenance status delivery failed")));
+    return { status: "queued", reply };
   }
 
   /** External tools acknowledge busy targets; repair paths already inside the FIFO stay inline. */
@@ -19647,7 +19704,7 @@ export class Orchestrator {
     const channel = { platform: record.platform, id: record.channelRef };
     const busy = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
     let card: RebuildCardSession<MessageRef> | undefined;
-    const queued = this.queueRebuild(channel, (live, beforeAttach) =>
+    const queued = this.queueSessionWork(channel, (live, beforeAttach) =>
       this.rebuildThreadInQueue(live, beforeAttach, undefined, posted => { card = posted; }));
     if (!busy) return queued;
     this.trackContinuation(queued.then(() => undefined, async error => {
@@ -19925,7 +19982,7 @@ export class Orchestrator {
       flags: MessageFlags.Ephemeral,
     });
     try {
-      await this.queueRebuild(channel, (live, beforeAttach) =>
+      await this.queueSessionWork(channel, (live, beforeAttach) =>
         this.rebuildThreadInQueue(live, beforeAttach, channel, undefined, observedAtStart), null);
     } catch (err) {
       this.logger.error({ err, channelId: channel.id }, "slash rebuild failed");
@@ -20074,7 +20131,7 @@ export class Orchestrator {
         compactionWindow: (b, model) => this.compactionWindowFor(b.agentId, b.location, model),
         launch: (args) => this.launchForLocation(args), cleanup: (args) => this.deleteThrowawaySession(args),
         seed: (args) => this.seedNewSession(args), buildSeed: (args) => this.buildDefaultCompactionSeed(args),
-        rebuild: args => this.queueRebuild(args.channel, (record, beforeAttach) =>
+        rebuild: args => this.queueSessionWork(args.channel, (record, beforeAttach) =>
           this.reconstructSessionFromDiscord({ ...args, record, beforeAttach })),
         compactFromThread: (channel, record) => this.compactSessionFromThread(channel, record),
         afterTurns: (record, sessionId, operation, ifRestarted) =>
@@ -20123,7 +20180,7 @@ export class Orchestrator {
   /** Rebuild this thread from Discord after a successful `/seam config set`. */
   private async configSetRebuildNote(record: SessionRecord, channel: ChannelRef): Promise<string> {
     try {
-      const result = await this.queueRebuild(channel, (live, beforeAttach) => this.rebuildThreadInQueue(live, beforeAttach, channel));
+      const result = await this.queueSessionWork(channel, (live, beforeAttach) => this.rebuildThreadInQueue(live, beforeAttach, channel));
       const outcome = result.attached ? "🏗️ Rebuilt from Discord."
         : `⚪ Rebuilt copy left unattached (${result.attachmentReason}).`;
       return (
@@ -22394,7 +22451,7 @@ export class Orchestrator {
       if (!stopped.startsWith("🚫 Cancelled") || cancelled?.state !== "cancelled" || cancelled.generation !== request.generation) {
         await evt.followUpEphemeral(`${stopped} This card is used up; use \`/seam workflows\` to Resume or Cancel the parked work if still available.`); return;
       }
-      const rebuild = this.queueRebuild({ platform: this.platformForAttempt(attempt!), id: attempt!.spec.target }, async (record, beforeAttach) => {
+      const rebuild = this.queueSessionWork({ platform: this.platformForAttempt(attempt!), id: attempt!.spec.target }, async (record, beforeAttach) => {
         const observedAtStart = record.acpSessionId;
         try {
           const result = await this.rebuildThreadInQueue(record, beforeAttach);

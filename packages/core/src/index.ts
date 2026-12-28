@@ -993,6 +993,11 @@ async function main(): Promise<void> {
       },
       rebuildThread: (target) => orchestrator.rebuildThreadFromDiscord(target),
       resetThreadSession: (target) => threadSessionControl.reset(target),
+      ...(googleChat ? {
+        maintenanceThreadIds: config.GOOGLE_CHAT_MAINTENANCE_THREAD_IDS,
+        getMaintenanceSpace: id => googleChat.getSpaceInfo(id),
+        maintainSpace: (target, action, stopCurrentReply) => orchestrator.maintainSpace(target, action, stopCurrentReply),
+      } : {}),
       prepareSelfMigration: (caller, input) =>
         threadSessionControl.prepareSelfMigration(caller, input),
       ...(messageReader

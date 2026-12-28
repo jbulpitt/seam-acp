@@ -5,6 +5,11 @@ import { loadConfig, PresetsFileSchema } from "../packages/core/src/config.js";
 const base = { DISCORD_BOT_TOKEN: "fixture-token", DISCORD_ALLOWED_USER_IDS: "123", REPOS_ROOT: tmpdir() };
 
 describe("optional Google Chat configuration", () => {
+  it("loads maintenance caller IDs only when the owner sets the list", () => {
+    expect(loadConfig({ env: base }).GOOGLE_CHAT_MAINTENANCE_THREAD_IDS).toEqual(new Set());
+    const config = loadConfig({ env: { ...base, GOOGLE_CHAT_MAINTENANCE_THREAD_IDS: " 101, 202, 101, " } });
+    expect(config.GOOGLE_CHAT_MAINTENANCE_THREAD_IDS).toEqual(new Set(["101", "202"]));
+  });
   it("keeps schedule admins separate from admitted Chat users, with none by default", () => {
     expect((loadConfig({ env: base }) as any).GOOGLE_CHAT_ADMIN_USER_IDS).toEqual(new Set());
     const config = loadConfig({ env: { ...base, GOOGLE_CHAT_ALLOWED_USER_IDS: "users/42,users/43",

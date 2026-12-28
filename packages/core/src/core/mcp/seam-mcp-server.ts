@@ -22,6 +22,7 @@
 import type { ChoiceSelectionInput, ChoiceReviewResult, ChoiceListResult, ChoiceSelectionResult } from "../choice/review.js";
 import type { SpaceEntry } from "./space-inventory.js";
 import { parseSpaceTarget, spaceTarget } from "../space-target.js";
+import { firstErrorLine } from "../rebuild-card.js";
 import type { TestDriverClient } from "../test-driver.js";
 import type { MessageLink } from "../../platforms/chat-adapter.js";
 import type { TestInteractionSpec } from "../../platforms/discord/synthetic-interaction.js";
@@ -130,6 +131,11 @@ export interface RebuildThreadResult {
   attachmentReason: string;
 }
 export type RebuildThreadOutcome = RebuildThreadResult | { queued: true };
+
+export type SpaceMaintenanceAction = "reset" | "rebuild";
+export type SpaceMaintenanceOutcome = {
+  reply: "not-requested" | "idle" | "cancelled" | "killed" | "unacknowledged";
+} & ({ status: "done" | "queued" } | { status: "failed"; error: string });
 
 /** MCP protocol version we speak. We echo the client's if it sends a newer one
  *  it thinks we support; otherwise advertise this. */
@@ -260,6 +266,10 @@ export interface SeamMcpServerDeps {
   resetThreadSession?: (
     target: SessionRecord
   ) => Promise<ResetThreadSessionOutcome>;
+  maintenanceThreadIds?: ReadonlySet<string>;
+  getMaintenanceSpace?: (id: string) => Promise<{ spaceType?: string } | undefined>;
+  maintainSpace?: (target: SessionRecord, action: SpaceMaintenanceAction,
+    stopCurrentReply: boolean) => Promise<SpaceMaintenanceOutcome>;
   /** Validate a self migration before the durable post-turn dispatch is staged. */
   prepareSelfMigration?: (
     caller: SessionRecord,
@@ -759,6 +769,8 @@ const TOOLS = [
       "opt-out, and/or Fast mode within YOUR channel. Optional rebuild:true then performs " +
       "the same deterministic Discord-history reconstruction as /seamadmin rebuild; rebuild:true " +
       "is also valid by itself. The durable Rebuild card is posted in the target thread. " +
+      "An owner-approved maintenance thread can rebuild a named Google Chat Space by ID or URL using only rebuild:true. " +
+      "For a hung Space, add stopCurrentReply:true to cancel the reply first and force it to stop after the usual grace period. " +
       "A busy target is queued and acknowledged immediately; its outcome appears in that target thread. " +
       "An agent or host switch ALWAYS creates a fresh session and drops that thread's conversation context. " +
       "An explicit cwd uses the repo picker's host validation and replaces the session's repo pin; a running turn finishes " +
@@ -776,7 +788,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        thread: { type: "string", description: "Target thread id from threads()." },
+        thread: { type: "string", description: "Thread id from threads(), or a Google Chat Space ID or URL for maintenance." },
         agent: { type: "string", description: "Optional registered agent id, or agent@host. A bare id keeps the current host." },
         cwd: { type: "string", description: "Optional repo name relative to the bound host's workspace root, or absolute cwd. Uses the shared repo picker validation and thread overlay, and replaces any session cwd pin." },
         model: { type: "string", description: "Optional model id. Unlisted ids pass unchanged for the provider to validate." },
@@ -814,6 +826,9 @@ const TOOLS = [
             "May be the only option besides thread. This is not premium compact and uses no summarizer. " +
             "If configuration succeeds but Rebuild fails, the configuration remains applied. Default false.",
         },
+        stopCurrentReply: {
+          type: "boolean", description: "Use for a hung Google Chat Space. Cancel its active reply and force it to stop if it ignores cancellation. Default false.",
+        },
       },
       required: ["thread"],
     },
@@ -822,11 +837,15 @@ const TOOLS = [
     name: "reset_thread_session",
     description:
       "Forge a fresh ACP session for a teammate thread in YOUR channel while keeping its current " +
-      "agent and model. This deliberately drops that thread's conversation context and returns the new session id.",
+      "agent and model. An owner-approved maintenance thread can reset a named Google Chat Space by ID or URL. " +
+      "For a hung Space, use stopCurrentReply:true to cancel the reply and force it to stop after the usual grace period.",
     inputSchema: {
       type: "object",
       properties: {
-        thread: { type: "string", description: "Target thread id from threads()." },
+        thread: { type: "string", description: "Thread id from threads(), or a Google Chat Space ID or URL for maintenance." },
+        stopCurrentReply: {
+          type: "boolean", description: "Use for a hung Google Chat Space. Cancel its active reply and force it to stop if it ignores cancellation. Default false.",
+        },
       },
       required: ["thread"],
     },
@@ -1844,6 +1863,7 @@ const INSTRUCTIONS = [
   "- steer(thread, prompt): queue a course correction as a separate turn after running and already queued work, preserving its session.",
   "- configure_thread(thread, agent?, cwd?, model?, effort?, role?, disableThreadPrefix?, fastMode?, rebuild?): reconfigure a teammate in YOUR channel; agent@host binds that host (bare agent keeps the current host), cwd uses the shared repo picker path. Returns exact changed/no-change identity and posts a target confirmation card. rebuild:true then runs deterministic Discord reconstruction with a durable card in the target (and may be used alone). A busy target is queued and acknowledged immediately; its outcome appears there. Agent/host switches reset context; repo changes wait for an in-flight turn to finish. `fastMode` defaults off and requires the current live model's option: Codex applies live, preserving ACP/context and increasing quota/credit usage; Claude forges a fresh session and spends paid usage credits.",
   "- reset_thread_session(thread): deliberately drop a teammate's context and forge a fresh session with its current agent/model.",
+  "- From an owner-approved maintenance thread, use reset_thread_session or configure_thread with rebuild:true to maintain a named Google Chat Space by ID or URL. Add stopCurrentReply:true for a hung reply. Space rebuild accepts no configuration fields.",
   "- migrate_self(agent?, model?, effort?, manifest, rebuild?): migrate YOUR OWN thread after this turn ends. Default: the manifest is the replacement session's first prompt. rebuild:true rebuilds from Discord history first, then fires the manifest as the next live turn. Purpose-agnostic and rollback-safe.",
   "- search_messages(query, threads?, author?, since?, limit?): search your thread, local siblings or explicit owner-configured project thread IDs.",
   "- read_messages(thread, around?/before?/after?, limit?): read a bounded local or owner-configured project message window; use around on a search hit.",
@@ -2404,9 +2424,13 @@ export class SeamMcpServer {
     if (!this.deps.configureThread || !this.deps.resolveThread) {
       return textResult("cross-thread configuration is not supported on this deployment.", true);
     }
-    const target = this.resolveSameChannelTarget(caller, requireString(args, "thread"));
+    const ref = requireString(args, "thread");
+    const space = this.resolveMaintenanceSpace(caller, ref);
+    if (space) return this.toolMaintainSpace(caller, space, "rebuild", args);
+    const target = this.resolveSameChannelTarget(caller, ref);
     if (!target.ok) return textResult(target.error, true);
-    const liveError = await this.threadLiveError(target.record.channelRef);
+    if (args.stopCurrentReply === true) return textResult("stopCurrentReply is available for Google Chat Space maintenance.", true);
+    const liveError = await this.threadLiveError(target.record.channelRef, target.record.platform);
     if (liveError) return textResult(liveError, true);
     const rebuild = optionalBool(args, "rebuild") === true;
     const rebuildingSelf =
@@ -2553,12 +2577,52 @@ export class SeamMcpServer {
     if (!this.deps.resetThreadSession || !this.deps.resolveThread) {
       return textResult("cross-thread session reset is not supported on this deployment.", true);
     }
-    const target = this.resolveSameChannelTarget(caller, requireString(args, "thread"));
+    const ref = requireString(args, "thread");
+    const space = this.resolveMaintenanceSpace(caller, ref);
+    if (space) return this.toolMaintainSpace(caller, space, "reset", args);
+    const target = this.resolveSameChannelTarget(caller, ref);
     if (!target.ok) return textResult(target.error, true);
-    const liveError = await this.threadLiveError(target.record.channelRef);
+    if (args.stopCurrentReply === true) return textResult("stopCurrentReply is available for Google Chat Space maintenance.", true);
+    const liveError = await this.threadLiveError(target.record.channelRef, target.record.platform);
     if (liveError) return textResult(liveError, true);
     const outcome = await this.deps.resetThreadSession(target.record);
     return textResult(JSON.stringify(outcome, null, 2), !outcome.ok);
+  }
+
+  private resolveMaintenanceSpace(caller: SessionRecord, ref: string): SessionRecord | undefined {
+    if (!this.deps.maintenanceThreadIds?.has(caller.channelRef) || this.deps.restrictsWork?.(caller)) return;
+    const id = parseSpaceTarget(ref) ?? ref.trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) return;
+    const target = this.deps.resolveThread?.(id, "google-chat");
+    if (target?.platform === "google-chat" && target.channelRef === id && !target.parentRef) return target;
+  }
+
+  private async toolMaintainSpace(caller: SessionRecord, target: SessionRecord,
+    action: SpaceMaintenanceAction, args: Record<string, unknown>): Promise<McpToolResult> {
+    const format = (outcome: SpaceMaintenanceOutcome) =>
+      textResult(JSON.stringify({ action, ...outcome }, null, 2), outcome.status === "failed");
+    const fail = (error: string) => format({ status: "failed", reply: "not-requested", error });
+    if (caller.platform === target.platform && caller.channelRef === target.channelRef) {
+      return fail("Use a separate maintenance thread to operate on this Space.");
+    }
+    if (action === "rebuild" && (args.rebuild !== true ||
+      Object.keys(args).some(key => !["thread", "rebuild", "stopCurrentReply"].includes(key)))) {
+      return fail("Space maintenance accepts rebuild:true and optional stopCurrentReply. Configuration changes are unavailable.");
+    }
+    if (args.stopCurrentReply !== undefined && typeof args.stopCurrentReply !== "boolean") {
+      return fail("stopCurrentReply must be a boolean.");
+    }
+    if (!this.deps.getMaintenanceSpace || !this.deps.maintainSpace) {
+      return fail("Google Chat Space maintenance is unavailable on this deployment.");
+    }
+    try {
+      const space = await this.deps.getMaintenanceSpace(target.channelRef);
+      if (!space) return fail("The Google Chat Space is no longer available.");
+      if (space.spaceType !== "SPACE") return fail("Maintenance requires a named Google Chat Space.");
+      return format(await this.deps.maintainSpace(target, action, args.stopCurrentReply === true));
+    } catch (error) {
+      return fail(firstErrorLine(error));
+    }
   }
 
   /** The one way a tool starts a dispatch: it carries the calling turn's restriction. */
@@ -2654,12 +2718,12 @@ export class SeamMcpServer {
   /** Fail closed before mutating or dispatching to a dead/stale thread record.
    *  The session store deliberately retains deleted threads for roster history,
    *  so existence must come from the platform rather than resolveThread(). */
-  private async threadLiveError(threadId: string): Promise<string | undefined> {
+  private async threadLiveError(threadId: string, platform?: string): Promise<string | undefined> {
     if (!this.deps.getThreadLiveState) return undefined;
     try {
-      const state = await this.deps.getThreadLiveState(threadId);
+      const state = await this.deps.getThreadLiveState(threadId, platform);
       return state === undefined
-        ? `Refused: thread ${threadId} no longer exists on Discord.`
+        ? `Refused: thread ${threadId} no longer exists on ${platform === "google-chat" ? "Google Chat" : "Discord"}.`
         : undefined;
     } catch (err) {
       this.logger.warn({ err, thread: threadId }, "seam-mcp target live-state check failed");

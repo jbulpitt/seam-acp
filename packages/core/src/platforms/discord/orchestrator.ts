@@ -19664,9 +19664,12 @@ export class Orchestrator {
   }
 
   async maintainSpace(record: SessionRecord, action: SpaceMaintenanceAction, stopCurrentReply: boolean,
-    options?: { cardStyle?: RebuildCardStyle; expectedAcpSessionId?: string; maintenanceCommandId?: string }): Promise<SpaceMaintenanceOutcome> {
+    options?: { cardStyle?: RebuildCardStyle; expectedAcpSessionId?: string; maintenanceCommandId?: string; recovering?: boolean }
+  ): Promise<SpaceMaintenanceOutcome> {
     const commandId = options?.maintenanceCommandId;
     const command = commandId ? this.store.getInbound(commandId)?.commandResult?.spaceMaintenance : undefined;
+    const waitForBridge = commandId && options?.recovering
+      ? (location: string) => this.waitForTurnHost(commandId, location) : undefined;
     const assertRestart = () => {
       if (commandId && this.restartCutoff) throw DispatchSuspendedError.shutdown(commandId, "Space maintenance resumes on the next boot.");
     };
@@ -19698,12 +19701,12 @@ export class Orchestrator {
           throw new Error("The conversation changed. Run /reset again.");
         }
         const reset = await this.getRuntimeTransition().reset(live, commandId && command?.confirmation
-          ? { messageId: commandId, originalAcpSessionId: command.confirmation.acpSessionId }
+          ? { messageId: commandId, originalAcpSessionId: command.confirmation.acpSessionId, waitForBridge }
           : undefined);
         if (!reset.ok) throw new Error(reset.error);
       } else {
         const rebuilt = await this.rebuildThreadInQueue(live, beforeAttach, undefined,
-          posted => { card = posted; }, undefined, options?.cardStyle, commandId);
+          posted => { card = posted; }, undefined, options?.cardStyle, commandId, waitForBridge);
         if (!rebuilt.attached) throw new Error(`Rebuild left the previous binding in place (${rebuilt.attachmentReason}).`);
       }
     }, null, true);
@@ -19742,7 +19745,7 @@ export class Orchestrator {
 
   private async rebuildThreadInQueue(record: SessionRecord, beforeAttach?: () => void, deliveryChannel?: ChannelRef,
     onCard?: (card: RebuildCardSession<MessageRef>) => void, observedAtStart?: string, cardStyle?: RebuildCardStyle,
-    maintenanceCommandId?: string): Promise<{
+    maintenanceCommandId?: string, waitForBridge?: (location: string) => Promise<void>): Promise<{
     newSessionId: string;
     agent: string;
     model: string;
@@ -19766,6 +19769,7 @@ export class Orchestrator {
       onCard,
       cardStyle,
       maintenanceCommandId,
+      waitForBridge,
     });
     return {
       newSessionId: result.newSessionId,
@@ -19787,6 +19791,7 @@ export class Orchestrator {
     onCard?: (card: RebuildCardSession<MessageRef>) => void;
     cardStyle?: RebuildCardStyle;
     maintenanceCommandId?: string;
+    waitForBridge?: (location: string) => Promise<void>;
   }): Promise<{
     newSessionId: string;
     attachment: AttachOutcome;
@@ -19829,6 +19834,7 @@ export class Orchestrator {
     await card.start({ agentId, model: destinationModel, sourceName });
     args.onCard?.(card);
     try {
+      if (args.waitForBridge) await args.waitForBridge(described.location.value);
       checkRestart();
       const profile = this.router.getProfile(agentId, described.location.value);
       if (!profile) {
@@ -19933,6 +19939,7 @@ export class Orchestrator {
       });
 
       await card.setStage("seeding");
+      if (args.waitForBridge) await args.waitForBridge(described.location.value);
       checkRestart();
       if (commandId) args.beforeAttach?.();
       const cwd = described.cwd.value;

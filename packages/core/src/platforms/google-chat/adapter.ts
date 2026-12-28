@@ -92,6 +92,7 @@ type CommandDeps = Pick<GoogleChatCommandDeps, "router" | "mutation" | "runtimeT
 
 type ResetSelection = NonNullable<InboundCommandResult["resetConfirmation"]>;
 type ResetConfirmation = ResetSelection & { card: MessageRef };
+type SpaceCommandOptions = { onAdmitted?: () => void; confirmation?: ResetConfirmation; recovering?: boolean };
 
 function resetCard(text: string, requestId?: string): GoogleChatCardsMessage {
   return renderGoogleChatPanel({ color: 0xfaa61a, title: requestId ? "Reset conversation?" : "Reset conversation",
@@ -169,7 +170,7 @@ export class GoogleChatAdapter implements ChatAdapter {
       await new Promise<void>(admitted => {
         if (row.state === "completed") admitted();
         const work = this.receiveCommand(command, row.messageId, saved.replyChannel, {
-          onAdmitted: admitted, confirmation: saved.confirmation,
+          onAdmitted: admitted, confirmation: saved.confirmation, recovering: true,
         }).then(admitted, error => {
           admitted();
           if (!(error instanceof DispatchSuspendedError && error.suspension === "shutdown")) {
@@ -363,7 +364,7 @@ export class GoogleChatAdapter implements ChatAdapter {
   }
 
   private async receiveCommand(command: GoogleChatCommand, messageId: string, replyChannel?: ChannelRef,
-    options?: { onAdmitted?: () => void; confirmation?: ResetConfirmation }): Promise<void> {
+    options?: SpaceCommandOptions): Promise<void> {
     if (!this.commandDeps) throw new Error("Google Chat command handlers not installed");
     const { store } = this.commandDeps;
     const maintenance = command.command === "reset" || command.command === "rebuild";
@@ -480,7 +481,7 @@ export class GoogleChatAdapter implements ChatAdapter {
 
   private async runSpaceCommand(space: string, action: "reset" | "rebuild", args: string,
     messageId: string, maintenance: SpaceMaintenanceReceipt | undefined,
-    options?: { onAdmitted?: () => void; confirmation?: ResetConfirmation }): Promise<string | ResetSelection> {
+    options?: SpaceCommandOptions): Promise<string | ResetSelection> {
     const id = resourceId(space, "spaces");
     const failure = (cause: string) => `Couldn't ${action}. ${cause}`;
     const done = action === "reset" ? resetDone : rebuildDone;
@@ -503,6 +504,7 @@ export class GoogleChatAdapter implements ChatAdapter {
       }
       const work = maintainSpace(record, action, true, {
         cardStyle: "simple", expectedAcpSessionId: expected, maintenanceCommandId: maintenance ? messageId : undefined,
+        ...(options?.recovering ? { recovering: true } : {}),
       });
       // The maintenance owns its queue position; later messages can be admitted.
       options?.onAdmitted?.();

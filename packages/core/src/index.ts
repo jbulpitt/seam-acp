@@ -1450,7 +1450,7 @@ async function main(): Promise<void> {
   // so stale running specs are requeued into the same createdUtc-sorted first
   // pass as the existing backlog. The runtime watcher factory owns that barrier
   // so production and tests cannot silently diverge.
-  await googleChat?.recoverSpaceMaintenance(); // Reserve maintenance ahead of recovered messages.
+  await googleChat?.recoverSpaceMaintenance(); // Wait for queue reservations only.
   await dispatchWatcher.start({ waitForInitialDispatches: false });
   // #303: false-wait start returns before recovery. Await admission separately,
   // without waiting for paid turns in initialDispatchesSettled().

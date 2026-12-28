@@ -6,11 +6,13 @@ import { pino } from "pino";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
-import { localBridgeWiring } from "./local-bridge-fixture.js";
+import { localBridgeHub, localBridgeWiring } from "./local-bridge-fixture.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { visualConfig } from "./plugin-card-visuals-fixture.js";
 import * as watchdog from "../packages/core/src/core/turn-watchdog.js";
 import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
+import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/adapter.js";
+import type { GoogleApi, GoogleRequest, GoogleScope } from "../packages/core/src/platforms/google-chat/api.js";
 import type { StructuredPanel } from "../packages/core/src/core/types.js";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -89,7 +91,7 @@ function fixture(platform = "discord", style: "full" | "simple" = "full", rootSp
   cleanup.push(async () => { await (orch as any).settleTrackedContinuations(); orch.suspendForRestart(); await router.disposeAll(); store.close(); });
   const queueOn = (ref: string, work: () => Promise<unknown>) =>
     (orch as any).queueOnChannel((orch as any).queueChannelRef(ref, platform), work) as Promise<unknown>;
-  return { root, store, router, orch, record, adapter, interaction, seed, attach, queue, queueOn, queueRef, invoke, channel, callMcp, addRecord, config };
+  return { root, store, router, orch, record, adapter, profile, logger, interaction, seed, attach, queue, queueOn, queueRef, invoke, channel, callMcp, addRecord, config };
 }
 
 describe("Google Chat Space maintenance", () => {
@@ -234,6 +236,133 @@ describe("Google Chat Space maintenance", () => {
       expect.objectContaining({ title: "Ready to continue" }));
     expect(restarted.store.getInbound(commandId)?.commandResult?.spaceMaintenance?.phase).toBe("applied");
   });
+
+  it.each([["reset", "reconnect"], ["rebuild", "reconnect"], ["rebuild", "reconnect before seed"], ["reset", "timeout"]] as const)(
+    "recovers a %s while its bridge is offline (%s)", async (action, outcome) => {
+      const h = fixture("google-chat", "simple", true);
+      const original = h.record(), now = new Date().toISOString();
+      const messageId = "fixture-maintenance", waitingId = "fixture-waiting";
+      const card = { channel: h.channel, id: "spaces/worker/messages/maintenance-card" };
+      const reconnect = deferred();
+      let ready = outcome === "reconnect before seed";
+      if (ready) {
+        const history = await h.adapter.fetchMessagePage();
+        h.adapter.fetchMessagePage.mockImplementationOnce(async () => {
+          ready = false;
+          return history;
+        });
+      }
+      const listeners = new Set<(location: string) => void>();
+      const connect = () => {
+        ready = true;
+        for (const listener of listeners) listener("local");
+      };
+      const hub = localBridgeHub([h.profile], h.root);
+      hub.isBridgeReady = () => ready;
+      hub.onBridgeReady = listener => {
+        listeners.add(listener);
+        reconnect.resolve();
+        return () => { listeners.delete(listener); };
+      };
+      h.orch.setBridgeHub(hub);
+      h.store.admitInbound({ messageId, platform: h.channel.platform, channelRef: h.channel.id,
+        sessionRecordId: original.id, authorId: "owner", text: `/${action}`, createdUtc: now, preemptive: false,
+        commandResult: { replies: [], spaceMaintenance: { action, replyChannel: h.channel, replyStopped: false,
+          ...(action === "reset" ? { confirmation: { recordId: original.id, acpSessionId: original.acpSessionId, card } }
+            : { progressCard: card }) } } });
+      h.store.claimInbound(messageId, 0, now);
+      if (action === "reset") h.store.upsert({ ...original, acpSessionId: "" }, {
+        source: "fixture", cause: "controller stopped after clearing the binding",
+        spaceMaintenance: { messageId, phase: "reset-cleared" },
+      });
+      h.store.admitInbound({ messageId: waitingId, platform: h.channel.platform, channelRef: h.channel.id,
+        deliveryChannel: h.channel, sessionRecordId: original.id, authorId: "owner",
+        text: "SYNTHETIC WAITING MESSAGE", createdUtc: now, preemptive: false });
+
+      const replacement = action === "reset" ? "fresh-conversation" : "rebuilt-conversation";
+      const open = action === "reset"
+        ? vi.spyOn(h.router, "getOrStartRuntime").mockImplementation(async (record, _recovery, _beforeCache, _effort, commandId) => {
+          if (!ready) throw new Error(`Session ${record.id} is bound to bridge "local" that is not connected`);
+          h.store.upsert({ ...record, acpSessionId: replacement }, { source: "fixture", cause: "fresh session created",
+            ...(commandId ? { spaceMaintenance: { messageId: commandId, phase: "applied" } } : {}) });
+          return { getSessionInfo: () => ({ sessionId: replacement }) } as any;
+        })
+        : h.seed.mockImplementation(async () => {
+          if (!ready) throw new Error('bridge "local" is not connected');
+          return replacement;
+        });
+      const received: string[] = [];
+      h.store.turnAttempts.registerOwner("fixture-recovered-bridge-boot");
+      vi.spyOn(h.orch as any, "handleIncomingMessageInner").mockImplementation(async (message: { messageId: string }) => {
+        received.push(h.record().acpSessionId);
+        const attempt = h.store.turnAttempts.claim({ id: `inbound-${message.messageId}`, target: h.channel.id,
+          targetPlatform: h.channel.platform, kind: "parked", session: "live", prompt: "SYNTHETIC WAITING MESSAGE",
+          createdUtc: now }, "fixture-identity", "fixture-recovered-bridge-boot", "inbound");
+        h.store.turnAttempts.complete(attempt, {
+          id: attempt.id, target: h.channel.id, status: "completed", output: "", finishedUtc: now,
+        });
+      });
+      const request = vi.fn(async (scope: GoogleScope, req: GoogleRequest) => {
+        if (scope === "pubsub") return {};
+        if (req.method === "GET") return { spaceType: "SPACE" };
+        if (req.method === "PATCH") return {};
+        return { name: "spaces/worker/messages/result" };
+      });
+      const chat = new GoogleChatAdapter({ api: { request: request as GoogleApi["request"] },
+        logger: h.logger, subscription: "projects/fixture/subscriptions/chat", defaultCwd: h.root,
+        allowedUserIds: new Set(["users/owner"]), writeIntervalMs: 0 });
+      chat.setCommandDeps({ store: h.store, maintainSpace: h.orch.maintainSpace.bind(h.orch) } as any);
+
+      const timeout = outcome === "timeout";
+      if (timeout) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        // Follow the boot order and leave the bridge offline throughout startup.
+        await chat.recoverSpaceMaintenance();
+        await h.orch.recoverInterruptedTurns();
+        await chat.start();
+        expect(request).toHaveBeenCalledWith("pubsub", expect.objectContaining({ url: expect.stringContaining(":pull") }));
+        const otherSpace = vi.fn(async () => {});
+        await h.queueOn("another-space", otherSpace);
+        expect(otherSpace).toHaveBeenCalledOnce();
+        expect(open).not.toHaveBeenCalled();
+        expect(h.store.getInbound(waitingId)?.state).toBe("pending");
+
+        if (timeout) {
+          await reconnect.promise;
+          await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+          expect(h.store.getInbound(messageId)?.state).toBe("running");
+          expect(h.store.getInbound(waitingId)?.state).toBe("pending");
+          await vi.advanceTimersByTimeAsync(1);
+          vi.useRealTimers();
+        } else {
+          await reconnect.promise;
+          expect(open).not.toHaveBeenCalled();
+          connect();
+        }
+
+        await vi.waitFor(() => {
+          expect(h.store.getInbound(messageId)).toMatchObject({ state: "completed", commandResult: { replies: [] } });
+          expect(h.store.getInbound(waitingId)?.state).toBe("completed");
+        });
+        expect(open).toHaveBeenCalledTimes(timeout ? 0 : 1);
+        expect(received).toEqual([timeout ? original.acpSessionId : replacement]);
+        expect(h.record().acpSessionId).toBe(timeout ? original.acpSessionId : replacement);
+        if (action === "reset") {
+          const edits = request.mock.calls.filter(([, req]) => req.method === "PATCH");
+          expect(edits.map(([, req]) => req.url)).toEqual([expect.stringContaining(card.id), expect.stringContaining(card.id)]);
+          expect(JSON.stringify(edits.at(-1)?.[1].data)).toContain(timeout
+            ? 'did not reconnect within 15 minutes' : "Seam is starting fresh.");
+        } else {
+          expect(h.adapter.sendPanel).not.toHaveBeenCalled();
+          expect(h.adapter.editPanel).toHaveBeenCalledWith(card, expect.objectContaining({ title: "Ready to continue" }));
+        }
+      } finally {
+        connect();
+        vi.useRealTimers();
+        await chat.stop();
+      }
+    },
+  );
 
   it("queues behind the current reply by default and runs before the next waiting item", async () => {
     const h = fixture("google-chat", "full", true);

@@ -12,6 +12,8 @@ export const GOOGLE_CHAT_COMMANDS = [
   { command: "queue-mode", id: 8, name: "/queue-mode", description: "Messages while busy: /queue-mode on|off", type: "SLASH_COMMAND" },
   { command: "queue", id: 9, name: "/queue", description: "Append to the waiting batch: /queue <prompt>", type: "SLASH_COMMAND" },
   { command: "interrupt", id: 10, name: "/interrupt", description: "Replace active work: /interrupt <prompt>", type: "SLASH_COMMAND" },
+  { command: "rebuild", id: 11, name: "/rebuild", description: "Rebuild from this Space's history", type: "SLASH_COMMAND" },
+  { command: "reset", id: 12, name: "/reset", description: "Start a fresh conversation in this Space", type: "SLASH_COMMAND" },
 ] as const;
 
 export type GoogleChatCommandName = typeof GOOGLE_CHAT_COMMANDS[number]["command"];

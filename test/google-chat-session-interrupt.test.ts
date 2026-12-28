@@ -97,7 +97,7 @@ function fixture(detachB = false) {
     spaceEvents: { space: () => space, appUser: () => "users/seam", recordAppUser: vi.fn() } as any });
   input.setCommandDeps({ store, router, mutation: { readThreadPresetEntry: () => undefined },
     deliveryForChannel: (channel: ChannelRef, messageId?: string) => activeHost.deliveryForChannel(channel, messageId),
-    runtimeTransition: {}, cancelChannel: vi.fn() } as any);
+    runtimeTransition: {}, cancelChannel: (channel: ChannelRef, options?: { force?: boolean }) => activeHost.cancelChannel(channel, options) } as any);
   input.onMessage(message => {
     received.push(message);
     const run = (host as any).handleIncomingMessage(message) as Promise<void>;
@@ -121,6 +121,20 @@ function fixture(detachB = false) {
 }
 
 describe("Google Chat session Space priority interrupts", () => {
+  it("uses forced cancellation for /cancel and keeps the bound conversation", async () => {
+    const h = fixture();
+    await h.receive("A", true);
+    await h.beganA.promise;
+    await h.input.receiveEvent({ type: "MESSAGE", space: { name: "spaces/session-home", spaceType: "SPACE" },
+      user: { name: "users/42" }, message: { name: "spaces/session-home/messages/cancel", text: "/cancel",
+        slashCommand: { commandId: 2 }, thread: { name: "spaces/session-home/threads/topic" }, threadReply: true } });
+    await Promise.all(h.runs);
+    expect(h.router.abortTurn).toHaveBeenCalledExactlyOnceWith(h.record.id, { force: true, byPerson: true });
+    expect(h.runtime.prompt).toHaveBeenCalledOnce();
+    expect(h.store.get(h.record.id)?.acpSessionId).toBe("same-acp");
+    expect(h.api.request.mock.calls.some(([, req]) => req.data?.text === "Reply stopped.")).toBe(true);
+  });
+
   it.each([false, true])("cancels A and settles its card while B keeps its own target (A in thread: %s)", async aInThread => {
     const h = fixture();
     await h.receive("A", aInThread); await h.beganA.promise;

@@ -10,12 +10,14 @@ import { makeSessionId } from "../../core/session-store.js";
 import { threadPresetKey } from "../../config.js";
 import type { ConfigMutationService } from "../../core/config-mutation.js";
 import type { InboundCommandResult } from "../../core/inbound-admission/types.js";
+import { firstErrorLine } from "../../core/rebuild-card.js";
 import type { MessagePage, MessagePageRequest } from "../../core/message-reader.js";
 import type { GoogleChatHistoryReader } from "../../core/messages/google-chat-history.js";
 import { fetchMessagePage as fetchSpaceMessagePage, findMessageByNonce as findSpaceMessageByNonce,
   type GoogleChatHistoryTarget } from "../../core/messages/google-chat-space-history.js";
 import type { GoogleDriveUploader } from "../../core/files/google-drive-upload.js";
 import type { ComponentAcknowledgement } from "../interaction-response.js";
+import type { Orchestrator } from "../discord/orchestrator.js";
 import type { GoogleApi } from "./api.js";
 import { googleErrorStatus, isGoogleChatCreateCollision, isGoogleChatThreadReplyLimit } from "./api.js";
 import { googleChatClientMessageId } from "./message-id.js";
@@ -42,6 +44,7 @@ import { renderGoogleChatConfigPicker, GOOGLE_CHAT_CONFIG_ACTION, type GoogleCha
 export const GOOGLE_CHAT_PLATFORM = "google-chat";
 const root = "https://chat.googleapis.com/v1";
 const continuationNote = "Continued from the previous thread (reply limit reached)";
+const resetConfirmPrefix = "seam-chat-reset:";
 type ChatMessage = { name?: string; text?: string; thread?: { name?: string }; threadReply?: boolean;
   clientAssignedMessageId?: string;
   createTime?: string;
@@ -81,7 +84,17 @@ type CommandDeps = Pick<GoogleChatCommandDeps, "router" | "mutation" | "runtimeT
   mutation: GoogleChatCommandDeps["mutation"] & Pick<ConfigMutationService, "restoreThreadPresetEntry">;
   deliveryForChannel?: (channel: ChannelRef, inboundMessageId?: string) => DeliveryChannelContext;
   scheduleList?: GoogleChatScheduleListOptions;
+  maintainSpace?: Orchestrator["maintainSpace"];
 };
+
+type ResetSelection = NonNullable<InboundCommandResult["resetConfirmation"]>;
+type ResetConfirmation = ResetSelection & { card: MessageRef };
+
+function resetCard(text: string, requestId?: string): GoogleChatCardsMessage {
+  return renderGoogleChatPanel({ color: 0xfaa61a, title: requestId ? "Reset conversation?" : "Reset conversation",
+    description: text, fields: [], actions: requestId
+      ? [[{ label: "Confirm reset", customId: resetConfirmPrefix + requestId, style: "danger" }]] : [] }, "reset-conversation");
+}
 
 export class GoogleChatAdapter implements ChatAdapter {
   readonly platform = GOOGLE_CHAT_PLATFORM;
@@ -109,8 +122,8 @@ export class GoogleChatAdapter implements ChatAdapter {
     historyReader?: Pick<GoogleChatHistoryReader, "readRawPage" | "getMessage"> & Partial<Pick<GoogleChatHistoryReader, "normalizeMessage">> }) {
     this.writes = new SpaceWriteQueue({ logger: opts.logger, intervalMs: opts.writeIntervalMs });
     this.transport = new PubSubPullTransport({ ...opts,
-      receive: (event, signal, id) => this.receiveEvent(event, signal, id),
-      receiveWorkspaceMessage: (message, signal) => this.receiveWorkspaceMessage(message, signal) });
+      receive: (event, signal, id, source, onAdmitted) => this.receiveEvent(event, signal, id, source, onAdmitted),
+      receiveWorkspaceMessage: (message, signal, onAdmitted) => this.receiveWorkspaceMessage(message, signal, onAdmitted) });
     if (opts.spaceEvents) this.onSpaceLifecycle(event => opts.spaceEvents!.handle(event));
   }
 
@@ -175,7 +188,7 @@ export class GoogleChatAdapter implements ChatAdapter {
     return platform === this.platform && this.opts.allowedUserIds.has(userId.startsWith("users/") ? userId : `users/${userId}`);
   }
 
-  async receiveWorkspaceMessage(parsed: ParsedWorkspaceChatMessage, signal?: AbortSignal): Promise<void> {
+  async receiveWorkspaceMessage(parsed: ParsedWorkspaceChatMessage, signal?: AbortSignal, onAdmitted?: () => void): Promise<void> {
     if (!this.isAllowedSpace({ name: parsed.space, spaceType: "SPACE" })) return;
     let message = parsed.resource;
     if (this.commandDeps?.store.googleChatSpaces.isOwnMessage(message)) return;
@@ -194,10 +207,11 @@ export class GoogleChatAdapter implements ChatAdapter {
       }
     }
     await this.receiveEvent({ type: "MESSAGE", space: { ...this.space(parsed.space), ...message.space, name: parsed.space },
-      user: message.sender, message, cloudEvent: parsed.cloudEvent }, signal, undefined, "workspace");
+      user: message.sender, message, cloudEvent: parsed.cloudEvent }, signal, undefined, "workspace", onAdmitted);
   }
 
-  async receiveEvent(raw: unknown, signal?: AbortSignal, interactionId?: string, source: "direct" | "workspace" = "direct"): Promise<void> {
+  async receiveEvent(raw: unknown, signal?: AbortSignal, interactionId?: string, source: "direct" | "workspace" = "direct",
+    onAdmitted?: () => void): Promise<void> {
     const event = raw as ChatEvent;
     const message = event.message;
     this.opts.logger.info({ type: event.type, space: event.space?.name, message: message?.name,
@@ -221,7 +235,7 @@ export class GoogleChatAdapter implements ChatAdapter {
     const user = event.user ?? message?.sender;
     if (user?.type === "BOT" || !user?.name || !this.isAllowedUser(this.platform, user.name)) return;
     if (event.type === "CARD_CLICKED") {
-      await this.receiveCardClick(event, interactionId);
+      await this.receiveCardClick(event, interactionId, onAdmitted);
       return;
     }
     const appUser = this.opts.spaceEvents?.appUser(space.name ?? "") ?? this.botUserId;
@@ -245,7 +259,7 @@ export class GoogleChatAdapter implements ChatAdapter {
           driveFileId: a.driveDataRef?.driveFileId, appAuth: true },
       }));
       await this.receiveCommand({ ...command, messageId: inboundId(`user-command:${identity}`),
-        deliveryChannel: replyChannel, attachments: commandAttachments }, inboundId(identity), replyChannel);
+        deliveryChannel: replyChannel, attachments: commandAttachments }, inboundId(identity), replyChannel, { onAdmitted });
       return;
     }
     if (event.type !== "MESSAGE") return;
@@ -316,10 +330,12 @@ export class GoogleChatAdapter implements ChatAdapter {
     finally { signal?.removeEventListener("abort", abort); }
   }
 
-  private async receiveCommand(command: GoogleChatCommand, messageId: string, replyChannel?: ChannelRef): Promise<void> {
+  private async receiveCommand(command: GoogleChatCommand, messageId: string, replyChannel?: ChannelRef,
+    options?: { onAdmitted?: () => void; confirmation?: ResetConfirmation }): Promise<void> {
     if (!this.commandDeps) throw new Error("Google Chat command handlers not installed");
     const { store } = this.commandDeps;
-    const channel = this.channelFor(command.space, command.thread);
+    const maintenance = command.command === "reset" || command.command === "rebuild";
+    const channel = this.channelFor(command.space, maintenance ? null : command.thread);
     if (command.command === "new") {
       if (!this.sessionSpaces) throw new Error("Google Chat session Space launch handlers not installed");
       const prior = store.getInbound(messageId);
@@ -351,7 +367,7 @@ export class GoogleChatAdapter implements ChatAdapter {
     store.admitInbound({ messageId, platform: this.platform, channelRef: channel.id, parentRef: channel.parentId,
       sessionRecordId: store.getByChannel(this.platform, channel.id)?.id ?? `${this.platform}:${channel.id}`,
       authorId: resourceId(command.user.id, "users"),
-      authorName: command.user.name, text: `/${command.command} ${command.args}`.trim(),
+      authorName: command.user.name, text: maintenance ? `/${command.command}` : `/${command.command} ${command.args}`.trim(),
       createdUtc: new Date().toISOString(), preemptive: false, commandResult: { replies: [] } });
     const admitted = store.getInbound(messageId)!;
     let receipt = admitted.commandResult!;
@@ -366,7 +382,17 @@ export class GoogleChatAdapter implements ChatAdapter {
         receipt.replies.push({ channel: replyChannel ?? channel, text, index: receipt.replies.length });
       };
       try {
-        if (command.command === "schedules") {
+        if (command.command === "reset" || command.command === "rebuild") {
+          const outcome = await this.runSpaceCommand(command.space, command.command, command.args, options);
+          if (typeof outcome !== "string") {
+            receipt.resetConfirmation = outcome;
+            receipt.replies.push({ channel: replyChannel ?? channel, text: "", index: 0,
+              cards: resetCard("Seam will start fresh. Chat messages stay.", messageId) });
+          } else if (options?.confirmation) {
+            const { card } = options.confirmation;
+            receipt.replies.push({ channel: card.channel, messageId: card.id, text: "", index: 0, cards: resetCard(outcome) });
+          } else await respond(channel, outcome);
+        } else if (command.command === "schedules") {
           if (!this.scheduleList) throw new Error("Google Chat schedule list handlers not installed");
           receipt.replies.push({ channel: { platform: this.platform, id: resourceId(command.space, "spaces") },
             text: "", index: 0, cards: this.scheduleList.render(command.space, command.user.id) });
@@ -380,14 +406,13 @@ export class GoogleChatAdapter implements ChatAdapter {
             const { outcome } = result;
             let text: string;
             const waiting = outcome.parked ? ` Also cancelled ${theWaiting(outcome.parked)}.` : "";
-            if ("error" in outcome) text = `Cancel requested, but not confirmed: ${
-              outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}. Work may still be running.`;
-            else if (outcome.outcome === "idle") text = outcome.cancelled.cancelled ? `Turn cancelled.${waiting}`
+            if ("error" in outcome) text = `Couldn't confirm the reply stopped. ${firstErrorLine(outcome.error)}${waiting}`;
+            else if (outcome.outcome === "idle") text = outcome.cancelled.cancelled ? `Reply stopped.${waiting}`
               : outcome.parked ? `Cancelled ${theWaiting(outcome.parked)}.`
-              : outcome.queue.queued ? `No active turn; ${outcome.queue.queued} durable items remain queued. Nothing was discarded.`
-              : "No active turn.";
+              : outcome.queue.queued ? "No active reply. Waiting messages are still queued."
+              : "No active reply.";
             else text = (outcome.outcome === "unacknowledged"
-              ? "Cancel requested, but not confirmed. Work may still be running." : "Cancel sent to the active turn.") + waiting;
+              ? "Couldn't confirm the reply stopped." : "Reply stopped.") + waiting;
             await respond(result.channel, text);
           }
         }
@@ -401,6 +426,39 @@ export class GoogleChatAdapter implements ChatAdapter {
       store.completeInboundCommand(messageId, receipt, new Date().toISOString());
     }
     await this.drainCommandReplies(command, messageId);
+  }
+
+  private async runSpaceCommand(space: string, action: "reset" | "rebuild", args: string,
+    options?: { onAdmitted?: () => void; confirmation?: ResetConfirmation }): Promise<string | ResetSelection> {
+    const id = resourceId(space, "spaces");
+    const failure = (cause: string) => `Couldn't ${action}. ${cause}`;
+    try {
+      const type = this.space(space)?.spaceType ?? (await this.getSpaceInfo(id))?.spaceType;
+      if (type !== "SPACE") return `/${action} only works in Spaces.`;
+      if (args) return `Use /${action} without extra text.`;
+      const record = this.commandDeps!.store.getByChannel(this.platform, id);
+      if (!record) return "Start a session with /new first.";
+      const maintainSpace = this.commandDeps!.maintainSpace;
+      if (!maintainSpace) return `/${action} is unavailable.`;
+      const confirmation = options?.confirmation;
+      if (action === "reset" && !confirmation) return { recordId: record.id, acpSessionId: record.acpSessionId };
+      if (confirmation && (record.id !== confirmation.recordId || record.acpSessionId !== confirmation.acpSessionId)) {
+        return "The conversation changed. Run /reset again.";
+      }
+      const work = maintainSpace(record, action, true, {
+        cardStyle: "simple", expectedAcpSessionId: confirmation?.acpSessionId,
+      });
+      // The maintenance owns its queue position; later messages can be admitted.
+      options?.onAdmitted?.();
+      const progress = confirmation && this.editPrivateCards(confirmation.card, resetCard("Resetting…"))
+        .catch(error => this.opts.logger.warn({ status: googleErrorStatus(error) }, "Google Chat reset progress could not be shown"));
+      const [outcome] = await Promise.all([work, progress]);
+      if (outcome.status === "failed") return failure(outcome.error);
+      if (outcome.status === "queued") return action === "reset" ? "Reset queued." : "Rebuild queued.";
+      return action === "reset" ? "Conversation reset. Use /rebuild to bring back its history." : "Rebuild finished.";
+    } catch (error) {
+      return failure(firstErrorLine(error));
+    }
   }
 
   private configCommandDeps(respond: GoogleChatCommandDeps["respond"]): GoogleChatCommandDeps {
@@ -655,7 +713,7 @@ export class GoogleChatAdapter implements ChatAdapter {
       delivery, undefined, mediaId, route);
   }
 
-  private async receiveCardClick(event: ChatEvent, interactionId?: string): Promise<void> {
+  private async receiveCardClick(event: ChatEvent, interactionId?: string, onAdmitted?: () => void): Promise<void> {
     const thread = event.message?.thread?.name ?? event.thread?.name;
     const space = event.space?.name ?? thread?.split("/threads/")[0];
     if (!space) throw new Error("Google Chat CARD_CLICKED has no space name");
@@ -674,6 +732,18 @@ export class GoogleChatAdapter implements ChatAdapter {
     const privateUser = event.user!.name!;
     let reply: MessageRef | undefined;
     const replyChannel = thread ? channelForThread(thread) : data.channel;
+    if (parsed.type === "component" && data.customId.startsWith(resetConfirmPrefix)) {
+      const requestId = data.customId.slice(resetConfirmPrefix.length);
+      const request = this.commandDeps?.store.getInbound(requestId);
+      const selection = request?.commandResult?.resetConfirmation;
+      if (!selection || request?.state !== "completed" || request.platform !== this.platform ||
+        request.channelRef !== resourceId(space, "spaces") || request.authorId !== data.userId) return;
+      await this.receiveCommand({ command: "reset", space, thread: null, args: "", user: { id: privateUser, name: data.userName } },
+        inboundId(`reset-confirm:${requestId}`), replyChannel, {
+          onAdmitted, confirmation: { ...selection, card: { channel: replyChannel, id: data.messageId } },
+        });
+      return;
+    }
     const replyEphemeral = async (text: string) => { reply = await this.sendText(replyChannel, text, undefined, privateUser); };
     const showModal = async () => { throw new Error("Google Chat Pub/Sub does not support dialogs; use inline card inputs"); };
     this.opts.logger.debug({ interactionId, customId: data.customId, mode }, "Google Chat card interaction");

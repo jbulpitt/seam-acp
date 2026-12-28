@@ -6454,7 +6454,7 @@ export class Orchestrator {
             "runtime-teardown",
             async () => {
               const detailed = rt as AgentRuntime & {
-                disposeWithOutcome?: () => Promise<"clean" | "sigterm" | "sigkill">;
+                disposeWithOutcome?: AgentRuntime["disposeWithOutcome"];
               };
               const outcome = typeof detailed.disposeWithOutcome === "function"
                 ? await detailed.disposeWithOutcome().catch(() => "sigkill" as const)

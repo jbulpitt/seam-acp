@@ -9,8 +9,9 @@ import type { SessionStore } from "../../core/session-store.js";
 import { makeSessionId } from "../../core/session-store.js";
 import { threadPresetKey } from "../../config.js";
 import type { ConfigMutationService } from "../../core/config-mutation.js";
-import type { InboundCommandResult } from "../../core/inbound-admission/types.js";
-import { firstErrorLine } from "../../core/rebuild-card.js";
+import type { InboundCommandResult, SpaceMaintenanceReceipt } from "../../core/inbound-admission/types.js";
+import { DispatchSuspendedError } from "../../core/dispatch/attempt-store.js";
+import { firstErrorLine, SIMPLE_FAILURE_LINE, SIMPLE_FAILURE_TITLE, SIMPLE_SUCCESS_LINE, SIMPLE_SUCCESS_TITLE } from "../../core/rebuild-card.js";
 import type { MessagePage, MessagePageRequest } from "../../core/message-reader.js";
 import type { GoogleChatHistoryReader } from "../../core/messages/google-chat-history.js";
 import { fetchMessagePage as fetchSpaceMessagePage, findMessageByNonce as findSpaceMessageByNonce,
@@ -45,6 +46,8 @@ export const GOOGLE_CHAT_PLATFORM = "google-chat";
 const root = "https://chat.googleapis.com/v1";
 const continuationNote = "Continued from the previous thread (reply limit reached)";
 const resetConfirmPrefix = "seam-chat-reset:";
+const rebuildDone = "Rebuild finished.";
+const resetDone = "Seam is starting fresh. Your messages are still here. To have Seam read them again, use /rebuild.";
 type ChatMessage = { name?: string; text?: string; thread?: { name?: string }; threadReply?: boolean;
   clientAssignedMessageId?: string;
   createTime?: string;
@@ -79,7 +82,7 @@ function inboundId(name: string): string {
 }
 
 type CommandDeps = Pick<GoogleChatCommandDeps, "router" | "mutation" | "runtimeTransition" | "cancelChannel" | "configPlan" | "modelCatalog" | "submitUserMessage" | "messagesWhileBusy" | "setMessagesWhileBusy"> & {
-  store: Pick<SessionStore, "getByChannel" | "admitInbound" | "getInbound" | "claimInbound" | "completeInboundCommand" | "rebindChannel" | "saveInboundCommandProgress" | "googleChatSpaces">
+  store: Pick<SessionStore, "getByChannel" | "admitInbound" | "getInbound" | "claimInbound" | "completeInboundCommand" | "rebindChannel" | "saveInboundCommandProgress" | "recoverInboundSpaceMaintenance" | "googleChatSpaces">
     & Partial<Pick<SessionStore, "get">>;
   mutation: GoogleChatCommandDeps["mutation"] & Pick<ConfigMutationService, "restoreThreadPresetEntry">;
   deliveryForChannel?: (channel: ChannelRef, inboundMessageId?: string) => DeliveryChannelContext;
@@ -108,6 +111,8 @@ export class GoogleChatAdapter implements ChatAdapter {
   private choiceAcknowledgement: ComponentAcknowledgement = "update";
   private componentAcknowledgement: ComponentAcknowledgement = "update";
   private commandDeps?: CommandDeps;
+  private spaceMaintenanceRecovery?: Promise<void>;
+  private readonly resumedCommands = new Set<Promise<void>>();
   private scheduleList?: GoogleChatScheduleList;
   private sessionSpaces?: GoogleChatSessionSpaces;
   private readonly spaces = new Map<string, GoogleChatSpace>();
@@ -135,6 +140,8 @@ export class GoogleChatAdapter implements ChatAdapter {
   }
   async stop(): Promise<void> {
     await Promise.all([this.opts.spaceEvents?.stop(), this.transport.stop()]);
+    await this.spaceMaintenanceRecovery;
+    await Promise.allSettled(this.resumedCommands);
     await this.writes.flush();
   }
   onMessage(handler: (message: IncomingMessage) => void | Promise<void>): void { this.handler = handler; }
@@ -147,6 +154,31 @@ export class GoogleChatAdapter implements ChatAdapter {
   setCommandDeps(deps: CommandDeps): void {
     this.commandDeps = deps;
     this.scheduleList = deps.scheduleList ? new GoogleChatScheduleList(deps.scheduleList) : undefined;
+  }
+
+  /** Reserve recovered maintenance before later inbound turns are requeued. */
+  recoverSpaceMaintenance(): Promise<void> {
+    return this.spaceMaintenanceRecovery ??= this.resumeSpaceMaintenance();
+  }
+
+  private async resumeSpaceMaintenance(): Promise<void> {
+    for (const row of this.commandDeps!.store.recoverInboundSpaceMaintenance()) {
+      const saved = row.commandResult!.spaceMaintenance!;
+      const command: GoogleChatCommand = { command: saved.action, space: `spaces/${row.channelRef}`, thread: null,
+        args: "", user: { id: `users/${row.authorId}`, name: row.authorName ?? row.authorId } };
+      await new Promise<void>(admitted => {
+        if (row.state === "completed") admitted();
+        const work = this.receiveCommand(command, row.messageId, saved.replyChannel, {
+          onAdmitted: admitted, confirmation: saved.confirmation,
+        }).then(admitted, error => {
+          admitted();
+          if (!(error instanceof DispatchSuspendedError && error.suspension === "shutdown")) {
+            this.opts.logger.warn({ messageId: row.messageId, status: googleErrorStatus(error) }, "Google Chat maintenance reply could not be delivered");
+          }
+        }).finally(() => { this.resumedCommands.delete(work); });
+        this.resumedCommands.add(work);
+      });
+    }
   }
   installSessionSpaces(options: Pick<ConstructorParameters<typeof GoogleChatSessionSpaces>[0], "config" | "customer" | "prepare" | "bind">): void {
     this.sessionSpaces = new GoogleChatSessionSpaces({ ...options, api: this.opts.api, store: this.commandDeps!.store,
@@ -364,11 +396,15 @@ export class GoogleChatAdapter implements ChatAdapter {
       }
       return this.drainCommandReplies(command, messageId);
     }
+    const spaceMaintenance: SpaceMaintenanceReceipt | undefined = !command.args &&
+      (command.command === "rebuild" || (command.command === "reset" && options?.confirmation))
+      ? { action: command.command, replyChannel: replyChannel ?? channel, confirmation: options?.confirmation }
+      : undefined;
     store.admitInbound({ messageId, platform: this.platform, channelRef: channel.id, parentRef: channel.parentId,
       sessionRecordId: store.getByChannel(this.platform, channel.id)?.id ?? `${this.platform}:${channel.id}`,
       authorId: resourceId(command.user.id, "users"),
       authorName: command.user.name, text: maintenance ? `/${command.command}` : `/${command.command} ${command.args}`.trim(),
-      createdUtc: new Date().toISOString(), preemptive: false, commandResult: { replies: [] } });
+      createdUtc: new Date().toISOString(), preemptive: false, commandResult: { replies: [], spaceMaintenance } });
     const admitted = store.getInbound(messageId)!;
     let receipt = admitted.commandResult!;
     if (admitted.state !== "completed") {
@@ -383,7 +419,18 @@ export class GoogleChatAdapter implements ChatAdapter {
       };
       try {
         if (command.command === "reset" || command.command === "rebuild") {
-          const outcome = await this.runSpaceCommand(command.space, command.command, command.args, options);
+          let queued = false;
+          const outcome = await this.runSpaceCommand(command.space, command.command, command.args, messageId, receipt.spaceMaintenance, {
+            ...options, onAdmitted: () => { queued = true; options?.onAdmitted?.(); },
+          });
+          const progressCard = receipt.spaceMaintenance?.progressCard;
+          if (progressCard && (!queued || (typeof outcome === "string" && outcome.startsWith("Couldn't rebuild.")))) {
+            const success = outcome === rebuildDone;
+            receipt.replies.push({ channel: progressCard.channel, messageId: progressCard.id, text: "", index: receipt.replies.length,
+              cards: renderGoogleChatPanel({ title: success ? SIMPLE_SUCCESS_TITLE : SIMPLE_FAILURE_TITLE,
+                description: success ? SIMPLE_SUCCESS_LINE : SIMPLE_FAILURE_LINE, color: success ? 0x57f287 : 0xed4245,
+                fields: [] }, progressCard.id) });
+          }
           if (typeof outcome !== "string") {
             receipt.resetConfirmation = outcome;
             receipt.replies.push({ channel: replyChannel ?? channel, text: "", index: 0,
@@ -417,22 +464,30 @@ export class GoogleChatAdapter implements ChatAdapter {
           }
         }
       } catch (err) {
+        if (err instanceof DispatchSuspendedError && err.suspension === "shutdown") throw err;
         receipt = { replies: [], error: err instanceof Error ? err.message : String(err) };
         store.completeInboundCommand(messageId, receipt, new Date().toISOString());
         this.opts.logger.error({ err, messageId, command: command.command },
           "Google Chat command execution failed; admitted effect will not be replayed");
         throw err;
       }
-      store.completeInboundCommand(messageId, receipt, new Date().toISOString());
+      store.completeInboundCommand(messageId, {
+        ...receipt, spaceMaintenance: store.getInbound(messageId)?.commandResult?.spaceMaintenance,
+      }, new Date().toISOString());
     }
     await this.drainCommandReplies(command, messageId);
   }
 
   private async runSpaceCommand(space: string, action: "reset" | "rebuild", args: string,
+    messageId: string, maintenance: SpaceMaintenanceReceipt | undefined,
     options?: { onAdmitted?: () => void; confirmation?: ResetConfirmation }): Promise<string | ResetSelection> {
     const id = resourceId(space, "spaces");
     const failure = (cause: string) => `Couldn't ${action}. ${cause}`;
+    const done = action === "reset" ? resetDone : rebuildDone;
     try {
+      if (maintenance?.phase === "applied") {
+        return done;
+      }
       const type = this.space(space)?.spaceType ?? (await this.getSpaceInfo(id))?.spaceType;
       if (type !== "SPACE") return `/${action} only works in Spaces.`;
       if (args) return `Use /${action} without extra text.`;
@@ -440,23 +495,28 @@ export class GoogleChatAdapter implements ChatAdapter {
       if (!record) return "Start a session with /new first.";
       const maintainSpace = this.commandDeps!.maintainSpace;
       if (!maintainSpace) return `/${action} is unavailable.`;
-      const confirmation = options?.confirmation;
+      const confirmation = maintenance?.confirmation ?? options?.confirmation;
       if (action === "reset" && !confirmation) return { recordId: record.id, acpSessionId: record.acpSessionId };
-      if (confirmation && (record.id !== confirmation.recordId || record.acpSessionId !== confirmation.acpSessionId)) {
+      const expected = maintenance?.phase === "reset-cleared" && record.acpSessionId === "" ? "" : confirmation?.acpSessionId;
+      if (confirmation && (record.id !== confirmation.recordId || record.acpSessionId !== expected)) {
         return "The conversation changed. Run /reset again.";
       }
       const work = maintainSpace(record, action, true, {
-        cardStyle: "simple", expectedAcpSessionId: confirmation?.acpSessionId,
+        cardStyle: "simple", expectedAcpSessionId: expected, maintenanceCommandId: maintenance ? messageId : undefined,
       });
       // The maintenance owns its queue position; later messages can be admitted.
       options?.onAdmitted?.();
       const progress = confirmation && this.editPrivateCards(confirmation.card, resetCard("Resetting…"))
         .catch(error => this.opts.logger.warn({ status: googleErrorStatus(error) }, "Google Chat reset progress could not be shown"));
       const [outcome] = await Promise.all([work, progress]);
-      if (outcome.status === "failed") return failure(outcome.error);
+      if (outcome.status === "failed") {
+        return this.commandDeps!.store.getInbound(messageId)?.commandResult?.spaceMaintenance?.phase === "applied"
+          ? done : failure(outcome.error);
+      }
       if (outcome.status === "queued") return action === "reset" ? "Reset queued." : "Rebuild queued.";
-      return action === "reset" ? "Conversation reset. Use /rebuild to bring back its history." : "Rebuild finished.";
+      return done;
     } catch (error) {
+      if (error instanceof DispatchSuspendedError && error.suspension === "shutdown") throw error;
       return failure(firstErrorLine(error));
     }
   }

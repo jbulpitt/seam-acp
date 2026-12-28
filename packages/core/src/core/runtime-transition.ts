@@ -184,7 +184,7 @@ export interface ThreadSessionControlDeps {
     assertAgentAllowedForRecord(record: SessionRecord, agentId: string): void;
     unregisteredAgentMessage?(agentId: string, fallback: string): string;
     getOrStartRuntime(record: SessionRecord, recovery?: undefined, beforeCache?: undefined,
-      requireEffort?: boolean): Promise<SessionControlRuntime>;
+      requireEffort?: boolean, maintenanceCommandId?: string): Promise<SessionControlRuntime>;
     invalidate(
       sessionId: string,
       opts?: SessionInvalidationOptions
@@ -1493,15 +1493,15 @@ export class RuntimeTransition {
     await this.identityEffects.flush(record.id);
   }
 
-  async reset(target: SessionRecord): Promise<ResetThreadSessionOutcome> {
+  async reset(target: SessionRecord, maintenance?: { messageId: string; originalAcpSessionId: string }): Promise<ResetThreadSessionOutcome> {
     const before = this.deps.router.describeConfig(target);
     const previous = this.deps.store.get(target.id) ?? target;
     let forged;
     try {
-      forged = await this.forgeFreshSession(target.id, "operator requested fresh session reset");
+      forged = await this.forgeFreshSession(target.id, "operator requested fresh session reset", undefined, maintenance?.messageId);
     } catch (error) {
       const cause = error instanceof Error ? error.message : String(error);
-      const restored = this.deps.store.compareAndSwapAcpSession(target.id, "", previous.acpSessionId,
+      const restored = this.deps.store.compareAndSwapAcpSession(target.id, "", maintenance?.originalAcpSessionId ?? previous.acpSessionId,
         { source: "RuntimeTransition.reset", cause: `fresh reset failed: ${cause}` });
       journal.warn({ sessionId: target.id, previousAcpSessionId: previous.acpSessionId, cause, restored },
         restored ? "fresh session replacement failed; restored previous binding"
@@ -1541,7 +1541,8 @@ export class RuntimeTransition {
 
   private async forgeFreshSession(
     sessionId: string, cause: string,
-    invalidation: SessionInvalidationOptions = { operatorIntent: "replace-session" }
+    invalidation: SessionInvalidationOptions = { operatorIntent: "replace-session" },
+    maintenanceCommandId?: string
   ): Promise<{ record: SessionRecord; runtime: SessionControlRuntime }> {
     await this.retire(sessionId, invalidation);
     const current = this.deps.store.get(sessionId);
@@ -1550,11 +1551,12 @@ export class RuntimeTransition {
       ...current,
       acpSessionId: "",
       updatedUtc: new Date().toISOString(),
-    }, { source: "RuntimeTransition.forgeFreshSession", cause });
+    }, { source: "RuntimeTransition.forgeFreshSession", cause,
+      ...(maintenanceCommandId ? { spaceMaintenance: { messageId: maintenanceCommandId, phase: "reset-cleared" } } : {}) });
     const fresh = this.deps.store.get(sessionId);
     if (!fresh) throw new Error("Target session disappeared while forging its replacement.");
     try {
-      const runtime = await this.deps.router.getOrStartRuntime(fresh, undefined, undefined, true);
+      const runtime = await this.deps.router.getOrStartRuntime(fresh, undefined, undefined, true, ...(maintenanceCommandId ? [maintenanceCommandId] : []));
       return { record: fresh, runtime };
     } catch (error) {
       journal.warn({ sessionId, previousAcpSessionId: current.acpSessionId,

@@ -21,8 +21,8 @@ function deferred() {
   return { promise, resolve };
 }
 type Entry = "admin" | "tool" | "config" | "browser";
-function fixture(platform = "discord", style: "full" | "simple" = "full", rootSpace = false) {
-  const root = mkdtempSync(path.join(tmpdir(), "seam-rebuild-entry-"));
+function fixture(platform = "discord", style: "full" | "simple" = "full", rootSpace = false, savedRoot?: string) {
+  const root = savedRoot ?? mkdtempSync(path.join(tmpdir(), "seam-rebuild-entry-"));
   const store = new SessionStore(path.join(root, "sessions.db")), logger = pino({ level: "silent" });
   const profile = { id: "codex", displayName: "Fixture", defaultModel: "fixture-model",
     staticModels: [{ modelId: "fixture-model", name: "Fixture", contextLimit: 32_000 }],
@@ -42,7 +42,7 @@ function fixture(platform = "discord", style: "full" | "simple" = "full", rootSp
       channelPresets: new Map(), threadPresets: new Map() } as any;
   const orch = new Orchestrator({ store, router, modelCatalog: catalog, adapter: adapter as any, renderer: {} as any, logger, config });
   const now = new Date().toISOString();
-  store.upsert({ id: `${platform}:worker`, platform, channelRef: "worker", parentRef: channel.parentId ?? null, agentId: "codex",
+  if (!savedRoot) store.upsert({ id: `${platform}:worker`, platform, channelRef: "worker", parentRef: channel.parentId ?? null, agentId: "codex",
     acpSessionId: "old-conversation", repoPath: root, configJson: JSON.stringify({ statusCardStyle: style }), createdUtc: now, updatedUtc: now });
   const record = () => store.get(`${platform}:worker`)!;
   const seed = vi.spyOn(orch as any, "seedNewSession").mockResolvedValue("rebuilt-conversation");
@@ -85,7 +85,7 @@ function fixture(platform = "discord", style: "full" | "simple" = "full", rootSp
     return (orch as any).makeSessionActions(record(), profile, {}, { agentId: "codex", location: "local" }, root)
       .rebuild(channel, record().acpSessionId) as Promise<unknown>;
   };
-  cleanup.unshift(async () => { rmSync(root, { recursive: true, force: true }); });
+  if (!savedRoot) cleanup.unshift(async () => { rmSync(root, { recursive: true, force: true }); });
   cleanup.push(async () => { await (orch as any).settleTrackedContinuations(); orch.suspendForRestart(); await router.disposeAll(); store.close(); });
   const queueOn = (ref: string, work: () => Promise<unknown>) =>
     (orch as any).queueOnChannel((orch as any).queueChannelRef(ref, platform), work) as Promise<unknown>;
@@ -147,7 +147,15 @@ describe("Google Chat Space maintenance", () => {
       authorId: "fixture-user", authorIsBot: false, text: "SYNTHETIC WAITING MESSAGE", preemptive });
     await send("before", false);
     await vi.waitFor(() => expect((h.orch as any).channelQueueMeta.get(h.queueRef()).queued).toBe(2));
-    const control = h.orch.maintainSpace(h.record(), action, true);
+    const commandId = "fixture-rebuild";
+    if (action === "rebuild") {
+      h.store.admitInbound({ messageId: commandId, platform: h.channel.platform, channelRef: h.channel.id,
+        sessionRecordId: h.record().id, authorId: "owner", text: "/rebuild", createdUtc: now, preemptive: false,
+        commandResult: { replies: [], spaceMaintenance: { action, replyChannel: h.channel } } });
+      h.store.claimInbound(commandId, 0, now);
+    }
+    const control = h.orch.maintainSpace(h.record(), action, true, action === "rebuild"
+      ? { cardStyle: "simple", maintenanceCommandId: commandId } : undefined);
     cleanup.push(async () => { release.resolve(); complete.resolve(); await control; });
     await maintenance.promise;
     expect(runtime.cancel).toHaveBeenCalledOnce();
@@ -168,8 +176,64 @@ describe("Google Chat Space maintenance", () => {
     expect(h.store.getScheduled("fixture-schedule")).toEqual(schedule);
     if (action === "rebuild") {
       expect(h.seed).toHaveBeenCalledWith(expect.objectContaining({ summary: expect.stringContaining("SYNTHETIC RIDER") }));
+      expect(h.adapter.sendPanel).toHaveBeenCalledWith(h.channel,
+        expect.objectContaining({ title: "Stopped the current reply. Getting ready to continue." }),
+        expect.objectContaining({ enforceNonce: true }));
     } else expect(h.adapter.fetchMessagePage).not.toHaveBeenCalled();
   }, 12_000);
+
+  it("restarts during history, then rebuilds before recovering the waiting message", async () => {
+    const first = fixture("google-chat", "simple", true);
+    const entered = deferred(), release = deferred();
+    const historyPage = await first.adapter.fetchMessagePage();
+    first.adapter.fetchMessagePage.mockImplementationOnce(async () => { entered.resolve(); await release.promise; return historyPage; });
+    const commandId = "fixture-rebuild", now = new Date().toISOString();
+    first.store.admitInbound({ messageId: commandId, platform: first.channel.platform, channelRef: first.channel.id,
+      sessionRecordId: first.record().id, authorId: "owner", text: "/rebuild", createdUtc: now, preemptive: false,
+      commandResult: { replies: [], spaceMaintenance: { action: "rebuild", replyChannel: first.channel } } });
+    first.store.claimInbound(commandId, 0, now);
+    const options = { cardStyle: "simple", maintenanceCommandId: commandId } as const;
+    const interrupted = first.orch.maintainSpace(first.record(), "rebuild", true, options);
+    const suspended = expect(interrupted).rejects.toMatchObject({ suspension: "shutdown" });
+    try {
+      await entered.promise;
+      await first.orch.submitUserMessage({ messageId: "fixture-waiting", channel: first.channel,
+        authorId: "owner", authorIsBot: false, text: "SYNTHETIC WAITING MESSAGE" });
+      first.orch.suspendForRestart();
+    } finally { release.resolve(); }
+    await suspended;
+    expect(first.record().acpSessionId).toBe("old-conversation");
+    expect(first.store.getInbound("fixture-waiting")?.state).toBe("pending");
+    expect(first.adapter.sendPanel).toHaveBeenCalledWith(first.channel,
+      expect.objectContaining({ title: "Getting ready to continue" }), expect.objectContaining({ enforceNonce: true }));
+    expect(first.adapter.editPanel).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ title: "Couldn't finish" }));
+    expect(first.seed).not.toHaveBeenCalled();
+
+    const restarted = fixture("google-chat", "simple", true, first.root);
+    expect(restarted.store.recoverInboundSpaceMaintenance().map(row => row.messageId)).toEqual([commandId]);
+    restarted.store.claimInbound(commandId, 0, now);
+    const received: string[] = [];
+    restarted.store.turnAttempts.registerOwner("fixture-recovered-boot");
+    vi.spyOn(restarted.orch as any, "handleIncomingMessageInner").mockImplementation(async (message: { messageId: string }) => {
+      received.push(restarted.record().acpSessionId);
+      const attempt = restarted.store.turnAttempts.claim({ id: `inbound-${message.messageId}`, target: restarted.channel.id,
+        targetPlatform: restarted.channel.platform, kind: "parked", session: "live", prompt: "SYNTHETIC WAITING MESSAGE",
+        createdUtc: now }, "fixture-identity", "fixture-recovered-boot", "inbound");
+      restarted.store.turnAttempts.complete(attempt, {
+        id: attempt.id, target: restarted.channel.id, status: "completed", output: "", finishedUtc: now,
+      });
+    });
+    const recover = restarted.orch.maintainSpace(restarted.record(), "rebuild", true, options);
+    await restarted.orch.recoverInterruptedTurns();
+    expect(await recover).toMatchObject({ status: "done" });
+    await vi.waitFor(() => expect(restarted.store.getInbound("fixture-waiting")?.state).toBe("completed"));
+    expect(received).toEqual(["rebuilt-conversation"]);
+    expect(restarted.seed).toHaveBeenCalledOnce();
+    expect(restarted.adapter.sendPanel).not.toHaveBeenCalled();
+    expect(restarted.adapter.editPanel).toHaveBeenCalledWith(expect.objectContaining({ id: "panel" }),
+      expect.objectContaining({ title: "Ready to continue" }));
+    expect(restarted.store.getInbound(commandId)?.commandResult?.spaceMaintenance?.phase).toBe("applied");
+  });
 
   it("queues behind the current reply by default and runs before the next waiting item", async () => {
     const h = fixture("google-chat", "full", true);

@@ -16,6 +16,8 @@ describe("Google Chat non-add-on commands", () => {
       { name: "/queue-mode", id: 8, type: "SLASH_COMMAND" },
       { name: "/queue", id: 9, type: "SLASH_COMMAND" },
       { name: "/interrupt", id: 10, type: "SLASH_COMMAND" },
+      { name: "/rebuild", id: 11, type: "SLASH_COMMAND" },
+      { name: "/reset", id: 12, type: "SLASH_COMMAND" },
     ]);
     for (const entry of GOOGLE_CHAT_COMMANDS) expect(entry.description.length).toBeLessThanOrEqual(50);
   });

@@ -584,7 +584,8 @@ async function main(): Promise<void> {
       ports: { ...createScheduleListPorts({ store, manager: () => scheduledManager, runNow: (id, onReserved) =>
         orchestrator.runScheduledPrompt(id, undefined, false, undefined, onReserved) }),
         reposRoot: config.REPOS_ROOT, builderDefaults: channel => scheduleBuilderDefaults({ config, router, modelCatalog }, channel) } },
-    cancelChannel: channel => orchestrator.cancelChannel(channel),
+    cancelChannel: (channel, options) => orchestrator.cancelChannel(channel, options),
+    maintainSpace: (target, action, stopCurrentReply, options) => orchestrator.maintainSpace(target, action, stopCurrentReply, options),
     submitUserMessage: msg => orchestrator.submitUserMessage(msg),
     messagesWhileBusy: channel => orchestrator.messagesWhileBusy(channel),
     setMessagesWhileBusy: (channel, mode) => orchestrator.setMessagesWhileBusy(channel, mode) });

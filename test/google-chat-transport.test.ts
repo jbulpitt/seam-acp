@@ -31,8 +31,8 @@ describe("Google Chat Pub/Sub admission", () => {
       await vi.waitFor(() => expect(request).toHaveBeenCalledWith("pubsub", expect.objectContaining({
         url: `https://pubsub.googleapis.com/v1/${subscription}:acknowledge`, data: { ackIds: ["ack-Y"] },
       })), { timeout: 500 });
-      expect(receive).toHaveBeenNthCalledWith(1, clickX, expect.any(AbortSignal), "X");
-      expect(receive).toHaveBeenNthCalledWith(2, messageY, expect.any(AbortSignal), "Y");
+      expect(receive).toHaveBeenNthCalledWith(1, clickX, expect.any(AbortSignal), "X", "direct", expect.any(Function));
+      expect(receive).toHaveBeenNthCalledWith(2, messageY, expect.any(AbortSignal), "Y", "direct", expect.any(Function));
       expect(receive).toHaveBeenCalledTimes(2);
       expect(request.mock.calls.some(([, r]) => r.data?.ackIds?.includes("ack-X"))).toBe(false);
       admitX();

@@ -4,6 +4,7 @@ import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { seedLegacyChatRecords } from "./helpers/google-chat-legacy-fixture.js";
 import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/adapter.js";
 import { PubSubPullTransport } from "../packages/core/src/platforms/google-chat/transport.js";
+import type { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 
 const channel = { platform: "google-chat", id: "dm.thread", parentId: "dm" };
 const privateRoot = "spaces/dm/threads/pB-Jq3TxSfk";
@@ -34,7 +35,7 @@ function setup(rejectPrivateRoot = false) {
     return { name: "spaces/dm/messages/app", thread: r.data?.thread ?? { name: "spaces/dm/threads/new" } };
   });
   const adapter = new GoogleChatAdapter({ api: { request }, subscription: "projects/test/subscriptions/events",
-    allowedUserIds: new Set(["users/42"]), defaultCwd: "/projects", logger, writeIntervalMs: 0 });
+    allowedUserIds: new Set(["users/42", "users/43"]), defaultCwd: "/projects", logger, writeIntervalMs: 0 });
   const normal = vi.fn((message: any) => message.onAdmitted());
   adapter.onMessage(normal);
   const record = { id: "google-chat:dm.thread", platform: "google-chat", channelRef: "dm.thread", parentRef: "dm",
@@ -52,17 +53,118 @@ function setup(rejectPrivateRoot = false) {
   });
   const cancelChannel = vi.fn(async () => ({ parked: null, cancelled: { cancelled: true, starting: false },
     outcome: "idle", queue: { state: "idle", queued: 0 } }));
+  const maintainSpace = vi.fn<Orchestrator["maintainSpace"]>(async () => ({ status: "done", reply: "killed" }));
   (adapter as any).setCommandDeps?.({ store, router: { ensureSessionRecord, describeConfig, bindRecordLocation: () => "local", listProfiles: () => [{ id: "claude", displayName: "Claude" }] },
     mutation: { readThreadPresetEntry: () => undefined, applyThreadOverlay: () => ({ ok: true }) },
-    runtimeTransition: { applyAgentChange, applyModelChange, configure }, cancelChannel,
+    runtimeTransition: { applyAgentChange, applyModelChange, configure }, cancelChannel, maintainSpace,
     configPlan: { applyRepoChange, listRepos: async () => ["/projects/old", "/projects/new"] },
     modelCatalog: { effortChoices: () => ["low", "high"], models: () => [{ id: "claude-reviewed", displayName: "Claude reviewed" }], model: (_binding: unknown, id: string) => ({ id }) } });
   const transport = new PubSubPullTransport({ api: { request }, subscription: "projects/test/subscriptions/events", logger,
     receive: (...args: any[]) => (adapter.receiveEvent as any)(...args) });
-  const deliver = (raw: unknown) => transport.process({ ackId: "ack-command", message: { messageId: "pubsub-command",
+  const deliver = (raw: unknown, id = "command") => transport.process({ ackId: `ack-${id}`, message: { messageId: `pubsub-${id}`,
     data: Buffer.from(JSON.stringify(raw)).toString("base64") } });
-  return { adapter, request, store, messages, normal, record, ensureSessionRecord, describeConfig, applyAgentChange, applyModelChange, cancelChannel, deliver, applyRepoChange, configure };
+  return { adapter, request, store, messages, normal, record, ensureSessionRecord, describeConfig, applyAgentChange,
+    applyModelChange, cancelChannel, maintainSpace, deliver, applyRepoChange, configure };
 }
+
+const namedSpace = { name: "spaces/maintenance-fixture", spaceType: "SPACE", spaceThreadingState: "THREADED_MESSAGES" };
+const namedTopic = { name: `${namedSpace.name}/threads/topic` };
+function maintenanceCommand(command: "reset" | "rebuild") {
+  const raw = event(command === "reset" ? 12 : 11, `/${command}`);
+  return { ...raw, space: namedSpace, message: { ...raw.message, name: `${namedSpace.name}/messages/${command}`, thread: namedTopic } };
+}
+
+function resetClick(h: ReturnType<typeof setup>) {
+  const [button] = h.messages[0].cardsV2[0].card.sections[0].widgets.find((widget: any) => widget.buttonList).buttonList.buttons;
+  expect(button.text).toBe("Confirm reset");
+  return { type: "CARD_CLICKED", space: namedSpace, user: { name: "users/42" },
+    message: { name: `${namedSpace.name}/messages/confirm-card`, thread: namedTopic },
+    action: { actionMethodName: button.onClick.action.function, parameters: button.onClick.action.parameters } };
+}
+
+describe("Google Chat Space maintenance commands", () => {
+  it.each(["reset", "rebuild"] as const)("gives a one-line /%s refusal in a DM", async command => {
+    const h = setup(), raw = event(command === "reset" ? 12 : 11, `/${command}`);
+    await h.deliver({ ...raw, space: { name: "spaces/dm", spaceType: "DIRECT_MESSAGE" } });
+    expect(h.messages).toEqual([expect.objectContaining({ text: `/${command} only works in Spaces.` })]);
+    expect(h.maintainSpace).not.toHaveBeenCalled();
+    expect(h.normal).not.toHaveBeenCalled();
+  });
+
+  it("uses the root Space from a topic and returns the original history failure", async () => {
+    const h = setup();
+    const [record] = seedLegacyChatRecords(h.store, ["maintenance-fixture", "maintenance-fixture.topic"]);
+    h.maintainSpace.mockResolvedValueOnce({ status: "failed", reply: "killed", error: "Google Chat history access was denied." });
+    await h.deliver(maintenanceCommand("rebuild"));
+    expect(h.maintainSpace).toHaveBeenCalledExactlyOnceWith(record, "rebuild", true, expect.objectContaining({ cardStyle: "simple" }));
+    expect(h.messages).toEqual([expect.objectContaining({
+      text: "Couldn't rebuild. Google Chat history access was denied.",
+      privateMessageViewer: { name: "users/42" }, thread: namedTopic,
+    })]);
+    expect(h.normal).not.toHaveBeenCalled();
+  });
+
+  it("asks once and applies one reset even if the command and click are delivered again", async () => {
+    const h = setup();
+    const [record] = seedLegacyChatRecords(h.store, ["maintenance-fixture"]);
+    const command = maintenanceCommand("reset");
+    await h.deliver(command);
+    await h.deliver(command, "command-redelivery");
+    expect(h.messages).toHaveLength(1);
+    expect(h.messages[0]).toMatchObject({ privateMessageViewer: { name: "users/42" }, thread: namedTopic });
+    expect(h.maintainSpace).not.toHaveBeenCalled();
+    const click = resetClick(h);
+    await h.deliver({ ...click, user: { name: "users/43" } }, "wrong-user");
+    expect(h.maintainSpace).not.toHaveBeenCalled();
+    await h.deliver(click, "confirmed");
+    await h.deliver(click, "confirmed");
+    await h.deliver(click, "second-click");
+    expect(h.maintainSpace).toHaveBeenCalledExactlyOnceWith(record, "reset", true,
+      { cardStyle: "simple", expectedAcpSessionId: record!.acpSessionId });
+    const edits = h.request.mock.calls.filter(([, request]) => request.method === "PATCH");
+    expect(edits).toHaveLength(2);
+    expect(JSON.stringify(edits[0]![1].data.cardsV2)).toContain("Resetting…");
+    expect(JSON.stringify(edits[1]![1].data.cardsV2)).toContain("Use /rebuild to bring back its history.");
+    expect(edits.map(([, request]) => JSON.stringify(request.data.cardsV2)).join("")).not.toContain("Confirm reset");
+    expect(h.normal).not.toHaveBeenCalled();
+  });
+
+  it("refuses confirmation after the Space's conversation changed", async () => {
+    const h = setup();
+    const [record] = seedLegacyChatRecords(h.store, ["maintenance-fixture"]);
+    await h.deliver(maintenanceCommand("reset"));
+    h.store.upsert({ ...record!, acpSessionId: "new-conversation" }, { source: "fixture", cause: "conversation changed" });
+    await h.deliver(resetClick(h), "stale");
+    expect(h.maintainSpace).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.messages.at(-1)?.cardsV2)).toContain("The conversation changed. Run /reset again.");
+  });
+
+  it("admits a message from the same Space during rebuild and acknowledges rebuild after its result", async () => {
+    const h = setup();
+    seedLegacyChatRecords(h.store, ["maintenance-fixture"]);
+    let finish!: () => void;
+    const inProgress = new Promise<void>(resolve => { finish = resolve; });
+    h.maintainSpace.mockImplementationOnce(async () => {
+      await inProgress;
+      return { status: "done", reply: "cancelled" };
+    });
+    const running = h.deliver(maintenanceCommand("rebuild"), "rebuild");
+    const later = h.deliver({ type: "MESSAGE", space: namedSpace, user: { name: "users/42" },
+      message: { name: `${namedSpace.name}/messages/waiting`, text: "SYNTHETIC MESSAGE", thread: namedTopic, threadReply: true } }, "waiting");
+    try {
+      await vi.waitFor(() => expect(h.normal).toHaveBeenCalledOnce());
+      await later;
+      expect(h.request.mock.calls.filter(([, request]) => request.data?.ackIds).map(([, request]) => request.data.ackIds)).toEqual([["ack-waiting"]]);
+      expect(h.messages).toEqual([]);
+    } finally {
+      finish();
+      await Promise.all([running, later]);
+    }
+    expect(h.messages[0].text).toBe("Rebuild finished.");
+    expect(h.normal).toHaveBeenCalledOnce();
+    expect(h.request.mock.calls.at(-1)![1].data.ackIds).toEqual(["ack-rebuild"]);
+  });
+});
 
 describe("merged Google Chat commands wired before ordinary turn admission", () => {
   it.each([5, 6])("makes command %s private and unthreaded at the top level, without admitting a turn", async id => {
@@ -203,9 +305,10 @@ describe("merged Google Chat commands wired before ordinary turn admission", () 
   });
 
   it.each([
-    ["idle", "Turn cancelled. Also cancelled the waiting message."],
-    ["cancelled", "Cancel sent to the active turn. Also cancelled the waiting message."],
-    ["unacknowledged", "Cancel requested, but not confirmed. Work may still be running. Also cancelled the waiting message."],
+    ["idle", "Reply stopped. Also cancelled the waiting message."],
+    ["cancelled", "Reply stopped. Also cancelled the waiting message."],
+    ["killed", "Reply stopped. Also cancelled the waiting message."],
+    ["unacknowledged", "Couldn't confirm the reply stopped. Also cancelled the waiting message."],
   ])("/cancel on a running reply (%s) also says the waiting message was cancelled", async (outcome, text) => {
     const h = setup();
     h.cancelChannel.mockResolvedValueOnce({ outcome, cancelled: { cancelled: true, starting: false },
@@ -217,9 +320,9 @@ describe("merged Google Chat commands wired before ordinary turn admission", () 
   it("cancels the calling thread directly, without turning /cancel into a newer prompt", async () => {
     const h = setup();
     await h.deliver(event(2, "/cancel"));
-    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith(channel);
+    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith(channel, { force: true });
     expect(h.normal).not.toHaveBeenCalled();
-    expect(h.request.mock.calls[0]![1].data.text).toContain("Turn cancelled");
+    expect(h.request.mock.calls[0]![1].data.text).toBe("Reply stopped.");
     expect(h.request.mock.calls.at(-1)![0]).toBe("pubsub");
   });
 
@@ -241,7 +344,7 @@ describe("merged Google Chat commands wired before ordinary turn admission", () 
     await h.deliver({ type: "APP_COMMAND", space: { name: "spaces/dm" }, thread: { name: "spaces/dm/threads/thread" },
       user: { name: "users/42", displayName: "Tester" },
       appCommandMetadata: { appCommandId: 2, appCommandType: "SLASH_COMMAND" } });
-    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith(channel);
+    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith(channel, { force: true });
     expect(h.normal).not.toHaveBeenCalled();
   });
 
@@ -251,7 +354,7 @@ describe("merged Google Chat commands wired before ordinary turn admission", () 
       message: { name: "spaces/dm/messages/public.public", text: "public context", threadReply: false,
         thread: { name: privateRoot } },
       appCommandMetadata: { appCommandId: 2, appCommandType: "QUICK_COMMAND" } });
-    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith({ platform: "google-chat", id: "dm.pB-Jq3TxSfk", parentId: "dm" });
+    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith({ platform: "google-chat", id: "dm.pB-Jq3TxSfk", parentId: "dm" }, { force: true });
     expect(h.messages).toEqual([expect.objectContaining({
       thread: { name: privateRoot }, privateMessageViewer: { name: "users/42" },
     })]);
@@ -278,7 +381,7 @@ describe("merged Google Chat commands wired before ordinary turn admission", () 
       error: new Error("ECONNRESET while signalling the native runtime") } as any);
     await h.deliver(event(2, "/cancel"));
     expect(h.request.mock.calls[0]![1].data.text).toContain("ECONNRESET while signalling the native runtime");
-    expect(h.request.mock.calls[0]![1].data.text).not.toContain("Turn cancelled");
+    expect(h.request.mock.calls[0]![1].data.text).not.toBe("Reply stopped.");
   });
 
   it("preserves a thrown transition error for Pub/Sub redelivery without admitting a prompt", async () => {

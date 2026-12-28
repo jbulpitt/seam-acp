@@ -195,6 +195,31 @@ describe("Google Chat Space maintenance", () => {
     expect(h.record().acpSessionId).toBe("old-conversation");
     expect(h.seed).not.toHaveBeenCalled();
   });
+
+  it("uses the simple rebuild card without changing the Space history source", async () => {
+    const h = fixture("google-chat", "full", true);
+    const outcome = await h.orch.maintainSpace(h.record(), "rebuild", true, { cardStyle: "simple" });
+    expect(outcome).toEqual({ status: "done", reply: "idle" });
+    expect(h.adapter.fetchMessagePage).toHaveBeenCalledWith(h.channel.id, expect.any(Object));
+    expect(h.adapter.editPanel.mock.calls.at(-1)?.[1].title).toBe("Ready to continue");
+    expect(h.adapter.editPanel.mock.calls.at(-1)?.[1].fields).toEqual([]);
+  });
+
+  it("keeps a replacement conversation chosen while a confirmed reset waited", async () => {
+    const h = fixture("google-chat", "full", true);
+    const active = deferred(), release = deferred();
+    const running = h.queue(async () => {
+      active.resolve();
+      await release.promise;
+      h.store.upsert({ ...h.record(), acpSessionId: "other-conversation" }, { source: "fixture", cause: "earlier binding change" });
+    });
+    cleanup.push(async () => { release.resolve(); await running; });
+    await active.promise;
+    const reset = h.orch.maintainSpace(h.record(), "reset", true, { expectedAcpSessionId: "old-conversation" });
+    release.resolve();
+    expect(await reset).toEqual({ status: "failed", reply: "idle", error: "The conversation changed. Run /reset again." });
+    expect(h.record().acpSessionId).toBe("other-conversation");
+  });
 });
 
 describe.each([

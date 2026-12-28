@@ -105,6 +105,7 @@ import {
 import {
   RebuildCardSession,
   firstErrorLine,
+  type RebuildCardStyle,
   type RebuildSuccessStats,
 } from "../../core/rebuild-card.js";
 import { parseSessionCoverage, detectGaps, type TimeRange, type GapReport } from "../../core/compaction/gap-detector.js";
@@ -15996,14 +15997,14 @@ export class Orchestrator {
   }
 
   /** Explicit cancellation clears queued work before signalling the runtime. */
-  async cancelChannel(channel: ChannelRef) {
+  async cancelChannel(channel: ChannelRef, options?: { force?: boolean }) {
     const record = this.router.ensureSessionRecord({ platform: channel.platform, channelRef: channel.id,
       ...(channel.parentId ? { parentRef: channel.parentId } : {}), cwd: this.config.REPOS_ROOT });
     const parked = await this.clearParkedForChannel(record.channelRef, undefined, record.platform);
     const cancelled = await this.clearTurnMarkersForChannel(record.channelRef, "cancelled", { platform: record.platform });
     let outcome: Awaited<ReturnType<SessionRouter["abortTurn"]>>;
     try {
-      outcome = await this.router.abortTurn(record.id, { force: false });
+      outcome = await this.router.abortTurn(record.id, options?.force ? { force: true, byPerson: true } : { force: false });
     } catch (error) {
       return { parked, cancelled, error };
     }
@@ -19661,7 +19662,8 @@ export class Orchestrator {
     return queued;
   }
 
-  async maintainSpace(record: SessionRecord, action: SpaceMaintenanceAction, stopCurrentReply: boolean): Promise<SpaceMaintenanceOutcome> {
+  async maintainSpace(record: SessionRecord, action: SpaceMaintenanceAction, stopCurrentReply: boolean,
+    options?: { cardStyle?: RebuildCardStyle; expectedAcpSessionId?: string }): Promise<SpaceMaintenanceOutcome> {
     const channel = { platform: record.platform, id: record.channelRef };
     const busy = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
     let reply: SpaceMaintenanceOutcome["reply"] = stopCurrentReply ? "unacknowledged" : "not-requested";
@@ -19679,10 +19681,15 @@ export class Orchestrator {
       await stopped;
       beforeAttach();
       if (action === "reset") {
+        if (options?.expectedAcpSessionId !== undefined &&
+          (live.id !== record.id || live.acpSessionId !== options.expectedAcpSessionId)) {
+          throw new Error("The conversation changed. Run /reset again.");
+        }
         const reset = await this.getRuntimeTransition().reset(live);
         if (!reset.ok) throw new Error(reset.error);
       } else {
-        const rebuilt = await this.rebuildThreadInQueue(live, beforeAttach, undefined, posted => { card = posted; });
+        const rebuilt = await this.rebuildThreadInQueue(live, beforeAttach, undefined,
+          posted => { card = posted; }, undefined, options?.cardStyle);
         if (!rebuilt.attached) throw new Error(`Rebuild left the previous binding in place (${rebuilt.attachmentReason}).`);
       }
     }, null, true);
@@ -19717,7 +19724,7 @@ export class Orchestrator {
   }
 
   private async rebuildThreadInQueue(record: SessionRecord, beforeAttach?: () => void, deliveryChannel?: ChannelRef,
-    onCard?: (card: RebuildCardSession<MessageRef>) => void, observedAtStart?: string): Promise<{
+    onCard?: (card: RebuildCardSession<MessageRef>) => void, observedAtStart?: string, cardStyle?: RebuildCardStyle): Promise<{
     newSessionId: string;
     agent: string;
     model: string;
@@ -19739,6 +19746,7 @@ export class Orchestrator {
       attachIntent: "attach",
       beforeAttach,
       onCard,
+      cardStyle,
     });
     return {
       newSessionId: result.newSessionId,
@@ -19758,6 +19766,7 @@ export class Orchestrator {
     onProgress?: (msg: string) => void;
     beforeAttach?: () => void;
     onCard?: (card: RebuildCardSession<MessageRef>) => void;
+    cardStyle?: RebuildCardStyle;
   }): Promise<{
     newSessionId: string;
     attachment: AttachOutcome;
@@ -19775,7 +19784,7 @@ export class Orchestrator {
     const described = this.router.describeConfig(record);
     const agentId = described.agent.value;
     const destinationModel = described.model.value;
-    const cardStyle = this.plugins.statusCards.decorate({ state: "Working", agentId, model: destinationModel,
+    const cardStyle = args.cardStyle ?? this.plugins.statusCards.decorate({ state: "Working", agentId, model: destinationModel,
       style: statusCardStyleForRender(described), gifOn: false }).style ?? "full";
     const card = new RebuildCardSession<MessageRef>(cardStyle, {
       post: (panel) => this.postRebuildPanel(channel, panel),

@@ -10,7 +10,7 @@ import type { MutationActor } from "./config-mutation.js";
 import { ConfigApplyPlan, type TargetIdentityChanges } from "./config-apply-plan.js";
 import { parseAgentAtLocation, formatAgentAtLocation } from "./location.js";
 
-import { readErrorClassification, type AgentAdapter } from "@seam/adapters";
+import { BridgeUnreachableError, readErrorClassification, type AgentAdapter } from "@seam/adapters";
 import {
   detectSessionReset,
   type ConfigMutationService,
@@ -93,6 +93,8 @@ export interface ConfigureThreadSuccess {
   newSessionId?: string;
   /** The ACP session survived, but its process was reloaded to apply spawn/meta effort. */
   runtimeReloaded: boolean;
+  /** The host move is saved and its destination runtime could not start. */
+  runtimeUnavailable?: boolean;
   /** Filled by the platform presentation hook after the core mutation succeeds. */
   confirmationPosted?: boolean;
   /** Filled by the platform presentation hook when an agent icon/name update was attempted. */
@@ -987,6 +989,15 @@ export class RuntimeTransition {
       if (restartsForFast && nextFastMode && this.deps.router.describeConfig(saved).fastMode.value) {
         const off = this.applyTargetIdentity(saved, { fastMode: false }, actor);
         if (!off.ok && failure instanceof Error) failure.message += `; Fast could not be turned off: ${off.error}`;
+      }
+      if (locationChanged && error instanceof BridgeUnreachableError) {
+        const current = this.deps.store.get(target.id) ?? saved;
+        const applied = identityFromDescription(this.deps.router.describeConfig(current));
+        const threadIdentityUpdated = await this.applyNaming(current);
+        return withBinding({ ok: true, verification: selection.verification,
+          applied, changes: diffIdentity(beforeIdentity, applied), sessionReset: !current.acpSessionId,
+          resetReason: reset.resetReason, runtimeReloaded: false, runtimeUnavailable: true,
+          threadIdentityUpdated, warnings: [...warnings, error.message] });
       }
       throw failure;
     }

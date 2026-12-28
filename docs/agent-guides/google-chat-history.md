@@ -92,6 +92,30 @@ responses, and labels the seed and card as Google Chat. A history failure
 leaves the old ACP session attached and passes through Google's real cause.
 `migrate_self` with `rebuild: true` uses this same reconstruction path.
 
+## Reset or rebuild from a maintenance thread
+
+The owner can set `GOOGLE_CHAT_MAINTENANCE_THREAD_IDS` to a comma-separated
+list of caller thread IDs. Whitespace is trimmed and the default is empty.
+Use the caller IDs as recorded by Seam. A turn acting with a restricted
+participant's rights cannot use this access.
+
+Pass the ID, `spaces/<id>`, or a Google Chat Space URL for a named Space with
+a Seam session. To reset a hung Space, call
+`reset_thread_session({ thread: "spaces/SPACE_ID", stopCurrentReply: true })`.
+To rebuild it from its history, call
+`configure_thread({ thread: "spaces/SPACE_ID", rebuild: true, stopCurrentReply: true })`.
+Space rebuild accepts only the target, `rebuild: true`, and the optional
+`stopCurrentReply`.
+
+Omit `stopCurrentReply` to let the active reply finish. With the option set,
+Seam cancels the reply and forces it to stop if it ignores the usual grace
+period. Maintenance runs before waiting messages and keeps the Space's
+settings, rider, and schedules. Reset starts with empty context. Rebuild
+attaches the replacement only after it has been seeded successfully.
+
+The tool returns `done`, `queued`, or `failed` and the reply stop outcome.
+For queued work, look for the result in the Space.
+
 ## Admin setup
 
 Create a Marketplace-compatible OAuth client from the service account's

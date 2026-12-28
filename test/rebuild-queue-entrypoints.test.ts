@@ -21,7 +21,7 @@ function deferred() {
   return { promise, resolve };
 }
 type Entry = "admin" | "tool" | "config" | "browser";
-function fixture(platform = "discord", style: "full" | "simple" = "full") {
+function fixture(platform = "discord", style: "full" | "simple" = "full", rootSpace = false) {
   const root = mkdtempSync(path.join(tmpdir(), "seam-rebuild-entry-"));
   const store = new SessionStore(path.join(root, "sessions.db")), logger = pino({ level: "silent" });
   const profile = { id: "codex", displayName: "Fixture", defaultModel: "fixture-model",
@@ -30,19 +30,19 @@ function fixture(platform = "discord", style: "full" | "simple" = "full") {
   const catalog = fixtureModelCatalog([profile]);
   const router = new SessionRouter({ store, logger, profiles: [profile], modelCatalog: catalog,
     defaultAgentId: "codex", defaultModel: "fixture-model", defaultCwd: root, seamMcp: localBridgeWiring([profile]) });
-  const channel = { platform, id: "worker", parentId: "parent" };
+  const channel = { platform, id: "worker", ...(rootSpace ? {} : { parentId: "parent" }) };
   const adapter = { isAllowedUser: () => true, getBotUserId: () => "seam",
     sendMessage: vi.fn(async (_channel: unknown, _text: string) => ({ id: "notice" })),
     sendPanel: vi.fn(async () => ({ id: "panel", channel })), editPanel: vi.fn(async (_ref: unknown, _panel: StructuredPanel) => {}),
     fetchMessagePage: vi.fn(async () => ({ messages: [{ messageId: "1", timestampMs: 1_700_000_000_000,
       authorId: "owner", authorType: "human", content: "SYNTHETIC HISTORY", attachmentNames: [],
       hasEmbeds: false, hasComponents: false }], rawCount: 1, oldestRawId: "1", oldestRawTimestampMs: 1_700_000_000_000 })) };
-  const orch = new Orchestrator({ store, router, modelCatalog: catalog, adapter: adapter as any, renderer: {} as any, logger,
-    config: { ...visualConfig, DATA_DIR: root, REPOS_ROOT: root, REPO_EMOJIS: new Map(), TURN_TIMEOUT_SECONDS: 60,
+  const config = { ...visualConfig, DATA_DIR: root, REPOS_ROOT: root, REPO_EMOJIS: new Map(), TURN_TIMEOUT_SECONDS: 60,
       DISCORD_ALLOWED_USER_IDS: new Set(["owner"]), SEAM_CONFIG_ADMIN_USER_IDS: new Set(["owner"]),
-      channelPresets: new Map(), threadPresets: new Map() } as any });
+      channelPresets: new Map(), threadPresets: new Map() } as any;
+  const orch = new Orchestrator({ store, router, modelCatalog: catalog, adapter: adapter as any, renderer: {} as any, logger, config });
   const now = new Date().toISOString();
-  store.upsert({ id: `${platform}:worker`, platform, channelRef: "worker", parentRef: "parent", agentId: "codex",
+  store.upsert({ id: `${platform}:worker`, platform, channelRef: "worker", parentRef: channel.parentId ?? null, agentId: "codex",
     acpSessionId: "old-conversation", repoPath: root, configJson: JSON.stringify({ statusCardStyle: style }), createdUtc: now, updatedUtc: now });
   const record = () => store.get(`${platform}:worker`)!;
   const seed = vi.spyOn(orch as any, "seedNewSession").mockResolvedValue("rebuilt-conversation");
@@ -89,8 +89,113 @@ function fixture(platform = "discord", style: "full" | "simple" = "full") {
   cleanup.push(async () => { await (orch as any).settleTrackedContinuations(); orch.suspendForRestart(); await router.disposeAll(); store.close(); });
   const queueOn = (ref: string, work: () => Promise<unknown>) =>
     (orch as any).queueOnChannel((orch as any).queueChannelRef(ref, platform), work) as Promise<unknown>;
-  return { root, store, router, orch, record, adapter, interaction, seed, attach, queue, queueOn, queueRef, invoke, channel, callMcp, addRecord };
+  return { root, store, router, orch, record, adapter, interaction, seed, attach, queue, queueOn, queueRef, invoke, channel, callMcp, addRecord, config };
 }
+
+describe("Google Chat Space maintenance", () => {
+  it.each(["reset", "rebuild"] as const)("force-stops only the hung reply before a %s and keeps waiting messages", async action => {
+    const h = fixture("google-chat", "full", true);
+    const active = deferred(), release = deferred(), maintenance = deferred(), complete = deferred();
+    const runtime = {
+      busy: true,
+      cancel: vi.fn(async () => {}),
+      holdKill: vi.fn(),
+      getSessionInfo: () => ({ sessionId: "old-conversation" }),
+      dispose: vi.fn(async () => { runtime.busy = false; release.resolve(); }),
+    };
+    (h.router as any).runtimes.set(h.record().id, runtime);
+    const running = h.queue(async () => { active.resolve(); await release.promise; });
+    cleanup.push(async () => { release.resolve(); complete.resolve(); await running; });
+    await active.promise;
+
+    const settings = { model: "fixture-model", reasoningEffort: "low", sessionCwdExplicit: true };
+    const rider = { rider: { value: "SYNTHETIC RIDER" } };
+    h.config.threadPresets.set(h.channel.id, rider);
+    h.store.upsert({ ...h.record(), configJson: JSON.stringify(settings) });
+    const now = new Date().toISOString();
+    h.store.upsertScheduled({ id: "fixture-schedule", platform: "google-chat", channelRef: h.channel.id,
+      parentRef: null, name: "Fixture", promptText: "SYNTHETIC SCHEDULE", cron: "0 0 * * *", timezone: "UTC",
+      sessionMode: "live", outputType: "card", targetChannel: null, model: null, cwd: null,
+      enabled: true, catchupSeconds: 0, legacyAttachmentCount: 0, createdBy: "fixture-user",
+      createdUtc: now, updatedUtc: now, lastRunUtc: null, lastStatus: null, nextRunUtc: null, pinnedSessionId: null });
+    const schedule = h.store.getScheduled("fixture-schedule");
+    const replacement = action === "reset" ? "fresh-conversation" : "rebuilt-conversation";
+    if (action === "reset") vi.spyOn(h.router, "getOrStartRuntime").mockImplementation(async record => {
+      maintenance.resolve();
+      await complete.promise;
+      h.store.upsert({ ...record, acpSessionId: replacement }, { source: "fixture", cause: "fresh session created" });
+      return { getSessionInfo: () => ({ sessionId: replacement }) } as any;
+    });
+    else h.seed.mockImplementationOnce(async () => {
+      maintenance.resolve();
+      await complete.promise;
+      return replacement;
+    });
+
+    const executed: Array<{ id: string; session: string }> = [];
+    h.store.turnAttempts.registerOwner("fixture-boot");
+    vi.spyOn(h.orch as any, "handleIncomingMessageInner").mockImplementation(async (incoming: any) => {
+      executed.push({ id: incoming.messageId, session: h.record().acpSessionId });
+      const attempt = h.store.turnAttempts.claim({
+        id: `inbound-${incoming.messageId}`, target: h.channel.id, targetPlatform: h.channel.platform,
+        prompt: "SYNTHETIC WAITING MESSAGE", kind: "parked", session: "live", createdUtc: now,
+      }, "fixture-identity", "fixture-boot", "inbound");
+      h.store.turnAttempts.complete(attempt, { id: attempt.id, target: h.channel.id,
+        status: "completed", output: "", finishedUtc: now });
+    });
+    const send = (id: string, preemptive?: boolean) => h.orch.submitUserMessage({ messageId: id, channel: h.channel,
+      authorId: "fixture-user", authorIsBot: false, text: "SYNTHETIC WAITING MESSAGE", preemptive });
+    await send("before", false);
+    await vi.waitFor(() => expect((h.orch as any).channelQueueMeta.get(h.queueRef()).queued).toBe(2));
+    const control = h.orch.maintainSpace(h.record(), action, true);
+    cleanup.push(async () => { release.resolve(); complete.resolve(); await control; });
+    await maintenance.promise;
+    expect(runtime.cancel).toHaveBeenCalledOnce();
+    expect(runtime.holdKill).toHaveBeenCalledOnce();
+    expect(runtime.dispose).toHaveBeenCalledOnce();
+    await send("during");
+    await send("during");
+    expect(executed).toEqual([]);
+    expect(h.store.getInbound("before")?.state).toBe("pending");
+    expect(h.store.getInbound("during")?.preemptive).toBe(false);
+    complete.resolve();
+    expect(await control).toEqual({ status: "done", reply: "killed" });
+    await vi.waitFor(() => expect(h.store.getInbound("during")?.state).toBe("completed"));
+    expect(executed).toEqual([{ id: "before", session: replacement }, { id: "during", session: replacement }]);
+    expect(h.record()).toMatchObject({ acpSessionId: replacement, agentId: "codex", repoPath: h.root });
+    expect(h.store.readConfig(h.record())).toMatchObject(settings);
+    expect(h.config.threadPresets.get(h.channel.id)).toEqual(rider);
+    expect(h.store.getScheduled("fixture-schedule")).toEqual(schedule);
+    if (action === "rebuild") {
+      expect(h.seed).toHaveBeenCalledWith(expect.objectContaining({ summary: expect.stringContaining("SYNTHETIC RIDER") }));
+    } else expect(h.adapter.fetchMessagePage).not.toHaveBeenCalled();
+  }, 12_000);
+
+  it("queues behind the current reply by default and runs before the next waiting item", async () => {
+    const h = fixture("google-chat", "full", true);
+    const active = deferred(), release = deferred();
+    const abort = vi.spyOn(h.router, "abortTurn");
+    const running = h.queue(async () => { active.resolve(); await release.promise; });
+    cleanup.push(async () => { release.resolve(); await running; });
+    await active.promise;
+    const waiting = h.queue(async () => h.record().acpSessionId);
+    expect(await h.orch.maintainSpace(h.record(), "rebuild", false)).toEqual({ status: "queued", reply: "not-requested" });
+    expect(h.seed).not.toHaveBeenCalled();
+    expect(abort).not.toHaveBeenCalled();
+    release.resolve();
+    expect(await waiting).toBe("rebuilt-conversation");
+  });
+
+  it("returns a Chat history failure and leaves the old session bound", async () => {
+    const h = fixture("google-chat", "full", true);
+    h.adapter.fetchMessagePage.mockRejectedValueOnce(new Error("Google Chat history scope denied"));
+    expect(await h.orch.maintainSpace(h.record(), "rebuild", true)).toEqual({
+      status: "failed", reply: "idle", error: "Google Chat history scope denied",
+    });
+    expect(h.record().acpSessionId).toBe("old-conversation");
+    expect(h.seed).not.toHaveBeenCalled();
+  });
+});
 
 describe.each([
   ["admin", "discord"], ["tool", "discord"], ["tool", "google-chat"],

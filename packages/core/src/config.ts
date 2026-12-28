@@ -42,6 +42,8 @@ const Schema = z.object({
     new Set(value.split(",").map(id => id.trim()).filter(Boolean))),
   GOOGLE_CHAT_ALLOWED_SPACE_IDS: z.string().default("").transform(value =>
     new Set(value.split(",").map(id => id.trim()).filter(Boolean))),
+  GOOGLE_CHAT_MAINTENANCE_THREAD_IDS: z.string().default("").transform(value =>
+    new Set(value.split(",").map(id => id.trim()).filter(Boolean))),
   GOOGLE_CHAT_DEFAULT_CWD: z.string().optional(),
   GOOGLE_CHAT_DEFAULT_LOCATION: z.string().default("local"),
   GOOGLE_CHAT_DEFAULT_AGENT: z.string().trim().min(1).optional(),

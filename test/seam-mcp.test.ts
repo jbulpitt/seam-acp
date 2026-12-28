@@ -186,6 +186,10 @@ async function makeHarness(opts?: {
   configureThread?: SeamMcpServerDeps["configureThread"];
   rebuildThread?: SeamMcpServerDeps["rebuildThread"];
   resetThreadSession?: SeamMcpServerDeps["resetThreadSession"];
+  maintenanceThreadIds?: SeamMcpServerDeps["maintenanceThreadIds"];
+  getMaintenanceSpace?: SeamMcpServerDeps["getMaintenanceSpace"];
+  maintainSpace?: SeamMcpServerDeps["maintainSpace"];
+  restrictsWork?: SeamMcpServerDeps["restrictsWork"];
   prepareSelfMigration?: SeamMcpServerDeps["prepareSelfMigration"];
   getAgentQuotas?: (agentId?: string) => import("../packages/core/src/core/quota/agent-quota.js").AgentQuota[];
   inspectImage?: SeamMcpServerDeps["inspectImage"];
@@ -247,6 +251,10 @@ async function makeHarness(opts?: {
   const server = new SeamMcpServer({
     logger: silent,
     pluginTools: plugins.mcp,
+    maintenanceThreadIds: opts?.maintenanceThreadIds,
+    getMaintenanceSpace: opts?.getMaintenanceSpace,
+    maintainSpace: opts?.maintainSpace,
+    restrictsWork: opts?.restrictsWork,
     resolveSession:
       opts?.resolveSession ??
       ((token) => (token === "good-token" ? makeRecord({ parentRef: "chan-1" }) : undefined)),
@@ -998,6 +1006,57 @@ describe("SeamMcpServer", () => {
     expect(configureThread).not.toHaveBeenCalled();
     expect(resetThreadSession).not.toHaveBeenCalled();
   });
+
+  it("routes Space IDs and URLs to maintenance under the approved caller's rights", async () => {
+    const space = makeRecord({ id: "google-chat:Example", platform: "google-chat", channelRef: "Example" });
+    const getMaintenanceSpace = vi.fn(async () => ({ spaceType: "SPACE" }));
+    const maintainSpace = vi.fn(async () => ({ status: "done" as const, reply: "killed" as const }));
+    const configureThread = vi.fn(), resetThreadSession = vi.fn(), getThreadLiveState = vi.fn();
+    h = await makeHarness({
+      maintenanceThreadIds: new Set(["thread-caller"]),
+      getMaintenanceSpace, maintainSpace, getThreadLiveState, configureThread, resetThreadSession,
+      resolveThread: (id, platform) => id === "Example" && platform === "google-chat" ? space : undefined,
+    });
+    for (const [name, thread, options, action] of [
+      ["reset_thread_session", "Example", {}, "reset"],
+      ["configure_thread", "spaces/Example", { rebuild: true }, "rebuild"],
+      ["configure_thread", "https://chat.google.com/room/Example", { rebuild: true }, "rebuild"],
+    ] as const) {
+      const { body } = await h.call("tools/call", { name, arguments: { thread, ...options, stopCurrentReply: true } },
+        { "X-Seam-Session": "good-token" });
+      expect(JSON.parse(body.result.content[0].text)).toEqual({ action, status: "done", reply: "killed" });
+      expect(maintainSpace).toHaveBeenLastCalledWith(space, action, true);
+    }
+    expect(getMaintenanceSpace.mock.calls).toHaveLength(3);
+    expect(getThreadLiveState).not.toHaveBeenCalled();
+    expect(configureThread).not.toHaveBeenCalled();
+    expect(resetThreadSession).not.toHaveBeenCalled();
+  });
+
+  it.each(["unlisted", "restricted", "configuration", "DM", "outside Discord"] as const)(
+    "does not grant Space maintenance for %s", async scenario => {
+      const space = makeRecord({ id: "google-chat:Example", platform: "google-chat", channelRef: "Example" });
+      const discord = makeRecord({ id: "discord:Elsewhere", channelRef: "Elsewhere", parentRef: "another-channel" });
+      const getMaintenanceSpace = vi.fn(async () => ({ spaceType: "DIRECT_MESSAGE" }));
+      const maintainSpace = vi.fn();
+      h = await makeHarness({
+        maintenanceThreadIds: new Set(scenario === "unlisted" ? [] : ["thread-caller"]),
+        restrictsWork: () => scenario === "restricted",
+        getMaintenanceSpace, maintainSpace, configureThread: vi.fn(), resetThreadSession: vi.fn(),
+        resolveThread: (id, platform) => id === "Example" && platform === "google-chat" ? space
+          : id === "Elsewhere" && !platform ? discord : undefined,
+      });
+      const thread = scenario === "outside Discord" ? "Elsewhere" : "spaces/Example";
+      const { body } = await h.call("tools/call", { name: "configure_thread", arguments: {
+        thread, rebuild: true, stopCurrentReply: true, ...(scenario === "configuration" ? { model: "fixture-model" } : {}),
+      } }, { "X-Seam-Session": "good-token" });
+      expect(body.result.isError).toBe(true);
+      expect(body.result.content[0].text).toContain(scenario === "configuration" ? "Configuration changes are unavailable"
+        : scenario === "DM" ? "requires a named Google Chat Space" : "not a session in your channel");
+      expect(maintainSpace).not.toHaveBeenCalled();
+      expect(getMaintenanceSpace).toHaveBeenCalledTimes(scenario === "DM" ? 1 : 0);
+    }
+  );
 
   it("refuses configuration, reset, and handoff when Discord confirms the thread is gone", async () => {
     const target = makeRecord({

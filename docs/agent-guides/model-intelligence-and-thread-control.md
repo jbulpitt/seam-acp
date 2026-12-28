@@ -115,6 +115,10 @@ There are two scopes. `configure_thread` and `reset_thread_session` target
 `handoff`. `migrate_self` targets only the calling thread. They compose with the
 data tools: inspect the candidates first, then apply the selected runtime.
 
+Owner-approved maintenance threads can also use these two tools to
+[reset or rebuild a named Google Chat Space](google-chat-history.md#reset-or-rebuild-from-a-maintenance-thread).
+Use `stopCurrentReply: true` when that Space has a hung reply.
+
 ### `configure_thread(thread, { agent?, cwd?, model?, effort?, role?, disableThreadPrefix?, fastMode?, rebuild? })`
 Change a target thread's agent, execution host, repo/cwd, model, reasoning effort, naming role, naming
 opt-out, and/or Fast mode. Optional `rebuild: true` runs deterministic

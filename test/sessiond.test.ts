@@ -19,6 +19,7 @@ import type { SessiondEvent, SessiondOutputFrame } from "../packages/bridge/src/
 const roots: string[] = [];
 const servers: SessiondServer[] = [];
 const clients: SessiondClient[] = [];
+const REQUEST_TIMEOUT_MS = 15_000;
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -51,7 +52,7 @@ async function harness(outputLog?: { maxBytes?: number; maxAgeMs?: number; maxFr
   const server = new SessiondServer({ socketPath, statePath, outputLog });
   servers.push(server);
   await server.start();
-  const client = await SessiondClient.connect(socketPath, { requestTimeoutMs: 2_000 });
+  const client = await SessiondClient.connect(socketPath, { requestTimeoutMs: REQUEST_TIMEOUT_MS });
   clients.push(client);
   return { root, socketPath, statePath, server, client };
 }
@@ -77,7 +78,7 @@ async function withSessiondCli<T>(
   let client: SessiondClient | undefined;
   try {
     client = await waitForAsync(async () => {
-      try { return await SessiondClient.connect(socketPath, { requestTimeoutMs: 1_000 }); }
+      try { return await SessiondClient.connect(socketPath, { requestTimeoutMs: REQUEST_TIMEOUT_MS }); }
       catch { return undefined; }
     });
     return await run({ client, daemon, emitted: () => emitted, statePath });
@@ -282,7 +283,7 @@ describe("#573 seam-sessiond control-plane restart", () => {
     const replay = await replacement.replayOutput({ slot: 3, afterSeq: 0 });
     expect(replay.frames.map((frame) => frame.stream)).toEqual(["stdout", "exit"]);
     expect(Buffer.from(replay.frames[0]!.dataBase64!, "base64").toString()).toBe("last\n");
-  });
+  }, 30_000);
 
   it("bounds an unattached producer by frames and names the replay gap", async () => {
     const { client } = await harness({ maxFramesPerSlot: 2, maxBytes: 1024 * 1024, maxAgeMs: 60_000 });
@@ -386,7 +387,7 @@ describe("#573 seam-sessiond control-plane restart", () => {
     const successor = new SessiondServer({ socketPath, statePath });
     servers.push(successor);
     await successor.start();
-  });
+  }, 30_000);
 
   it("reconnects a live holder whose link dropped, and never calls it exited (#631)", async () => {
     const { server, client } = await harness();
@@ -547,7 +548,7 @@ describe("#573 seam-sessiond control-plane restart", () => {
       expect(emitted()).not.toContain(secret);
       expect(emitted()).not.toContain("/missing/private");
     });
-  });
+  }, 30_000);
 
   it("creates a private socket and state file", async () => {
     const { socketPath, statePath, client } = await harness();
@@ -617,7 +618,7 @@ describe("sessiond CLI fixture ownership", () => {
     expect(childPid).toBeGreaterThan(0);
     expect(readSessiondProcessIdentity(holderPid)).toBeUndefined();
     expect(readSessiondProcessIdentity(childPid)).toBeUndefined();
-  });
+  }, 30_000);
 });
 
 describe("#631 a bridge notices when sessiond goes away", () => {

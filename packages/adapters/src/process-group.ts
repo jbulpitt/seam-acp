@@ -12,8 +12,18 @@ export interface ProcessIdentity {
   started: string;
 }
 
-/** Kernel/ps identity, shared with the durable slot supervisor. */
-export function readProcessIdentity(pid: number, includeExited = false): ProcessIdentity | undefined {
+interface ProcessRow extends ProcessIdentity { ppid: number }
+
+const PS_PROCESS_FIELDS = ["-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "pgid=", "-o", "lstart="];
+
+function parsePsProcess(row: string, includeExited = false): ProcessRow | undefined {
+  const match = /^(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(.+)$/.exec(row.trim());
+  if (!match || (!includeExited && match[3]!.startsWith("Z"))) return undefined;
+  return { pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[4]),
+    started: match[5]!.trim().replace(/\s+/g, " ") };
+}
+
+function readProcessRow(pid: number, includeExited = false): ProcessRow | undefined {
   if (process.platform === "linux") {
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -24,17 +34,58 @@ export function readProcessIdentity(pid: number, includeExited = false): Process
       const pgid = Number(fields[2]);
       const started = fields[19];
       if (!Number.isSafeInteger(pgid) || !started) return undefined;
-      return { pid, pgid, started: `linux:${started}` };
+      return { pid, ppid: Number(fields[1]), pgid, started: `linux:${started}` };
     } catch { return undefined; }
   }
   try {
-    const raw = execFileSync("/bin/ps", ["-p", String(pid), "-o", "pid=", "-o", "stat=", "-o", "pgid=", "-o", "lstart="], {
+    const raw = execFileSync("/bin/ps", ["-p", String(pid), ...PS_PROCESS_FIELDS], {
       encoding: "utf8", timeout: 1_000, maxBuffer: 8 * 1024, stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    const match = /^(\d+)\s+(\S+)\s+(\d+)\s+(.+)$/.exec(raw);
-    if (!match || Number(match[1]) !== pid || (!includeExited && match[2]!.startsWith("Z"))) return undefined;
-    return { pid, pgid: Number(match[3]), started: match[4]!.trim().replace(/\s+/g, " ") };
+    });
+    const row = parsePsProcess(raw, includeExited);
+    if (row?.pid === pid) return row;
   } catch { return undefined; }
+  return undefined;
+}
+
+/** Kernel/ps identity, shared with the durable slot supervisor. */
+export function readProcessIdentity(pid: number, includeExited = false): ProcessIdentity | undefined {
+  const row = readProcessRow(pid, includeExited);
+  if (row) return { pid: row.pid, pgid: row.pgid, started: row.started };
+}
+
+/** Kill still-owned descendants leaf first, even across process groups. */
+export function killProcessDescendants(root: ProcessIdentity): void {
+  const rows = process.platform === "linux"
+    ? readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(name => readProcessRow(Number(name)))
+    : execFileSync("/bin/ps", ["-ax", ...PS_PROCESS_FIELDS], {
+      encoding: "utf8", timeout: 1_000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"],
+    }).split("\n").map(row => parsePsProcess(row));
+  const byPid = new Map<number, ProcessRow>();
+  const children = new Map<number, ProcessRow[]>();
+  for (const row of rows) {
+    if (!row) continue;
+    byPid.set(row.pid, row);
+    const siblings = children.get(row.ppid) ?? [];
+    siblings.push(row);
+    children.set(row.ppid, siblings);
+  }
+  if (byPid.get(root.pid)?.started !== root.started) return;
+  const tree = [byPid.get(root.pid)!];
+  for (const row of tree) tree.push(...(children.get(row.pid) ?? []));
+
+  const stillOwned = (row: ProcessRow): boolean => {
+    for (let ancestor: ProcessRow | undefined = row; ancestor; ancestor = byPid.get(ancestor.ppid)) {
+      const current = readProcessRow(ancestor.pid);
+      if (current?.started !== ancestor.started || current.ppid !== ancestor.ppid) return false;
+      if (ancestor.pid === root.pid) return true;
+    }
+    return false;
+  };
+  for (const row of tree.slice(1).reverse()) {
+    if (!stillOwned(row)) continue;
+    try { process.kill(row.pid, "SIGKILL"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  }
 }
 
 /** A dead leader can still own tools; zombies cannot execute more work. */

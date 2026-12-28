@@ -4,6 +4,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
 import {
+  killProcessDescendants,
   observeOwnedProcessGroups,
   ownedProcessGroupAlive,
   registerOwnedProcessGroup,
@@ -31,7 +32,7 @@ beforeEach(() => {
   started = identity.started;
   members = `${identity.pgid} Z\n197000902 S\n`;
   ps.mockImplementation((_executable: string, args: string[]) => args[0] === "-p"
-    ? leaderPresent ? `${identity.pid} ${state} ${identity.pgid} ${started}\n` : ""
+    ? leaderPresent ? `${identity.pid} 1 ${state} ${identity.pgid} ${started}\n` : ""
     : members);
   vi.spyOn(process, "kill").mockImplementation(() => {
     throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
@@ -46,6 +47,30 @@ afterEach(() => {
 });
 
 describe("Darwin owned process-group liveness", () => {
+  it("signals only descendants whose start time and ancestry still match", () => {
+    const parent = identity.pid + 1;
+    const tool = parent + 1;
+    const reused = tool + 1;
+    const reparented = reused + 1;
+    const rows = new Map([
+      [identity.pid, `${identity.pid} 1 T ${identity.pgid} ${started}`],
+      [parent, `${parent} ${identity.pid} T ${identity.pgid} ${started}`],
+      [tool, `${tool} ${parent} T ${tool} ${started}`],
+      [reused, `${reused} ${parent} T ${reused} ${started}`],
+      [reparented, `${reparented} ${parent} T ${reparented} ${started}`],
+    ]);
+    ps.mockImplementation((_executable: string, args: string[]) => {
+      if (args[0] === "-ax") return [...rows.values()].join("\n");
+      const pid = Number(args[1]);
+      if (pid === reused) return `${reused} ${parent} T ${reused} Tue Oct 13 14:02:05 2026`;
+      if (pid === reparented) return `${reparented} 1 T ${reparented} ${started}`;
+      return rows.get(pid) ?? "";
+    });
+    vi.mocked(process.kill).mockReturnValue(true);
+    killProcessDescendants(identity);
+    expect(vi.mocked(process.kill).mock.calls).toEqual([[tool, "SIGKILL"], [parent, "SIGKILL"]]);
+  });
+
   it("treats the observed zombie-only group as stopped despite signal-zero EPERM", () => {
     expect(ownedProcessGroupAlive(identity)).toBe(false);
     expect(process.kill).not.toHaveBeenCalled();

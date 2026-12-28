@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { threadEnvironment, type BridgeSessionSnapshot, type RemoteRecoveryResult, type RemoteRecoverySnapshot } from "@seam/adapters";
+import { killProcessDescendants, readProcessIdentity, type ProcessIdentity } from "@seam/adapters/process-group";
 import {
   ADAPTER_CHILD_PROTOCOL_VERSION,
   adapterChildLine,
@@ -39,6 +40,7 @@ interface SlotBinding {
   exitSeen?: boolean;
   reportingRecovery?: boolean;
   initializing?: Promise<void>;
+  identity?: ProcessIdentity;
   /** Dead bindings retain output; only a fresh configure permits a replacement child.
    * Unlike exitSeen, this survives replay cursor resets. */
   dead?: boolean;
@@ -118,6 +120,7 @@ export class SupervisedSlots {
   private readonly recoveries = new Map<number, RemoteRecoverySnapshot>();
   private readonly sessions = new Map<number, BridgeSessionSnapshot>();
   private readonly controlWaiters = new Map<string, {
+    slot: number;
     resolve(value: unknown): void;
     reject(error: Error): void;
     timer: NodeJS.Timeout;
@@ -156,6 +159,7 @@ export class SupervisedSlots {
     // Dead bindings retain replay; only fresh configuration permits replacement.
     const binding: SlotBinding = {
       mode: "idle", buffered: new Map(), ...(!health.alive ? { dead: true } : {}),
+      identity: health.alive && health.pid !== null ? readProcessIdentity(health.pid) : undefined,
     };
     this.bindings.set(health.slot, binding);
     binding.initializing = (async () => {
@@ -241,7 +245,7 @@ export class SupervisedSlots {
     return this.serial(slot, async () => {
       await this.ensure(slot);
       const requestId = randomUUID();
-      const response = this.waitForControl(requestId);
+      const response = this.waitForControl(slot, requestId);
       try {
         await this.writeControl(slot, {
           v: ADAPTER_CHILD_PROTOCOL_VERSION,
@@ -262,7 +266,7 @@ export class SupervisedSlots {
       if (!this.bindings.get(slot)) return { disarmed: false };
       const previousSnapshot = this.recoveries.get(slot);
       const requestId = randomUUID();
-      const response = this.waitForControl(requestId);
+      const response = this.waitForControl(slot, requestId);
       try {
         await this.writeControl(slot, { v: ADAPTER_CHILD_PROTOCOL_VERSION, type: "report_recovery" });
         await this.writeControl(slot, {
@@ -285,6 +289,7 @@ export class SupervisedSlots {
         await this.options.client.kill({ slot });
         const deadline = Date.now() + 10_000;
         while ((await this.options.client.listSlots()).health.some(row => row.slot === slot && row.alive)) {
+          if (this.killing.has(slot)) return { disarmed: false };
           if (Date.now() >= deadline) throw new Error(`terminal auth child in slot ${slot} did not exit after disarm`);
           await new Promise(resolve => setTimeout(resolve, 50));
         }
@@ -313,7 +318,7 @@ export class SupervisedSlots {
         if (snapshot?.phase !== "armed" || snapshot.submissionId !== input.submissionId
           || snapshot.acpSessionId !== input.acpSessionId || health.resumePending !== false) return { state: "owned" };
         const requestId = randomUUID();
-        const response = this.waitForControl(requestId);
+        const response = this.waitForControl(slot, requestId);
         try {
           await this.writeControl(slot, { v: ADAPTER_CHILD_PROTOCOL_VERSION,
             type: "disarm_recovery", requestId, submissionId: input.submissionId });
@@ -330,7 +335,7 @@ export class SupervisedSlots {
           retainChild: true };
       }
       const requestId = randomUUID();
-      const response = this.waitForControl(requestId);
+      const response = this.waitForControl(slot, requestId);
       try {
         await this.writeControl(slot, { v: ADAPTER_CHILD_PROTOCOL_VERSION,
           type: "reconcile_recovery", requestId, ...input });
@@ -349,7 +354,7 @@ export class SupervisedSlots {
         state: "gone", pid: 0, detail: "The original agent process is no longer alive.",
       };
       const requestId = randomUUID();
-      const response = this.waitForControl(requestId);
+      const response = this.waitForControl(slot, requestId);
       try {
         await this.writeControl(slot, { v: ADAPTER_CHILD_PROTOCOL_VERSION, type, requestId, permission,
           ...(answer ? { response: answer } : {}) });
@@ -373,14 +378,20 @@ export class SupervisedSlots {
   }
 
   async kill(slot: number): Promise<void> {
+    if (this.killing.has(slot)) return;
+    this.killing.set(slot, undefined);
+    for (const [requestId, waiter] of this.controlWaiters) {
+      if (waiter.slot !== slot) continue;
+      this.cancelControl(requestId);
+      waiter.reject(new Error("adapter child is stopping"));
+    }
     await this.serial(slot, async () => {
-      if (this.killing.has(slot)) return;
-      // Marked first: the exit can arrive before the reply.
-      this.killing.set(slot, undefined);
+      if (!this.killing.has(slot)) return;
+      const identity = this.bindings.get(slot)?.identity;
       try {
         const reply = await this.options.client.kill({ slot });
         if (reply.alreadyDead) this.reportKilled(slot, 0);
-        else if (this.killing.has(slot)) this.escalateKill(slot);
+        else if (this.killing.has(slot)) this.escalateKill(slot, identity);
       } catch (error) {
         // Nothing was stopped, so a later exit is the child's own.
         this.killing.delete(slot);
@@ -394,10 +405,14 @@ export class SupervisedSlots {
     });
   }
 
-  private escalateKill(slot: number): void {
+  private escalateKill(slot: number, identity: ProcessIdentity | undefined): void {
     const timer = setTimeout(() => {
       void this.serial(slot, async () => {
         if (this.killing.get(slot) !== timer) return;
+        if (identity) {
+          try { killProcessDescendants(identity); }
+          catch (error) { console.error(`[bridge] slot ${slot} descendant cleanup failed: ${String(error)}`); }
+        }
         const reply = await this.options.client.kill({ slot, signal: "SIGKILL" });
         if (reply.alreadyDead) this.reportKilled(slot, 0);
       }).catch(error => console.error(`[bridge] slot ${slot} SIGKILL failed: ${String(error)}`));
@@ -504,9 +519,10 @@ export class SupervisedSlots {
       env: environment,
       initialStdinBase64: Buffer.from(bootstrap).toString("base64"),
     });
-    this.clearKill(slot);
+    // A queued stop can be waiting for this spawn. Invalidate only an old timer.
+    if (this.killing.get(slot)) this.clearKill(slot);
     this.options.onSpawn?.(slot, spawned.pid);
-    const binding: SlotBinding = { mode: "live", buffered: new Map() };
+    const binding: SlotBinding = { mode: "live", buffered: new Map(), identity: readProcessIdentity(spawned.pid) };
     this.bindings.set(slot, binding);
     await this.options.client.subscribe({ slot, afterSeq: 0 }, (event) => this.onEvent(slot, event));
     return binding;
@@ -559,15 +575,20 @@ export class SupervisedSlots {
     else if (binding.mode === "live") this.options.onFrame({ slot, ...frame });
   }
 
-  private waitForControl(requestId: string): Promise<unknown> {
-    return new Promise((resolve, reject) => {
+  private waitForControl(slot: number, requestId: string): Promise<unknown> {
+    if (this.killing.has(slot)) throw new Error("adapter child is stopping");
+    if (this.bindings.get(slot)?.dead) throw new Error("adapter child has exited");
+    const response = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.controlWaiters.delete(requestId);
         reject(new Error("adapter child command timed out"));
       }, 10_000);
       timer.unref();
-      this.controlWaiters.set(requestId, { resolve, reject, timer });
+      this.controlWaiters.set(requestId, { slot, resolve, reject, timer });
     });
+    // A stop can reject the response before the holder acknowledges the write.
+    response.catch(() => {});
+    return response;
   }
 
   private cancelControl(requestId: string): void {

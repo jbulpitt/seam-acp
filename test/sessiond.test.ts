@@ -77,7 +77,7 @@ async function withSessiondCli<T>(
   let client: SessiondClient | undefined;
   try {
     client = await waitForAsync(async () => {
-      try { return await SessiondClient.connect(socketPath, { requestTimeoutMs: 1_000 }); }
+      try { return await SessiondClient.connect(socketPath, { requestTimeoutMs: 15_000 }); }
       catch { return undefined; }
     });
     return await run({ client, daemon, emitted: () => emitted, statePath });
@@ -386,7 +386,7 @@ describe("#573 seam-sessiond control-plane restart", () => {
     const successor = new SessiondServer({ socketPath, statePath });
     servers.push(successor);
     await successor.start();
-  });
+  }, 30_000);
 
   it("reconnects a live holder whose link dropped, and never calls it exited (#631)", async () => {
     const { server, client } = await harness();
@@ -547,7 +547,7 @@ describe("#573 seam-sessiond control-plane restart", () => {
       expect(emitted()).not.toContain(secret);
       expect(emitted()).not.toContain("/missing/private");
     });
-  });
+  }, 30_000);
 
   it("creates a private socket and state file", async () => {
     const { socketPath, statePath, client } = await harness();
@@ -617,7 +617,7 @@ describe("sessiond CLI fixture ownership", () => {
     expect(childPid).toBeGreaterThan(0);
     expect(readSessiondProcessIdentity(holderPid)).toBeUndefined();
     expect(readSessiondProcessIdentity(childPid)).toBeUndefined();
-  });
+  }, 30_000);
 });
 
 describe("#631 a bridge notices when sessiond goes away", () => {

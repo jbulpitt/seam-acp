@@ -21,6 +21,7 @@ const MAX_EXPANDED = 128 * 1024 * 1024;
 const MAX_MEMBER = 16 * 1024 * 1024;
 const MAX_MEMBERS = 2_000;
 const LOCK_STALE_MS = 15 * 60 * 1_000;
+const pruneModuleUrl = "__SEAM_RELEASE_PRUNE_MODULE__";
 // This is an explicit release input, not a guess made by npm on the host.
 // v11.10.0 publishes these Node-ABI prebuilds for both Darwin architectures
 // used by the managed bridge fleet. Linux entries keep the shipped harness and
@@ -1682,6 +1683,53 @@ async function stage() {
   });
 }
 
+async function reportReleasePrune(readProtected, activationId) {
+  try {
+    const directory = `${releaseRoot}/releases`;
+    await requireManagedDirectory(directory);
+    const { planReleasePruning, queueReleasePruning } = await import(pruneModuleUrl);
+    const rows = await planReleasePruning(directory, await readProtected());
+    for (const row of rows) {
+      console.log(row.reasons.length ? `prune_keep=${row.name} (${row.reasons.join(", ")})` : `prune_remove=${row.name}`);
+    }
+    if (activationId) {
+      const log = `${directory}/.prune-${activationId}.log`;
+      if (await queueReleasePruning(directory, rows, log)) {
+        console.log("prune=queued");
+        console.log(`prune_log=${log}`);
+      } else console.log("prune=not-needed");
+    } else console.log("prune=dry-run");
+  } catch (error) {
+    console.log("prune=skipped");
+    console.log(`prune_reason=${String(error.message ?? error).replace(/[\r\n\x00-\x1f]/g, " ").slice(0, 500)}`);
+  }
+}
+
+async function prunePlan() {
+  if (actionArgs.length) fail("prune_plan_argument_count");
+  await reportReleasePrune(async () => {
+    const active = await readLiveIdentity();
+    if (active.legacy) throw new Error("bridge is on an enrolled checkout, with no verified managed activation");
+    const release = path.resolve(active.entryReal, "../../../..");
+    const envelope = JSON.parse(await fsp.readFile(path.join(release, "activation-envelope.json"), "utf8"));
+    if (!HASH.test(envelope.activationId ?? "")) fail("prune_activation_id_invalid");
+    const record = JSON.parse(await fsp.readFile(`${releaseRoot}/activations/${envelope.activationId}.verified.json`, "utf8"));
+    if (record.kind !== "activate" || record.bridgeId !== bridgeId || record.activationId !== envelope.activationId
+      || record.activatedEntrypoint !== active.entryReal || !record.previous) {
+      fail("prune_verified_activation_mismatch");
+    }
+    const previous = record.previous;
+    if (previous.kind === "enrolled-baseline") {
+      if (previous.entrypoint !== entrypointPath) fail("prune_rollback_entrypoint_mismatch");
+    } else if (!SHA.test(previous.sourceSha ?? "") || !HASH.test(previous.artifactChecksum ?? "")
+      || previous.entrypoint !== `${releaseRoot}/releases/${previous.sourceSha}-${previous.artifactChecksum}/packages/bridge/dist/index.js`) {
+      fail("prune_rollback_entrypoint_mismatch");
+    }
+    return { bridge: active.entryReal, sessiond: (await readSessiondIdentity()).entrypoint, rollback: record.previous.entrypoint };
+  });
+  console.log("remote_mutation=no");
+}
+
 /**
  * The first managed activation on a host whose previous state is an enrolled
  * baseline rather than a managed release (#288).
@@ -1761,6 +1809,7 @@ async function activateFromEnrolledBaseline(input) {
   console.log(`rollback_proof=${baseline.rollbackProof}`);
   reportAdapterRefusals(ready);
   console.log(`rollback_command=npm run bridge:rollout -- --target ${bridgeId} --rollback --activation-id ${activationId} --apply`);
+  await reportReleasePrune(() => ({ bridge: after.entryReal, sessiond: daemonAfter.entrypoint, rollback: intent.previous.entrypoint }), activationId);
 }
 
 async function activate() {
@@ -1822,6 +1871,7 @@ async function activate() {
     console.log("activation=verified"); console.log(`catalog_rpcs_verified=${catalogVerified ? "yes" : "no"}`);
     if (!catalogVerified) console.log("verification_reason=catalog_rpc_not_observed");
     console.log(`activation_id=${activationId}`); console.log(`old_pid=${before.pid}`); console.log(`new_pid=${newPid}`); console.log(`instance_id=${ready.instanceId}`); reportAdapterRefusals(ready); console.log(`rollback_command=npm run bridge:rollout -- --target ${bridgeId} --rollback --activation-id ${activationId} --apply`);
+    await reportReleasePrune(() => ({ bridge: after.entryReal, sessiond: daemonAfter.entrypoint, rollback: intent.previous.entrypoint }), activationId);
   });
 }
 
@@ -1997,6 +2047,7 @@ async function rollback() {
 
 try {
   if (mode === "preflight") await preflight();
+  else if (mode === "prune-plan") await prunePlan();
   else if (mode === "prepare-upload") await prepareUpload();
   else if (mode === "stage") await stage();
   else if (mode === "enroll") await enroll();

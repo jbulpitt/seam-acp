@@ -74,6 +74,11 @@ describe.sequential("production remote shell activation and rollback gates (#241
       const activated = await f.run(["activate", f.next.sourceSha, f.next.checksum, f.next.stageId, activation, "20", H("b")], 40_000);
       expect(activated.stdout).toContain("activation=verified");
       expect(activated.stdout).toContain(`sessiond_source_sha=${f.next.sourceSha}`);
+      expect(activated.stdout).toContain("prune=not-needed");
+      const plan = await f.run(["prune-plan"]);
+      expect(plan.stdout).toContain("prune=dry-run");
+      expect(plan.stdout).toContain(`prune_keep=${path.basename(f.old.release)} (rollback)`);
+      expect(plan.stdout).toContain(`prune_keep=${path.basename(f.next.release)} (bridge, sessiond)`);
       next = await SessiondClient.connect(f.daemon.socketPath);
       expect((await next.listSlots()).health).toEqual(expect.arrayContaining([expect.objectContaining({ slot: 42, pid: child.pid, alive: true, attached: true })]));
       await next.write(42, "after-upgrade\n");
@@ -97,10 +102,15 @@ describe.sequential("production remote shell activation and rollback gates (#241
 
   it("surfaces an adapter lost by the new build without refusing the verified upgrade", async () => {
     const f = await makeFixture("adapter-loss");
+    const foreign = path.join(f.releaseRoot, "releases", `${"9".repeat(40)}-${H("9")}`);
+    await fs.symlink(f.root, foreign);
     const activation = H("0");
     const result = await f.run(["activate", f.next.sourceSha, f.next.checksum, f.next.stageId, activation, "10", H("1")], 20_000);
 
     expect(result.stdout).toContain("activation=verified");
+    expect(result.stdout).toContain("prune=skipped");
+    expect(result.stdout).toContain("is not a release directory");
+    expect((await fs.lstat(foreign)).isSymbolicLink()).toBe(true);
     expect(result.stdout).toContain("adapter_inventory=degraded");
     expect(result.stdout).toContain("adapter_refusal=agy:configuration_incomplete");
     expect(result.stdout).toContain("adapter_refusal_missing_agy=AGY_ENABLED=true,AGY_SHA256");

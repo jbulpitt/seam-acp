@@ -538,6 +538,32 @@ Rollback refuses that record only when the activation id, pid, source SHA, or
 artifact checksum no longer match. Success produces an immutable versioned
 rollback outcome; mutable target-only state is never used.
 
+### Release cleanup after verification
+
+A verified activation keeps the bridge release, the sessiond release, the
+recorded rollback target, and three other recent releases (by directory
+modification time). It also keeps releases named by live processes. Linux
+checks process arguments, executable, working directory, root, open files and
+file mappings through procfs. macOS uses the process list and open-file
+inventory. The scan uses available information for other users' processes.
+For the release directory owner it requires readable command lines, even
+when the OS restricts file inspection. Managed slot holders and adapter
+children name their release in their command lines. A missing command line
+for an owned process skips pruning and reports the cause.
+
+To inspect the current verified activation and list its keep and removal
+candidates without changing the host:
+
+```bash
+npm run bridge:rollout -- --target <bridge-id> --prune-plan
+```
+
+The verified activation's existing lock covers the inspection and moves
+eligible directories into a temporary directory under `releases/`. Deletion
+then runs at low priority in the background. The rollout reports the cleanup
+log under `releases/` so any deletion error stays visible. Cleanup failures
+leave the verified rollout in place.
+
 ## Reconnect updates and sleeping Macs
 
 The controller subscribes to its existing bridge-ready event and invokes the

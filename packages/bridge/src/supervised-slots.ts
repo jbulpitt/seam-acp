@@ -17,6 +17,8 @@ import type {
   SessiondOutputFrame,
 } from "./sessiond-protocol.js";
 
+const STOP_GRACE_MS = 6_000;
+
 export interface SupervisedBridgeFrame {
   seq: number;
   /** "killed": a child the controller stopped is gone. Not "exit", which means it stopped by itself. */
@@ -121,8 +123,8 @@ export class SupervisedSlots {
     timer: NodeJS.Timeout;
   }>();
   private readonly undeliverable = new Map<number, string>();
-  /** Slots being killed whose child has not been seen to exit. */
-  private readonly killing = new Set<number>();
+  /** Explicit stops waiting for the holder to report exit. */
+  private readonly killing = new Map<number, NodeJS.Timeout | undefined>();
   private readonly adapterChildPath: string;
 
   constructor(private readonly options: SupervisedSlotsOptions) {
@@ -193,7 +195,7 @@ export class SupervisedSlots {
     }
     return {
       ...listed,
-      health: listed.health.map((entry) => ({
+      health: listed.health.map((entry) => this.killing.has(entry.slot) ? entry : ({
         ...entry,
         ...(this.recoveries.has(entry.slot)
           ? { recovery: this.recoveries.get(entry.slot) }
@@ -372,11 +374,13 @@ export class SupervisedSlots {
 
   async kill(slot: number): Promise<void> {
     await this.serial(slot, async () => {
+      if (this.killing.has(slot)) return;
       // Marked first: the exit can arrive before the reply.
-      this.killing.add(slot);
+      this.killing.set(slot, undefined);
       try {
         const reply = await this.options.client.kill({ slot });
-        if (reply.alreadyDead && this.killing.delete(slot)) this.options.onFrame({ slot, seq: 0, type: "killed" });
+        if (reply.alreadyDead) this.reportKilled(slot, 0);
+        else if (this.killing.has(slot)) this.escalateKill(slot);
       } catch (error) {
         // Nothing was stopped, so a later exit is the child's own.
         this.killing.delete(slot);
@@ -390,6 +394,26 @@ export class SupervisedSlots {
     });
   }
 
+  private escalateKill(slot: number): void {
+    const timer = setTimeout(() => {
+      void this.serial(slot, async () => {
+        if (this.killing.get(slot) !== timer) return;
+        const reply = await this.options.client.kill({ slot, signal: "SIGKILL" });
+        if (reply.alreadyDead) this.reportKilled(slot, 0);
+      }).catch(error => console.error(`[bridge] slot ${slot} SIGKILL failed: ${String(error)}`));
+    }, STOP_GRACE_MS).unref();
+    this.killing.set(slot, timer);
+  }
+
+  private clearKill(slot: number): boolean {
+    clearTimeout(this.killing.get(slot));
+    return this.killing.delete(slot);
+  }
+
+  private reportKilled(slot: number, seq: number): void {
+    if (this.clearKill(slot)) this.options.onFrame({ slot, seq, type: "killed" });
+  }
+
   /** Activate after the command reply so live frames follow retained output. */
   async replay(slot: number, afterSeq: number): Promise<{
     result: {
@@ -399,6 +423,7 @@ export class SupervisedSlots {
     };
     activate(): void;
   }> {
+    if (this.killing.has(slot)) throw new Error("replayOutput: slot is stopping");
     const binding = this.bindings.get(slot);
     if (!binding) throw new Error("replayOutput: slot does not exist");
     binding.mode = "buffering";
@@ -479,6 +504,7 @@ export class SupervisedSlots {
       env: environment,
       initialStdinBase64: Buffer.from(bootstrap).toString("base64"),
     });
+    this.clearKill(slot);
     this.options.onSpawn?.(slot, spawned.pid);
     const binding: SlotBinding = { mode: "live", buffered: new Map() };
     this.bindings.set(slot, binding);
@@ -517,12 +543,15 @@ export class SupervisedSlots {
     if (!frame) return;
     if (frame.type === "exit") {
       binding.dead = true;
-      if (binding.exitSeen) return;
-      binding.exitSeen = true;
-      if (this.killing.delete(slot)) {
-        this.options.onFrame({ slot, seq: frame.seq, type: "killed" });
+      if (this.killing.has(slot)) {
+        if (event.frame.stream === "exit") {
+          binding.exitSeen = true;
+          this.reportKilled(slot, frame.seq);
+        }
         return;
       }
+      if (binding.exitSeen) return;
+      binding.exitSeen = true;
     }
     if (frame.type === "recovery" && frame.recovery) this.recoveries.set(slot, frame.recovery);
     if (frame.type === "session" && frame.session) this.sessions.set(slot, frame.session);

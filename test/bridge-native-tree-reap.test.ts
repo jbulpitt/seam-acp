@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -121,6 +121,47 @@ async function fixture(agy = false) {
 }
 
 describe("dead ACP wrapper process ownership", () => {
+  it.skipIf(process.platform !== "linux")("escalates one explicit stop of a frozen adapter and its native tree", async () => {
+    const f = await fixture();
+    const { adapterPid, tree } = await f.start(8911);
+    const previous = await f.start(8912);
+    const pids = [adapterPid, tree.wrapper, tree.native, tree.tool];
+    const kill = vi.spyOn(f.client, "kill");
+    try {
+      await f.slots.kill(8912);
+      await until(() => f.frames.find(frame => frame.slot === 8912 && frame.type === "killed"), "the clean stop");
+      const control = await f.start(8912, true);
+      expect(control.adapterPid).not.toBe(previous.adapterPid);
+      expect((await f.slots.listSlots()).health.find(row => row.slot === 8911)?.session).toBeDefined();
+
+      for (const pid of pids) process.kill(pid, "SIGSTOP");
+      await vi.waitFor(async () => {
+        for (const pid of pids) expect(await fs.readFile(`/proc/${pid}/status`, "utf8")).toMatch(/^State:\s+T\b/m);
+      });
+
+      await f.slots.kill(8911);
+      expect(kill.mock.calls).toEqual([[{ slot: 8912 }], [{ slot: 8911 }]]);
+      expect(f.frames.some(frame => frame.slot === 8911 && frame.type === "killed")).toBe(false);
+      await f.slots.kill(8911);
+
+      expect((await f.slots.listSlots()).health.find(row => row.slot === 8911)).not.toHaveProperty("session");
+      await expect(f.slots.replay(8911, 0)).rejects.toThrow("slot is stopping");
+      (await f.slots.replay(8912, 0)).activate();
+      await until(() => f.frames.find(frame => frame.slot === 8911 && frame.type === "killed"), "the frozen slot to stop");
+
+      expect(kill.mock.calls).toEqual([[{ slot: 8912 }], [{ slot: 8911 }], [{ slot: 8911, signal: "SIGKILL" }]]);
+      expect((await f.client.listSlots()).health).toEqual(expect.arrayContaining([
+        expect.objectContaining({ slot: 8911, alive: false, signal: "SIGKILL" }),
+        expect.objectContaining({ slot: 8912, alive: true, pid: control.adapterPid }),
+      ]));
+      for (const pid of pids) expect(readSessiondProcessIdentity(pid)).toBeUndefined();
+      expect(readSessiondProcessIdentity(control.tree.native)).toBeDefined();
+    } finally {
+      kill.mockRestore();
+      if (readSessiondProcessIdentity(adapterPid)) await f.client.kill({ slot: 8911, signal: "SIGKILL" });
+    }
+  }, 45_000);
+
   it.each(["wrapper", "adapter-child", "wrapper exit", "explicit SIGKILL"] as const)("stops native/tool descendants after %s death before reporting exit, without touching another slot", async target => {
     const { client, frames, start, send } = await fixture();
     const first = await start(8911);

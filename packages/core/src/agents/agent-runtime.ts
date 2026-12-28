@@ -2834,8 +2834,8 @@ export class AgentRuntime {
     await this.disposeWithOutcome();
   }
 
-  async disposeWithOutcome(): Promise<"clean" | "sigterm" | "sigkill"> {
-    let outcome: "clean" | "sigterm" | "sigkill" = "clean";
+  async disposeWithOutcome(): Promise<"clean" | "sigterm" | "sigkill" | "unconfirmed"> {
+    let outcome: "clean" | "sigterm" | "sigkill" | "unconfirmed" = "clean";
     if (this.sessionId) {
       try {
         await Promise.race([
@@ -2885,12 +2885,15 @@ export class AgentRuntime {
       clearTimeout(limit);
       unwatch?.();
 
-      // Force kill if still alive
+      // The bridge owns escalation even after this controller stops waiting.
       if (!killed && child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill("SIGKILL");
-          outcome = "sigkill";
-        } catch { /* ignore */ }
+        if (unwatch) outcome = "unconfirmed";
+        else {
+          try {
+            child.kill("SIGKILL");
+            outcome = "sigkill";
+          } catch { /* ignore */ }
+        }
       } else if (child.exitCode !== null && child.signalCode === null) {
         outcome = "clean";
       }

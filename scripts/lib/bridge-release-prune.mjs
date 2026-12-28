@@ -18,7 +18,11 @@ function gone(error) {
   return error.code === "ENOENT" || error.code === "ESRCH";
 }
 
-async function linuxProcessPaths(pid, note, proc) {
+function denied(error) {
+  return error.code === "EACCES" || error.code === "EPERM";
+}
+
+async function linuxProcessPaths(pid, note, proc, owner) {
   const base = path.join(proc, pid);
   const stat = async () => {
     const raw = await fs.readFile(path.join(base, "stat"), "utf8").catch(error => {
@@ -31,27 +35,43 @@ async function linuxProcessPaths(pid, note, proc) {
     if (["Z", "X"].includes(fields[0]) || (Number(fields[6]) & 0x00200000)) return;
     return fields[19];
   };
-  const started = await stat();
-  if (started === undefined) return;
+  if (await stat() === undefined) return;
   try {
-    const [cwd, exe, root, argv, maps, fds] = await Promise.all([
-      ...["cwd", "exe", "root"].map(name => fs.readlink(path.join(base, name))),
-      fs.readFile(path.join(base, "cmdline"), "utf8"), fs.readFile(path.join(base, "maps"), "utf8"),
-      fs.readdir(path.join(base, "fd")),
+    // Procfs can show a non-dumpable process's directory as root-owned.
+    const status = await fs.readFile(path.join(base, "status"), "utf8");
+    const uids = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)[ \t]*$/m.exec(status);
+    if (!uids) throw new Error(`process ownership unavailable for PID ${pid}`);
+    const owned = uids.slice(1).some(uid => Number(uid) === owner);
+    const readVisible = async (read, requireArgv = false) => {
+      try { return await read(); }
+      catch (error) { if (owned && (requireArgv || !denied(error))) throw error; }
+    };
+    // Managed holders and adapter children carry absolute script paths in argv.
+    const argv = await readVisible(() => fs.readFile(path.join(base, "cmdline"), "utf8"), true);
+    if (owned && !argv?.replaceAll("\0", "")) throw new Error(`empty command line for PID ${pid}`);
+    if (argv) note(argv);
+    const link = name => readVisible(() => fs.readlink(path.join(base, name)));
+    const [cwd, exe, root, maps, fds] = await Promise.all([
+      link("cwd"), link("exe"), link("root"),
+      readVisible(() => fs.readFile(path.join(base, "maps"), "utf8")),
+      readVisible(() => fs.readdir(path.join(base, "fd"))),
     ]);
-    note(cwd); note(exe); note(root); note(argv); note(maps);
-    for (const arg of argv.split("\0")) {
+    for (const value of [cwd, exe, root, maps]) if (value) note(value);
+    for (const arg of argv?.split("\0") ?? []) {
       const value = arg.startsWith("-") ? arg.split("=").slice(1).join("=") : arg;
-      if (!value.includes("/") || !value) continue;
-      try { note(await fs.realpath(path.resolve(cwd, value))); }
+      if (!value.includes("/") || (!cwd && !path.isAbsolute(value))) continue;
+      try {
+        const real = await readVisible(() => fs.realpath(path.resolve(cwd ?? "/", value)));
+        if (real) note(real);
+      }
       catch (error) {
         if (!gone(error) && !["ENOTDIR", "ENAMETOOLONG"].includes(error.code)) {
           throw Object.assign(new Error(`could not resolve argv path for PID ${pid}: ${error.code}`), { code: error.code });
         }
       }
     }
-    for (const fd of fds) {
-      try { note(await fs.readlink(path.join(base, "fd", fd))); }
+    for (const fd of fds ?? []) {
+      try { const opened = await link(path.join("fd", fd)); if (opened) note(opened); }
       catch (error) { if (!gone(error)) throw error; }
     }
   } catch (error) {
@@ -59,41 +79,37 @@ async function linuxProcessPaths(pid, note, proc) {
   }
 }
 
-async function macProcessPaths(note, run) {
+async function macProcessPaths(note, run, owner) {
   const list = async () => {
-    const { stdout } = await run("/bin/ps", ["-axww", "-o", "pid=,state=,command="], processListOptions);
-    return stdout.trim().split("\n").map(row => {
-      const match = /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(row);
+    const { stdout } = await run("/bin/ps", ["-axww", "-o", "pid=,uid=,state=,command="], processListOptions);
+    for (const row of stdout.trim().split("\n")) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(row);
       if (!match) throw new Error("could not parse the macOS process list");
-      return { pid: match[1], state: match[2], command: match[3] };
-    }).filter(row => Number(row.pid) > 0 && !row.state.startsWith("Z"));
+      const [, pid, uid, state, rawCommand] = match;
+      if (Number(pid) === 0 || state.startsWith("Z")) continue;
+      const command = rawCommand?.trim();
+      if (Number(uid) === owner && (!command || /^\([^)]*\)$/.test(command))) {
+        try { process.kill(Number(pid), 0); }
+        catch (error) { if (gone(error)) continue; }
+        throw new Error(`ps could not read the command line for PID ${pid}`);
+      }
+      if (command) note(pid, command);
+    }
   };
-  const processes = await list();
-  const { stdout, stderr } = await run("/usr/sbin/lsof", ["-nP", "-F0pfn"], processListOptions);
-  if (stderr.trim()) throw new Error(stderr.trim());
-  let pid, fd;
-  const seenCwd = new Set();
+  await list();
+  const { stdout } = await run("/usr/sbin/lsof", ["-nP", "-F0pn"], processListOptions);
+  let pid;
   for (const raw of stdout.split("\0")) {
     const field = raw.replace(/^\n/, "");
     if (field.startsWith("p")) pid = field.slice(1);
-    else if (field.startsWith("f")) fd = field.slice(1);
-    else if (field.startsWith("n") && pid) {
-      if (fd === "cwd") seenCwd.add(pid);
-      note(pid, field.slice(1));
-    }
+    else if (field.startsWith("n") && pid) note(pid, field.slice(1));
   }
-  for (const row of processes) note(row.pid, row.command);
-  for (const row of await list()) {
-    note(row.pid, row.command);
-    if (seenCwd.has(row.pid)) continue;
-    try { process.kill(Number(row.pid), 0); }
-    catch (error) { if (gone(error)) continue; }
-    throw Object.assign(new Error(`lsof could not inspect PID ${row.pid}`), { code: "EACCES" });
-  }
+  await list();
 }
 
 /** Return only matched release names and PIDs, never argv or file lists. */
 export async function scanReleaseProcesses(directory, { proc = "/proc", platform = process.platform, run = exec } = {}) {
+  const owner = (await fs.stat(directory)).uid;
   const usage = new Map();
   const prefix = directory + "/";
   const note = (pid, text) => {
@@ -113,9 +129,9 @@ export async function scanReleaseProcesses(directory, { proc = "/proc", platform
     }
     const list = async () => (await fs.readdir(proc)).filter(entry => /^\d+$/.test(entry));
     const pids = new Set(await list());
-    for (const pid of pids) await linuxProcessPaths(pid, text => note(pid, text), proc);
-    for (const pid of await list()) if (!pids.has(pid)) await linuxProcessPaths(pid, text => note(pid, text), proc);
-  } else if (platform === "darwin") await macProcessPaths(note, run);
+    for (const pid of pids) await linuxProcessPaths(pid, text => note(pid, text), proc, owner);
+    for (const pid of await list()) if (!pids.has(pid)) await linuxProcessPaths(pid, text => note(pid, text), proc, owner);
+  } else if (platform === "darwin") await macProcessPaths(note, run, owner);
   else throw new Error(`cannot inspect processes on ${platform}`);
   return [...usage].map(([name, pids]) => [name, [...pids]]);
 }
@@ -126,21 +142,11 @@ async function observeReleaseUse(directory) {
     try { console.log(JSON.stringify({ usage: await scanReleaseProcesses(process.argv[1]) })); }
     catch (error) { console.log(JSON.stringify({ error: error.message, code: error.code })); }
   `;
-  const args = [process.execPath, "--input-type=module", "-e", program, directory];
-  const run = async (file, argv) => {
-    const { stdout } = await exec(file, argv, { timeout: 25_000, maxBuffer: 1024 * 1024 });
-    const result = JSON.parse(stdout);
-    if (result.error) throw Object.assign(new Error(result.error), { code: result.code });
-    return result.usage;
-  };
-  try { return await run(args[0], args.slice(1)); }
-  catch (error) {
-    if (!["EACCES", "EPERM"].includes(error.code) || process.getuid() === 0) throw error;
-    try { return await run("/usr/bin/sudo", ["-n", "--", ...args]); }
-    catch (e) {
-      throw new Error(`${error.message}. Read-only process inspection via sudo failed: ${e.stderr?.trim() || e.message.split("\n").at(-1)}`);
-    }
-  }
+  const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", program, directory],
+    { timeout: 25_000, maxBuffer: 1024 * 1024 });
+  const result = JSON.parse(stdout);
+  if (result.error) throw Object.assign(new Error(result.error), { code: result.code });
+  return result.usage;
 }
 
 export async function planReleasePruning(directory, protectedPaths, scan = observeReleaseUse) {

@@ -545,9 +545,11 @@ recorded rollback target, and three other recent releases (by directory
 modification time). It also keeps releases named by live processes. Linux
 checks process arguments, executable, working directory, root, open files and
 file mappings through procfs. macOS uses the process list and open-file
-inventory. If visibility is restricted, the helper tries read-only inspection
-through existing non-interactive sudo. Incomplete inspection skips pruning
-and reports the cause. It never changes sudo configuration.
+inventory. The scan uses available information for other users' processes.
+For the release directory owner it requires readable command lines, even
+when the OS restricts file inspection. Managed slot holders and adapter
+children name their release in their command lines. A missing command line
+for an owned process skips pruning and reports the cause.
 
 To inspect the current verified activation and list its keep and removal
 candidates without changing the host:

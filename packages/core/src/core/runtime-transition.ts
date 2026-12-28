@@ -9,6 +9,7 @@ import { logger as journal } from "../lib/logger.js";
 import type { MutationActor } from "./config-mutation.js";
 import { ConfigApplyPlan, type TargetIdentityChanges } from "./config-apply-plan.js";
 import { parseAgentAtLocation, formatAgentAtLocation } from "./location.js";
+import { DispatchSuspendedError } from "./dispatch/attempt-store.js";
 
 import { BridgeUnreachableError, readErrorClassification, type AgentAdapter } from "@seam/adapters";
 import {
@@ -1493,13 +1494,17 @@ export class RuntimeTransition {
     await this.identityEffects.flush(record.id);
   }
 
-  async reset(target: SessionRecord, maintenance?: { messageId: string; originalAcpSessionId: string }): Promise<ResetThreadSessionOutcome> {
+  async reset(target: SessionRecord,
+    maintenance?: { messageId: string; originalAcpSessionId: string; waitForBridge?: (location: string) => Promise<void> }
+  ): Promise<ResetThreadSessionOutcome> {
     const before = this.deps.router.describeConfig(target);
     const previous = this.deps.store.get(target.id) ?? target;
     let forged;
     try {
+      if (maintenance?.waitForBridge) await maintenance.waitForBridge(before.location.value);
       forged = await this.forgeFreshSession(target.id, "operator requested fresh session reset", undefined, maintenance?.messageId);
     } catch (error) {
+      if (error instanceof DispatchSuspendedError && error.suspension === "shutdown") throw error;
       const cause = error instanceof Error ? error.message : String(error);
       const restored = this.deps.store.compareAndSwapAcpSession(target.id, "", maintenance?.originalAcpSessionId ?? previous.acpSessionId,
         { source: "RuntimeTransition.reset", cause: `fresh reset failed: ${cause}` });

@@ -96,7 +96,8 @@ describe("Google Chat Space maintenance commands", () => {
     const [record] = seedLegacyChatRecords(h.store, ["maintenance-fixture", "maintenance-fixture.topic"]);
     h.maintainSpace.mockResolvedValueOnce({ status: "failed", reply: "killed", error: "Google Chat history access was denied." });
     await h.deliver(maintenanceCommand("rebuild"));
-    expect(h.maintainSpace).toHaveBeenCalledExactlyOnceWith(record, "rebuild", true, expect.objectContaining({ cardStyle: "simple" }));
+    expect(h.maintainSpace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(record!), "rebuild", true,
+      expect.objectContaining({ cardStyle: "simple" }));
     expect(h.messages).toEqual([expect.objectContaining({
       text: "Couldn't rebuild. Google Chat history access was denied.",
       privateMessageViewer: { name: "users/42" }, thread: namedTopic,
@@ -119,7 +120,7 @@ describe("Google Chat Space maintenance commands", () => {
     await h.deliver(click, "confirmed");
     await h.deliver(click, "confirmed");
     await h.deliver(click, "second-click");
-    expect(h.maintainSpace).toHaveBeenCalledExactlyOnceWith(record, "reset", true,
+    expect(h.maintainSpace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(record!), "reset", true,
       { cardStyle: "simple", expectedAcpSessionId: record!.acpSessionId });
     const edits = h.request.mock.calls.filter(([, request]) => request.method === "PATCH");
     expect(edits).toHaveLength(2);

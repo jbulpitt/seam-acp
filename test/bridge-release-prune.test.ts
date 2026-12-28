@@ -124,7 +124,7 @@ it("uses macOS argv when lsof omits a process and refuses a missing owner comman
     ? { stderr: "", stdout: ` ${pid} ${owner} S node ${directory}/${name(1)}/adapter-child.js\n 1 ${other} S node ${directory}/${name(2)}/slot-holder.js\n` }
     : { stderr: "", stdout: `p${pid}\0\nn${directory}/${name(3)}/state\0\n` };
   expect(Object.fromEntries(await scanReleaseProcesses(directory, { platform: "darwin", run }))).toEqual({
-    [name(1)]: [pid], [name(2)]: [pid], [name(3)]: [pid],
+    [name(1)]: [pid], [name(2)]: [1], [name(3)]: [pid],
   });
   await expect(scanReleaseProcesses(directory, { platform: "darwin",
     run: async file => file.endsWith("/ps") ? { stdout: `${pid} ${owner} S\n` } : run(file),

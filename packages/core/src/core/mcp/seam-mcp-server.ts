@@ -2501,7 +2501,9 @@ export class SeamMcpServer {
     if (!outcome) return textResult("No configuration or rebuild action was requested.", true);
     const status = (field: { before: string; after: string; changed: boolean }) =>
       field.changed ? `changed from ${field.before}` : "no change";
-    const runtime = outcome.resetPending
+    const runtime = outcome.runtimeUnavailable
+      ? "Settings saved. Runtime unavailable."
+      : outcome.resetPending
       ? "settings saved; applies when the current reply finishes; runtime unchanged for now"
       : outcome.sessionReset
       ? `fresh ACP session${outcome.resetReason ? ` (${outcome.resetReason})` : ""}`

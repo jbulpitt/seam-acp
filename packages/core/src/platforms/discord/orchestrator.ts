@@ -7803,7 +7803,9 @@ export class Orchestrator {
       field.changed
         ? `\`${field.after}\`\nChanged from \`${field.before}\``
         : `\`${field.after}\` *(no change)*`;
-    const runtime = outcome.resetPending
+    const runtime = outcome.runtimeUnavailable
+      ? "Settings saved. Runtime unavailable."
+      : outcome.resetPending
       ? this.router.offlineWaitNote(target) ?? "Settings saved; applies when the current reply finishes; runtime unchanged for now"
       : outcome.sessionReset
       ? `Fresh ACP session${outcome.resetReason ? ` — ${outcome.resetReason}` : ""}`

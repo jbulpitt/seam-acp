@@ -16,6 +16,7 @@ import { ConfigMutationService } from "../packages/core/src/core/config-mutation
 import { SeamMcpServer } from "../packages/core/src/core/mcp/seam-mcp-server.js";
 import { SessionRouter } from "../packages/core/src/core/session-router.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
+import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 
 // Only the provider is synthetic; MCP, bridge binding, host RPC and writes are real.
@@ -30,7 +31,13 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     lastActivityAtMs = Date.now();
     modelOverride?: string;
     finishPrompt?: () => void;
-    async start() {}
+    constructor(private readonly options: {
+      bridgeHealth?: { connected?(): boolean };
+      spawnFn?: () => Promise<unknown>;
+    }) {}
+    async start() {
+      if (this.options.bridgeHealth?.connected?.() === false) await this.options.spawnFn?.();
+    }
     getPromptCapabilities() { return undefined; }
     markActivity() {}
     async loadSession(input: { sessionId: string; cwd: string; model?: string }) {
@@ -78,7 +85,7 @@ async function fixture(separateHostRoots = false) {
   const presetsFile = path.join(dir, "presets.json");
   fs.writeFileSync(presetsFile, JSON.stringify({ threads: { [channel.id]: { location: "seam-dev-server" } } }));
   const maps = buildChannelPresetMaps(presetsFile);
-  const config = { ...maps, REPOS_ROOT: path.join(dir, "controller"), CHANNEL_PRESETS_FILE: presetsFile,
+  const config = { ...maps, DATA_DIR: dir, REPOS_ROOT: path.join(dir, "controller"), CHANNEL_PRESETS_FILE: presetsFile,
     bridgePresets: new Map(["seam-dev-server", "gh-server"].map(id => [id, {
       id, tokenHash: hashBridgeToken(`${id}-fixture`), workspaceRoot: id === "gh-server" ? remoteRoot : root,
     }])),
@@ -124,13 +131,20 @@ async function fixture(separateHostRoots = false) {
     localBridgeTokenHash: hashBridgeToken("unused-local-fixture") });
   stops.push(() => hub.close());
   const rpcs: Array<{ host: string; method: string; params: any }> = [];
+  const sockets = new Map<string, WebSocket>();
   for (const host of ["seam-dev-server", "gh-server"]) {
     const workspaceRoot = host === "gh-server" ? remoteRoot : root;
     const ready = new Promise<string>(resolve => hub.onBridgeReady(resolve));
     const socket = new WebSocket(`ws://127.0.0.1:${port}/bridge`, {
       headers: { Authorization: `Bearer ${host}-fixture` },
     });
-    stops.push(async () => { const closed = once(socket, "close"); socket.terminate(); await closed; });
+    sockets.set(host, socket);
+    stops.push(async () => {
+      if (socket.readyState === WebSocket.CLOSED) return;
+      const closed = once(socket, "close");
+      socket.terminate();
+      await closed;
+    });
     socket.on("message", async raw => {
       const frame = JSON.parse(raw.toString());
       if (frame.type === "cmd" && frame.action === "listSlots") {
@@ -163,10 +177,16 @@ async function fixture(separateHostRoots = false) {
   const record = store.get(row.id)!;
   const caller = router.ensureSessionRecord({ platform: "discord", channelRef: "333333333333333333", parentRef: channel.parentId, cwd: root });
   const outcomes: any[] = [];
+  const sendPanel = vi.fn(async (_channel: unknown, _panel: unknown) => {});
+  const orchestrator = new Orchestrator({ store, router, config, logger, modelCatalog,
+    adapter: { sendPanel } as never, renderer: {} as never });
   const mcp = new SeamMcpServer({ logger, resolveSession: token => token === "caller-fixture" ? caller : undefined,
     resolveThread: id => id === channel.id ? store.get(record.id) ?? undefined : undefined,
     enqueueDispatch: async () => {}, configureThread: async (from, to, input) => {
-      const result = await runtime.configure(from, to, input); outcomes.push(result); return result;
+      const result = await runtime.configure(from, to, input);
+      outcomes.push(result);
+      if (!result.ok) return result;
+      return { ...result, ...await orchestrator.presentThreadConfigurationChange(from, to, result) };
     },
   });
   await mcp.start();
@@ -182,7 +202,12 @@ async function fixture(separateHostRoots = false) {
     expect(body.error).toBeUndefined();
     return body.result as { isError?: boolean; content: Array<{ text: string }> };
   };
-  return { call, store, router, plan, hub, record, rpcs, root, nextCwd, remoteRoot, remoteCwd, outcomes, presetsFile, mutation };
+  const disconnect = async (host: string) => {
+    sockets.get(host)!.terminate();
+    await vi.waitFor(() => expect(hub.muxFor(host)?.connected()).toBe(false));
+  };
+  return { call, store, router, plan, hub, record, rpcs, root, nextCwd, remoteRoot, remoteCwd, outcomes, presetsFile, mutation,
+    disconnect, sendPanel };
 }
 
 describe("configure_thread agent@location and shared cwd selection", () => {
@@ -230,8 +255,33 @@ describe("configure_thread agent@location and shared cwd selection", () => {
     expect(row.acpSessionId).toBe("existing-context");
     expect(h.router.describeConfig(row).location.value).toBe("seam-dev-server");
     expect(h.hub.sessionBridgeId(row.id)).toBe("seam-dev-server");
+    expect(h.sendPanel).not.toHaveBeenCalled();
     expect(await h.router.getOrStartRuntime(row)).toBe(warm);
     expect((warm as any).disposed).toBe(false);
+  });
+
+  it("confirms a saved move when the destination bridge is offline", async () => {
+    const h = await fixture();
+    await h.disconnect("gh-server");
+    const reply = await h.call({ agent: "claude@gh-server", model: "other", effort: "high" });
+    const record = h.store.get(h.record.id)!;
+    expect(record).toMatchObject({ agentId: "claude", acpSessionId: "" });
+    expect(h.router.describeConfig(record)).toMatchObject({
+      location: { value: "gh-server" }, model: { value: "other" }, effort: { value: "high" },
+    });
+    const cause = "Remote bridge is offline. Make sure the bridge is running.";
+    const text = reply.content[0]?.text;
+    expect(text).toContain(cause);
+    expect(reply.isError, text).toBeFalsy();
+    expect(text).toContain("Host: gh-server");
+    expect(text).toContain("Model: other");
+    expect(text).toContain("Effort: high");
+    expect(text).toContain("Settings saved. Runtime unavailable.");
+    expect(h.sendPanel).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: channel.id }),
+      expect.objectContaining({ description: expect.stringContaining(cause), fields: expect.arrayContaining([
+        expect.objectContaining({ name: "Host", value: expect.stringContaining("gh-server") }),
+        expect.objectContaining({ name: "Runtime", value: "Settings saved. Runtime unavailable." }),
+      ]) }));
   });
 
   it("replaces a stale session cwd pin and validates the combined host/cwd selection on the destination", async () => {

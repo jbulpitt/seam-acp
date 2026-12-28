@@ -7392,6 +7392,7 @@ export class Orchestrator {
     newId: string;
     observedAtStart: string;
     intent: AttachIntent;
+    maintenanceCommandId?: string;
   }): Promise<AttachOutcome> {
     return attachCompactedSession({ store: this.store, router: this.router, logger: this.logger }, opts);
   }
@@ -17955,8 +17956,8 @@ export class Orchestrator {
         channel.platform === "google-chat" ? delivery : undefined);
       if (description.trim() || !body.trim()) {
         const panel = { ...payload.panel, description };
-        if (this.adapter.sendPanel) await this.adapter.sendPanel(channel, panel, delivery);
-        else await this.adapter.sendMessage(channel, serializePanelText(panel), delivery);
+        if (this.adapter.sendPanel) await this.adapter.sendPanel(channel, panel, ...(delivery ? [delivery] : []));
+        else await this.adapter.sendMessage(channel, serializePanelText(panel), ...(delivery ? [delivery] : []));
       }
       return;
     }
@@ -19663,39 +19664,55 @@ export class Orchestrator {
   }
 
   async maintainSpace(record: SessionRecord, action: SpaceMaintenanceAction, stopCurrentReply: boolean,
-    options?: { cardStyle?: RebuildCardStyle; expectedAcpSessionId?: string }): Promise<SpaceMaintenanceOutcome> {
+    options?: { cardStyle?: RebuildCardStyle; expectedAcpSessionId?: string; maintenanceCommandId?: string }): Promise<SpaceMaintenanceOutcome> {
+    const commandId = options?.maintenanceCommandId;
+    const command = commandId ? this.store.getInbound(commandId)?.commandResult?.spaceMaintenance : undefined;
+    const assertRestart = () => {
+      if (commandId && this.restartCutoff) throw DispatchSuspendedError.shutdown(commandId, "Space maintenance resumes on the next boot.");
+    };
+    assertRestart();
     const channel = { platform: record.platform, id: record.channelRef };
     const busy = this.channelQueues.has(this.queueChannelRef(channel.id, channel.platform));
-    let reply: SpaceMaintenanceOutcome["reply"] = stopCurrentReply ? "unacknowledged" : "not-requested";
-    const stopped = stopCurrentReply ? Promise.all([
+    let reply: SpaceMaintenanceOutcome["reply"] = command?.replyStopped ? "cancelled"
+      : stopCurrentReply ? "unacknowledged" : "not-requested";
+    const stopped = stopCurrentReply && command?.replyStopped === undefined ? Promise.all([
       this.clearTurnMarkersForChannel(channel.id, "cancelled", {
         cancelLiveOnly: true, platform: channel.platform, reason: "Cancelled for Space maintenance.",
       }),
       this.router.getRuntime(record.id)?.busy
         ? this.router.abortTurn(record.id, { force: true, byPerson: true })
         : "idle" as const,
-    ]).then(([marked, outcome]) => { reply = outcome === "idle" && marked.cancelled ? "cancelled" : outcome; })
+    ]).then(([marked, outcome]) => {
+      reply = outcome === "idle" && marked.cancelled ? "cancelled" : outcome;
+      if (commandId) this.store.patchSpaceMaintenance(commandId, { replyStopped: reply === "cancelled" || reply === "killed" });
+    })
       : Promise.resolve();
     let card: RebuildCardSession<MessageRef> | undefined;
     const work = this.queueSessionWork(channel, async (live, beforeAttach) => {
       await stopped;
+      assertRestart();
       beforeAttach();
       if (action === "reset") {
         if (options?.expectedAcpSessionId !== undefined &&
           (live.id !== record.id || live.acpSessionId !== options.expectedAcpSessionId)) {
           throw new Error("The conversation changed. Run /reset again.");
         }
-        const reset = await this.getRuntimeTransition().reset(live);
+        const reset = await this.getRuntimeTransition().reset(live, commandId && command?.confirmation
+          ? { messageId: commandId, originalAcpSessionId: command.confirmation.acpSessionId }
+          : undefined);
         if (!reset.ok) throw new Error(reset.error);
       } else {
         const rebuilt = await this.rebuildThreadInQueue(live, beforeAttach, undefined,
-          posted => { card = posted; }, undefined, options?.cardStyle);
+          posted => { card = posted; }, undefined, options?.cardStyle, commandId);
         if (!rebuilt.attached) throw new Error(`Rebuild left the previous binding in place (${rebuilt.attachmentReason}).`);
       }
     }, null, true);
     const result = Promise.all([stopped, work]).then<SpaceMaintenanceOutcome, SpaceMaintenanceOutcome>(
       () => ({ status: "done", reply }),
-      error => ({ status: "failed", reply, error: firstErrorLine(error) })
+      error => {
+        assertRestart();
+        return { status: "failed", reply, error: firstErrorLine(error) };
+      }
     );
     if (!busy || stopCurrentReply) return result;
     this.trackContinuation(result.then(async outcome => {
@@ -19724,7 +19741,8 @@ export class Orchestrator {
   }
 
   private async rebuildThreadInQueue(record: SessionRecord, beforeAttach?: () => void, deliveryChannel?: ChannelRef,
-    onCard?: (card: RebuildCardSession<MessageRef>) => void, observedAtStart?: string, cardStyle?: RebuildCardStyle): Promise<{
+    onCard?: (card: RebuildCardSession<MessageRef>) => void, observedAtStart?: string, cardStyle?: RebuildCardStyle,
+    maintenanceCommandId?: string): Promise<{
     newSessionId: string;
     agent: string;
     model: string;
@@ -19747,6 +19765,7 @@ export class Orchestrator {
       beforeAttach,
       onCard,
       cardStyle,
+      maintenanceCommandId,
     });
     return {
       newSessionId: result.newSessionId,
@@ -19767,6 +19786,7 @@ export class Orchestrator {
     beforeAttach?: () => void;
     onCard?: (card: RebuildCardSession<MessageRef>) => void;
     cardStyle?: RebuildCardStyle;
+    maintenanceCommandId?: string;
   }): Promise<{
     newSessionId: string;
     attachment: AttachOutcome;
@@ -19774,6 +19794,11 @@ export class Orchestrator {
     destination: { agentId: string; model: string; contextWindow: number };
   }> {
     const { channel, observedAtStart, attachIntent, onProgress } = args;
+    const commandId = args.maintenanceCommandId;
+    const checkpoint = () => commandId ? this.store.getInbound(commandId)?.commandResult?.spaceMaintenance : undefined;
+    const checkRestart = () => {
+      if (commandId && this.restartCutoff) throw DispatchSuspendedError.shutdown(commandId, "Rebuild resumes on the next boot.");
+    };
     const sourceName = channel.platform === "google-chat" ? "Google Chat" : "Discord";
     const record = args.record.parentRef ? args.record : await this.bindThreadRecord(channel);
     const log = (m: string) => {
@@ -19787,15 +19812,24 @@ export class Orchestrator {
     const cardStyle = args.cardStyle ?? this.plugins.statusCards.decorate({ state: "Working", agentId, model: destinationModel,
       style: statusCardStyleForRender(described), gifOn: false }).style ?? "full";
     const card = new RebuildCardSession<MessageRef>(cardStyle, {
-      post: (panel) => this.postRebuildPanel(channel, panel),
+      post: async (panel) => {
+        const existing = checkpoint()?.progressCard;
+        if (existing && this.adapter.getBotUserId?.(channel)) return existing;
+        const ref = await this.postRebuildPanel(channel, panel, commandId
+          ? { nonce: `${commandId}-rebuild-card`, enforceNonce: true, followBinding: false } : undefined);
+        if (ref && commandId) this.store.patchSpaceMaintenance(commandId, { progressCard: ref });
+        return ref ?? existing;
+      },
       edit: (ref, panel) => this.editRebuildPanel(ref, panel),
     }, {
       debounceMs: STATUS_EDIT_DEBOUNCE_MS,
       heartbeatMs: STATUS_HEARTBEAT_MS,
+      ...(checkpoint()?.replyStopped ? { workingTitle: "Stopped the current reply. Getting ready to continue." } : {}),
     });
     await card.start({ agentId, model: destinationModel, sourceName });
     args.onCard?.(card);
     try {
+      checkRestart();
       const profile = this.router.getProfile(agentId, described.location.value);
       if (!profile) {
         throw new ReconstructionUnavailableError(`Agent profile "${agentId}" not found.`);
@@ -19850,6 +19884,7 @@ export class Orchestrator {
         { logger: this.logger, interPageDelayMs: 180 }
       );
       const walked = await reader.walkThread(channel.id, { maxPages: 500 });
+      checkRestart();
       // Completeness of RETRIEVAL, judged before anything is projected. An
       // incomplete walk is refused outright: attaching the tail of a thread as
       // if it were the whole thing is worse than not rebuilding. This is a
@@ -19898,6 +19933,8 @@ export class Orchestrator {
       });
 
       await card.setStage("seeding");
+      checkRestart();
+      if (commandId) args.beforeAttach?.();
       const cwd = described.cwd.value;
       const newSessionId = await this.seedNewSession({
         profile,
@@ -19911,6 +19948,7 @@ export class Orchestrator {
         leadIn: null,
       });
       await card.setStage("attaching");
+      checkRestart();
       args.beforeAttach?.();
       const attachment = await this.attachCompactedSession({
         record,
@@ -19918,6 +19956,7 @@ export class Orchestrator {
         newId: newSessionId,
         observedAtStart,
         intent: attachIntent,
+        maintenanceCommandId: commandId,
       });
       const stats: RebuildSuccessStats = {
         agentId: profile.id,
@@ -19943,7 +19982,7 @@ export class Orchestrator {
         destination: { agentId, model: destinationModel, contextWindow },
       };
     } catch (err) {
-      await card.fail(firstErrorLine(err));
+      if (!(commandId && this.restartCutoff)) await card.fail(firstErrorLine(err));
       throw err;
     } finally {
       card.dispose();
@@ -19952,11 +19991,12 @@ export class Orchestrator {
 
   private async postRebuildPanel(
     channel: ChannelRef,
-    panel: StructuredPanel
+    panel: StructuredPanel,
+    delivery?: DeliveryNonceOptions
   ): Promise<MessageRef | undefined> {
     try {
-      if (this.adapter.sendPanel) return await this.adapter.sendPanel(channel, panel);
-      return await this.adapter.sendMessage(channel, serializePanelText(panel));
+      if (this.adapter.sendPanel) return await this.adapter.sendPanel(channel, panel, ...(delivery ? [delivery] : []));
+      return await this.adapter.sendMessage(channel, serializePanelText(panel), ...(delivery ? [delivery] : []));
     } catch (err) {
       this.logger.warn({ err, channel: channel.id }, "rebuild card post failed");
       return undefined;

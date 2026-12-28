@@ -84,6 +84,7 @@ export interface CompactedSessionAttachment {
   newId: string;
   observedAtStart: string;
   intent: AttachIntent;
+  maintenanceCommandId?: string;
 }
 
 /** The authoritative binding decision shared by browser and programmatic jobs. */
@@ -105,6 +106,8 @@ export async function attachCompactedSession(
   if (plan.action === "cas") {
     if (store.compareAndSwapAcpSession(record.id, plan.expect, plan.next, {
       source: "attachCompactedSession", cause: plan.reason,
+      ...(opts.maintenanceCommandId
+        ? { spaceMaintenance: { messageId: opts.maintenanceCommandId, phase: "applied" } } : {}),
     })) {
       outcome = { attached: true, reason: plan.reason };
       await router.invalidate(record.id, { clearAcpSession: false, outgoingSessionId: plan.expect });

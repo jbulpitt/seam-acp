@@ -694,7 +694,7 @@ async function main(): Promise<void> {
   const restartAfter = chatAdapter.catchUpMessagesAfter ? store.newestInboundMessageId(chatAdapter.platform) ?? null : null;
   // Before intake opens, so no park is still being written.
   await orchestrator.sweepParkedFiles().catch((err) => logger.warn({ err }, "parked file sweep failed"));
-  await chatAdapter.start();
+  await adapter.start();
   if (config.SEAM_TEST_DRIVER_KEY && config.SEAM_TEST_DRIVER_ACTOR_ID) {
     testInteractionHandle = makeTestInteractionHandler({
       key: config.SEAM_TEST_DRIVER_KEY,
@@ -1450,10 +1450,12 @@ async function main(): Promise<void> {
   // so stale running specs are requeued into the same createdUtc-sorted first
   // pass as the existing backlog. The runtime watcher factory owns that barrier
   // so production and tests cannot silently diverge.
+  await googleChat?.recoverSpaceMaintenance(); // Reserve maintenance ahead of recovered messages.
   await dispatchWatcher.start({ waitForInitialDispatches: false });
   // #303: false-wait start returns before recovery. Await admission separately,
   // without waiting for paid turns in initialDispatchesSettled().
   await plugins.jobs.startAfterAdmission(dispatchWatcher.admissionReleased());
+  await googleChat?.start();
   doneRetention.start();
   // Boot-time sweepers can emit visible turns/specs immediately. Start them
   // only after Voice Console recovery and the shared visible-speech hook are

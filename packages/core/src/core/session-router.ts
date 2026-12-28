@@ -973,6 +973,7 @@ export class SessionRouter {
     beforeCache?: () => void,
     /** A change waits on this start: a refused effort fails it, as it fails on a live agent. */
     requireEffort?: boolean,
+    maintenanceCommandId?: string,
   ): Promise<AgentRuntime> {
     // Strict recovery still belongs to the original turn, not the next selection.
     if (!recovery && this.pendingRuntimeTransitions.has(record.id) && !this.runtimes.get(record.id)?.busy) {
@@ -1007,7 +1008,7 @@ export class SessionRouter {
     const retiring = this.retirements.get(record.id);
     if (retiring) {
       await retiring;
-      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort, maintenanceCommandId);
     }
 
     const cached = this.runtimes.get(record.id);
@@ -1024,7 +1025,7 @@ export class SessionRouter {
     const inflight = this.creationLocks.get(record.id);
     if (inflight) {
       await inflight;
-      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort, maintenanceCommandId);
     }
 
     const lastFail = this.lastStartFailure.get(record.id);
@@ -1037,7 +1038,7 @@ export class SessionRouter {
       );
     }
 
-    const promise = this.startRuntime(record, recovery, requireEffort).then(
+    const promise = this.startRuntime(record, recovery, requireEffort, maintenanceCommandId).then(
       async ({ runtime: rt, adopted }) => {
         try {
           // A cancelled acquisition may finish loading, but must not become a warm runtime.
@@ -1068,7 +1069,7 @@ export class SessionRouter {
     if (!recovery && this.pendingRuntimeTransitions.has(record.id) && !runtime.busy) {
       await this.applyPendingRuntimeTransition(record.id);
       Object.assign(record, this.store.get(record.id) ?? record);
-      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort);
+      return this.getOrStartRuntime(record, recovery, beforeCache, requireEffort, maintenanceCommandId);
     }
     return runtime;
   }
@@ -2044,8 +2045,11 @@ export class SessionRouter {
     };
   }
 
-  private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }, requireEffort?: boolean):
+  private async startRuntime(record: SessionRecord, recovery?: { resumeSessionId: string }, requireEffort?: boolean,
+    maintenanceCommandId?: string):
     Promise<{ runtime: AgentRuntime; adopted: boolean }> {
+    const maintenanceBinding = maintenanceCommandId
+      ? { messageId: maintenanceCommandId, phase: "applied" as const } : undefined;
     const plan = this.planRuntimeSpawn(record);
     const mux = this.executionBridge?.muxForLocation(plan.location);
     if (record.acpSessionId && mux?.adopt && plan.bridgeHealth?.sendCmd) {
@@ -2109,7 +2113,8 @@ export class SessionRouter {
         const updated = { ...live, acpSessionId: state.identity.acpSessionId,
           configJson: JSON.stringify({ ...this.store.readConfig(live), modelAcquisition: state }),
           updatedUtc: new Date().toISOString() };
-        this.store.upsert(updated, { source: "SessionRouter.startRuntime", cause: `model acquisition ${state.phase}` });
+        this.store.upsert(updated, { source: "SessionRouter.startRuntime", cause: `model acquisition ${state.phase}`,
+          ...(state.phase === "selected" && maintenanceBinding ? { spaceMaintenance: maintenanceBinding } : {}) });
         Object.assign(record, updated);
       },
       acquire: (model, effort) => this.startRuntimeCandidate(record, recovery, plan, model, effort, requireEffort),
@@ -2131,7 +2136,8 @@ export class SessionRouter {
         cfg.acpPromptCapabilities = capabilities;
         const updated = { ...record, acpSessionId: sessionId,
           configJson: JSON.stringify(cfg), updatedUtc: new Date().toISOString() };
-        this.store.upsert(updated, { source: "SessionRouter.startRuntime", cause: "acquired provider session" });
+        this.store.upsert(updated, { source: "SessionRouter.startRuntime", cause: "acquired provider session",
+          ...(maintenanceBinding ? { spaceMaintenance: maintenanceBinding } : {}) });
         Object.assign(record, updated);
       }
     } catch (error) {

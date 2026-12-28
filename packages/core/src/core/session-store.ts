@@ -332,6 +332,7 @@ export function isPlannedChainChildId(id: string | null | undefined): id is stri
 export interface SessionBindingChange {
   source: string;
   cause: string;
+  spaceMaintenance?: { messageId: string; phase: NonNullable<NonNullable<InboundCommandResult["spaceMaintenance"]>["phase"]> };
 }
 
 export class SessionStore {
@@ -1177,7 +1178,7 @@ export class SessionStore {
   /** Metadata writes cannot replace an ACP binding from a stale snapshot. */
   upsert(record: SessionRecord, binding?: SessionBindingChange): void {
     const before = binding ? this.get(record.id) : null;
-    this.db
+    this.writeMaintenanceBinding(binding, () => this.db
       .prepare(
         `INSERT INTO sessions
            (id, platform, channel_ref, parent_ref, agent_id, acp_session_id,
@@ -1194,7 +1195,7 @@ export class SessionStore {
            config_json     = excluded.config_json,
            updated_utc     = excluded.updated_utc`
       )
-      .run({ ...record, namePrefix: record.namePrefix ?? null });
+      .run({ ...record, namePrefix: record.namePrefix ?? null }));
     const committed = this.get(record.id)!;
     if (binding) this.recordBindingClear(before, committed, binding);
     for (const listener of this.sessionWrites) listener({ ...committed });
@@ -1204,7 +1205,7 @@ export class SessionStore {
     if (before?.acpSessionId && !after.acpSessionId) logger.info({
       sessionId: after.id, threadId: after.channelRef, agentId: after.agentId,
       previousAcpSessionId: before.acpSessionId, acpSessionId: after.acpSessionId,
-      ...binding,
+      source: binding.source, cause: binding.cause,
     }, "cleared stored acp session id");
   }
 
@@ -1535,15 +1536,27 @@ export class SessionStore {
     // is the empty string and a plain `=` is exact — no COALESCE needed, and
     // none written, so nobody reads one as evidence that NULL is reachable.
     const before = this.get(id);
-    const res = this.db
+    const swapped = this.writeMaintenanceBinding(binding, () => this.db
       .prepare(
         `UPDATE sessions
             SET acp_session_id = ?
           WHERE id = ? AND acp_session_id = ?`
       )
-      .run(next, id, expected);
-    if (res.changes > 0 && before) this.recordBindingClear(before, { ...before, acpSessionId: next }, binding);
-    return res.changes > 0;
+      .run(next, id, expected).changes > 0);
+    if (swapped && before) this.recordBindingClear(before, { ...before, acpSessionId: next }, binding);
+    return swapped;
+  }
+
+  private writeMaintenanceBinding<T>(binding: SessionBindingChange | undefined, write: () => T): T {
+    const maintenance = binding?.spaceMaintenance;
+    if (!maintenance) return write();
+    return this.db.transaction(() => {
+      const result = write();
+      if (result !== false && !this.patchSpaceMaintenance(maintenance.messageId, { phase: maintenance.phase })) {
+        throw new Error("The Space maintenance receipt is no longer active.");
+      }
+      return result;
+    })();
   }
 
   setNamePrefix(id: string, prefix: string | null): void {
@@ -2914,6 +2927,29 @@ export class SessionStore {
       SET command_result_json=?, updated_utc=?
       WHERE message_id=? AND command_result_json IS NOT NULL AND state IN ('pending','running')`)
       .run(JSON.stringify(result), updatedUtc, messageId).changes === 1;
+  }
+
+  patchSpaceMaintenance(messageId: string, patch: Partial<NonNullable<InboundCommandResult["spaceMaintenance"]>>): boolean {
+    const receipt = this.getInbound(messageId)?.commandResult;
+    if (!receipt?.spaceMaintenance) return false;
+    return this.saveInboundCommandProgress(messageId, {
+      ...receipt, spaceMaintenance: { ...receipt.spaceMaintenance, ...patch },
+    }, new Date().toISOString());
+  }
+
+  /** Only maintenance has enough binding evidence to reclaim a command. */
+  recoverInboundSpaceMaintenance(): InboundAdmission[] {
+    return this.db.transaction(() => {
+      const rows = (this.db.prepare(`SELECT * FROM inbound_admissions
+        WHERE platform = 'google-chat' AND json_type(command_result_json, '$.spaceMaintenance') = 'object'
+          AND (state IN ('pending', 'running')
+            OR (state = 'completed' AND json_array_length(command_result_json, '$.replies') > 0))
+        ORDER BY created_utc ASC, rowid ASC`).all() as InboundAdmissionRow[]);
+      const reopen = this.db.prepare(`UPDATE inbound_admissions SET state = 'pending', queue_epoch = NULL
+        WHERE message_id = ? AND state = 'running'`);
+      for (const row of rows) reopen.run(row.message_id);
+      return rows.map(row => mapInboundAdmission(row.state === "running" ? { ...row, state: "pending", queue_epoch: null } : row));
+    })();
   }
 
   /** Commit the effect receipt before transport writes; retries only drain its replies. */

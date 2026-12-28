@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pino } from "pino";
+import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
+import type { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/adapter.js";
 import { PubSubPullTransport } from "../packages/core/src/platforms/google-chat/transport.js";
@@ -25,12 +27,22 @@ const event = (id: number, text: string) => ({ type: "MESSAGE", space: { name: "
   } });
 const admissionId = (id: number) => `gchat_${createHash("sha256").update(event(id, "").message.name).digest("base64url")}`;
 
+const space = { name: "spaces/maintenance-fixture", spaceType: "SPACE" };
+const spaceChannel = { platform: "google-chat", id: "maintenance-fixture" };
+function rebuildEvent(message: string) {
+  const raw = event(11, "/rebuild");
+  return { ...raw, space, message: { ...raw.message,
+    name: `${space.name}/messages/${message}`, thread: undefined, threadReply: false } };
+}
+const rebuildId = (message: string) => `gchat_${createHash("sha256").update(rebuildEvent(message).message.name).digest("base64url")}`;
+
 function setup(db = ":memory:") {
   const store = new SessionStore(db); stores.add(store);
   seedLegacyChatRecords(store, ["dm.invocation"]);
   let creates = 0;
   const google = async (scope: string, r: any): Promise<any> => {
     if (scope === "pubsub") return {};
+    if (r.method === "GET" && r.url.endsWith(space.name)) return space;
     if (r.method === "POST" && r.url.endsWith("/spaces")) return { name: "spaces/session-new", displayName: r.data.displayName,
       spaceType: "SPACE", spaceUri: "https://chat.google.com/room/session-new" };
     if (r.method === "POST" && r.url.endsWith("/members")) return { name: "spaces/session-new/members/42" };
@@ -54,7 +66,8 @@ function setup(db = ":memory:") {
   const configure = vi.fn(async () => ({ ok: true, applied: { effort: "high" }, sessionReset: false, runtimeReloaded: false, warnings: [] }));
   const cancelChannel = vi.fn(async () => ({ parked: null, cancelled: { cancelled: true, starting: false },
     outcome: "idle", queue: { state: "idle", queued: 0 } }));
-  adapter.setCommandDeps({ store, router: { ensureSessionRecord,
+  const maintainSpace = vi.fn<Orchestrator["maintainSpace"]>(async () => ({ status: "done", reply: "idle" }));
+  adapter.setCommandDeps({ store, maintainSpace, router: { ensureSessionRecord,
     bindRecordLocation: () => "local",
     describeConfig: () => ({ agent: { value: "claude" }, model: { value: "claude-default" } }) },
     mutation: { readThreadPresetEntry: () => undefined, applyThreadOverlay: () => ({ ok: true }) },
@@ -71,10 +84,118 @@ function setup(db = ":memory:") {
     receive: (...args) => adapter.receiveEvent(...args) });
   const deliver = (raw: unknown, publication = "first") => transport.process({ ackId: `ack-${publication}`,
     message: { messageId: publication, data: Buffer.from(JSON.stringify(raw)).toString("base64") } });
-  return { store, adapter, request, google, ensureSessionRecord, applyAgentChange, applyModelChange, cancelChannel, deliver, applyRepoChange, configure };
+  return { store, adapter, request, google, maintainSpace, ensureSessionRecord, applyAgentChange, applyModelChange, cancelChannel, deliver, applyRepoChange, configure };
 }
 
 describe("durable Google Chat command effects before reply delivery", () => {
+  it("resumes an interrupted rebuild from SQLite before redelivery and accepts another rebuild", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gchat-rebuild-receipt-")); dirs.push(dir);
+    const db = path.join(dir, "seam.db");
+    const h = setup(db);
+    const [record] = seedLegacyChatRecords(h.store, [spaceChannel.id]);
+    const raw = rebuildEvent("first-rebuild"), messageId = rebuildId("first-rebuild");
+    const progressCard = { channel: spaceChannel, id: `${space.name}/messages/rebuild-progress` };
+    let interrupt!: () => void;
+    const history = new Promise<void>(resolve => { interrupt = resolve; });
+    const cutoff = DispatchSuspendedError.shutdown(messageId, "fixture controller stopped during history");
+    h.maintainSpace.mockImplementationOnce(async () => {
+      h.store.patchSpaceMaintenance(messageId, { progressCard, replyStopped: false });
+      await history;
+      throw cutoff;
+    });
+    const first = h.deliver(raw);
+    try {
+      await vi.waitFor(() => expect(h.maintainSpace).toHaveBeenCalledOnce());
+      expect(h.store.getInbound(messageId)?.state).toBe("running");
+      expect(h.request.mock.calls.filter(([scope]) => scope === "pubsub")).toHaveLength(0);
+      await h.deliver(raw, "duplicate-while-running");
+      expect(h.request.mock.calls.filter(([scope]) => scope === "pubsub").map(([, request]) => request.data.ackIds))
+        .toEqual([["ack-duplicate-while-running"]]);
+    } finally {
+      interrupt();
+      await expect(first).rejects.toBe(cutoff);
+    }
+    h.store.close(); stores.delete(h.store);
+
+    const restarted = setup(db);
+    restarted.maintainSpace.mockImplementationOnce(async (_record, _action, _stop, options) => {
+      expect(options?.maintenanceCommandId).toBe(messageId);
+      expect(restarted.store.compareAndSwapAcpSession(record!.id, record!.acpSessionId, "rebuilt-session",
+        { source: "fixture", cause: "rebuild attached", spaceMaintenance: { messageId, phase: "applied" } })).toBe(true);
+      return { status: "done", reply: "idle" };
+    });
+    await restarted.adapter.recoverSpaceMaintenance();
+    await vi.waitFor(() => expect(restarted.store.getInbound(messageId)).toMatchObject({
+      state: "completed", commandResult: { spaceMaintenance: { phase: "applied", progressCard }, replies: [] },
+    }));
+    expect(restarted.store.get(record!.id)?.acpSessionId).toBe("rebuilt-session");
+    await restarted.deliver(raw, "after-restart");
+    expect(restarted.maintainSpace).toHaveBeenCalledOnce();
+    expect(restarted.request.mock.calls.filter(([, request]) => request.data?.text === "Rebuild finished.")).toHaveLength(1);
+    await restarted.deliver(rebuildEvent("another-rebuild"), "next-command");
+    expect(restarted.maintainSpace).toHaveBeenCalledTimes(2);
+    expect(restarted.store.getInbound(rebuildId("another-rebuild"))?.state).toBe("completed");
+  });
+
+  it.each(["confirmed", "reset-cleared", "applied"] as const)("recovers a reset whose last checkpoint is %s", async phase => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gchat-reset-receipt-")); dirs.push(dir);
+    const db = path.join(dir, "seam.db");
+    const h = setup(db);
+    const [record] = seedLegacyChatRecords(h.store, [spaceChannel.id]);
+    const messageId = "fixture-reset-confirmation", now = new Date().toISOString();
+    const card = { channel: spaceChannel, id: `${space.name}/messages/reset-card` };
+    h.store.admitInbound({ messageId, platform: spaceChannel.platform, channelRef: spaceChannel.id,
+      sessionRecordId: record!.id, authorId: "42", text: "/reset", createdUtc: now, preemptive: false,
+      commandResult: { replies: [], spaceMaintenance: { action: "reset", replyChannel: spaceChannel,
+        confirmation: { recordId: record!.id, acpSessionId: record!.acpSessionId, card } } } });
+    h.store.claimInbound(messageId, 0, now);
+    if (phase !== "confirmed") h.store.upsert({ ...record!, acpSessionId: phase === "applied" ? "replacement" : "" },
+      { source: "fixture", cause: "reset checkpoint", spaceMaintenance: { messageId, phase } });
+    h.store.close(); stores.delete(h.store);
+
+    const restarted = setup(db);
+    restarted.maintainSpace.mockImplementationOnce(async (live, _action, _stop, options) => {
+      expect(options).toMatchObject({ maintenanceCommandId: messageId,
+        expectedAcpSessionId: phase === "reset-cleared" ? "" : record!.acpSessionId });
+      restarted.store.upsert({ ...live, acpSessionId: "replacement" },
+        { source: "fixture", cause: "reset attached", spaceMaintenance: { messageId, phase: "applied" } });
+      return { status: "done", reply: "idle" };
+    });
+    await restarted.adapter.recoverSpaceMaintenance();
+    await vi.waitFor(() => expect(restarted.store.getInbound(messageId)).toMatchObject({
+      state: "completed", commandResult: { replies: [] },
+    }));
+    expect(restarted.store.get(record!.id)?.acpSessionId).toBe("replacement");
+    expect(restarted.maintainSpace).toHaveBeenCalledTimes(phase === "applied" ? 0 : 1);
+    const edits = restarted.request.mock.calls.filter(([, request]) => request.method === "PATCH");
+    expect(edits).toHaveLength(phase === "applied" ? 1 : 2);
+    expect(edits.at(-1)?.[1].url).toContain(card.id);
+    expect(JSON.stringify(edits.at(-1)?.[1].data.cardsV2)).toContain(
+      "Seam is starting fresh. Your messages are still here. To have Seam read them again, use /rebuild.");
+  });
+
+  it("settles the existing rebuild card after an attachment committed before shutdown", async () => {
+    const h = setup();
+    const [record] = seedLegacyChatRecords(h.store, [spaceChannel.id]);
+    const messageId = "fixture-attached-rebuild", now = new Date().toISOString();
+    const progressCard = { channel: spaceChannel, id: `${space.name}/messages/rebuild-card` };
+    h.store.admitInbound({ messageId, platform: spaceChannel.platform, channelRef: spaceChannel.id,
+      sessionRecordId: record!.id, authorId: "42", text: "/rebuild", createdUtc: now, preemptive: false,
+      commandResult: { replies: [], spaceMaintenance: { action: "rebuild", replyChannel: spaceChannel, progressCard } } });
+    h.store.claimInbound(messageId, 0, now);
+    expect(h.store.compareAndSwapAcpSession(record!.id, record!.acpSessionId, "already-rebuilt",
+      { source: "fixture", cause: "rebuild attached", spaceMaintenance: { messageId, phase: "applied" } })).toBe(true);
+    await h.adapter.recoverSpaceMaintenance();
+    await vi.waitFor(() => expect(h.store.getInbound(messageId)).toMatchObject({
+      state: "completed", commandResult: { replies: [] },
+    }));
+    expect(h.maintainSpace).not.toHaveBeenCalled();
+    expect(h.request.mock.calls.filter(([, request]) => request.method === "PATCH")).toEqual([
+      ["chat", expect.objectContaining({ url: expect.stringContaining(progressCard.id) })],
+    ]);
+    expect(h.request.mock.calls.filter(([, request]) => request.data?.text === "Rebuild finished.")).toHaveLength(1);
+  });
+
   it.each([5, 6])("does not repeat command %s after ACK failure and a controller/store restart", async id => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gchat-config-receipt-")); dirs.push(dir);
     const db = path.join(dir, "seam.db");

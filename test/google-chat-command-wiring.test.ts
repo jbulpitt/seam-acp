@@ -121,11 +121,11 @@ describe("Google Chat Space maintenance commands", () => {
     await h.deliver(click, "confirmed");
     await h.deliver(click, "second-click");
     expect(h.maintainSpace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(record!), "reset", true,
-      { cardStyle: "simple", expectedAcpSessionId: record!.acpSessionId });
+      { cardStyle: "simple", expectedAcpSessionId: record!.acpSessionId, maintenanceCommandId: expect.any(String) });
     const edits = h.request.mock.calls.filter(([, request]) => request.method === "PATCH");
     expect(edits).toHaveLength(2);
     expect(JSON.stringify(edits[0]![1].data.cardsV2)).toContain("Resetting…");
-    expect(JSON.stringify(edits[1]![1].data.cardsV2)).toContain("Use /rebuild to bring back its history.");
+    expect(JSON.stringify(edits[1]![1].data.cardsV2)).toContain("Seam is starting fresh. Your messages are still here. To have Seam read them again, use /rebuild.");
     expect(edits.map(([, request]) => JSON.stringify(request.data.cardsV2)).join("")).not.toContain("Confirm reset");
     expect(h.normal).not.toHaveBeenCalled();
   });

@@ -345,6 +345,7 @@ export class RebuildCardSession<TRef = unknown> {
       now?: () => number;
       debounceMs?: number;
       heartbeatMs?: number;
+      workingTitle?: string;
     } = {}
   ) {
     this.startedAt = this.now();
@@ -448,7 +449,9 @@ export class RebuildCardSession<TRef = unknown> {
   }
 
   private render(): StructuredPanel {
-    return renderRebuildCard(this.style, this.state());
+    const panel = renderRebuildCard(this.style, this.state());
+    if (this.kind === "working" && this.opts.workingTitle) panel.title = this.opts.workingTitle;
+    return panel;
   }
 
   private async refresh(force: boolean): Promise<void> {

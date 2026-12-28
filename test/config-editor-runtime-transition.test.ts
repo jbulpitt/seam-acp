@@ -211,6 +211,35 @@ async function saveCard(h: Awaited<ReturnType<typeof fixture>>, overlay: DraftOv
   return { result: results[0]!, followUp, edit, remove };
 }
 
+it("commits both confirmed reset checkpoints with their session bindings", async () => {
+  const h = await fixture("copilot");
+  const channel = { platform: "google-chat", id: "fixture-space" };
+  const record = h.router.ensureSessionRecord({ platform: channel.platform, channelRef: channel.id, cwd: dir });
+  const target = { ...record, acpSessionId: "confirmed-session" };
+  store.upsert(target);
+  const messageId = "fixture-reset", now = new Date().toISOString();
+  store.admitInbound({ messageId, platform: channel.platform, channelRef: channel.id, sessionRecordId: target.id,
+    authorId: "operator", text: "/reset", createdUtc: now, preemptive: false,
+    commandResult: { replies: [], spaceMaintenance: { action: "reset", replyChannel: channel } } });
+  store.claimInbound(messageId, 0, now);
+  const checkpoints: Array<[string, string | undefined]> = [];
+  const stop = store.onSessionWrite(live => {
+    if (live.id === target.id) checkpoints.push([live.acpSessionId, store.getInbound(messageId)?.commandResult?.spaceMaintenance?.phase]);
+  });
+  try {
+    expect(await h.runtime.reset(target, { messageId, originalAcpSessionId: target.acpSessionId })).toMatchObject({
+      ok: true, newSessionId: "fresh-copilot",
+    });
+    expect(checkpoints).toContainEqual(["", "reset-cleared"]);
+    expect(checkpoints.filter(([binding]) => binding === "fresh-copilot")).toEqual([
+      ["fresh-copilot", "applied"],
+    ]);
+  } finally {
+    stop();
+    await h.close();
+  }
+});
+
 describe("repo commands after a typed repo pin", () => {
   it.each(["save", "reset", "attach"] as const)("keeps a newer %s when a transition already being awaited fails", async kind => {
     const h = await fixture("copilot");

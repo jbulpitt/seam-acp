@@ -83,7 +83,7 @@ async function macProcessPaths(note, run, owner) {
   const list = async () => {
     const { stdout } = await run("/bin/ps", ["-axww", "-o", "pid=,uid=,state=,command="], processListOptions);
     for (const row of stdout.trim().split("\n")) {
-      const match = /^\s*(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(row);
+      const match = /^\s*(\d+)\s+(-?\d+)\s+(\S+)(?:\s+(.*))?$/.exec(row);
       if (!match) throw new Error("could not parse the macOS process list");
       const [, pid, uid, state, rawCommand] = match;
       if (Number(pid) === 0 || state.startsWith("Z")) continue;

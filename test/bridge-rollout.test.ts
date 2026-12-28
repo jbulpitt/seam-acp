@@ -232,6 +232,8 @@ describe("bridge rollout gating and verification (#241)", () => {
 
   it("defaults to one-host dry-run and requires immutable phase identities", () => {
     expect(parseArgs(["--target", "workstation"])).toMatchObject({ action: "preflight", apply: false });
+    expect(parseArgs(["--target", "workstation", "--prune-plan"])).toMatchObject({ action: "prune-plan", apply: false });
+    expect(() => parseArgs(["--target", "workstation", "--prune-plan", "--apply"])).toThrow(/read-only/);
     expect(parseArgs(["--target", "workstation", "--stage", "--apply"])).toMatchObject({ action: "stage", apply: true });
     expect(parseArgs(["--target", "workstation", "--rebaseline", "--apply"])).toMatchObject({ action: "rebaseline", apply: true });
     expect(() => parseArgs(["--target", "workstation", "--rebaseline"])).toThrow(/requires --apply/);

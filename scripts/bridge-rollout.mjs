@@ -14,6 +14,7 @@ const nonce = () => randomBytes(32).toString("hex");
 function usage() {
   console.log("Usage:");
   console.log("  node scripts/bridge-rollout.mjs --target <bridge-id>");
+  console.log("  node scripts/bridge-rollout.mjs --target <bridge-id> --prune-plan");
   console.log("  node scripts/bridge-rollout.mjs --all                        # preflight every managed host");
   console.log("  node scripts/bridge-rollout.mjs --target <bridge-id> --rollout --apply   # stage + activate");
   console.log("  node scripts/bridge-rollout.mjs --all --rollout --apply [--auto-enroll]");
@@ -220,6 +221,11 @@ async function main() {
 
   const target = resolveTarget(targets, options.target);
   assertTargetRegistered(fleet, target.bridgeId);
+  if (options.action === "prune-plan") {
+    const result = await commandRunner(makeSshCommand(target, ["prune-plan"], remoteScript));
+    process.stdout.write(result.stdout);
+    return;
+  }
   const preflight = await preflightOnce(target, remoteScript);
   process.stdout.write(preflight.raw.stdout);
 

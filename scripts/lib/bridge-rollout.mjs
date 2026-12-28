@@ -101,7 +101,7 @@ export function parseArgs(argv) {
   const values = new Map();
   const booleans = new Set();
   const valueFlags = new Set(["--target", "--sha", "--checksum", "--stage-id", "--activation-id", "--enrollment-id", "--timeout-seconds"]);
-  const boolFlags = new Set(["--apply", "--stage", "--enroll", "--rebaseline", "--restore-baseline", "--activate", "--rollback", "--rollout", "--all", "--auto-enroll", "--help"]);
+  const boolFlags = new Set(["--apply", "--stage", "--enroll", "--rebaseline", "--restore-baseline", "--activate", "--rollback", "--rollout", "--prune-plan", "--all", "--auto-enroll", "--help"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (valueFlags.has(arg)) {
@@ -121,11 +121,12 @@ export function parseArgs(argv) {
   const all = booleans.has("--all");
   if (!target && !all) throw new Error("--target is required (exactly one host), or --all for every rollout-managed host");
   if (target && all) throw new Error("choose either --target <host> or --all, not both");
-  const actions = ["--stage", "--enroll", "--rebaseline", "--restore-baseline", "--activate", "--rollback", "--rollout"].filter((flag) => booleans.has(flag));
-  if (actions.length > 1) throw new Error("choose only one of --stage, --enroll, --rebaseline, --restore-baseline, --activate, --rollback, or --rollout");
+  const actions = ["--stage", "--enroll", "--rebaseline", "--restore-baseline", "--activate", "--rollback", "--rollout", "--prune-plan"].filter((flag) => booleans.has(flag));
+  if (actions.length > 1) throw new Error("choose only one rollout action");
   const action = actions[0]?.slice(2) ?? "preflight";
   const apply = booleans.has("--apply");
-  if (action !== "preflight" && !apply) throw new Error(`${actions[0]} mutates a remote host and requires --apply`);
+  if (action !== "preflight" && action !== "prune-plan" && !apply) throw new Error(`${actions[0]} mutates a remote host and requires --apply`);
+  if (action === "prune-plan" && apply) throw new Error("--prune-plan is read-only");
   if (action === "preflight" && apply) throw new Error("--apply requires one of --stage, --enroll, --rebaseline, --restore-baseline, --activate, --rollback, or --rollout");
   // #484: fleet mode is deliberately narrow. `restore-baseline`, `activate` and
   // `rollback` each carry an id minted for ONE host, so "the same one for all
@@ -184,7 +185,7 @@ export function makeSshCommand(target, actionArgs, remoteScript) {
     file: "ssh",
     args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", target.sshAlias, "sh", "-s", "--", target.nodePath, ...args],
     input: remoteScript,
-    mutates: actionArgs[0] !== "preflight",
+    mutates: !["preflight", "prune-plan"].includes(actionArgs[0]),
     // Preflight hashes the whole runtime; only connecting is a short probe.
     timeoutMs: 960_000,
   };
@@ -420,7 +421,13 @@ export async function renderRemoteScript(shellTemplatePath, nodeProgramPath) {
   // Source is literal, not a replacement template. The report observer's regex
   // template ends in dollar/backtick; string replacement injected shell source
   // there and made the actual remote program fail to parse (#504).
-  return shell.replace(marker, () => program);
+  const pruneMarker = "__SEAM_RELEASE_PRUNE_MODULE__";
+  let source = program;
+  if (program.includes(pruneMarker)) {
+    const pruneModule = await fs.readFile(new URL("./bridge-release-prune.mjs", import.meta.url));
+    source = program.replace(pruneMarker, () => `data:text/javascript;base64,${pruneModule.toString("base64")}`);
+  }
+  return shell.replace(marker, () => source);
 }
 
 export async function runPreflight(target, remoteScript, run = commandRunner) {

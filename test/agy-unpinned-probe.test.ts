@@ -68,13 +68,13 @@ describe("unpinned AGY startup version diagnostics", () => {
     expect(error.cause).toBeUndefined();
   });
 
-  it("retains timeout and kill signal with the existing five-second probe bound", () => {
+  it.each([
+    ["", "unpinned"],
+    ["echo 1.6.5\n", "1.6.5"],
+  ])("still offers AGY when the version answer is slow (%j)", (first, version) => {
     // exec keeps the timeout fixture to one child, killed by the real probe.
-    const probe = fixture("#!/bin/sh\nexec /bin/sleep 30\n");
-    const error = failure(probe.load);
-    expect(error.message).toBe("ordinary agy --version failed (code=ETIMEDOUT, signal=SIGKILL); the unpinned binary is not usable");
-    expect(error.cause).toBeInstanceOf(Error);
-    expect(error.cause).toMatchObject({ code: "ETIMEDOUT", path: probe.executable });
+    const probe = fixture(`#!/bin/sh\n${first}exec /bin/sleep 30\n`);
+    expect(probe.load().descriptor.provenance.version).toBe(version);
   }, 10_000);
 
   it("retains the bounded-output spawn error", () => {

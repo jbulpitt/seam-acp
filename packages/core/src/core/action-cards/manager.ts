@@ -113,7 +113,7 @@ export class ActionCardManager {
     }
     if (action !== "apply" && action !== "reject") { await evt.replyEphemeral("Unknown config proposal action."); return; }
     const decided = this.deps.store.decideProposal(row.id, action === "apply" ? "applied" : "rejected",
-      `Rejected by ${evt.userName}.`, Date.now(), action === "apply" ? record => this.deps.apply(record, { id: evt.userId.replace(/^users\//, ""), name: evt.userName }) : undefined);
+      `Rejected by ${evt.userName}.`, Date.now(), action === "apply" ? record => this.deps.apply(record, { id: evt.userId, name: evt.userName }) : undefined);
     const current = decided ?? this.deps.store.getProposal(row.id)!;
     this.disarm(row.id);
     if (decided?.status === "applied" && this.deps.applyMode && decided.input.session?.mode !== undefined

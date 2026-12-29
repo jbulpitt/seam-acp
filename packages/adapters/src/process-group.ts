@@ -23,7 +23,11 @@ function parsePsProcess(row: string, includeExited = false): ProcessRow | undefi
     started: match[5]!.trim().replace(/\s+/g, " ") };
 }
 
-function readProcessRow(pid: number, includeExited = false): ProcessRow | undefined {
+function psTimedOut(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+}
+
+function readProcessRow(pid: number, includeExited = false, propagateTimeout = false): ProcessRow | undefined {
   if (process.platform === "linux") {
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -43,7 +47,9 @@ function readProcessRow(pid: number, includeExited = false): ProcessRow | undefi
     });
     const row = parsePsProcess(raw, includeExited);
     if (row?.pid === pid) return row;
-  } catch { return undefined; }
+  } catch (error) {
+    if (propagateTimeout && psTimedOut(error)) throw error;
+  }
   return undefined;
 }
 
@@ -90,7 +96,7 @@ export function killProcessDescendants(root: ProcessIdentity): void {
 
 /** A dead leader can still own tools; zombies cannot execute more work. */
 export function ownedProcessGroupAlive(identity: ProcessIdentity): boolean {
-  const leader = readProcessIdentity(identity.pid, true);
+  const leader = readProcessRow(identity.pid, true, true);
   if (leader && (leader.started !== identity.started || leader.pgid !== identity.pgid)) return false;
   if (process.platform === "linux") {
     try { process.kill(-identity.pgid, 0); }
@@ -145,7 +151,14 @@ export async function terminateProcessGroup(
   const pid = child.pid;
   if (pid === undefined) return true;
   const alive = (): boolean => {
-    if (owned) return ownedProcessGroupAlive(owned);
+    if (owned) {
+      try { return ownedProcessGroupAlive(owned); }
+      catch (error) {
+        if (!psTimedOut(error)) throw error;
+        // A timed-out scan proves neither absence nor ownership.
+        return ownedProcessGroupAlive(owned);
+      }
+    }
     try { process.kill(-pid, 0); return true; }
     catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
   };

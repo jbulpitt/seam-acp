@@ -1,5 +1,13 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pino } from "pino";
+import { AgySessionStore } from "../packages/adapters/src/agy-session-store.js";
+import { makeAgyProfile } from "../packages/adapters/src/profiles/agy.js";
+import type { AgyLaunchRuntime } from "../packages/adapters/src/agy-native-runtime.js";
+import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
@@ -99,6 +107,18 @@ describe("Darwin owned process-group liveness", () => {
     expect(process.kill).not.toHaveBeenCalled();
   });
 
+  it("rechecks ownership before sending any signal if the leader scan times out", async () => {
+    members = `${identity.pgid} S\n`;
+    const scan = ps.getMockImplementation()!;
+    const timeout = Object.assign(new Error("spawnSync /bin/ps ETIMEDOUT"), { code: "ETIMEDOUT" });
+    ps.mockImplementationOnce(() => { throw timeout; }).mockImplementation((executable, args) => {
+      started = "Tue Oct 13 14:02:05 2026";
+      return scan(executable, args);
+    });
+    await expect(terminateProcessGroup(identity, 1)).resolves.toBe(true);
+    expect(process.kill).not.toHaveBeenCalled();
+  });
+
   it("does not hide a failed process-table read", () => {
     const failure = new Error("ps failed");
     ps.mockImplementation((_executable: string, args: string[]) => {
@@ -106,6 +126,51 @@ describe("Darwin owned process-group liveness", () => {
       return "";
     });
     expect(() => ownedProcessGroupAlive(identity)).toThrow(failure);
+  });
+
+  it("loads a saved AGY session when the exited catalog probe's first process scan times out", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "seam-agy-ps-"));
+    const scan = ps.getMockImplementation()!;
+    let slow = true;
+    ps.mockImplementation((executable: string, args: string[]) => {
+      if (args[0] === "-ax" && slow) {
+        slow = false;
+        throw Object.assign(new Error("spawnSync /bin/ps ETIMEDOUT"), { code: "ETIMEDOUT" });
+      }
+      return scan(executable, args);
+    });
+    const child = Object.assign(new EventEmitter(), {
+      pid: identity.pid, exitCode: null as number | null, signalCode: null,
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    });
+    observeOwnedProcessGroups(() => {});
+    const prepare = vi.fn((_args: readonly string[]) => ({ spawn() {
+      registerOwnedProcessGroup(child as unknown as ChildProcess);
+      setImmediate(() => {
+        child.emit("spawn");
+        child.stdout.end("fixture-model\tFixture Model\n");
+        child.stderr.end();
+        child.exitCode = 0;
+        child.emit("exit", 0, null);
+      });
+      return child;
+    } }));
+    const runtime = { identityKey: cwd, prepare, descriptor: { provenance: { version: "fixture" } } } as unknown as AgyLaunchRuntime;
+    const profile = makeAgyProfile({ runtime, dataDir: cwd });
+    const agent = new AgentRuntime({ profile, spawnFn: profile.spawn.bind(profile), logger: pino({ level: "silent" }) as any });
+    try {
+      await new AgySessionStore(path.join(cwd, "agy-sessions.json")).put("saved-session", {
+        maxStepIndex: 0, cwd, modelId: "fixture-model",
+      });
+      await agent.start();
+      await expect(agent.loadSession({ sessionId: "saved-session", cwd })).resolves.toMatchObject({ sessionId: "saved-session" });
+      expect(prepare.mock.calls[0]?.[0]).toEqual(["models"]);
+      expect(slow).toBe(false);
+      expect(process.kill).not.toHaveBeenCalled();
+    } finally {
+      await agent.dispose();
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it("finishes post-output AGY cleanup and releases ownership without a poisoned next turn", async () => {

@@ -139,6 +139,9 @@ export function classifyAgyError(error: unknown, agentId = AGY_AGENT_ID): Adapte
 
 function matchAgyError(ctx: ClassifyContext): AdapterErrorClassification | AdapterErrorKind | null {
   const { haystack, agentId, message, data, errorCode } = ctx;
+  if (data?.details === "spawnSync /bin/ps ETIMEDOUT") {
+    return classified(agentId, "timeout", { details: data.details });
+  }
   if (/\b(?:not authenticated|authentication required|verification required|no oauth token found|saved token invalid|oauth token (?:exchange )?failed|failed to (?:load|refresh|persist) (?:oauth )?(?:credentials|token)|enter (?:the )?(?:authorization|auth) code)\b/.test(haystack)) {
     // Observed AGY 1.2.0 credential paths (#478). This refuses only the AGY
     // operation whose silent auth failed; the bridge and every other adapter

@@ -1,5 +1,5 @@
 import { testSessionRouter } from "./helpers/session-fixture.js";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pino } from "pino";
@@ -9,7 +9,7 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
 import type { StructuredPanel } from "../packages/core/src/core/types.js";
-import type { IncomingMessage } from "../packages/core/src/platforms/chat-adapter.js";
+import type { ChatAdapter, IncomingMessage, MessageRef } from "../packages/core/src/platforms/chat-adapter.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
@@ -107,7 +107,7 @@ function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-
     sendMessage: vi.fn(async (channel: IncomingMessage["channel"], text: string, _delivery?: { nonce?: string; enforceNonce?: boolean }) => {
       messages.push(text); return { channel, id: `message-${messages.length}` };
     }),
-    sendFile: vi.fn(async () => {
+    sendFile: vi.fn(async (..._args: Parameters<NonNullable<ChatAdapter["sendFile"]>>): Promise<MessageRef | undefined> => {
       fileStarted.resolve();
       if (mode === "held-file") await fileGate.promise;
     }),
@@ -116,7 +116,7 @@ function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-
   };
   const orch = new Orchestrator({ logger: logger as never, store, renderer: discordRenderer,
     modelCatalog: fixtureModelCatalog([profile]), router: router as never, adapter: adapter as never,
-    config: { DATA_DIR: dir, REPOS_ROOT: dir, TURN_TIMEOUT_SECONDS: 60, REPO_EMOJIS: new Map(),
+    config: { DATA_DIR: dir, REPOS_ROOT: dir, ATTACH_ROOTS: [], TURN_TIMEOUT_SECONDS: 60, REPO_EMOJIS: new Map(),
       DEFAULT_MODEL: "fixture-model", AGY_AUTO_COMPACT_THRESHOLD: 0.8,
       channelPresets: new Map(), threadPresets: new Map() } as never });
   if (mode === "held-wrap-up") orch.setVoiceConsoleController({
@@ -138,7 +138,7 @@ function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-
     orch.stopSentinelWatcher();
     store.close(); rmSync(dir, { recursive: true, force: true });
   });
-  return { store, runtime, router, adapter, orch, prompt, messages, edits, feed, fileGate, releaseStatus,
+  return { dir, store, runtime, router, adapter, orch, prompt, messages, edits, feed, fileGate, releaseStatus,
     wrapUpStarted: wrapUpStarted.promise, releaseWrapUp: wrapUpGate.resolve,
     statusStarted: statusStarted.promise, fileStarted: fileStarted.promise,
     heldStatus: () => heldStatus,
@@ -155,6 +155,62 @@ function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-
 }
 
 describe("live-turn status and answer delivery", () => {
+  it.each([false, true])("recovers text and ordered files after the first upload (lost acknowledgement: %s)", async lost => {
+    const h = setup();
+    const filenames = ["first.txt", "second.txt", "third.txt"];
+    for (const filename of filenames) writeFileSync(path.join(h.dir, filename), filename);
+    const fences = filenames.map(filename => `\`\`\`seam-attach\n${filename}\n\`\`\``);
+    h.prompt.mockImplementationOnce(async () => {
+      await h.feed({ sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: [ANSWER, fences[0], "last paragraph", ...fences.slice(1)].join("\n\n") } });
+      return { stopReason: "end_turn" };
+    });
+    const accepted: string[] = [];
+    const nonces = new Map<string, string>();
+    let interrupted = false;
+    const receipts: unknown[] = [];
+    h.adapter.sendFile.mockImplementation(async (channel, file, delivery) => {
+      receipts.push(h.store.turnAttempts.get("inbound-1"));
+      if (!lost && file.filename === filenames[1] && !interrupted) {
+        interrupted = true;
+        throw new Error("restart before upload");
+      }
+      const id = String(nonces.size);
+      accepted.push(file.filename);
+      expect(delivery?.nonce).toBeTruthy();
+      nonces.set(delivery!.nonce, id);
+      if (lost && accepted.length === 1) throw new Error("restart after upload, before acknowledgement");
+      return { channel, id };
+    });
+    await h.run();
+    expect(h.messages.map(text => text.trim())).toEqual([ANSWER, "last paragraph"]);
+    const attempt = h.store.turnAttempts.get("inbound-1");
+    expect(attempt).toMatchObject({ state: "completed", deliveryDone: false, deliveryPayload: { kind: "messages" } });
+    if (attempt?.deliveryPayload?.kind === "messages") {
+      expect(attempt.deliveryPayload.texts.map(text => text.trim())).toEqual([ANSWER, "last paragraph", ...fences]);
+    }
+    expect(receipts[0]).toMatchObject({ state: "completed", deliveryDone: false });
+    expect(accepted).toEqual(filenames.slice(0, 1));
+    expect(h.store.turnAttempts.get("inbound-1")?.deliveryPayload).toMatchObject({
+      stream: { delivered: lost ? 2 : 3 },
+    });
+    Object.assign(h.adapter, { findMessageByNonce: vi.fn(async (channel, nonce) =>
+      nonces.has(nonce) ? { status: "found", message: { channel, id: nonces.get(nonce) } } : { status: "absent" }) });
+    const reopened = new SessionStore(path.join(h.dir, "test.db"));
+    try {
+      Object.assign(h.orch, { store: reopened });
+      vi.spyOn(h.orch as any, "checkResumePreconditions").mockResolvedValue("ok");
+      await (h.orch as any).recoverInboundOutput();
+      expect(h.messages.map(text => text.trim())).toEqual([ANSWER, "last paragraph"]);
+      expect(accepted).toEqual(filenames);
+      expect(reopened.turnAttempts.get("inbound-1")).toMatchObject({ deliveryDone: true,
+        deliveryPayload: { stream: { delivered: 5 } } });
+    } finally {
+      Object.assign(h.orch, { store: h.store });
+      reopened.close();
+    }
+  });
+
   it.each(["streamed", "final", "audio-only"] as const)("binds explicit speech to the actual %s inbound response", async mode => {
     const h = setup("fast", undefined, "discord");
     const appended = vi.fn(async () => {});

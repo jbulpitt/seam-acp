@@ -49,6 +49,23 @@ function fakeDrive() {
 beforeEach(() => vi.clearAllMocks());
 
 describe("Shared Drive file upload", () => {
+  it("reserves a Drive ID before uploading and reuses the uploaded original on retry", async () => {
+    const drive = fakeDrive();
+    const uploader = new GoogleDriveUploader(members, drive.client);
+    const readers = async () => [];
+    const reserve = vi.fn();
+    drive.request.mockResolvedValueOnce({ data: { ids: ["file-id"] }, headers: new Headers() } as any);
+    await expect(uploader.uploadForSpace(file, "spaces/test", readers, { reserve })).resolves.toBe(link);
+    expect(reserve).toHaveBeenCalledExactlyOnceWith("file-id");
+    expect(reserve.mock.invocationCallOrder[0]).toBeLessThan(drive.request.mock.invocationCallOrder[1]!);
+    expect(drive.request.mock.calls[1]![0]).toMatchObject({ method: "POST", data: { id: "file-id" } });
+    drive.request.mockResolvedValueOnce({ data: { id: "file-id", webViewLink: link, parents: [members.folderId] },
+      headers: new Headers() } as any);
+    await expect(uploader.uploadForSpace(file, "spaces/test", readers, { id: "file-id", reserve })).resolves.toBe(link);
+    expect(drive.request).toHaveBeenCalledTimes(4);
+    expect(drive.request.mock.calls[3]![0]).toMatchObject({ method: "GET", url: expect.stringMatching(/\/files\/file-id$/) });
+    expect(reserve).toHaveBeenCalledTimes(1);
+  });
   it("withholds a space link when its recorded permission is no longer inherited from its folder", async () => {
     const drive = fakeDrive();
     const folder = { folderId: "room", permissionId: "space-grant" };

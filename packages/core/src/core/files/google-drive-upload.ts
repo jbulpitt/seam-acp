@@ -20,6 +20,8 @@ interface UploadedFile {
   webViewLink?: string;
 }
 
+interface DriveFileReceipt { id?: string; reserve(id: string): void }
+
 /** Standalone: no Chat, Discord, or turn state is involved. */
 export class GoogleDriveUploader {
   private readonly client: DriveRequestor;
@@ -47,9 +49,9 @@ export class GoogleDriveUploader {
     return this.uploadInto(file, this.config.folderId, readers);
   }
 
-  async uploadForSpace(file: DriveUploadFile, space: string, resolveReaders: () => Promise<string[]>): Promise<string> {
+  async uploadForSpace(file: DriveUploadFile, space: string, resolveReaders: () => Promise<string[]>, receipt?: DriveFileReceipt): Promise<string> {
     const room = this.config.spaceFolders?.[space];
-    if (!room) return this.upload(file, await resolveReaders());
+    if (!room) return this.uploadInto(file, this.config.folderId, await resolveReaders(), undefined, receipt);
 
     const { data: folder } = await this.client.request<{ parents?: string[]; trashed?: boolean; mimeType: string }>({
       method: "GET", url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(room.folderId)}`,
@@ -58,10 +60,10 @@ export class GoogleDriveUploader {
     if (folder.trashed || folder.mimeType !== "application/vnd.google-apps.folder" || !folder.parents?.includes(this.config.folderId)) {
       throw new Error(`The folder for ${space} must be a child of the configured Shared Drive upload folder`);
     }
-    return this.uploadInto(file, room.folderId, [], room.permissionId);
+    return this.uploadInto(file, room.folderId, [], room.permissionId, receipt);
   }
 
-  private async uploadInto(file: DriveUploadFile, folderId: string, readers: readonly string[], spacePermissionId?: string): Promise<string> {
+  private async transfer(file: DriveUploadFile, folderId: string, id?: string): Promise<UploadedFile> {
     const query = new URLSearchParams({
       uploadType: "resumable",
       supportsAllDrives: "true",
@@ -76,20 +78,48 @@ export class GoogleDriveUploader {
         "X-Upload-Content-Type": file.mimeType,
         "X-Upload-Content-Length": String(file.data.byteLength),
       },
-      data: { name: file.filename, mimeType: file.mimeType, parents: [folderId] },
+      data: { ...(id ? { id } : {}), name: file.filename, mimeType: file.mimeType, parents: [folderId] },
       retry: false,
     });
     const uploadUrl = start.headers.get("location");
     if (!uploadUrl) throw new Error("Drive files.create returned no Location upload URL");
 
     // A resumable upload also supports a single content PUT, including files over 5 MB.
-    const { data: uploaded } = await this.client.request<UploadedFile>({
+    const { data } = await this.client.request<UploadedFile>({
       url: uploadUrl,
       method: "PUT",
       headers: { "Content-Type": file.mimeType, "Content-Length": String(file.data.byteLength) },
       data: file.data,
       retry: false,
     });
+    return data;
+  }
+
+  private async uploadInto(file: DriveUploadFile, folderId: string, readers: readonly string[], spacePermissionId?: string,
+    receipt?: DriveFileReceipt): Promise<string> {
+    let id = receipt?.id;
+    let uploaded: UploadedFile | undefined;
+    if (id) {
+      try {
+        const { data } = await this.client.request<UploadedFile & { parents?: string[]; trashed?: boolean }>({
+          url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}`,
+          method: "GET", params: { fields: "id,webViewLink,parents,trashed", supportsAllDrives: "true" }, retry: false,
+        });
+        if (data.trashed || !data.parents?.includes(folderId)) throw new Error(`Recorded Drive file ${id} is outside its delivery folder`);
+        uploaded = data;
+      } catch (err) {
+        if ((err as { response?: { status?: number } })?.response?.status !== 404) throw err;
+      }
+    } else if (receipt) {
+      const { data } = await this.client.request<{ ids: string[] }>({
+        url: "https://www.googleapis.com/drive/v3/files/generateIds", method: "GET",
+        params: { count: 1 }, retry: false,
+      });
+      id = data.ids[0];
+      if (!id) throw new Error("Drive files.generateIds returned no file ID");
+      receipt.reserve(id);
+    }
+    uploaded ??= await this.transfer(file, folderId, id);
     if (!uploaded.webViewLink) {
       throw new Error(`Drive upload returned no webViewLink for file ${uploaded.id}`);
     }

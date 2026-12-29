@@ -745,7 +745,7 @@ export class GoogleChatAdapter implements ChatAdapter {
     }
     if (this.opts.driveUploader) {
       const link = await this.opts.driveUploader.uploadForSpace(mimeType ? { ...file, mimeType } : file, space,
-        () => chatFileReaders(this.opts.api, space));
+        () => chatFileReaders(this.opts.api, space), ...(delivery?.driveFile ? [delivery.driveFile] : []));
       const text = [file.caption, `[${file.filename}](${link})`].filter(Boolean).join("\n\n");
       if (mimeType && !file.speech && this.opts.nativeImages && this.opts.mediaUser) {
         try {

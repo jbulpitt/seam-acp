@@ -35,6 +35,8 @@ export interface DeliveryNonceOptions {
   followBinding?: boolean;
   /** Post without notifying anyone. */
   silent?: boolean;
+  /** Optional Drive create checkpoint within this recorded delivery part. */
+  driveFile?: { id?: string; reserve(id: string): void };
 }
 
 export interface DeliveryChannelContext {

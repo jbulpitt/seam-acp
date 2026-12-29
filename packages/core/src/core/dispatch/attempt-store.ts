@@ -952,7 +952,7 @@ export class TurnAttemptStore {
     return original;
   }
 
-  complete(a: TurnAttempt, outcome: DispatchResult): boolean {
+  complete(a: TurnAttempt, outcome: DispatchResult, suffix?: { channel: string; texts: readonly string[] }): boolean {
     // #419: settle the delivery disposition in the SAME write that records the
     // completion. Suppressing onward delivery and settling its disposition used
     // to be unconnected, so a card-click whose report-back was inlined landed as
@@ -968,7 +968,7 @@ export class TurnAttemptStore {
     // NOT set: `delivery_done` stays 0. This is a terminal DISPOSITION, not
     // transport proof — `isDeliveryProven` must keep reading false, or retained
     // output becomes deletable on the strength of a delivery that never ran.
-    return this.settled(a.id, this.db.prepare(`UPDATE turn_attempts SET state='completed', outcome_json=?,
+    return this.completeWithDelivery(a, suffix, () => this.db.prepare(`UPDATE turn_attempts SET state='completed', outcome_json=?,
       delivery_abandoned_reason=COALESCE(delivery_abandoned_reason, ?), updated_utc=?
       WHERE id=? AND generation=? AND owner_boot=? AND state='active'`)
       .run(
@@ -977,6 +977,17 @@ export class TurnAttemptStore {
         new Date().toISOString(),
         a.id, a.generation, a.ownerBoot
       ).changes === 1);
+  }
+
+  /** A completion and its still-unsent suffix become visible together. */
+  private completeWithDelivery(a: TurnAttempt, suffix: { channel: string; texts: readonly string[] } | undefined,
+    complete: () => boolean): boolean {
+    const changed = suffix?.texts.length ? this.db.transaction(() => {
+      if (!complete()) return false;
+      for (const part of suffix.texts) this.prepareStreamDelivery(a, suffix.channel, part);
+      return true;
+    })() : complete();
+    return this.settled(a.id, changed);
   }
 
   /**
@@ -1058,7 +1069,9 @@ export class TurnAttemptStore {
     this.db.prepare(`UPDATE turn_attempts SET delivery_nonce=?, delivery_channel=?,
       delivery_payload_json=?, delivery_started_utc=COALESCE(delivery_started_utc, ?), updated_utc=?
       WHERE id=? AND generation=? AND owner_boot=?`)
-      .run(nonce, channel, JSON.stringify({ kind: "messages", texts, stream: { delivered } }),
+      .run(nonce, channel, JSON.stringify({ kind: "messages", texts, stream: {
+        ...(prior?.kind === "messages" ? prior.stream : undefined), delivered,
+      } }),
         now, now, a.id, a.generation, a.ownerBoot);
     return { nonce: deliveryChunkNonce(nonce, index), index };
   }
@@ -1102,6 +1115,18 @@ export class TurnAttemptStore {
       WHERE id=? AND generation=? AND owner_boot=?
         AND json_extract(delivery_payload_json, '$.stream.delivered')=?`)
       .run(index + 1, a.id, a.generation, a.ownerBoot, index);
+  }
+
+  /** Reserve Drive's generated ID before uploading this recorded part. */
+  bindStreamDriveFile(a: TurnAttempt, index: number, fileId: string): void {
+    const field = `$.stream.driveFileIds."${index}"`;
+    const result = this.db.prepare(`UPDATE turn_attempts
+      SET delivery_payload_json=json_set(delivery_payload_json, ?, ?)
+      WHERE id=? AND generation=? AND owner_boot=? AND delivery_nonce=? AND state='completed'
+        AND json_extract(delivery_payload_json, '$.stream.delivered') <= ?
+        AND json_extract(delivery_payload_json, ?) IS NULL`)
+      .run(field, fileId, a.id, a.generation, a.ownerBoot, a.deliveryNonce, index, field);
+    if (!result.changes) throw new Error(`could not reserve a Drive ID for delivery part ${index}`);
   }
 
   continueDelivery(id: string, from: string, destination: string): void {
@@ -1166,7 +1191,8 @@ export class TurnAttemptStore {
       delivery_abandoned_reason=NULL, delivery_uncertain_reason=NULL,
       updated_utc=? WHERE id=? AND state='completed'
         AND (? IS NULL OR (generation=? AND owner_boot=? AND delivery_nonce=?
-          AND json_remove(delivery_payload_json, '$.stream.delivered')=json_remove(?, '$.stream.delivered')))`)
+          AND json_remove(delivery_payload_json, '$.stream.delivered', '$.stream.driveFileIds')
+            =json_remove(?, '$.stream.delivered', '$.stream.driveFileIds')))`)
       .run(new Date().toISOString(), id, expected?.generation ?? null, expected?.generation ?? null,
         expected?.ownerBoot ?? null, expected?.deliveryNonce ?? null,
         expected ? JSON.stringify(expected.deliveryPayload) : null).changes === 1;

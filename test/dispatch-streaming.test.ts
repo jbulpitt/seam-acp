@@ -143,6 +143,7 @@ function makeOrch(opts: {
   const config = {
     DATA_DIR: opts.dataDir,
     REPOS_ROOT: "/repo",
+    ATTACH_ROOTS: [],
     TURN_TIMEOUT_SECONDS: 60,
     DEFAULT_MODEL: "default",
     CHANNEL_PRESETS_FILE: undefined,

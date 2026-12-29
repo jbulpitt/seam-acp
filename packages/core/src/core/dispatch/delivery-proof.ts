@@ -36,7 +36,7 @@ export type DurableDeliveryPayload =
   | { kind: "message"; text: string }
   | { kind: "messages"; texts: string[];
       /** Exact progressive chunks; only the acknowledged prefix may be skipped. */
-      stream?: { delivered: number } }
+      stream?: { delivered: number; driveFileIds?: Record<number, string> } }
   | { kind: "panel"; panel: StructuredPanel }
   | {
       kind: "file";

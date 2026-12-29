@@ -234,7 +234,8 @@ and is available to everyone admitted by the existing Chat access rules.
 
 `GOOGLE_CHAT_ADMIN_USER_IDS` contains comma-separated Chat user resource names
 such as `users/123456789`. Only these users can Add, Edit, Pause, Resume, or
-Delete a schedule. An empty set means no mutation admins. Delete first replaces
+Delete a schedule, or click Apply or Reject on an agent's `config_propose` card
+in Chat. An empty set means no mutation admins. Delete first replaces
 that row's controls with Confirm/Cancel.
 
 Add schedule and each row's Edit button replace the same private message with

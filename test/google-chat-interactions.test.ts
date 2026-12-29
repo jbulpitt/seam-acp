@@ -12,6 +12,7 @@ import { SessionStore } from "../packages/core/src/core/session-store.js";
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { testSessionRouter } from "./helpers/session-fixture.js";
+import { namingFixture } from "./plugin-naming-fixture.js";
 
 const channel = { platform: "google-chat", id: "dm.thread", parentId: "dm" };
 const logger = pino({ level: "silent" });
@@ -35,6 +36,46 @@ function setup() {
 }
 
 describe("Google Chat clicks through the adapter and Pub/Sub", () => {
+  it.each([
+    { who: "a Chat admin", user: "users/1", button: 0, status: "applied" },
+    { who: "a Chat admin in a locked Space", user: "users/1", button: 0, locked: true, status: "applied" },
+    { who: "a Chat admin rejecting", user: "users/1", button: 1, status: "rejected" },
+    { who: "another allowed user", user: "users/2", button: 0, status: "open", refusal: "requires a config admin" },
+    { who: "a Chat admin when none are configured", user: "users/1", button: 0, admins: [], status: "open", refusal: "requires a config admin" },
+    { who: "someone who isn't allowed", user: "users/3", button: 0, status: "open" },
+  ])("schedule card tapped by $who: $status", async ({ user, button, status, locked, refusal, admins = ["users/1"] }) => {
+    const fixture = await namingFixture({ admins: new Set(["admin"]), locked });
+    const orch = fixture.orchestrator as any;
+    cleanups.push(() => { orch.actionCards.detach(); void fixture.close(); });
+    orch.config.GOOGLE_CHAT_ADMIN_USER_IDS = new Set(admins);
+    const record = { ...await fixture.create(), id: "google-chat:SPACE", platform: "google-chat", channelRef: "SPACE", parentRef: null };
+    fixture.store.upsert(record);
+    if (locked) orch.config.channelPresets.set("SPACE", { locked: true });
+
+    const request = vi.fn(async (_scope: string, r: any): Promise<any> => ({ name: "spaces/SPACE/messages/card",
+      thread: r.data?.thread ?? { name: "spaces/SPACE/threads/card" } }));
+    const chat = new GoogleChatAdapter({ api: { request }, subscription: "projects/test/subscriptions/events",
+      allowedUserIds: new Set(["users/1", "users/2"]), defaultCwd: "/projects", logger, writeIntervalMs: 0 }) as ChatAdapter & GoogleChatAdapter;
+    chat.setCommandDeps({ store: fixture.store } as any);
+    chat.onComponent!(evt => fixture.component(evt), "update");
+    for (const name of ["isAllowedUser", "sendElicitationCard", "editElicitationCard"] as const) orch.adapter[name] = (chat as any)[name].bind(chat);
+
+    expect(await orch.proposeConfig(record, { schedule: { action: "create", name: "Daily", promptText: "Say hello", cron: "0 6 * * *" } }))
+      .toMatchObject({ ok: true });
+    const posted = request.mock.calls.find(call => JSON.stringify(call[1].data ?? "").includes("seam-cfg:apply"))![1].data;
+    const buttons = posted.cardsV2[0].card.sections.flatMap((s: any) => s.widgets).find((w: any) => w.buttonList).buttonList.buttons;
+    const { function: actionMethodName, parameters } = buttons[button].onClick.action;
+    await (chat.receiveEvent as any)({ type: "CARD_CLICKED", user: { name: user, displayName: "Tester" },
+      space: { name: "spaces/SPACE", spaceType: "SPACE" }, action: { actionMethodName, parameters },
+      message: { name: "spaces/SPACE/messages/card", thread: { name: "spaces/SPACE/threads/card" } } }, undefined, "click-1");
+
+    expect(fixture.store.actionCards.proposals()[0]!.status).toBe(status);
+    const saved = fixture.store.listAllScheduled();
+    if (status === "applied") expect(saved).toMatchObject([{ platform: "google-chat", channelRef: "SPACE", name: "Daily", createdBy: "1" }]);
+    else expect(saved).toEqual([]);
+    if (refusal) expect(JSON.stringify(request.mock.calls)).toContain(refusal);
+  });
+
   it("claims a real durable core choice once, dispatches to the Chat session and freezes the clicked card", async () => {
     const { adapter, request, deliver } = setup();
     const dir = mkdtempSync(path.join(tmpdir(), "gchat-click-"));

@@ -2037,10 +2037,10 @@ export class Orchestrator {
         handle: evt => this.runVoiceConsoleComponent(evt) },
     ], context);
     this.plugins.components.register("kernel-actions", [
-      { namespace: "seam-perm:", types: ["button"], lifetime: "persistent", access: "read-only", authorization: "user",
+      { namespace: "seam-perm:", types: ["button"], lifetime: "persistent", access: "read-only", authorization: "user", platformUsers: true,
         acknowledgement: "update",
         handle: evt => this.actionCards.handlePermission(evt) },
-      { namespace: "seam-cfg:", types: ["button"], lifetime: "persistent", access: "mutating", authorization: "config-admin",
+      { namespace: "seam-cfg:", types: ["button"], lifetime: "persistent", access: "mutating", authorization: "config-admin", platformUsers: true,
         acknowledgement: "update",
         handle: evt => this.actionCards.handleProposal(evt) },
     ], context);
@@ -2068,12 +2068,14 @@ export class Orchestrator {
           const access = queueControl ? Orchestrator.slashAccess("queue")
             : { kind: typeof contribution.access === "function" ? contribution.access(evt.customId) : contribution.access };
           const scope = evt.channel.parentId ?? evt.channel.id;
+          const chat = evt.channel.platform === "google-chat";
+          const chatAdmin = chat && (this.config.GOOGLE_CHAT_ADMIN_USER_IDS?.has(`users/${evt.userId}`) ?? false);
           const admins = this.config.SEAM_CONFIG_ADMIN_USER_IDS;
           const platformUsers = queueControl || contribution.platformUsers === true;
           const refusal = !(platformUsers ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
             : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
-            : Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
-            : contribution.authorization === "config-admin" && admins && !admins.has(evt.userId) ? "This action requires a config admin." : undefined;
+            : !chatAdmin && Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
+            : contribution.authorization === "config-admin" && (chat ? !chatAdmin : admins && !admins.has(evt.userId)) ? "This action requires a config admin." : undefined;
           if (refusal) { await evt.replyEphemeral(refusal); return; }
           await this.plugins.components.dispatch(evt);
           return;

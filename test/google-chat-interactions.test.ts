@@ -40,14 +40,22 @@ describe("Google Chat clicks through the adapter and Pub/Sub", () => {
     { who: "a Chat admin", user: "users/1", button: 0, status: "applied" },
     { who: "a Chat admin in a locked Space", user: "users/1", button: 0, locked: true, status: "applied" },
     { who: "a Chat admin rejecting", user: "users/1", button: 1, status: "rejected" },
-    { who: "another allowed user", user: "users/2", button: 0, status: "open", refusal: "requires a config admin" },
-    { who: "a Chat admin when none are configured", user: "users/1", button: 0, admins: [], status: "open", refusal: "requires a config admin" },
+    { who: "another allowed user", user: "users/2", button: 0, status: "applied", by: "2" },
+    { who: "another allowed user rejecting", user: "users/2", button: 1, status: "rejected" },
+    { who: "another allowed user in a locked Space", user: "users/2", button: 0, locked: true, status: "open", refusal: "locked" },
+    ...[{ targetChannel: "OTHER" }, { cwd: "folder" }, { model: "gpt-6.1-sol" }].map(extra => ({
+      who: `another allowed user with ${Object.keys(extra)[0]}`, user: "users/2", button: 0, extra, status: "open", refusal: "requires a config admin" })),
+    // A schedule an admin already pointed at another Space.
+    ...[["enable", "s1"], ["update", " s1 "], ["bogus", "s1"], ["enable", "s1", null]].map(([action, id, targetChannel]) => ({ who: `another allowed user, ${action} (${targetChannel}) of a schedule that posts elsewhere`,
+      user: "users/2", button: 0, elsewhere: true, change: { schedule: { action, id, promptText: "Changed", targetChannel } }, status: "open", refusal: "requires a config admin" })),
+    { who: "another allowed user disabling a schedule that posts elsewhere", user: "users/2", button: 0, elsewhere: true, change: { schedule: { action: "disable", id: "s1" } }, status: "applied" },
+    { who: "another allowed user on a settings card", user: "users/2", button: 0, change: { session: { role: "proof" } }, status: "open", refusal: "requires a config admin" },
     { who: "someone who isn't allowed", user: "users/3", button: 0, status: "open" },
-  ])("schedule card tapped by $who: $status", async ({ user, button, status, locked, refusal, admins = ["users/1"] }) => {
+  ])("schedule card tapped by $who: $status", async ({ user, button, status, locked, refusal, extra, change, elsewhere, by = "1" }: any) => {
     const fixture = await namingFixture({ admins: new Set(["admin"]), locked });
     const orch = fixture.orchestrator as any;
     cleanups.push(() => { orch.actionCards.detach(); void fixture.close(); });
-    orch.config.GOOGLE_CHAT_ADMIN_USER_IDS = new Set(admins);
+    orch.config.GOOGLE_CHAT_ADMIN_USER_IDS = new Set(["users/1"]);
     const record = { ...await fixture.create(), id: "google-chat:SPACE", platform: "google-chat", channelRef: "SPACE", parentRef: null };
     fixture.store.upsert(record);
     if (locked) orch.config.channelPresets.set("SPACE", { locked: true });
@@ -60,7 +68,13 @@ describe("Google Chat clicks through the adapter and Pub/Sub", () => {
     chat.onComponent!(evt => fixture.component(evt), "update");
     for (const name of ["isAllowedUser", "sendElicitationCard", "editElicitationCard"] as const) orch.adapter[name] = (chat as any)[name].bind(chat);
 
-    expect(await orch.proposeConfig(record, { schedule: { action: "create", name: "Daily", promptText: "Say hello", cron: "0 6 * * *" } }))
+    const now = new Date().toISOString();
+    const before = { id: "s1", platform: "google-chat", channelRef: "SPACE", parentRef: null, name: "Old", promptText: "Old", cron: "0 6 * * *",
+      timezone: "UTC", model: null, cwd: null, targetChannel: "OTHER", outputType: "card", sessionMode: "isolated", catchupSeconds: 7200, enabled: change?.schedule?.action === "disable",
+      legacyAttachmentCount: 0, createdBy: "1", createdUtc: now, updatedUtc: now, lastRunUtc: null, lastStatus: null, nextRunUtc: null, pinnedSessionId: null };
+    if (elsewhere) fixture.store.upsertScheduled(before as never);
+    if (extra?.cwd) extra = { cwd: fixture.directory };
+    expect(await orch.proposeConfig(record, change ?? { schedule: { action: "create", name: "Daily", promptText: "Say hello", cron: "0 6 * * *", ...extra } }))
       .toMatchObject({ ok: true });
     const posted = request.mock.calls.find(call => JSON.stringify(call[1].data ?? "").includes("seam-cfg:apply"))![1].data;
     const buttons = posted.cardsV2[0].card.sections.flatMap((s: any) => s.widgets).find((w: any) => w.buttonList).buttonList.buttons;
@@ -71,7 +85,8 @@ describe("Google Chat clicks through the adapter and Pub/Sub", () => {
 
     expect(fixture.store.actionCards.proposals()[0]!.status).toBe(status);
     const saved = fixture.store.listAllScheduled();
-    if (status === "applied") expect(saved).toMatchObject([{ platform: "google-chat", channelRef: "SPACE", name: "Daily", createdBy: "1" }]);
+    if (elsewhere) expect(saved).toMatchObject([{ promptText: "Old", enabled: false }]);
+    else if (status === "applied") expect(saved).toMatchObject([{ platform: "google-chat", channelRef: "SPACE", name: "Daily", createdBy: by }]);
     else expect(saved).toEqual([]);
     if (refusal) expect(JSON.stringify(request.mock.calls)).toContain(refusal);
   });

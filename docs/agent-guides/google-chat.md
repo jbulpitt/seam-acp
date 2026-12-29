@@ -269,12 +269,12 @@ this is separate from the bot service-account key. Set `GOOGLE_CHAT_MEDIA_USER`
 to that user's canonical `users/<id>` resource. Using the canonical id lets Space
 creation recognize when the requester and upload user are the same person.
 
-Without configured Drive storage, images upload as native Chat attachments in named Spaces
-where the upload user is a joined member. They follow the triggering prompt's
-thread or top-level target, sharing the app's per-space write queue and reply-cap
-continuation. New session Spaces add the upload user as a member; when they are
-the requester, their existing manager membership is reused. A creation receipt
-retains that setup effect across restart.
+Images upload as native Chat attachments in named Spaces where the upload user
+is a joined member. They follow the triggering prompt's thread or top-level
+target and share the app's per-space write queue and reply-cap continuation.
+New session Spaces add the upload user as a member. When the upload user is the
+requester, Seam reuses their manager membership. A creation receipt retains
+that setup across restart.
 
 For Drive links, grant the media OAuth user the additional
 `https://www.googleapis.com/auth/chat.memberships.readonly` scope. Seam reads
@@ -291,8 +291,14 @@ enabled. The post appears under the media account. Playback controls depend on
 the Chat client. Without a joined media account, speech follows the regular file
 route.
 
-With Drive configured, images and other files use Drive originals. For a
-Google Group, a hidden roster, or a missing email, configure a folder
+With Drive configured, Seam keeps the original of each file routed through
+Drive and shares it before posting. In a Space with a joined media user, a
+photo appears inline with its caption, when provided, and a filename link to
+the original in the same message. DMs and Spaces without a joined media user
+receive the Drive link. If Google rejects the native photo, Seam logs the
+error and sends the Drive link.
+
+For a Google Group, a hidden roster, or a missing email, configure a folder
 shared with that Chat space. Seam checks the space grant on each uploaded
 original before posting. Without a usable roster or configured space folder,
 the delivery reports the missing setup. See [space folder setup](google-drive-uploads.md#space-folder-setup).
@@ -300,17 +306,17 @@ the delivery reports the missing setup. See [space folder setup](google-drive-up
 Without configured Drive storage, files go directly to Chat. Native uploads use the
 joined media user when available. App-auth uploads require a private Chat app
 and an internal conversation that disallows external users. Google limits native
-uploads to 200 MB and excludes certain file types.
-A configured native upload or create failure reports Google's real cause; it
-does not silently switch delivery methods. Google's
-[attachment upload guide](https://developers.google.com/workspace/chat/upload-media-attachments)
-describes the user-auth upload and message-create operations.
+uploads to 200 MB and excludes certain file types. Without a Drive
+original, a configured native upload or create failure reports Google's real
+cause. The user-auth upload and message-create operations are in Google's
+[attachment upload guide](https://developers.google.com/workspace/chat/upload-media-attachments).
 
 User-authored media messages appear as the OAuth user. Before create, Seam durably
-reserves a `client-seam-…` alias, then records Google's canonical message name.
-Only those exact recorded identities are dropped on both inbound event paths;
-the user's other messages remain prompts. History and reconstruction mark the
-recorded posts as Seam output without changing their real sender identity.
+reserves a client message ID, then records Google's canonical message name.
+A Drive-backed photo and its link-only fallback use the same client ID. Seam
+ignores those recorded IDs on both inbound event paths. The user's other
+messages remain prompts. History and reconstruction mark the recorded posts as
+Seam output without changing their real sender identity.
 The readonly app history scope still handles uncertain-delivery lookup.
 
 Native images remain in Chat's Space storage and use its membership access;

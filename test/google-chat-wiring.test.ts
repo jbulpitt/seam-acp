@@ -244,7 +244,7 @@ describe("Google Chat merged surface wiring", () => {
     expect(request.mock.calls[6]![1].url).toContain("/spaces/mutual/members/42");
   });
 
-  it("uploads an image original to the bound space folder and posts its Drive link", async () => {
+  it("uploads an image original to the bound Space folder and posts its link when the media user has not joined", async () => {
     const folder = "space-folder", root = "drive-root";
     const drive = vi.fn(async (r: any): Promise<any> => {
       if (r.url.endsWith("/" + folder)) return { data: { parents: [root], mimeType: "application/vnd.google-apps.folder" } };
@@ -254,12 +254,14 @@ describe("Google Chat merged surface wiring", () => {
     });
     const { adapter, request } = setup(new GoogleDriveUploader({ credentialsFile: "/fake", folderId: root,
       sharing: { kind: "members-only" }, spaceFolders: { "spaces/dm": { folderId: folder, permissionId: "space-viewer" } } }, { request: drive }));
+    request.mockResolvedValueOnce({ spaceType: "SPACE" }).mockResolvedValueOnce({ state: "INVITED" });
     const bytes = Buffer.from([0, 1, 2]);
     await adapter.sendFile(channel, { data: bytes, filename: "photo.png", mimeType: "application/octet-stream" });
     expect(drive.mock.calls[1]![0].data).toEqual({ parents: [folder], name: "photo.png", mimeType: "image/png" });
     expect(drive.mock.calls[2]![0].data).toBe(bytes);
     expect(drive.mock.calls[3]![0].url).toContain("/files/image-file/permissions/space-viewer");
-    expect(request.mock.calls.map(([, r]) => [r.method, r.data.text])).toEqual([["POST", "<https://drive.example/image-file|photo.png>"]]);
+    expect(request.mock.calls.filter(([, r]) => r.method === "POST").map(([scope, r]) => [scope, r.data.text]))
+      .toEqual([["chat", "<https://drive.example/image-file|photo.png>"]]);
   });
 
   it("preserves the real upload failure without posting a pretend upload or changing settings", async () => {

@@ -304,8 +304,9 @@ describe("an old waiting-messages card at run start (#1432)", () => {
     await vi.waitFor(() => expect(f.started()).toHaveLength(1));
     await vi.waitFor(() => expect(f.h.batchCard().panel.title).toContain("Waiting"));
 
-    expect(f.h.batchCard().messageId).not.toBe(f.old);
-    expect([...f.h.panels.keys()]).not.toContain(f.old);
+    // The old card also says Waiting until the move finishes.
+    await vi.waitFor(() => expect(f.h.batchCard().messageId).not.toBe(f.old));
+    await vi.waitFor(() => expect([...f.h.panels.keys()]).not.toContain(f.old));
     await f.h.click(f.h.batchCard(), "Cancel");
     expect(f.row()).toBeNull();
   });

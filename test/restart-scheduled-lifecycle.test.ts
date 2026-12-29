@@ -5,8 +5,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pino } from "pino";
-import { attachErrorClassification } from "@seam/adapters";
-import { classifyAgyError } from "../packages/adapters/src/profiles/agy.js";
 import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrator.js";
 import { withHarnessPreamble } from "../packages/core/src/core/agent-conventions.js";
 import { SessionStore } from "../packages/core/src/core/session-store.js";
@@ -30,10 +28,7 @@ vi.mock("../packages/core/src/agents/agent-runtime.js", async importOriginal => 
     private sessionId = "new-disposable-session";
     async start() {} supportsSessionLoad() { return true; }
     async newSession() { transport.fresh(); return { sessionId: this.sessionId }; }
-    async loadSession(p: { sessionId: string }) {
-      await transport.load(p.sessionId); transport.loadOptions(p); this.sessionId = p.sessionId;
-      return { sessionId: p.sessionId };
-    }
+    async loadSession(p: { sessionId: string }) { transport.load(p.sessionId); transport.loadOptions(p); this.sessionId = p.sessionId; return { sessionId: p.sessionId }; }
     onEvent() {} async prompt(p: string) { return transport.prompt(p); } async idle() {}
     getSessionInfo() { return { sessionId: this.sessionId }; }
     getProviderIdentity() { return "synthetic-codex"; } getProcessId() { return undefined; }
@@ -47,7 +42,6 @@ const unquotedSends = (prompt: { mock: { calls: unknown[][] } }) =>
   JSON.stringify(prompt.mock.calls).match(/(?<!> )ORIGINAL DISPOSABLE SCHEDULE/g)?.length ?? 0;
 function setup(mode: "live" | "isolated" = "isolated", agentId = "codex", platform = "discord") {
   transport.prompt.mockReset();
-  transport.load.mockReset();
   transport.delete.mockResolvedValue(undefined);
   transport.dispose.mockResolvedValue(undefined);
   const dir = mkdtempSync(path.join(tmpdir(), "seam-252-"));
@@ -106,104 +100,6 @@ function retireFixtureBoot(store: SessionStore, id: string): void {
   db.prepare("UPDATE turn_attempt_owners SET process_json=? WHERE id=?")
     .run(JSON.stringify({ ...JSON.parse(row.process_json), start: "0" }), id);
 }
-
-describe("scheduled continuation after a supervisor restart", () => {
-  it.each(["recover", "next tick", "expire"] as const)(
-    "handles a pre-prompt session/load timeout: %s", async check => {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      const start = Date.parse("2026-12-01T12:00:00.000Z");
-      vi.setSystemTime(start);
-      const h = setup("isolated", "agy");
-      const orch = h.make();
-      const first = scheduledOccurrenceKey(h.row.id, new Date(start).toISOString());
-      const next = scheduledOccurrenceKey(h.row.id,
-        new Date(start + (check === "expire" ? 15 : 1) * 60_000).toISOString());
-      const manager = new ScheduledPromptManager({ store: h.store, logger: pino({ level: "silent" }) as any,
-        resolveExecution: row => orch.scheduleExecution(row),
-        reconcileOverlap: (pending, incoming, row) => orch.reconcileScheduledOverlap(pending, incoming, row),
-        onFire: (id, key) => orch.runScheduledPrompt(id, key) });
-      try {
-        const hub = orch["bridgeHub"]!;
-        const mux = hub.get("local")!.mux;
-        Object.assign(mux, { sendCmd: async (action: string) => {
-          expect(action).toBe("listSlots");
-          return { health: [{ slot: 7, alive: false, orphanReason: "supervisor_restarted" }] };
-        }, isBound: () => false });
-        Object.assign(hub, { muxFor: () => mux });
-        Object.assign(h.adapter, { getThreadLiveState: async () => ({ locked: false, archived: false }) });
-        const loadError = () => {
-          const error = Object.assign(new Error("Internal error"), {
-            code: -32603, data: { details: "spawnSync /bin/ps ETIMEDOUT" },
-          });
-          attachErrorClassification(error, classifyAgyError(error));
-          return error;
-        };
-        if (check === "recover") transport.load.mockRejectedValueOnce(loadError());
-        else transport.load.mockImplementation(async () => { throw loadError(); });
-        transport.prompt.mockImplementationOnce(async () => {
-          const attempt = h.store.turnAttempts.get(first.id)!;
-          const acpSessionId = attempt.acpSessionId!;
-          const receipt = { ...newSubmissionEvidence(acpSessionId), phase: "local_write_completed" as const,
-            outcome: "failed" as const, finishedUtc: new Date().toISOString(), failure: { kind: "agent_exit" as const } };
-          expect(h.store.turnAttempts.recordSubmission(attempt, receipt)).toBe(true);
-          expect(h.store.turnAttempts.recordRemoteRecovery(attempt, { version: 1, location: "local", slot: 7,
-            submissionId: receipt.id, acpSessionId, delegatedUtc: new Date().toISOString() })).toBe(true);
-          const exit = new Error("adapter exited");
-          attachErrorClassification(exit, { agentId: "agy", errorKind: "agent_exit", exitCode: 1, signal: null });
-          throw exit;
-        }).mockResolvedValue({ stopReason: "end_turn" });
-        const run = vi.spyOn(orch, "runScheduledPrompt");
-        await orch.runScheduledPrompt(h.row.id, first);
-        await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
-        await run.mock.results[1]!.value;
-        expect(transport.load).toHaveBeenCalledExactlyOnceWith("new-disposable-session");
-        expect(transport.prompt).toHaveBeenCalledOnce();
-        const failure = h.store.turnAttempts.get(first.id)?.resumeLookupFailure;
-        const failedAt = failure ? Date.parse(failure.firstFailedUtc) : start;
-        if (check === "next tick") {
-          vi.setSystemTime(failedAt + 60_000);
-          await manager["fire"](h.row.id, next);
-          expect(h.store.turnAttempts.get(first.id)?.state).toBe("suspended");
-          expect(h.store.turnAttempts.get(next.id)).toBeNull();
-          expect(transport.prompt).toHaveBeenCalledOnce();
-        } else if (check === "recover") {
-          vi.setSystemTime(failedAt + 60_000);
-          await orch.reconcileRemoteRecoveries();
-          await orch["settleTrackedContinuations"]();
-          expect(h.store.turnAttempts.get(first.id)).toMatchObject({ state: "completed", generation: 3,
-            acpSessionId: "new-disposable-session", deliveryDone: true });
-          expect(transport.prompt).toHaveBeenCalledTimes(2);
-          expect(transport.prompt.mock.calls[1]![0]).toMatch(/^continue\n/);
-          expect(transport.prompt.mock.calls[1]![0]).not.toContain(h.row.promptText);
-          expect(transport.load.mock.calls).toEqual([["new-disposable-session"], ["new-disposable-session"]]);
-          expect(transport.fresh).toHaveBeenCalledOnce();
-          await orch.reconcileRemoteRecoveries();
-          await orch["settleTrackedContinuations"]();
-          expect(transport.prompt).toHaveBeenCalledTimes(2);
-        } else {
-          for (let minute = 1; minute < 15; minute++) {
-            vi.setSystemTime(failedAt + minute * 60_000);
-            await orch.reconcileRemoteRecoveries();
-            await orch["settleTrackedContinuations"]();
-          }
-          expect(transport.load).toHaveBeenCalledTimes(15);
-          vi.setSystemTime(failedAt + 15 * 60_000);
-          await orch.reconcileRemoteRecoveries();
-          await orch["settleTrackedContinuations"]();
-          await manager["fire"](h.row.id, next);
-          expect(transport.load).toHaveBeenCalledTimes(15);
-          expect(h.store.turnAttempts.get(first.id)?.state).toBe("cancelled");
-          expect(h.store.turnAttempts.get(next.id)?.state).toBe("completed");
-          expect(transport.prompt).toHaveBeenCalledTimes(2);
-          expect(transport.prompt.mock.calls[1]![0]).not.toMatch(/^continue\n/);
-        }
-      } finally {
-        manager.stop();
-        await orch["settleTrackedContinuations"]();
-        vi.useRealTimers();
-      }
-    });
-});
 
 describe("#252 actual isolated scheduler + injectTurn, synthetic transport", () => {
   it.each([

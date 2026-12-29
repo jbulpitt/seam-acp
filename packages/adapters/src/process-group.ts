@@ -5,6 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 
 export const PROCESS_GROUP_KILL_GRACE_MS = 2_000;
 export const PROCESS_GROUP_REAP_MS = 2_000;
+const PS_SCAN_RETRY_BUDGET_MS = 10_000;
+const PS_SCAN_RETRY_PAUSE_MS = 100;
 
 export interface ProcessIdentity {
   pid: number;
@@ -150,26 +152,41 @@ export async function terminateProcessGroup(
   const direct = "started" in child ? undefined : child;
   const pid = child.pid;
   if (pid === undefined) return true;
-  const alive = (): boolean => {
-    if (owned) {
-      try { return ownedProcessGroupAlive(owned); }
+  const psOwner = process.platform === "linux" ? undefined : owned;
+  let retryTimeMs = 0;
+  let firstTimeout: unknown;
+  const inspect = async (identity: ProcessIdentity): Promise<boolean> => {
+    for (;;) {
+      const started = performance.now();
+      try { return ownedProcessGroupAlive(identity); }
       catch (error) {
         if (!psTimedOut(error)) throw error;
-        // A timed-out scan proves neither absence nor ownership.
-        return ownedProcessGroupAlive(owned);
+        firstTimeout ??= error;
+        const remaining = PS_SCAN_RETRY_BUDGET_MS - retryTimeMs - (performance.now() - started);
+        if (remaining <= 0) throw firstTimeout;
+        await delay(Math.min(remaining, PS_SCAN_RETRY_PAUSE_MS));
+        retryTimeMs += performance.now() - started;
+        if (retryTimeMs >= PS_SCAN_RETRY_BUDGET_MS) throw firstTimeout;
       }
     }
+  };
+  const alive = (): boolean => {
+    if (owned) return ownedProcessGroupAlive(owned);
     try { process.kill(-pid, 0); return true; }
     catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
   };
+  // Pause the signal grace clock during failed scans and their retry delays.
+  const graceClock = () => psOwner ? performance.now() - retryTimeMs : Date.now();
+  const exited = () => !direct || direct.exitCode !== null || direct.signalCode !== null;
+  const stopped = () => !alive() && exited();
+  const inspectedStop = async (identity: ProcessIdentity) => !(await inspect(identity)) && exited();
   const wait = async (ms: number): Promise<boolean> => {
-    const until = Date.now() + ms;
-    const stopped = () => !alive() && (!direct || direct.exitCode !== null || direct.signalCode !== null);
-    while (!stopped() && Date.now() < until) await delay(20);
-    return stopped();
+    const until = graceClock() + ms;
+    while (!(psOwner ? await inspectedStop(psOwner) : stopped()) && graceClock() < until) await delay(20);
+    return psOwner ? await inspectedStop(psOwner) : stopped();
   };
   for (const [signal, ms] of [["SIGTERM", graceMs], ["SIGKILL", PROCESS_GROUP_REAP_MS]] as const) {
-    if (!owned || alive()) {
+    if (!owned || (psOwner ? await inspect(psOwner) : alive())) {
       try { process.kill(-pid, signal); } catch { /* Verify absence even if signalling failed. */ }
     }
     if (await wait(ms)) {

@@ -131,7 +131,6 @@ export interface InjectTurnOptions {
     startupRecovery?: RemoteSlotStartupRecovery;
     /** Attribute only runtime/session acquisition to this dispatch's phase. */
     acquire?<T>(operation: () => Promise<T>): Promise<T>;
-    onResumeLoadFailure?(error: unknown): void;
     onRuntime?(pid: number | undefined, providerIdentity?: string): void;
     /** Observational only: a telemetry failure must not fail a successful turn. */
     onStdoutFallback?(code: string): void;

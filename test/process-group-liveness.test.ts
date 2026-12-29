@@ -9,10 +9,12 @@ import { makeAgyProfile } from "../packages/adapters/src/profiles/agy.js";
 import type { AgyLaunchRuntime } from "../packages/adapters/src/agy-native-runtime.js";
 import { AgentRuntime } from "../packages/core/src/agents/agent-runtime.js";
 import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgyTurnLifecycle } from "../packages/adapters/src/agy-lifecycle.js";
 import {
   killProcessDescendants,
+  PROCESS_GROUP_REAP_MS,
   observeOwnedProcessGroups,
   ownedProcessGroupAlive,
   registerOwnedProcessGroup,
@@ -26,6 +28,20 @@ vi.mock("node:child_process", async importOriginal => ({
   ...await importOriginal<typeof import("node:child_process")>(), execFileSync: ps,
 }));
 
+vi.mock("node:timers/promises", async importOriginal => {
+  const timers = await importOriginal<typeof import("node:timers/promises")>();
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) };
+});
+
+function inspectionClock() {
+  let elapsed = 0;
+  const advance = (ms: number) => { elapsed += ms; };
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  vi.mocked(delay).mockImplementation(async ms => { advance(ms ?? 1); });
+  return { elapsed: () => elapsed, advance };
+}
+
+const timedOutScan = () => Object.assign(new Error("spawnSync /bin/ps ETIMEDOUT"), { code: "ETIMEDOUT" });
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 const identity = { pid: 197000901, pgid: 197000901, started: "Tue Oct 13 14:01:05 2026" };
 let state: string;
@@ -52,6 +68,7 @@ afterEach(() => {
   observeOwnedProcessGroups(() => {});
   vi.restoreAllMocks();
   ps.mockReset();
+  vi.mocked(delay).mockReset();
 });
 
 describe("Darwin owned process-group liveness", () => {
@@ -110,7 +127,7 @@ describe("Darwin owned process-group liveness", () => {
   it("rechecks ownership before sending any signal if the leader scan times out", async () => {
     members = `${identity.pgid} S\n`;
     const scan = ps.getMockImplementation()!;
-    const timeout = Object.assign(new Error("spawnSync /bin/ps ETIMEDOUT"), { code: "ETIMEDOUT" });
+    const timeout = timedOutScan();
     ps.mockImplementationOnce(() => { throw timeout; }).mockImplementation((executable, args) => {
       started = "Tue Oct 13 14:02:05 2026";
       return scan(executable, args);
@@ -119,13 +136,99 @@ describe("Darwin owned process-group liveness", () => {
     expect(process.kill).not.toHaveBeenCalled();
   });
 
-  it("does not hide a failed process-table read", () => {
+  it("rescans after several timeouts before signalling the confirmed group", async () => {
+    const clock = inspectionClock();
+    const scan = ps.getMockImplementation()!;
+    state = "S";
+    members = `${identity.pgid} S\n`;
+    let timeouts = 0;
+    ps.mockImplementation((executable, args) => {
+      if (args[0] === "-ax" && timeouts < 3) {
+        expect(process.kill).not.toHaveBeenCalled();
+        timeouts++;
+        clock.advance(1_000);
+        throw timedOutScan();
+      }
+      return scan(executable, args);
+    });
+    vi.mocked(process.kill).mockImplementation(() => {
+      state = "Z";
+      members = `${identity.pgid} Z\n`;
+      return true;
+    });
+    await expect(terminateProcessGroup(identity)).resolves.toBe(true);
+    expect(timeouts).toBe(3);
+    expect(clock.elapsed()).toBeGreaterThan(3_000);
+    expect(process.kill).toHaveBeenCalledExactlyOnceWith(-identity.pgid, "SIGTERM");
+  });
+
+  it.each(["first scan", "after SIGTERM"] as const)(
+    "throws the original timeout at the per-call limit: %s", async stage => {
+      const clock = inspectionClock();
+      const original = timedOutScan();
+      const scan = ps.getMockImplementation()!;
+      state = "S";
+      members = `${identity.pgid} S\n`;
+      vi.mocked(process.kill).mockReturnValue(true);
+      ps.mockImplementation((executable, args) => {
+        if (args[0] !== "-ax") return scan(executable, args);
+        // Confirm ownership once, after spending half the same call's budget.
+        if (stage === "after SIGTERM" && clock.elapsed() >= 5_000 && vi.mocked(process.kill).mock.calls.length === 0) {
+          return scan(executable, args);
+        }
+        const error = clock.elapsed() === 0 ? original : timedOutScan();
+        clock.advance(1_000);
+        throw error;
+      });
+      await expect(terminateProcessGroup(identity)).rejects.toBe(original);
+      expect(clock.elapsed()).toBeGreaterThanOrEqual(10_000);
+      expect(clock.elapsed()).toBeLessThan(11_000);
+      expect(vi.mocked(process.kill).mock.calls).toEqual(stage === "after SIGTERM" ? [[-identity.pgid, "SIGTERM"]] : []);
+    });
+  it("keeps both signal grace periods after timed-out scans", async () => {
+    const clock = inspectionClock();
+    const graceMs = 100;
+    const scan = ps.getMockImplementation()!;
+    state = "S";
+    members = `${identity.pgid} S\n`;
+    const signalTimes: number[] = [];
+    const firstGoodScans: number[] = [];
+    let timeouts = 0;
+    vi.mocked(process.kill).mockImplementation(() => {
+      signalTimes.push(clock.elapsed());
+      timeouts = 2;
+      return true;
+    });
+    ps.mockImplementation((executable, args) => {
+      if (args[0] !== "-ax" || signalTimes.length === 0) return scan(executable, args);
+      if (timeouts > 0) {
+        timeouts--;
+        clock.advance(1_000);
+        throw timedOutScan();
+      }
+      const phase = signalTimes.length - 1;
+      firstGoodScans[phase] ??= clock.elapsed();
+      if (phase === 1 && clock.elapsed() - firstGoodScans[phase]! >= PROCESS_GROUP_REAP_MS - 20) {
+        state = "Z";
+        members = `${identity.pgid} Z\n`;
+      }
+      return scan(executable, args);
+    });
+    await expect(terminateProcessGroup(identity, graceMs)).resolves.toBe(true);
+    expect(vi.mocked(process.kill).mock.calls).toEqual([[-identity.pgid, "SIGTERM"], [-identity.pgid, "SIGKILL"]]);
+    expect(signalTimes[1]! - firstGoodScans[0]!).toBeGreaterThanOrEqual(graceMs);
+    expect(clock.elapsed() - firstGoodScans[1]!).toBeGreaterThanOrEqual(PROCESS_GROUP_REAP_MS - 20);
+  });
+
+  it("does not retry or hide a non-timeout process-table error", async () => {
     const failure = new Error("ps failed");
     ps.mockImplementation((_executable: string, args: string[]) => {
       if (args[0] === "-ax") throw failure;
       return "";
     });
-    expect(() => ownedProcessGroupAlive(identity)).toThrow(failure);
+    await expect(terminateProcessGroup(identity)).rejects.toBe(failure);
+    expect(delay).not.toHaveBeenCalled();
+    expect(process.kill).not.toHaveBeenCalled();
   });
 
   it("loads a saved AGY session when the exited catalog probe's first process scan times out", async () => {
@@ -135,7 +238,7 @@ describe("Darwin owned process-group liveness", () => {
     ps.mockImplementation((executable: string, args: string[]) => {
       if (args[0] === "-ax" && slow) {
         slow = false;
-        throw Object.assign(new Error("spawnSync /bin/ps ETIMEDOUT"), { code: "ETIMEDOUT" });
+        throw timedOutScan();
       }
       return scan(executable, args);
     });

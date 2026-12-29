@@ -79,7 +79,7 @@ import type {
   MessageAttachment,
   SessionRecord,
 } from "../chat-adapter.js";
-import { AgentRuntime, SessionLoadTimeoutError, slashCommandName, type AgentEventHandler, type BetweenTurnsOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
+import { AgentRuntime, slashCommandName, type AgentEventHandler, type BetweenTurnsOutput, type PromptOutcome } from "../../agents/agent-runtime.js";
 import {
   isRemoteRecoverySnapshot,
   CODEX_MAX_PROMPT_CHARS,
@@ -860,7 +860,6 @@ const ORCH_INLINE_FENCE_MAX = 1900;
 /** How long a reply waits in place for an attached file's host, and how long the file waits in all. */
 const ATTACH_INLINE_WAIT_MS = 30_000;
 const ATTACH_WAIT_MS = 15 * 60_000;
-const RESUME_LOOKUP_WINDOW_MS = 15 * 60_000;
 
 /** Resolved leaf access; group/command retain the full slash path. */
 export type SlashGateOptions = {
@@ -2313,7 +2312,7 @@ export class Orchestrator {
     if (attempt.remoteRecovery) return true;
     if (this.signInsAwaitingHost?.has(attempt.id)) return false;
     const lookup = attempt.resumeLookupFailure;
-    if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < RESUME_LOOKUP_WINDOW_MS;
+    if (lookup?.waiting) return Date.now() - Date.parse(lookup.firstFailedUtc) < 15 * 60_000;
     return !reason || reason.startsWith(REAUTH_COMPLETED_PREFIX);
   }
 
@@ -6403,10 +6402,7 @@ export class Orchestrator {
             model: selection.raw.model,
             ...(selection.raw.effort ? { effort: selection.raw.effort } : {}),
             ...((opts.strictModel || opts.lifecycle) ? { strictModel: true } : {}),
-          })).catch(error => {
-            opts.lifecycle?.onResumeLoadFailure?.(error);
-            throw error;
-          });
+          }));
           sessionId = opts.resumeSessionId;
         } else {
           const info = await acquire(() => rt!.newSession({
@@ -13678,7 +13674,6 @@ export class Orchestrator {
       || this.scheduledActivity?.snapshot().some(work => work.occurrenceId === attempt.id)) return false;
     if (attempt.stalledReason?.startsWith(REAUTH_COMPLETED_PREFIX) || isAwaitingReauth(attempt.stalledReason)
       || isBridgeWaitTimeout(attempt.stalledReason)) return false;
-    if (attempt.resumeLookupFailure?.waiting && this.attemptFinishesUnaided(attempt)) return false;
     const submission = attempt.submissions?.at(-1);
     if (row.sessionMode === "isolated" && pending.row.sessionMode === "isolated"
       && !attempt.remoteRecovery && !attempt.runtimeOwner
@@ -13797,15 +13792,11 @@ export class Orchestrator {
           // now, so presence says nothing — the CLASS decides. A shutdown or a
           // superseded occurrence is somebody else's work and must stay
           // suspended without a quarantine record.
-          if (err.suspension === "defect" || err.suspension === "retryable") {
-            if (err.suspension === "retryable" && !this.store.turnAttempts.isCurrent(attempt)) return;
+          if (err.suspension === "defect") {
             this.store.turnAttempts.markStalled(attempt.id, err.reason);
             this.patchScheduledStatus(row.id, `retained: ${err.reason}`);
             const parked = this.store.turnAttempts.get(attempt.id);
-            if (parked) {
-              if (err.suspension === "retryable") this.recordAutomaticResumeFailure(parked, err.reason);
-              await this.notifyParkedTurn(parked);
-            }
+            if (parked) await this.notifyParkedTurn(parked);
           } else {
             this.store.turnAttempts.suspend(attempt.id, attempt.ownerBoot, attempt.generation);
             this.logger.debug({ id: attempt.id, suspension: err.suspension, reason: err.reason },
@@ -13993,15 +13984,15 @@ export class Orchestrator {
       const failure = owned?.attempt.resumeLookupFailure;
       if (!owned?.operatorResume && failure?.waiting
         && (this.config.SEAM_TURN_RESUME_ENABLED !== true
-          || Date.now() >= Date.parse(failure.firstFailedUtc) + RESUME_LOOKUP_WINDOW_MS)) {
+          || Date.now() >= Date.parse(failure.firstFailedUtc) + 15 * 60_000)) {
         this.store.turnAttempts.markStalled(owned!.attempt.id, failure.cause);
         return true;
       }
       return false;
     };
     // 1. Can we post to the output target? run / skip-locked / drop-deleted.
-    if (lookupExpired()) return;
     if (typeof this.adapter.getThreadLiveState === "function") {
+      if (lookupExpired()) return;
       let state: { locked: boolean; archived: boolean } | undefined;
       try {
         state = await this.adapter.getThreadLiveState(target);
@@ -14023,8 +14014,7 @@ export class Orchestrator {
         return;
       }
       if (lookupExpired()) return;
-      // A resumed isolated turn still has to load its recorded session.
-      if (owned?.attempt.resumeLookupFailure?.waiting && (row.sessionMode === "live" || !owned.attempt.promptStarted)) {
+      if (owned?.attempt.resumeLookupFailure?.waiting) {
         this.store.turnAttempts.resolveResumeLookupFailure(owned.attempt);
         this.resumeLookupRetries?.delete(owned.attempt.id);
       }
@@ -14265,7 +14255,6 @@ export class Orchestrator {
     owned?: {
       occurrence: PreparedScheduledOccurrence;
       attempt: TurnAttempt;
-      operatorResume?: boolean;
       /** Pre-claim row. `claim` clears the stall reason before the story is built. */
       stopped?: RecoveryAttemptSource;
     };
@@ -14325,30 +14314,11 @@ export class Orchestrator {
                 "remote recovery handback lost schedule ownership after a pre-write failure");
             }
           },
-          onResumeLoadFailure: error => {
-            if (owned.operatorResume || this.config.SEAM_TURN_RESUME_ENABLED !== true) return;
-            const classification = bootErrorClassification(error);
-            const kind = classification?.errorKind;
-            if (error instanceof SessionLoadTimeoutError || kind === "timeout" || kind === "connection_closed"
-              || kind === "overloaded" || kind === "server_error") {
-              const cause = classification?.details ?? (error instanceof Error ? error.message : String(error));
-              throw DispatchSuspendedError.retryable(attempt!.id, `session/load failed temporarily: ${cause}`, error);
-            }
-          },
           onRuntime: (pid: number | undefined, providerIdentity?: string) => this.store.turnAttempts.bindRuntime(attempt!, pid, providerIdentity),
           beforePrompt: () => {
             if (this.restartCutoff) {
               throw DispatchSuspendedError.shutdown(attempt!.id,
                 "restart cutoff reached before prompt submission");
-            }
-            const failure = attempt!.resumeLookupFailure;
-            if (failure?.waiting) {
-              assertCurrent!();
-              if (Date.now() >= Date.parse(failure.firstFailedUtc) + RESUME_LOOKUP_WINDOW_MS) {
-                throw DispatchSuspendedError.defect(attempt!.id, failure.cause);
-              }
-              this.store.turnAttempts.resolveResumeLookupFailure(attempt!);
-              this.resumeLookupRetries?.delete(attempt!.id);
             }
             const original = this.store.turnAttempts.startPrompt(attempt!); submitted = true;
             this.scheduledActivity?.phase(attempt!.id, "provider");
@@ -16282,11 +16252,11 @@ export class Orchestrator {
 
   private indexResumeLookupFailure(attempt: TurnAttempt): void {
     const failure = attempt.resumeLookupFailure;
-    if (!failure?.waiting || Date.now() - Date.parse(failure.firstFailedUtc) >= RESUME_LOOKUP_WINDOW_MS) return;
+    if (!failure?.waiting || Date.now() - Date.parse(failure.firstFailedUtc) >= 15 * 60_000) return;
     const retries = this.resumeLookupRetries ??= new Map();
     if (retries.get(attempt.id)?.generation !== attempt.generation) {
       const next = { generation: attempt.generation, nextCheck: Date.now() + 60_000,
-        expiresAt: Date.parse(failure.firstFailedUtc) + RESUME_LOOKUP_WINDOW_MS };
+        expiresAt: Date.parse(failure.firstFailedUtc) + 15 * 60_000 };
       retries.set(attempt.id, Object.assign(retries.get(attempt.id) ?? next, next));
     }
   }
@@ -16298,11 +16268,7 @@ export class Orchestrator {
   }
 
   private recordAutomaticResumeLookupFailure(attempt: TurnAttempt, err: unknown): void {
-    this.recordAutomaticResumeFailure(attempt, this.resumeLookupFailure(err));
-  }
-
-  private recordAutomaticResumeFailure(attempt: TurnAttempt, cause: string): void {
-    const failure = this.store.turnAttempts.recordResumeLookupFailure(attempt, cause);
+    const failure = this.store.turnAttempts.recordResumeLookupFailure(attempt, this.resumeLookupFailure(err));
     if (failure) this.indexResumeLookupFailure({ ...attempt, resumeLookupFailure: failure });
   }
 
@@ -16310,7 +16276,7 @@ export class Orchestrator {
     return this.checkResumePreconditions(target, err => this.recordAutomaticResumeLookupFailure(attempt, err));
   }
 
-  /** No pending retries means no SQL or platform calls on this tick. */
+  /** No lookup work means no SQL or platform calls on the reconciliation tick. */
   private retryResumeLookups(): void {
     if (this.restartCutoff || this.config.SEAM_TURN_RESUME_ENABLED !== true || !this.resumeLookupRetries?.size) return;
     for (const [id, retry] of this.resumeLookupRetries) {

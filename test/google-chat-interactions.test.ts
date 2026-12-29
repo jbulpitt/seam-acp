@@ -46,8 +46,8 @@ describe("Google Chat clicks through the adapter and Pub/Sub", () => {
     ...[{ targetChannel: "OTHER" }, { cwd: "folder" }, { model: "gpt-6.1-sol" }].map(extra => ({
       who: `another allowed user with ${Object.keys(extra)[0]}`, user: "users/2", button: 0, extra, status: "open", refusal: "requires a config admin" })),
     // A schedule an admin already pointed at another Space.
-    ...[["enable", "s1"], ["update", " s1 "], ["bogus", "s1"]].map(([action, id]) => ({ who: `another allowed user, ${action} of a schedule that posts elsewhere`,
-      user: "users/2", button: 0, elsewhere: true, change: { schedule: { action, id, promptText: "Changed" } }, status: "open", refusal: "requires a config admin" })),
+    ...[["enable", "s1"], ["update", " s1 "], ["bogus", "s1"], ["enable", "s1", null]].map(([action, id, targetChannel]) => ({ who: `another allowed user, ${action} (${targetChannel}) of a schedule that posts elsewhere`,
+      user: "users/2", button: 0, elsewhere: true, change: { schedule: { action, id, promptText: "Changed", targetChannel } }, status: "open", refusal: "requires a config admin" })),
     { who: "another allowed user disabling a schedule that posts elsewhere", user: "users/2", button: 0, elsewhere: true, change: { schedule: { action: "disable", id: "s1" } }, status: "applied" },
     { who: "another allowed user on a settings card", user: "users/2", button: 0, change: { session: { role: "proof" } }, status: "open", refusal: "requires a config admin" },
     { who: "someone who isn't allowed", user: "users/3", button: 0, status: "open" },

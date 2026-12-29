@@ -172,7 +172,10 @@ function probeOrdinaryAgyVersion(executable: string, cwd: string, env: NodeJS.Pr
     killSignal: "SIGKILL",
     maxBuffer: VERSION_OUTPUT_LIMIT,
   });
-  if (result.error || result.status !== 0 || result.signal) {
+  // The version is only a label. A busy host can outlast this bound, so a slow
+  // answer isn't a refusal; a binary that really hangs fails its own launch.
+  const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+  if (!timedOut && (result.error || result.status !== 0 || result.signal)) {
     const details = [
       result.error && `code=${(result.error as NodeJS.ErrnoException).code ?? result.error.name}`,
       result.status !== null && `exit=${result.status}`,
@@ -184,7 +187,7 @@ function probeOrdinaryAgyVersion(executable: string, cwd: string, env: NodeJS.Pr
       { cause: result.error },
     );
   }
-  const observed = result.stdout.trim().split(/\r?\n/, 1)[0]?.slice(0, 256) ?? "";
+  const observed = (result.stdout ?? "").trim().split(/\r?\n/, 1)[0]?.slice(0, 256) ?? "";
   return observed || "unpinned";
 }
 

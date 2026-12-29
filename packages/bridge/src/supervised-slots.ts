@@ -577,7 +577,6 @@ export class SupervisedSlots {
 
   private waitForControl(slot: number, requestId: string): Promise<unknown> {
     if (this.killing.has(slot)) throw new Error("adapter child is stopping");
-    if (this.bindings.get(slot)?.dead) throw new Error("adapter child has exited");
     const response = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.controlWaiters.delete(requestId);

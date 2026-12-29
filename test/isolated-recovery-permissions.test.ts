@@ -172,9 +172,14 @@ describe("isolated restart adoption services the surviving permission", () => {
     try {
       await vi.waitFor(() => expect(held).toHaveBeenCalled(), { timeout: 10_000 });
       const replay = await h.client.replayOutput({ slot, afterSeq: 0 });
-      const throughSeq = replay.frames.at(-1)!.seq;
-      await h.slots.ack(slot, throughSeq);
-      expect((await h.client.replayOutput({ slot, afterSeq: throughSeq })).frames).toEqual([]);
+      let throughSeq = replay.frames.at(-1)!.seq;
+      // The child may still be writing, so acknowledge until nothing is left.
+      await vi.waitFor(async () => {
+        await h.slots.ack(slot, throughSeq);
+        const { frames } = await h.client.replayOutput({ slot, afterSeq: throughSeq });
+        throughSeq = frames.at(-1)?.seq ?? throughSeq;
+        expect(frames).toEqual([]);
+      });
       expect(await h.slots.permissionControl(slot, "permission_status", permission)).toMatchObject({ state: "pending" });
       first.suspendForRestart();
       (first as any).remoteAdoptionFinishers.get(attempt.id)?.();

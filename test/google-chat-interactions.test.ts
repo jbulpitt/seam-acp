@@ -45,9 +45,13 @@ describe("Google Chat clicks through the adapter and Pub/Sub", () => {
     { who: "another allowed user in a locked Space", user: "users/2", button: 0, locked: true, status: "open", refusal: "locked" },
     ...[{ targetChannel: "OTHER" }, { cwd: "folder" }, { model: "gpt-6.1-sol" }].map(extra => ({
       who: `another allowed user with ${Object.keys(extra)[0]}`, user: "users/2", button: 0, extra, status: "open", refusal: "requires a config admin" })),
+    // A schedule an admin already pointed at another Space.
+    ...[["enable", "s1"], ["update", " s1 "], ["bogus", "s1"]].map(([action, id]) => ({ who: `another allowed user, ${action} of a schedule that posts elsewhere`,
+      user: "users/2", button: 0, elsewhere: true, change: { schedule: { action, id, promptText: "Changed" } }, status: "open", refusal: "requires a config admin" })),
+    { who: "another allowed user disabling a schedule that posts elsewhere", user: "users/2", button: 0, elsewhere: true, change: { schedule: { action: "disable", id: "s1" } }, status: "applied" },
     { who: "another allowed user on a settings card", user: "users/2", button: 0, change: { session: { role: "proof" } }, status: "open", refusal: "requires a config admin" },
     { who: "someone who isn't allowed", user: "users/3", button: 0, status: "open" },
-  ])("schedule card tapped by $who: $status", async ({ user, button, status, locked, refusal, extra, change, by = "1" }: any) => {
+  ])("schedule card tapped by $who: $status", async ({ user, button, status, locked, refusal, extra, change, elsewhere, by = "1" }: any) => {
     const fixture = await namingFixture({ admins: new Set(["admin"]), locked });
     const orch = fixture.orchestrator as any;
     cleanups.push(() => { orch.actionCards.detach(); void fixture.close(); });
@@ -64,6 +68,11 @@ describe("Google Chat clicks through the adapter and Pub/Sub", () => {
     chat.onComponent!(evt => fixture.component(evt), "update");
     for (const name of ["isAllowedUser", "sendElicitationCard", "editElicitationCard"] as const) orch.adapter[name] = (chat as any)[name].bind(chat);
 
+    const now = new Date().toISOString();
+    const before = { id: "s1", platform: "google-chat", channelRef: "SPACE", parentRef: null, name: "Old", promptText: "Old", cron: "0 6 * * *",
+      timezone: "UTC", model: null, cwd: null, targetChannel: "OTHER", outputType: "card", sessionMode: "isolated", catchupSeconds: 7200, enabled: change?.schedule?.action === "disable",
+      legacyAttachmentCount: 0, createdBy: "1", createdUtc: now, updatedUtc: now, lastRunUtc: null, lastStatus: null, nextRunUtc: null, pinnedSessionId: null };
+    if (elsewhere) fixture.store.upsertScheduled(before as never);
     if (extra?.cwd) extra = { cwd: fixture.directory };
     expect(await orch.proposeConfig(record, change ?? { schedule: { action: "create", name: "Daily", promptText: "Say hello", cron: "0 6 * * *", ...extra } }))
       .toMatchObject({ ok: true });
@@ -76,7 +85,8 @@ describe("Google Chat clicks through the adapter and Pub/Sub", () => {
 
     expect(fixture.store.actionCards.proposals()[0]!.status).toBe(status);
     const saved = fixture.store.listAllScheduled();
-    if (status === "applied") expect(saved).toMatchObject([{ platform: "google-chat", channelRef: "SPACE", name: "Daily", createdBy: by }]);
+    if (elsewhere) expect(saved).toMatchObject([{ promptText: "Old", enabled: false }]);
+    else if (status === "applied") expect(saved).toMatchObject([{ platform: "google-chat", channelRef: "SPACE", name: "Daily", createdBy: by }]);
     else expect(saved).toEqual([]);
     if (refusal) expect(JSON.stringify(request.mock.calls)).toContain(refusal);
   });

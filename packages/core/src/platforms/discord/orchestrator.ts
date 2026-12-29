@@ -2024,8 +2024,9 @@ export class Orchestrator {
     const [namespace, , id] = evt.customId.split(":");
     const change = namespace === "seam-cfg" ? this.store.actionCards.getProposal(id ?? "")?.input.schedule : undefined;
     if (!change) return false;
-    if (change.action !== "create" && change.action !== "update") return true;
-    const existing = change.action === "update" && change.id ? this.store.getScheduled(change.id) : null;
+    if (change.action === "disable" || change.action === "delete") return true;
+    const existing = change.action === "create" ? null : this.store.getScheduled(change.id?.trim() ?? "");
+    if (change.action !== "create" && !existing) return false;
     return (["targetChannel", "cwd", "model"] as const)
       .every(key => ((change[key] === undefined ? existing?.[key] : change[key]) ?? null) === null);
   }

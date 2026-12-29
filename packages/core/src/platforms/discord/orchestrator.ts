@@ -16821,18 +16821,23 @@ export class Orchestrator {
     const unsent = heard ? handoff!.text!.slice(coveredThrough(handoff!.text!, recordedChunks)) : "";
     // Fences and files already sent after the last recorded part.
     const alreadyPosted = (handoff?.fences ?? []).filter(f => f.after >= adoptedChunks.length).map(f => f.key);
-    if (!heard) {
-      // A crash may replay the attachment at the last recorded boundary.
+    const attachPrefix = `\`\`\`${ATTACH_FENCE_LANG}\n`;
+    const receipt = recordedStream?.stream;
+    const pendingFile = recordedChunks.some((part, i) => {
+      const index = (handoff?.from ?? 0) + i;
+      return part.startsWith(attachPrefix) && index >= (receipt?.delivered ?? 0)
+        && !receipt?.acknowledged?.includes(index);
+    });
+    // A crash during upload can leave the next fence partly read.
+    const openingHeld = !heard && (pendingFile || (adoptedChunks.length === 0 && attempt.submissions?.some(entry =>
+      entry.id === binding.submissionId && entry.observedUpdateTypes.includes("agent_message_chunk"))));
+    if (!heard && !openingHeld) {
       const last = recordedChunks.at(-1);
-      if (last?.startsWith(`\`\`\`${ATTACH_FENCE_LANG}\n`)) {
+      if (last?.startsWith(attachPrefix)) {
         const [part] = this.capturedAgentTextParts(last);
         if (part && "fence" in part) alreadyPosted.push(fenceKey(part.fence));
       }
     }
-    // The previous controller read text but recorded none of it, so only the
-    // bridge's result still has the opening. Hold new text and post the whole reply from there.
-    const openingHeld = !heard && adoptedChunks.length === 0 && attempt.submissions?.some(entry =>
-      entry.id === binding.submissionId && entry.observedUpdateTypes.includes("agent_message_chunk"));
     let heldText = "";
     const withHeldText = (text: string): string => text.includes(heldText.trim()) ? text
       : heldText.includes(text.trim()) ? heldText : `${heldText}\n\n${text}`;
@@ -17044,7 +17049,7 @@ export class Orchestrator {
         // Read before the restart and never posted. Late is better than lost.
         const gap = openingHeld || start <= covered ? "" : reply.slice(covered, start);
         const through = start < 0 ? covered : Math.max(covered, start + adoptedText.length);
-        const unseen = openingHeld ? withHeldText(result.text) : reply.slice(through);
+        const unseen = openingHeld && recordedChunks.length === 0 ? withHeldText(result.text) : reply.slice(through);
         catchingUp = start < 0;
         if (gap.trim()) {
           this.logger.warn({ thread: target.id, turn: attempt.id, chars: gap.length },

@@ -1705,6 +1705,27 @@ describe("#1326 a streamed reply across a controller restart", () => {
     expect(["example.test", "after"].map(t.count)).toEqual([1, 1]);
   });
 
+  it("restores the whole attachment when a crash resumes inside its path", async () => {
+    const t = await streaming();
+    await t.post("intro\n\n");
+    vi.spyOn(t.h.store.turnAttempts, "acknowledgeStreamDelivery").mockImplementationOnce(() => {});
+    await t.h.emit(attach("first.pdf"));
+    t.h.adapter.findMessageByNonce.mockResolvedValueOnce({
+      status: "found", message: { channel: { platform: "discord", id: "worker" }, id: "accepted-file" },
+    });
+    const second = attach("report-second.pdf");
+    const boundary = second.indexOf("-second.pdf");
+    await t.h.emit(second.slice(0, boundary));
+    await t.crash();
+    await t.live({ kind: "agent-text", text: second.slice(boundary) + attach("third.pdf") });
+    await t.live(toolStart);
+    expect(t.files).toEqual(["first.pdf"]);
+    expect(t.visible.join("")).not.toContain("-second.pdf");
+    await t.finish(`intro\n\n${attach("first.pdf")}${second}${attach("third.pdf")}`);
+    expect(t.files).toEqual(["first.pdf", "report-second.pdf", "third.pdf"]);
+    expect(t.visible.join("")).not.toContain("-second.pdf");
+  });
+
   it("does not send a replayed file again when the text is posted from the result", async () => {
     const t = await streaming();
     await t.post("intro\n\n");

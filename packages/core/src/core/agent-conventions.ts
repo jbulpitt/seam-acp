@@ -102,6 +102,7 @@ export interface HarnessOpts {
   /** Bridge-backed host tools are present for this channel. */
   hostTools?: boolean;
   seamFences?: boolean;
+  platform?: string;
   /** Instructions from this output path's active fence contributions. */
   fenceInstructions?: readonly string[];
   pluginToolInstructions?: readonly string[];
@@ -149,8 +150,9 @@ export function harnessPreamble(
     "• When referring to an earlier card or message, use its returned jump link instead of saying 'above'.",
   ];
   if (opts?.seamFences) {
+    const photos = opts.platform === "google-chat" ? " Use the same fence for photos in Google Chat. Seam shows them inline where supported." : "";
     lines.push(
-      `• To send a file from the workspace to the user, output a fenced code block whose info tag is \`${ATTACH_FENCE_LANG}\` and whose only content is the file path (project-relative or absolute). The bridge uploads that file and removes the block from your message — do not otherwise describe this mechanism.`
+      `• To send a file from the workspace to the user, output a fenced code block whose info tag is \`${ATTACH_FENCE_LANG}\` and whose only content is the file path (project-relative or absolute). The bridge uploads that file and removes the block from your message — do not otherwise describe this mechanism.${photos}`
     );
   }
   lines.push(...(opts?.fenceInstructions ?? []).map(instruction => `• ${instruction}`));

@@ -68,6 +68,10 @@ describe("harnessPreamble — capability gates (#108)", () => {
   it("seamFences advertises seam-attach; omitted does not", () => {
     expect(harnessPreamble()).not.toContain(ATTACH_FENCE_LANG);
     expect(harnessPreamble([], undefined, { seamFences: true })).toContain(ATTACH_FENCE_LANG);
+    expect(harnessPreamble([], undefined, { seamFences: true, platform: "google-chat" }))
+      .toContain("Use the same fence for photos in Google Chat.");
+    expect(harnessPreamble([], undefined, { seamFences: true, platform: "discord" }))
+      .not.toContain("photos in Google Chat");
   });
 
   it("seamMcp + inboxAwareness advertises poll_inbox; seamMcp alone does not", () => {

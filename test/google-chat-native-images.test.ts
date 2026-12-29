@@ -3,6 +3,7 @@ import { pino } from "pino";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { GoogleDriveUploader } from "../packages/core/src/core/files/google-drive-upload.js";
 import { GoogleChatAdapter } from "../packages/core/src/platforms/google-chat/adapter.js";
 import { GoogleChatHistoryReader } from "../packages/core/src/core/messages/google-chat-history.js";
 import { projectDiscordConversation } from "../packages/core/src/core/reconstruction/project.js";
@@ -46,9 +47,9 @@ function fixture(path = ":memory:") {
     isOwnMessage: (m: any) => (store.googleChatSpaces as any).isOwnMessage(m) } as any,
     { request: async (r: any) => ({ data: r.url.includes("/messages?")
       ? { messages: [...history.values()].filter((v, i, a) => a.indexOf(v) === i) } : history.get(r.url.split("/v1/")[1]) }) });
-  const make = (native = true) => {
+  const make = (native = true, driveUploader?: Pick<GoogleDriveUploader, "uploadForSpace">) => {
     const adapter = new GoogleChatAdapter({ api: { request }, subscription: "unused", allowedUserIds: new Set([user]),
-      defaultCwd: "/fixture", logger, writeIntervalMs: 0, historyReader: reader,
+      defaultCwd: "/fixture", logger, writeIntervalMs: 0, historyReader: reader, driveUploader,
       ...(native ? { mediaUser: user, nativeImages: true } : {}) } as any);
     adapter.setCommandDeps({ store, router, mutation: {}, deliveryForChannel: () => ({ channel }) } as any);
     return adapter;
@@ -63,6 +64,105 @@ async function echo(adapter: GoogleChatAdapter, message: any, source: "direct" |
     data: Buffer.from(JSON.stringify({ message })).toString("base64"),
   })[0]!);
 }
+
+describe("Google Chat Drive-backed photos", () => {
+  const link = "https://drive.example/file";
+  const attachment = [{ attachmentDataRef: { resourceName: "uploaded" } }];
+  const rejected = (message: string, status: number) => Object.assign(new Error(message), { response: { status } });
+
+  it.each(["**Result**", undefined])("posts a single photo and its Drive link after sharing the original (caption=%s)", async caption => {
+    const h = fixture();
+    const uploadForSpace = vi.fn(async () => {
+      expect(h.request.mock.calls.some(([, r]) => r.method === "POST")).toBe(false);
+      return link;
+    });
+    const file = { ...image, filename: "result.jpg", mimeType: "application/octet-stream", caption };
+    const adapter = h.make(true, { uploadForSpace });
+    const ref = await adapter.sendFile(channel, file, { nonce: "photo", enforceNonce: true });
+    expect(uploadForSpace).toHaveBeenCalledExactlyOnceWith({ ...file, mimeType: "image/jpeg" }, space, expect.any(Function));
+    expect(h.request.mock.calls.filter(([, r]) => r.url.includes("/attachments:upload"))).toEqual([
+      ["media", expect.objectContaining({ data: expect.any(Buffer) })],
+    ]);
+    const creates = h.request.mock.calls.filter(([, r]) => r.method === "POST" && r.url.endsWith("/messages"));
+    expect(creates).toEqual([["media", expect.objectContaining({ data: {
+      text: `${caption ? "*Result*\n\n" : ""}<${link}|result.jpg>`, markupSyntax: "MARKUP_SYNTAX_CHAT", attachment,
+    } })]]);
+    expect(h.store.googleChatSpaces.isOwnMessage({ name: ref.id })).toBe(true);
+    await expect(h.make(true, { uploadForSpace }).findMessageByNonce(channel, "photo", 0))
+      .resolves.toMatchObject({ status: "found", message: { id: ref.id } });
+    expect(uploadForSpace).toHaveBeenCalledOnce();
+  });
+
+  it.each(["DM", "not joined"])("keeps the Drive link alone in a %s conversation", async target => {
+    const h = fixture(), request = h.request.getMockImplementation()!;
+    const uploadForSpace = vi.fn(async () => link);
+    h.request.mockImplementation(async (scope, r) => {
+      if (r.url.endsWith(space) && target === "DM") return { name: space, spaceType: "DIRECT_MESSAGE" };
+      if (r.url.endsWith("/members/poster")) throw rejected("Member not found", 404);
+      return request(scope, r);
+    });
+    await h.make(true, { uploadForSpace }).sendFile(channel, image);
+    expect(uploadForSpace).toHaveBeenCalledOnce();
+    expect(h.request.mock.calls.filter(([, r]) => r.method === "POST")).toEqual([
+      ["chat", expect.objectContaining({ data: { text: `Result\n\n<${link}|result.png>`, markupSyntax: "MARKUP_SYNTAX_CHAT" } })],
+    ]);
+    if (target === "DM") expect(h.request.mock.calls.some(([scope]) => scope === "memberships")).toBe(false);
+  });
+
+  it("preserves a Drive sharing failure without posting the photo", async () => {
+    const h = fixture();
+    const cause = rejected("Drive sharing denied", 403);
+    const uploadForSpace = vi.fn(async () => { throw cause; });
+    await expect(h.make(true, { uploadForSpace }).sendFile(channel, image)).rejects.toBe(cause);
+    expect(h.request).not.toHaveBeenCalled();
+  });
+
+  it.each(["upload", "create"])("posts the already-shared Drive link after a rejected native %s", async step => {
+    const h = fixture(), request = h.request.getMockImplementation()!;
+    const uploadForSpace = vi.fn(async () => link);
+    const logged = vi.spyOn(h.logger, "error");
+    const cause = rejected(step === "upload" ? "Attachment too large" : "Unsupported attachment", step === "upload" ? 413 : 400);
+    h.request.mockImplementation(async (scope, r) => {
+      if (scope === "media" && r.url.endsWith(step === "upload" ? "/attachments:upload" : "/messages")) throw cause;
+      return request(scope, r);
+    });
+    const ref = await h.make(true, { uploadForSpace }).sendFile(channel, image, { nonce: "fallback", enforceNonce: true });
+    expect(uploadForSpace).toHaveBeenCalledOnce();
+    expect(logged).toHaveBeenCalledWith(expect.objectContaining({ err: cause }), expect.any(String));
+    const creates = h.request.mock.calls.filter(([, r]) => r.method === "POST" && r.url.endsWith("/messages"));
+    const fallback = creates.at(-1);
+    expect(fallback).toEqual(["chat", expect.objectContaining({ data: {
+      text: `Result\n\n<${link}|result.png>`, markupSyntax: "MARKUP_SYNTAX_CHAT",
+    } })]);
+    expect(creates).toHaveLength(step === "create" ? 2 : 1);
+    if (step === "create") expect(creates[0]?.[1].params.messageId).toBe(fallback?.[1].params.messageId);
+    await expect(h.make(true, { uploadForSpace }).findMessageByNonce(channel, "fallback", 0))
+      .resolves.toMatchObject({ status: "found", message: { id: ref.id } });
+  });
+
+  it("recovers an uncertain native create without another Drive upload or a link-only post", async () => {
+    const h = fixture(), request = h.request.getMockImplementation()!;
+    const uploadForSpace = vi.fn(async () => link);
+    let created: { name: string } | undefined;
+    h.request.mockImplementation(async (scope, r) => {
+      if (scope === "media" && r.url.endsWith("/messages")) {
+        if (created) throw rejected("Already exists", 409);
+        created = await request(scope, r);
+        throw rejected("Create response lost", 503);
+      }
+      return request(scope, r);
+    });
+    const ref = await h.make(true, { uploadForSpace }).sendFile(channel, image, { nonce: "uncertain", enforceNonce: true });
+    expect(ref.id).toBe(created?.name);
+    expect(uploadForSpace).toHaveBeenCalledOnce();
+    const creates = h.request.mock.calls.filter(([, r]) => r.method === "POST" && r.url.endsWith("/messages"));
+    expect(creates.map(([scope]) => scope)).toEqual(["media", "media"]);
+    expect(creates[0]?.[1].params).toEqual(creates[1]?.[1].params);
+    expect(h.request).toHaveBeenCalledWith("messages", expect.objectContaining({
+      method: "GET", url: expect.stringContaining(`/messages/${creates[0]?.[1].params.messageId}`),
+    }));
+  });
+});
 
 describe("Google Chat native images", () => {
   it("uploads bytes and filename using user auth, then posts the native attachment with a durable client identity", async () => {

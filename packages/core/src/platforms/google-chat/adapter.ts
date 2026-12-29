@@ -746,8 +746,18 @@ export class GoogleChatAdapter implements ChatAdapter {
     if (this.opts.driveUploader) {
       const link = await this.opts.driveUploader.uploadForSpace(mimeType ? { ...file, mimeType } : file, space,
         () => chatFileReaders(this.opts.api, space));
-      return this.sendText(route.channel, [file.caption, `[${file.filename}](${link})`].filter(Boolean).join("\n\n"),
-        delivery, undefined, route);
+      const text = [file.caption, `[${file.filename}](${link})`].filter(Boolean).join("\n\n");
+      if (mimeType && !file.speech && this.opts.nativeImages && this.opts.mediaUser) {
+        try {
+          if (await this.mediaUserJoined(route.channel, this.opts.mediaUser)) {
+            delivery ??= { nonce: randomUUID(), enforceNonce: true };
+            return await this.postFileAttachment(file, mimeType, route, delivery, "media", text);
+          }
+        } catch (err) {
+          this.opts.logger.error({ err, channel, filename: file.filename }, "Google Chat native image failed; posting the Drive link");
+        }
+      }
+      return this.sendText(route.channel, text, delivery, undefined, route);
     }
     return this.postFileAttachment(file, mimeType ?? file.mimeType, route, delivery, "chat");
   }
@@ -766,13 +776,18 @@ export class GoogleChatAdapter implements ChatAdapter {
   }
 
   private async postFileAttachment(file: ChatMediaFile,
-    mimeType: string, route: DeliveryChannelContext, delivery: DeliveryNonceOptions | undefined, scope: "media" | "chat"): Promise<MessageRef> {
+    mimeType: string, route: DeliveryChannelContext, delivery: DeliveryNonceOptions | undefined, scope: "media" | "chat",
+    driveText?: string): Promise<MessageRef> {
     if (scope === "media" && !this.commandDeps) throw new Error("Google Chat user-authored attachments require durable session storage");
     const { space } = names(route.channel);
     const attachment = await this.writes.enqueue(space, () => uploadChatFile(this.opts.api, space, file, mimeType, scope));
-    const mediaId = scope === "media" ? googleChatClientMessageId(delivery?.nonce ?? randomUUID(), "client-seam-") : undefined;
-    return this.postMessage(route.channel, { text: file.caption ?? (file.speech ? "" : file.filename), attachment: [attachment] },
-      delivery, undefined, mediaId, route);
+    // The Drive link fallback uses the same client ID.
+    const mediaId = scope === "media"
+      ? googleChatClientMessageId(delivery?.nonce ?? randomUUID(), driveText === undefined ? "client-seam-" : undefined)
+      : undefined;
+    const text = driveText === undefined ? { text: file.caption ?? (file.speech ? "" : file.filename) }
+      : { text: formatGoogleChatText(driveText), markupSyntax: GOOGLE_CHAT_TEXT_MARKUP_SYNTAX };
+    return this.postMessage(route.channel, { ...text, attachment: [attachment] }, delivery, undefined, mediaId, route);
   }
 
   private async receiveCardClick(event: ChatEvent, interactionId?: string, onAdmitted?: () => void): Promise<void> {

@@ -16889,10 +16889,12 @@ export class Orchestrator {
       } else settle();
     };
     this.remoteAdoptionFinishers.set(attempt.id, finishAdoption);
+    let stoppingForCancellation = false;
     unsubscribeSettled = this.store.turnAttempts.onSettled((id, settlement) => {
       const current = id === attempt.id ? this.store.turnAttempts.get(id) : undefined;
       if (current?.state !== "cancelled" || current.generation !== attempt.generation) return;
       // Explicit cancellation ends the owned slot and releases this FIFO waiter.
+      stoppingForCancellation = true;
       mux.holdKill?.(binding.slot);
       void this.stopLingeringSlot(binding.location, binding.slot).finally(() => finishAdoption(false, settlement?.leaveOfflineReply));
     });
@@ -17018,7 +17020,10 @@ export class Orchestrator {
       if (result.submissionId !== binding.submissionId
         || result.acpSessionId !== binding.acpSessionId) return;
       // Shutdown releases the adoption at once, so it waits for this separately.
-      resultHandled = finalize(result).finally(() => finishAdoption(true)).catch((err) =>
+      resultHandled = finalize(result).finally(() => {
+        // A cancel result can arrive before the stopped child exits.
+        if (!stoppingForCancellation) finishAdoption(true);
+      }).catch((err) =>
         this.logger.warn({ err, attempt: attempt.id }, "remote recovery result adoption failed"));
       this.trackContinuation(resultHandled);
     });

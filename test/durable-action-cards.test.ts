@@ -149,6 +149,35 @@ describe("durable action cards", () => {
     if (!options.applied) expect(click.replyEphemeral).toHaveBeenCalled();
   });
 
+  it.each([
+    { who: "a Chat admin", user: "users/1", locked: false, applied: true },
+    { who: "a Chat admin in a locked Space", user: "users/1", locked: true, applied: true },
+    { who: "another allowed Chat user", user: "users/2", locked: false, applied: false },
+    { who: "someone who isn't allowed", user: "users/3", locked: false, applied: false },
+  ])("Google Chat Apply for $who", async ({ user, locked, applied }) => {
+    const fixture = await namingFixture({ admins: new Set(["admin"]), locked });
+    cleanups.push(async () => { (fixture.orchestrator as any).actionCards.detach(); await fixture.close(); });
+    const orch = fixture.orchestrator as any;
+    orch.config.GOOGLE_CHAT_ADMIN_USER_IDS = new Set(["users/1"]);
+    const session = { ...await fixture.create(), id: "google-chat:SPACE", platform: "google-chat", channelRef: "SPACE" };
+    fixture.store.upsert(session);
+    let card: ElicitationCardPost;
+    Object.assign(orch.adapter, {
+      isAllowedUser: (platform: string, id: string) => platform === "google-chat" && ["users/1", "users/2"].includes(id),
+      sendElicitationCard: async (channel: unknown, value: ElicitationCardPost) => { card = value; return { id: "proposal-card", channel }; },
+      editElicitationCard: vi.fn(async () => {}), sendMessage: vi.fn(async () => ({})),
+    });
+    expect(await fixture.orchestrator.proposeConfig(session, { schedule: { action: "create", name: "Daily", promptText: "Say hello", cron: "0 6 * * *", timezone: "America/Chicago" } } as never))
+      .toMatchObject({ ok: true });
+    const click = event(card!.buttons![0]!.customId!, "proposal-card", "SPACE", user);
+    (click as any).channel = { platform: "google-chat", id: "SPACE", ...(session.parentRef ? { parentId: session.parentRef } : {}) };
+    await fixture.component(click);
+    expect(fixture.store.actionCards.proposals()[0]!.status).toBe(applied ? "applied" : "open");
+    const schedules = fixture.store.listAllScheduled();
+    if (applied) expect(schedules).toMatchObject([{ platform: "google-chat", channelRef: "SPACE", name: "Daily", createdBy: "1" }]);
+    else { expect(schedules).toEqual([]); expect(click.replyEphemeral).toHaveBeenCalled(); }
+  });
+
   it("acknowledges a legacy or deleted card and removes its controls", async () => {
     const fixture = await namingFixture();
     cleanups.push(async () => { (fixture.orchestrator as any).actionCards.detach(); await fixture.close(); });

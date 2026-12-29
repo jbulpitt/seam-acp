@@ -2019,6 +2019,17 @@ export class Orchestrator {
     };
   }
 
+  /** A schedule change that stays in this Space: no other destination, folder or model. */
+  private isOwnScheduleCard(evt: ComponentEvent): boolean {
+    const [namespace, , id] = evt.customId.split(":");
+    const change = namespace === "seam-cfg" ? this.store.actionCards.getProposal(id ?? "")?.input.schedule : undefined;
+    if (!change) return false;
+    if (change.action !== "create" && change.action !== "update") return true;
+    const existing = change.action === "update" && change.id ? this.store.getScheduled(change.id) : null;
+    return (["targetChannel", "cwd", "model"] as const)
+      .every(key => ((change[key] === undefined ? existing?.[key] : change[key]) ?? null) === null);
+  }
+
   private registerKernelComponents(): void {
     const context = Object.freeze({ logger: this.logger, config: undefined });
     this.plugins.components.register("kernel", [
@@ -2075,7 +2086,7 @@ export class Orchestrator {
           const refusal = !(platformUsers ? this.userAllowed(evt.channel.platform, evt.userId) : this.config.DISCORD_ALLOWED_USER_IDS.has(evt.userId)) ? "This user is not allowed to use Seam."
             : Orchestrator.isParticipantSlashRefused(this.config, "", evt.userId, { access }) ? PARTICIPANT_CONFIG_REFUSAL
             : !chatAdmin && Orchestrator.isLockedSlashRefused(this.config, scope, "", evt.userId, { access }) ? "🔒 This channel is locked — its configuration can't be changed."
-            : contribution.authorization === "config-admin" && (chat ? !chatAdmin : admins && !admins.has(evt.userId)) ? "This action requires a config admin." : undefined;
+            : contribution.authorization === "config-admin" && (chat ? !chatAdmin && !this.isOwnScheduleCard(evt) : admins && !admins.has(evt.userId)) ? "This action requires a config admin." : undefined;
           if (refusal) { await evt.replyEphemeral(refusal); return; }
           await this.plugins.components.dispatch(evt);
           return;

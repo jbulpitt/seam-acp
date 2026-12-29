@@ -11,6 +11,7 @@ export interface PubSubMessage {
 interface InFlightAdmission {
   spaces: string[];
   admission: Promise<void>;
+  completion: Promise<void>;
 }
 
 export class PubSubPullTransport {
@@ -19,8 +20,8 @@ export class PubSubPullTransport {
   private readonly inFlight = new Map<string, InFlightAdmission>();
 
   constructor(private readonly opts: { api: GoogleApi; subscription: string;
-    receive: (event: unknown, signal?: AbortSignal, messageId?: string) => Promise<void>;
-    receiveWorkspaceMessage?: (message: ParsedWorkspaceChatMessage, signal?: AbortSignal) => Promise<void>;
+    receive: (event: unknown, signal?: AbortSignal, messageId?: string, source?: "direct", onAdmitted?: () => void) => Promise<void>;
+    receiveWorkspaceMessage?: (message: ParsedWorkspaceChatMessage, signal?: AbortSignal, onAdmitted?: () => void) => Promise<void>;
     logger: Logger }) {}
 
   async start(): Promise<void> {
@@ -32,7 +33,7 @@ export class PubSubPullTransport {
   async stop(): Promise<void> {
     this.controller?.abort();
     await this.loop;
-    await Promise.allSettled([...this.inFlight.values()].map(entry => entry.admission));
+    await Promise.allSettled([...this.inFlight.values()].map(entry => entry.completion));
     this.loop = undefined;
   }
 
@@ -41,14 +42,16 @@ export class PubSubPullTransport {
     const id = received.message.messageId ?? received.ackId;
     let entry = this.inFlight.get(id);
     if (!entry) {
+      let admit!: () => void;
+      const admission = new Promise<void>(resolve => { admit = resolve; });
       let spaces: string[], receive: () => Promise<void>;
       if (received.message.attributes?.["ce-type"]) {
         const messages = parseGoogleChatWorkspaceMessages(received.message);
         spaces = messages.map(message => message.space);
         receive = async () => {
-          for (const message of messages) {
+          for (const [index, message] of messages.entries()) {
             if (!this.opts.receiveWorkspaceMessage) throw new Error("Google Chat Workspace handler not installed");
-            await this.opts.receiveWorkspaceMessage(message, signal);
+            await this.opts.receiveWorkspaceMessage(message, signal, index === messages.length - 1 ? admit : undefined);
           }
         };
       } else {
@@ -56,19 +59,19 @@ export class PubSubPullTransport {
         const event: unknown = JSON.parse(Buffer.from(received.message.data, "base64").toString("utf8"));
         const space = (event as { space?: { name?: string } }).space?.name;
         spaces = space ? [space] : [];
-        receive = () => this.opts.receive(event, signal, id);
+        receive = () => this.opts.receive(event, signal, id, "direct", admit);
       }
-      // Preserve admission order within a Space without holding up other Spaces.
+      // Admission releases the Space; completion releases the ACK.
       const prior = [...this.inFlight.values()].filter(pending => pending.spaces.some(space => spaces.includes(space)));
-      const admission = Promise.allSettled(prior.map(pending => pending.admission)).then(() => {
+      const completion = Promise.all(prior.map(pending => pending.admission)).then(() => {
         signal?.throwIfAborted();
         return receive();
-      });
-      entry = { spaces, admission };
+      }).finally(admit);
+      entry = { spaces, admission, completion };
       this.inFlight.set(id, entry);
     }
     try {
-      await entry.admission;
+      await entry.completion;
       signal?.throwIfAborted();
       await this.opts.api.request("pubsub", { method: "POST",
         url: `https://pubsub.googleapis.com/v1/${this.opts.subscription}:acknowledge`,

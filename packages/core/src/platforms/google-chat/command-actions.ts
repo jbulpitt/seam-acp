@@ -34,7 +34,8 @@ export interface GoogleChatCommandDeps {
 
 type CancelOutcome = Awaited<ReturnType<Orchestrator["cancelChannel"]>>;
 type SwitchOutcome = Awaited<ReturnType<RuntimeTransition["applyModelChange"]>>;
-export type GoogleChatConfigCommand = Exclude<GoogleChatCommand["command"], "new" | "schedules" | "cancel" | "queue" | "interrupt">;
+type AdapterCommand = "new" | "schedules" | "reset" | "rebuild";
+export type GoogleChatConfigCommand = Exclude<GoogleChatCommand["command"], AdapterCommand | "cancel" | "queue" | "interrupt">;
 export type GoogleChatCommandResult =
   | { command: "cancel"; channel: ChannelRef; outcome: CancelOutcome }
   | { command: "picker"; requestedCommand: GoogleChatConfigCommand; channel: ChannelRef }
@@ -46,7 +47,7 @@ export type GoogleChatCommandResult =
 
 /** Uses the same core cancellation and configuration operations as Discord. */
 export async function executeGoogleChatCommand(
-  command: Omit<GoogleChatCommand, "command"> & { command: Exclude<GoogleChatCommand["command"], "new" | "schedules"> },
+  command: Omit<GoogleChatCommand, "command"> & { command: Exclude<GoogleChatCommand["command"], AdapterCommand> },
   deps: GoogleChatCommandDeps,
 ): Promise<GoogleChatCommandResult> {
   const channel = deps.channelFor(command.space, command.thread);
@@ -85,7 +86,7 @@ export async function executeGoogleChatCommand(
     return { command: "queue-mode", channel };
   }
   if (command.command === "cancel") return {
-    command: "cancel", channel, outcome: await deps.cancelChannel(channel),
+    command: "cancel", channel, outcome: await deps.cancelChannel(channel, { force: true }),
   };
   const record = deps.store.getByChannel(channel.platform, channel.id);
   if (!record) {

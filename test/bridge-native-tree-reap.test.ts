@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,10 +12,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const cleanups: Array<() => Promise<void>> = [];
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-interface Tree { wrapper: number; native: number; tool: number }
+interface Tree { wrapper: number; native: number; tool: number; reparented?: number }
 
-async function until<T>(read: () => T | undefined | Promise<T | undefined>, label: string): Promise<T> {
-  const deadline = Date.now() + 20_000;
+async function until<T>(read: () => T | undefined | Promise<T | undefined>, label: string, timeout = 20_000): Promise<T> {
+  const deadline = Date.now() + timeout;
   do {
     const value = await read();
     if (value !== undefined) return value;
@@ -28,21 +28,25 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function fixture(agy = false) {
+async function fixture(agy = false, separateTools = false) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "seam-native-tree-"));
   const trees: Tree[] = [];
+  const extraTools: NonNullable<ReturnType<typeof readSessiondProcessIdentity>>[] = [];
   const options = { socketPath: path.join(root, "control.sock"),
     statePath: path.join(root, "slots.json"), resumeDir: path.join(root, "resume") };
   let server = new SessiondServer(options);
   let client: SessiondClient | undefined;
   cleanups.push(async () => {
+    for (const tool of extraTools) {
+      if (readSessiondProcessIdentity(tool.pid)?.started === tool.started) process.kill(tool.pid, "SIGKILL");
+    }
     // Main deliberately leaves these groups alive. Reclaim only recorded fixture groups.
     for (const tree of trees) {
       const member = [tree.wrapper, tree.native, tree.tool]
         .map(pid => readSessiondProcessIdentity(pid)).find(identity => identity?.pgid === tree.wrapper);
       if (member) process.kill(-tree.wrapper, "SIGKILL");
     }
-    await until(() => trees.every(tree => [tree.wrapper, tree.native, tree.tool]
+    await until(() => trees.every(tree => [tree.wrapper, tree.native, tree.tool, ...(tree.reparented ? [tree.reparented] : [])]
       .every(pid => !readSessiondProcessIdentity(pid))) ? true : undefined, "fixture groups to stop");
     client?.close();
     await server.close({ terminateChildren: true });
@@ -68,7 +72,8 @@ async function fixture(agy = false) {
     environment: { HOME: root, PATH: `${root}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
       CLAUDE_CLI_PATH: executable, CLAUDE_CONFIG_DIR: path.join(root, "claude"),
       COPILOT_ENABLED: "false", AGY_ENABLED: String(agy), AGY_PIN: "unpinned",
-      AGY_DEFAULT_MODEL: "fixture-native-model", SEAM_NATIVE_TREE_FIXTURE: root },
+      AGY_DEFAULT_MODEL: "fixture-native-model", SEAM_NATIVE_TREE_FIXTURE: root,
+      SEAM_NATIVE_TREE_SEPARATE_TOOLS: separateTools ? "1" : "0" },
     onFrame: frame => frames.push(frame), onStderr: () => {} });
   let slots = makeSlots();
   async function reconnectSessiond() {
@@ -113,6 +118,10 @@ async function fixture(agy = false) {
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
     }, `slot ${slot} native/tool PIDs`);
     trees.push(tree);
+    if (separateTools) for (const pid of [tree.tool, tree.reparented!]) {
+      const tool = readSessiondProcessIdentity(pid);
+      if (tool) extraTools.push(tool);
+    }
     const health = (await client!.listSlots()).health.find(health => health.slot === slot)!;
     return { tree, adapterPid: health.pid! };
   }
@@ -120,7 +129,100 @@ async function fixture(agy = false) {
     get slots() { return slots; }, frames, start, send, reconnectSessiond, trees };
 }
 
+async function freeze(pids: number[]): Promise<void> {
+  for (const pid of pids) process.kill(pid, "SIGSTOP");
+  await vi.waitFor(async () => {
+    for (const pid of pids) expect(await fs.readFile(`/proc/${pid}/status`, "utf8")).toMatch(/^State:\s+T\b/m);
+  });
+}
+
 describe("dead ACP wrapper process ownership", () => {
+  it.skipIf(process.platform !== "linux").each(["before SIGTERM", "after SIGTERM"])(
+    "does not let a frozen adapter's disarm wait delay a stop (%s)", async timing => {
+      const f = await fixture();
+      const { adapterPid, tree } = await f.start(8911);
+      await freeze([adapterPid, tree.wrapper, tree.native, tree.tool]);
+      const signals = vi.spyOn(f.client, "kill");
+      const writes = vi.spyOn(f.client, "write");
+      try {
+        if (timing === "after SIGTERM") await f.slots.kill(8911);
+        const disarm = f.slots.disarmRecovery(8911, "frozen").catch((error: Error) => error.message);
+        if (timing === "before SIGTERM") {
+          await until(() => writes.mock.calls.find(([, message]) => String(message).includes('"type":"disarm_recovery"')), "disarm delivery");
+          void f.slots.kill(8911).catch(() => {});
+          await until(() => signals.mock.calls[0], "SIGTERM while disarm is waiting", 3_000);
+        }
+        await until(() => signals.mock.calls.find(([params]) => params.signal === "SIGKILL"), "SIGKILL during the grace window", 8_500);
+        expect(await disarm).toBe("adapter child is stopping");
+        await until(() => f.frames.find(frame => frame.slot === 8911 && frame.type === "killed"), "frozen slot to stop");
+      } finally {
+        signals.mockRestore();
+        writes.mockRestore();
+        if (readSessiondProcessIdentity(adapterPid)) await f.client.kill({ slot: 8911, signal: "SIGKILL" });
+      }
+    }, 35_000,
+  );
+
+  it.skipIf(process.platform !== "linux")("kills a separately grouped descendant and leaves a reparented tool alone", async () => {
+    const f = await fixture(false, true);
+    const { adapterPid, tree } = await f.start(8911);
+    const escaped = readSessiondProcessIdentity(tree.reparented!)!;
+    expect(readSessiondProcessIdentity(tree.tool)?.pgid).toBe(tree.tool);
+    expect(escaped.pgid).toBe(escaped.pid);
+    const pids = [adapterPid, tree.wrapper, tree.native, tree.tool];
+    const parentOf = async (pid: number) =>
+      Number(/^PPid:\s+(\d+)/m.exec(await fs.readFile(`/proc/${pid}/status`, "utf8"))?.[1]);
+    expect(await parentOf(tree.tool)).toBe(tree.native);
+    expect(pids).not.toContain(await parentOf(escaped.pid));
+    try {
+      await freeze([...pids, escaped.pid]);
+      await f.slots.kill(8911);
+      await until(() => f.frames.find(frame => frame.slot === 8911 && frame.type === "killed"), "frozen slot to stop");
+      for (const pid of pids) expect(readSessiondProcessIdentity(pid), `descendant ${pid}`).toBeUndefined();
+      expect(readSessiondProcessIdentity(escaped.pid)).toEqual(escaped);
+    } finally {
+      if (readSessiondProcessIdentity(adapterPid)) await f.client.kill({ slot: 8911, signal: "SIGKILL" });
+    }
+  }, 35_000);
+
+  it.skipIf(process.platform !== "linux")("escalates one explicit stop of a frozen adapter and its native tree", async () => {
+    const f = await fixture();
+    const { adapterPid, tree } = await f.start(8911);
+    const previous = await f.start(8912);
+    const pids = [adapterPid, tree.wrapper, tree.native, tree.tool];
+    const kill = vi.spyOn(f.client, "kill");
+    try {
+      await f.slots.kill(8912);
+      await until(() => f.frames.find(frame => frame.slot === 8912 && frame.type === "killed"), "the clean stop");
+      const control = await f.start(8912, true);
+      expect(control.adapterPid).not.toBe(previous.adapterPid);
+      expect((await f.slots.listSlots()).health.find(row => row.slot === 8911)?.session).toBeDefined();
+
+      await freeze(pids);
+
+      await f.slots.kill(8911);
+      expect(kill.mock.calls).toEqual([[{ slot: 8912 }], [{ slot: 8911 }]]);
+      expect(f.frames.some(frame => frame.slot === 8911 && frame.type === "killed")).toBe(false);
+      await f.slots.kill(8911);
+
+      expect((await f.slots.listSlots()).health.find(row => row.slot === 8911)).not.toHaveProperty("session");
+      await expect(f.slots.replay(8911, 0)).rejects.toThrow("slot is stopping");
+      (await f.slots.replay(8912, 0)).activate();
+      await until(() => f.frames.find(frame => frame.slot === 8911 && frame.type === "killed"), "the frozen slot to stop");
+
+      expect(kill.mock.calls).toEqual([[{ slot: 8912 }], [{ slot: 8911 }], [{ slot: 8911, signal: "SIGKILL" }]]);
+      expect((await f.client.listSlots()).health).toEqual(expect.arrayContaining([
+        expect.objectContaining({ slot: 8911, alive: false, signal: "SIGKILL" }),
+        expect.objectContaining({ slot: 8912, alive: true, pid: control.adapterPid }),
+      ]));
+      for (const pid of pids) expect(readSessiondProcessIdentity(pid)).toBeUndefined();
+      expect(readSessiondProcessIdentity(control.tree.native)).toBeDefined();
+    } finally {
+      kill.mockRestore();
+      if (readSessiondProcessIdentity(adapterPid)) await f.client.kill({ slot: 8911, signal: "SIGKILL" });
+    }
+  }, 45_000);
+
   it.each(["wrapper", "adapter-child", "wrapper exit", "explicit SIGKILL"] as const)("stops native/tool descendants after %s death before reporting exit, without touching another slot", async target => {
     const { client, frames, start, send } = await fixture();
     const first = await start(8911);

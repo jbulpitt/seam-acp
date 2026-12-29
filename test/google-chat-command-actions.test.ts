@@ -121,7 +121,7 @@ describe("Google Chat command -> existing core operations", () => {
     if (result.command !== "cancel") throw new Error("Expected cancel result");
     expect(result.outcome).toBe(h.cancelOutcome);
     expect(h.channelFor).toHaveBeenCalledWith(command.space, command.thread);
-    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith(channel);
+    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith(channel, { force: true });
     expect(h.ensureSessionRecord).not.toHaveBeenCalled();
     expect(h.createThread).not.toHaveBeenCalled();
   });
@@ -183,6 +183,6 @@ describe("Google Chat command -> existing core operations", () => {
     });
     if (!parsed || parsed.command !== "cancel") throw new Error("Expected cancel command");
     await executeGoogleChatCommand({ ...parsed, command: parsed.command }, h.deps);
-    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith(channel);
+    expect(h.cancelChannel).toHaveBeenCalledExactlyOnceWith(channel, { force: true });
   });
 });

@@ -66,6 +66,28 @@ without an @mention. The existing user allowlist still applies to prompts,
 commands and card clicks. Shared-space permissions remain `always`; this
 slice does not add permission cards or change the platform default.
 
+## Recover a conversation
+
+- `/rebuild` stops the active reply and starts a fresh conversation using the
+  Space's history. A card shows progress. If rebuilding fails, the old
+  conversation stays available and the command gives the reason.
+- `/reset` asks for one confirmation, then stops the active reply and starts
+  fresh. Chat messages stay in the Space. Use `/rebuild` to bring that history
+  back into the conversation.
+- `/cancel` stops the current reply and clears the waiting message batch.
+  Seam forces the reply to stop if it ignores the usual cancellation grace period.
+
+Reset and rebuild work in named Spaces. Both keep settings and schedules.
+Waiting messages run after the operation.
+
+In Google Chat API → Configuration → Commands, add these **Slash command**
+entries with **Open a dialog** unchecked:
+
+- `/rebuild`, ID **11**, description `Rebuild from this Space's history`.
+- `/reset`, ID **12**, description `Start a fresh conversation in this Space`.
+
+`/cancel` keeps ID **2** and its existing registration.
+
 ## Space teammates
 
 In a Google Chat session, call `spaces()` to discover bound shared Space roots.

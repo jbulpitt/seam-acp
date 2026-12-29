@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -8,18 +9,28 @@ const source = fileURLToPath(import.meta.url);
 const root = process.env.SEAM_NATIVE_TREE_FIXTURE;
 if (!root) throw new Error("native-tree fixture root is required");
 
-if (process.argv.includes("--native")) {
-  const tool = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-    stdio: "ignore",
-  });
-  tool.once("spawn", () => {
-    const destination = path.join(root, `${process.env.SEAM_NATIVE_TREE_SLOT}.json`);
-    const temporary = `${destination}.${process.pid}.tmp`;
-    writeFileSync(temporary, JSON.stringify({
-      wrapper: process.ppid, native: process.pid, tool: tool.pid,
-    }));
-    renameSync(temporary, destination);
-  });
+const launchTool = detached => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached, stdio: "ignore" });
+if (process.argv.includes("--reparent")) {
+  const tool = launchTool(true);
+  await once(tool, "spawn");
+  console.log(tool.pid);
+  tool.unref();
+} else if (process.argv.includes("--native")) {
+  const separate = process.env.SEAM_NATIVE_TREE_SEPARATE_TOOLS === "1";
+  const tool = launchTool(separate);
+  await once(tool, "spawn");
+  let reparented;
+  if (separate) {
+    const launcher = spawn(process.execPath, [source, "--reparent"], { stdio: ["ignore", "pipe", "ignore"] });
+    let output = "";
+    launcher.stdout.on("data", data => { output += data.toString(); });
+    await once(launcher, "close");
+    reparented = Number(output.trim());
+  }
+  const destination = path.join(root, `${process.env.SEAM_NATIVE_TREE_SLOT}.json`);
+  const temporary = `${destination}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify({ wrapper: process.ppid, native: process.pid, tool: tool.pid, reparented }));
+  renameSync(temporary, destination);
   setInterval(() => {}, 1000);
 } else {
   const input = readline.createInterface({ input: process.stdin });

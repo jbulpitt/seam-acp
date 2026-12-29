@@ -1,4 +1,4 @@
-import type { ChannelRef, MessageAttachment } from "../../platforms/chat-adapter.js";
+import type { ChannelRef, MessageAttachment, MessageRef } from "../../platforms/chat-adapter.js";
 import type { TurnAuthor } from "../turn-authors.js";
 import type { GoogleChatCardsMessage } from "../../platforms/google-chat/card-renderer.js";
 
@@ -31,7 +31,19 @@ export interface GoogleChatSpaceCreationReceipt {
   sessionRecordId?: string;
 }
 
+export interface SpaceMaintenanceReceipt {
+  action: "reset" | "rebuild";
+  replyChannel: ChannelRef;
+  confirmation?: { recordId: string; acpSessionId: string; card: MessageRef };
+  phase?: "reset-cleared" | "applied";
+  progressCard?: MessageRef;
+  /** Missing until the stop step settles. */
+  replyStopped?: boolean;
+}
+
 export interface InboundCommandResult {
+  spaceMaintenance?: SpaceMaintenanceReceipt;
+  resetConfirmation?: { recordId: string; acpSessionId: string };
   /** Cancelled batch files still needing cleanup after a restart. */
   batchCancellation?: import("../parked-prompts/types.js").ParkedPrompt;
   replies: Array<{ channel: ChannelRef; text: string; index: number; cards?: GoogleChatCardsMessage; messageId?: string }>;

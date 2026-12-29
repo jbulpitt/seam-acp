@@ -30,7 +30,6 @@ describe("disposing a bridge-hosted runtime", () => {
   it("ends when the bridge says the child is gone, without raising an exit", async () => {
     const { runtime, exit } = await running();
 
-    // "sigkill" means the limit passed with nothing heard.
     expect(await runtime.disposeWithOutcome()).toBe("sigterm");
 
     expect(exit).not.toHaveBeenCalled();
@@ -48,14 +47,16 @@ describe("disposing a bridge-hosted runtime", () => {
     expect(() => process.kill(pid, 0)).toThrow("ESRCH");
   });
 
-  it("still waits out the limit when the bridge can't answer", async () => {
-    const { h, runtime } = await running();
+  it("reports an unconfirmed stop when the bridge can't answer and sends no second kill", async () => {
+    const { h, runtime, child } = await running();
+    const kill = vi.spyOn(child, "kill");
     h.disconnectBridge();
     const started = Date.now();
 
-    expect(await runtime.disposeWithOutcome()).toBe("sigkill");
+    expect(await runtime.disposeWithOutcome()).toBe("unconfirmed");
 
     expect(Date.now() - started).toBeGreaterThanOrEqual(3_000);
+    expect(kill.mock.calls).toEqual([["SIGTERM"]]);
   }, 15_000);
 
   it("does not wait for a child that had already exited", async () => {

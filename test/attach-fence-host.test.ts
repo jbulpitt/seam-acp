@@ -97,6 +97,48 @@ describe("seam-attach while the host's bridge is reconnecting (#1394)", () => {
       files: () => h.sent.flatMap(s => s.filename ? [s.filename] : []) };
   }
 
+  function reply(h: ReturnType<typeof away>, output: string[]) {
+    const now = new Date().toISOString();
+    const attempts = h.store.turnAttempts;
+    attempts.registerOwner("test");
+    const attempt = attempts.claim({ id: "reply", target: h.channel.id, prompt: "work", session: "live",
+      createdUtc: now }, "fixture", "test", "dispatch");
+    attempts.complete(attempt, { id: attempt.id, target: h.channel.id, status: "completed", output: "", finishedUtc: now },
+      { channel: h.channel.id, texts: output });
+    Object.assign(h.adapter, { findMessageByNonce: vi.fn(async () => ({ status: "absent" })) });
+    return {
+      deliver: () => (h.self as any).recoverRecordedDelivery(attempts.get(attempt.id), h.channel, false, 0),
+      receipt: () => attempts.get(attempt.id),
+    };
+  }
+
+  it("posts the read failure in order and still delivers the next recorded file", async () => {
+    const h = away();
+    h.reconnect();
+    h.hub.readHostFile.mockRejectedValueOnce(new Error("permission denied by the host"));
+    const r = reply(h, ["```seam-attach\n/tmp/private.pdf\n```", "```seam-attach\n/tmp/good.pdf\n```"]);
+    expect(await r.deliver()).toBe("delivered");
+    expect(h.sent).toEqual([
+      { text: "_(couldn't read `/tmp/private.pdf` from the host: permission denied by the host)_" },
+      { filename: "good.pdf" },
+    ]);
+    expect(r.receipt()?.deliveryDone).toBe(true);
+  });
+
+  it("keeps streaming past a parked recorded file and posts it after reconnect", async () => {
+    const h = away();
+    const r = reply(h, ["```seam-attach\n/tmp/a.pdf\n```", "later text"]);
+    const delivery = r.deliver();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await delivery).toBe("deferred");
+    expect(h.texts()).toEqual(["_(`/tmp/a.pdf` will be posted here when **rhc** reconnects.)_", "later text"]);
+    expect(r.receipt()?.deliveryPayload).toMatchObject({ stream: { delivered: 0, acknowledged: [1] } });
+    h.reconnect();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.files()).toEqual(["a.pdf"]);
+    expect(r.receipt()).toMatchObject({ deliveryDone: true, deliveryPayload: { stream: { delivered: 2 } } });
+  });
+
   it.each([true, false])("posts the file in its place once the host is back (any path: %s)", async allowAny => {
     const h = away(allowAny);
     let posted = false;

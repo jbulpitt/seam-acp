@@ -35,8 +35,8 @@ export function deliveryChunkNonce(baseNonce: string, index: number): string {
 export type DurableDeliveryPayload =
   | { kind: "message"; text: string }
   | { kind: "messages"; texts: string[];
-      /** Exact progressive chunks; only the acknowledged prefix may be skipped. */
-      stream?: { delivered: number; driveFileIds?: Record<number, string> } }
+      /** A parked file can leave a gap before later acknowledged parts. */
+      stream?: { delivered: number; acknowledged?: number[]; driveFileIds?: Record<number, string> } }
   | { kind: "panel"; panel: StructuredPanel }
   | {
       kind: "file";

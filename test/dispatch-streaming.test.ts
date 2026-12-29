@@ -195,6 +195,40 @@ afterEach(() => {
 });
 
 describe("bounded dispatch streaming", () => {
+  it("keeps streaming both captions and files during a handoff", async () => {
+    const log: string[] = [];
+    const rt = fakeRuntime([], log);
+    let feed: (update: unknown) => void | Promise<void>;
+    rt.onEvent = handler => { feed = handler; };
+    const { adapter } = spyAdapter(log);
+    const visible: string[] = [];
+    const originalText = adapter.sendMessage;
+    const originalFile = adapter.sendFile;
+    vi.spyOn(adapter, "sendMessage").mockImplementation(async (channel, text) => {
+      if (text.includes("Caption")) visible.push(text.trim());
+      return originalText(channel, text);
+    });
+    vi.spyOn(adapter, "sendFile").mockImplementation(async (channel, file) => {
+      visible.push(file.filename);
+      return originalFile(channel, file);
+    });
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    for (const file of ["one.txt", "two.txt"]) fs.writeFileSync(path.join(dataDir, file), file);
+    vi.spyOn(rt, "prompt").mockImplementation(async () => {
+      await feed({ kind: "agent-text", text: "Caption one\n\n\`\`\`seam-attach\none.txt\n\`\`\`\n\nCaption two\n\n\`\`\`seam-attach\ntwo.txt\n\`\`\`" });
+      await hold;
+      return { stopReason: "end_turn" };
+    });
+    const orch = makeOrch({ dataDir, rt, adapter });
+    (orch as any).config.REPOS_ROOT = dataDir;
+    const turn = orch.dispatchInjectTurn(baseSpec());
+    void turn.catch(() => {});
+    try {
+      await vi.waitFor(() => expect(visible).toEqual(["Caption one", "one.txt", "Caption two", "two.txt"]));
+    } finally { release(); await turn; }
+  });
+
   it.each([
     { name: "queued soft callback", body: "A".repeat(9951) + "\n\nTAIL-1211" },
     { name: "forced long prefix before an open link", body: "B".repeat(8957) + "[open](https://example.test/unfinished" },

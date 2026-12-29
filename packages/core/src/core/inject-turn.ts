@@ -141,7 +141,7 @@ export interface InjectTurnOptions {
      * ownership instead, so this may only remove the supplied binding. */
     onRemoteRecoveryReleased?(binding: RemoteRecoveryDelegation): void | Promise<void>;
     beforePrompt(): SubmissionEvidence | void;
-    onOutcome(result: InjectTurnResult): void;
+    onOutcome(result: InjectTurnResult): void | Promise<void>;
     /** Read-only attribution hook before isolated disposal, including failures. */
     onCleanup?(): void;
     mayDeleteSession(): boolean;

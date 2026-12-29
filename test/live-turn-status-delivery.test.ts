@@ -14,6 +14,8 @@ import { Orchestrator } from "../packages/core/src/platforms/discord/orchestrato
 import { discordRenderer } from "../packages/core/src/platforms/discord/renderer.js";
 import { fixtureModelCatalog } from "./model-catalog-fixture.js";
 import { deliveryChunkNonce, deliveryNonce } from "../packages/core/src/core/dispatch/delivery-proof.js";
+import { DispatchSuspendedError } from "../packages/core/src/core/dispatch/attempt-store.js";
+import { ReauthParked } from "../packages/core/src/core/reauth-negotiation.js";
 
 const ANSWER = "synthetic answer";
 const deferred = () => {
@@ -155,6 +157,63 @@ function setup(mode: "held-status" | "failed-status" | "held-file" | "held-wrap-
 }
 
 describe("live-turn status and answer delivery", () => {
+  const attach = (filename: string) => `\`\`\`seam-attach\n${filename}\n\`\`\``;
+  const say = (text: string): SessionUpdate => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+
+  it("posts both captions and files in stream order before the human turn ends", async () => {
+    const h = setup();
+    const gate = deferred();
+    const visible: string[] = [];
+    const sendText = h.adapter.sendMessage.getMockImplementation()!;
+    h.adapter.sendMessage.mockImplementation(async (...args) => {
+      visible.push(args[1].trim());
+      return sendText(...args);
+    });
+    h.adapter.sendFile.mockImplementation(async (channel, file) => {
+      visible.push(file.filename);
+      return { channel, id: file.filename };
+    });
+    for (const file of ["one.txt", "two.txt"]) writeFileSync(path.join(h.dir, file), file);
+    h.prompt.mockImplementationOnce(async () => {
+      await h.feed(say(["Caption one", attach("one.txt"), "Caption two", attach("two.txt")].join("\n\n")));
+      await gate.promise;
+      return { stopReason: "end_turn" };
+    });
+    const turn = h.run();
+    try {
+      await vi.waitFor(() => expect(visible).toEqual(["Caption one", "one.txt", "Caption two", "two.txt"]));
+      expect(h.store.turnAttempts.get("inbound-1")?.state).toBe("active");
+    } finally { gate.resolve(); await turn; }
+  });
+
+  it.each(["cancel", "timeout", "error", "reauth", "suspended"] as const)("keeps a file written before a human turn ends by %s", async reason => {
+    const h = setup();
+    const gate = deferred();
+    const wrote = deferred();
+    writeFileSync(path.join(h.dir, "keep.txt"), "synthetic proof");
+    vi.spyOn(h.runtime, "cancel").mockResolvedValue();
+    vi.spyOn(h.orch as any, "postReauthCard").mockResolvedValue(undefined);
+    vi.spyOn(h.runtime, "prompt").mockImplementationOnce(async () => {
+      await h.feed(say(attach("keep.txt")));
+      wrote.resolve();
+      if (reason === "timeout") await gate.promise;
+      if (reason === "error") throw new Error("synthetic prompt failure");
+      if (reason === "reauth") throw new ReauthParked({ action: "park", reason: "synthetic sign-in failure",
+        park: { errorKind: "auth_required" } }, new Error("synthetic sign-in failure"));
+      if (reason === "suspended") throw DispatchSuspendedError.shutdown("inbound-1", "synthetic handover");
+      return { stopReason: reason === "cancel" ? "cancelled" : "end_turn", cancelled: reason === "cancel" };
+    });
+    const turn = h.run().catch(() => {});
+    try {
+      await wrote.promise;
+      if (reason === "timeout") await vi.advanceTimersByTimeAsync(65_000);
+      await turn;
+      expect(h.adapter.sendFile).toHaveBeenCalledTimes(1);
+      expect(h.adapter.sendFile.mock.calls[0]?.[1].filename).toBe("keep.txt");
+      if (reason === "timeout") expect(h.store.turnAttempts.get("inbound-1")?.outcome?.error).toBe("turn timed out");
+    } finally { gate.resolve(); }
+  });
+
   it.each([false, true])("recovers text and ordered files after the first upload (lost acknowledgement: %s)", async lost => {
     const h = setup();
     const filenames = ["first.txt", "second.txt", "third.txt"];
@@ -168,10 +227,12 @@ describe("live-turn status and answer delivery", () => {
     const accepted: string[] = [];
     const nonces = new Map<string, string>();
     let interrupted = false;
+    let resumed = false;
+    h.adapter.findMessageByNonce.mockRejectedValue(new Error("controller stopped"));
     const receipts: unknown[] = [];
     h.adapter.sendFile.mockImplementation(async (channel, file, delivery) => {
       receipts.push(h.store.turnAttempts.get("inbound-1"));
-      if (!lost && file.filename === filenames[1] && !interrupted) {
+      if (!resumed && (interrupted || (!lost && file.filename === filenames[1]))) {
         interrupted = true;
         throw new Error("restart before upload");
       }
@@ -179,7 +240,10 @@ describe("live-turn status and answer delivery", () => {
       accepted.push(file.filename);
       expect(delivery?.nonce).toBeTruthy();
       nonces.set(delivery!.nonce, id);
-      if (lost && accepted.length === 1) throw new Error("restart after upload, before acknowledgement");
+      if (lost && accepted.length === 1) {
+        interrupted = true;
+        throw new Error("restart after upload, before acknowledgement");
+      }
       return { channel, id };
     });
     await h.run();
@@ -187,17 +251,18 @@ describe("live-turn status and answer delivery", () => {
     const attempt = h.store.turnAttempts.get("inbound-1");
     expect(attempt).toMatchObject({ state: "completed", deliveryDone: false, deliveryPayload: { kind: "messages" } });
     if (attempt?.deliveryPayload?.kind === "messages") {
-      expect(attempt.deliveryPayload.texts.map(text => text.trim())).toEqual([ANSWER, "last paragraph", ...fences]);
+      expect(attempt.deliveryPayload.texts.map(text => text.trim())).toEqual([ANSWER, fences[0], "last paragraph", ...fences.slice(1)]);
     }
-    expect(receipts[0]).toMatchObject({ state: "completed", deliveryDone: false });
+    expect(receipts[0]).toMatchObject({ state: "active", deliveryDone: false });
     expect(accepted).toEqual(filenames.slice(0, 1));
     expect(h.store.turnAttempts.get("inbound-1")?.deliveryPayload).toMatchObject({
-      stream: { delivered: lost ? 2 : 3 },
+      stream: lost ? { delivered: 1, acknowledged: [2] } : { delivered: 3 },
     });
     Object.assign(h.adapter, { findMessageByNonce: vi.fn(async (channel, nonce) =>
       nonces.has(nonce) ? { status: "found", message: { channel, id: nonces.get(nonce) } } : { status: "absent" }) });
     const reopened = new SessionStore(path.join(h.dir, "test.db"));
     try {
+      resumed = true;
       Object.assign(h.orch, { store: reopened });
       vi.spyOn(h.orch as any, "checkResumePreconditions").mockResolvedValue("ok");
       await (h.orch as any).recoverInboundOutput();

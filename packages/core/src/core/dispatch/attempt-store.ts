@@ -863,12 +863,13 @@ export class TurnAttemptStore {
   }
 
   /** Adopt a bridge-completed result without claiming or prompting again. */
-  adoptRemoteResult(a: TurnAttempt, result: RemoteRecoveryResult, outcome: DispatchResult): boolean {
+  adoptRemoteResult(a: TurnAttempt, result: RemoteRecoveryResult, outcome: DispatchResult,
+    suffix?: { channel: string; texts: readonly string[] }): boolean {
     const binding = a.remoteRecovery;
     if (!binding || binding.submissionId !== result.submissionId
       || binding.acpSessionId !== result.acpSessionId
       || binding.generation !== a.generation) return false;
-    return this.settled(a.id, this.db.prepare(`UPDATE turn_attempts SET state='completed', outcome_json=?,
+    return this.completeWithDelivery(a, suffix, () => this.db.prepare(`UPDATE turn_attempts SET state='completed', outcome_json=?,
       delivery_abandoned_reason=COALESCE(delivery_abandoned_reason, ?), updated_utc=?
       WHERE id=? AND generation=? AND state='suspended' AND json_extract(runtime_json,'$.remoteRecovery.submissionId')=?`)
       .run(JSON.stringify(outcome), suppressedOnwardDeliveryReason(outcome), new Date().toISOString(),
@@ -1108,13 +1109,23 @@ export class TurnAttemptStore {
       WHERE id=? AND stream_handoff_json IS NOT NULL`).run(id);
   }
 
-  /** Successful sends advance only the contiguous delivered prefix. */
+  /** Fold acknowledged parts into the prefix once the preceding gap closes. */
   acknowledgeStreamDelivery(a: TurnAttempt, index: number): void {
-    this.db.prepare(`UPDATE turn_attempts
-      SET delivery_payload_json=json_set(delivery_payload_json, '$.stream.delivered', ?)
-      WHERE id=? AND generation=? AND owner_boot=?
-        AND json_extract(delivery_payload_json, '$.stream.delivered')=?`)
-      .run(index + 1, a.id, a.generation, a.ownerBoot, index);
+    const current = this.get(a.id);
+    const payload = current?.deliveryPayload;
+    if (current?.generation !== a.generation || current.ownerBoot !== a.ownerBoot
+      || payload?.kind !== "messages" || !payload.stream || index >= payload.texts.length) return;
+    const stream = payload.stream;
+    let delivered = stream.delivered;
+    if (index < delivered) return;
+    const acknowledged = new Set(stream.acknowledged);
+    acknowledged.add(index);
+    while (acknowledged.delete(delivered)) delivered += 1;
+    const { acknowledged: _previous, ...rest } = stream;
+    this.db.prepare(`UPDATE turn_attempts SET delivery_payload_json=json_set(delivery_payload_json,'$.stream',json(?))
+      WHERE id=? AND generation=? AND owner_boot=?`)
+      .run(JSON.stringify({ ...rest, delivered, ...(acknowledged.size ? { acknowledged: [...acknowledged] } : {}) }),
+        a.id, a.generation, a.ownerBoot);
   }
 
   /** Reserve Drive's generated ID before uploading this recorded part. */
@@ -1122,7 +1133,7 @@ export class TurnAttemptStore {
     const field = `$.stream.driveFileIds."${index}"`;
     const result = this.db.prepare(`UPDATE turn_attempts
       SET delivery_payload_json=json_set(delivery_payload_json, ?, ?)
-      WHERE id=? AND generation=? AND owner_boot=? AND delivery_nonce=? AND state='completed'
+      WHERE id=? AND generation=? AND owner_boot=? AND delivery_nonce=? AND delivery_done=0
         AND json_extract(delivery_payload_json, '$.stream.delivered') <= ?
         AND json_extract(delivery_payload_json, ?) IS NULL`)
       .run(field, fileId, a.id, a.generation, a.ownerBoot, a.deliveryNonce, index, field);
@@ -1140,8 +1151,9 @@ export class TurnAttemptStore {
       SET delivery_payload_json=json_remove(delivery_payload_json, ?)
       WHERE id=? AND generation=? AND owner_boot=?
         AND json_array_length(delivery_payload_json, '$.texts')=?
-        AND json_extract(delivery_payload_json, '$.stream.delivered')=?`)
-      .run(`$.texts[${index}]`, a.id, a.generation, a.ownerBoot, index + 1, index);
+        AND json_extract(delivery_payload_json, '$.stream.delivered')<=?
+        AND NOT EXISTS (SELECT 1 FROM json_each(delivery_payload_json,'$.stream.acknowledged') WHERE value=?)`)
+      .run(`$.texts[${index}]`, a.id, a.generation, a.ownerBoot, index + 1, index, index);
     this.db.prepare(`UPDATE turn_attempts SET delivery_nonce=NULL, delivery_channel=NULL,
       delivery_payload_json=NULL, delivery_started_utc=NULL
       WHERE id=? AND generation=? AND owner_boot=?
@@ -1185,14 +1197,16 @@ export class TurnAttemptStore {
     return { nonce, startedUtc };
   }
 
-  /** Acknowledges only the captured payload; concurrent prefix ACKs may advance. */
+  /** Acknowledges only the captured payload; concurrent part ACKs may advance. */
   markDeliveryDone(id: string, expected?: Pick<TurnAttempt, "generation" | "ownerBoot" | "deliveryNonce" | "deliveryPayload">): boolean {
     return this.db.prepare(`UPDATE turn_attempts SET delivery_done=1,
       delivery_abandoned_reason=NULL, delivery_uncertain_reason=NULL,
       updated_utc=? WHERE id=? AND state='completed'
+        AND (json_extract(delivery_payload_json, '$.stream.delivered') IS NULL
+          OR json_extract(delivery_payload_json, '$.stream.delivered')=json_array_length(delivery_payload_json, '$.texts'))
         AND (? IS NULL OR (generation=? AND owner_boot=? AND delivery_nonce=?
-          AND json_remove(delivery_payload_json, '$.stream.delivered', '$.stream.driveFileIds')
-            =json_remove(?, '$.stream.delivered', '$.stream.driveFileIds')))`)
+          AND json_remove(delivery_payload_json, '$.stream.delivered', '$.stream.acknowledged', '$.stream.driveFileIds')
+            =json_remove(?, '$.stream.delivered', '$.stream.acknowledged', '$.stream.driveFileIds')))`)
       .run(new Date().toISOString(), id, expected?.generation ?? null, expected?.generation ?? null,
         expected?.ownerBoot ?? null, expected?.deliveryNonce ?? null,
         expected ? JSON.stringify(expected.deliveryPayload) : null).changes === 1;

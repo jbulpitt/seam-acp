@@ -1,6 +1,7 @@
 /** Changes saved while a running turn's host is disconnected (#1518, #1537). */
 import { writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { MessageFlags } from "discord.js";
 import { pino } from "pino";
@@ -12,6 +13,7 @@ import { makeCustomId, snapshotFromDescribe } from "../packages/core/src/platfor
 import { savedSessionHost, SAVED_SESSION } from "./helpers/saved-session-recovery.js";
 import { prepareSessionExecutables } from "./helpers/saved-session-executables.js";
 import { simulateRetiredOwnerProcess } from "./restart-process-fixture.js";
+import { queuedBatchActions } from "../packages/core/src/core/parked-prompts/controls.js";
 
 const THREAD = "111111111111111111";
 let executables: Awaited<ReturnType<typeof prepareSessionExecutables>>;
@@ -26,9 +28,9 @@ afterEach(async () => {
 
 /** A real sessiond slot loses its bridge, with or without a controller restart. */
 async function withDisconnectedHost(work: "message" | "handoff" = "message",
-  controller: "restart" | "live" | "connected" = "restart", heldOpening = false) {
+  controller: "restart" | "live" | "connected" = "restart", heldOpening = false, agentFixture?: string) {
   const h = await savedSessionHost({ ...executables, threadRef: THREAD, promptGate: true,
-    finalText: "HELD-REPLY", models: ["new"], otherAgent: true });
+    finalText: "HELD-REPLY", models: ["new"], otherAgent: true, agentFixture });
   cleanups.push(() => h.close());
   cleanups.push(() => h.releasePrompt());
   const other = await savedSessionHost({ ...executables, promptGate: true, finalText: "MOVED-REPLY", otherAgent: true });
@@ -626,3 +628,59 @@ it("agent status and the settings card say how to repeat a waiting move and what
   expect(t.editorPanel.footer).toContain(hint);
   expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("active");
 }, 60_000);
+
+
+it.each(["Interrupt", "Cancel", "queue mode off"] as const)(
+  "runs the next reply on a new slot in the same session after stopping an adopted turn with %s", async action => {
+    const slowExit = fileURLToPath(new URL("./fixtures/slow-exit-acp-agent.mjs", import.meta.url));
+    const t = await withDisconnectedHost("message", "restart", false, slowExit);
+    t.connect();
+    await vi.waitFor(() => expect(t.orch.remoteAdoptionFinishers.has(t.attemptId)).toBe(true), { timeout: 10_000 });
+    expect(t.router.getRuntime(t.h.record.id)?.getSlot()).toBe(t.slot);
+    // Let the cancel reach the child while the stop is still checking slot health.
+    const slots = t.h.slots;
+    const writeInput = slots.writeInput.bind(slots);
+    let cancelWritten!: () => void;
+    const written = new Promise<void>(resolve => { cancelWritten = resolve; });
+    cleanups.push(cancelWritten);
+    vi.spyOn(slots, "writeInput").mockImplementation(async (slot, data) => {
+      const sent = await writeInput(slot, data);
+      if (slot === t.slot && data.includes('"session/cancel"')) cancelWritten();
+      return sent;
+    });
+    const listSlots = slots.listSlots.bind(slots);
+    vi.spyOn(slots, "listSlots").mockImplementation(async params => {
+      if (t.h.store.turnAttempts.get(t.attemptId)?.state === "cancelled") await written;
+      return listSlots(params);
+    });
+
+    const next = t.message("after-adopted-stop", "REPLACEMENT-WORK");
+    let reply: Promise<unknown>;
+    if (action === "Interrupt") {
+      t.orch.setMessagesWhileBusy(channel, "queue");
+      await t.orch.submitUserMessage(next);
+      const batch = t.h.store.getParkedByChannel("discord", THREAD)!;
+      const button = queuedBatchActions(batch)[0]![0]!;
+      expect(t.posted.join("\n")).toContain(button.customId);
+      reply = t.orch.handleQueuedBatchComponent({ customId: button.customId, messageId: batch.noticeMessageId,
+        interactionId: "interrupt-adopted", channel, userId: actor.id, userName: actor.name,
+        replyEphemeral: async () => {} });
+    } else {
+      t.orch.setMessagesWhileBusy(channel, "interrupt");
+      if (action === "Cancel") await t.orch.cancelChannel(channel);
+      reply = t.orch.submitUserMessage(next);
+    }
+    void reply.catch(() => {});
+    await vi.waitFor(() => expect(t.h.commands.some(cmd => cmd.type === "kill" && cmd.slot === t.slot)).toBe(true));
+    const arms = () => t.h.commands.filter(cmd => cmd.action === "armRung1Recovery");
+    await vi.waitFor(() => expect(arms()).toHaveLength(2), { timeout: 10_000 });
+    expect(arms()[1].payload.slot).not.toBe(t.slot);
+    await t.h.releasePrompt();
+    await reply;
+    await vi.waitFor(() => expect(t.posted.filter(post => post.includes("HELD-REPLY"))).toHaveLength(1), { timeout: 5_000 });
+    const prompts = await t.prompted();
+    expect(prompts.map(row => row.params.sessionId)).toEqual([SAVED_SESSION, SAVED_SESSION]);
+    expect(prompts[1].pid).not.toBe(prompts[0].pid);
+    expect(JSON.stringify(prompts[1].params.prompt)).toContain("REPLACEMENT-WORK");
+    expect(t.h.store.turnAttempts.get(t.attemptId)?.state).toBe("cancelled");
+  }, 30_000);

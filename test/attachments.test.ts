@@ -149,6 +149,36 @@ describe("remote attachment staging", () => {
       globalThis.fetch = priorFetch;
     }
   });
+
+  it("stages a 6 MiB image for a model with tool vision", async () => {
+    const bytes = Buffer.alloc(6 * 1024 * 1024, 0x7a);
+    const image = a({
+      url: "https://cdn.example/photo.png",
+      filename: "photo.png",
+      contentType: "image/png",
+      size: bytes.length,
+    });
+    const routing = resolveModelVisionRouting(true, "tool");
+    const stagedPath = "/remote/.seam-attachments/photo.png";
+    const hostWriter = vi.fn(async (_filename: string, _content: Buffer) => stagedPath);
+    const download = vi.spyOn(globalThis, "fetch").mockImplementation(fakeFetch({ [image.url]: { body: bytes } }));
+    try {
+      const result = await (Orchestrator.prototype as any).partitionAndStageAttachments.call(
+        { logger: { warn: vi.fn() } },
+        [image],
+        routing.agentHasVision,
+        routing.viaTool,
+        "discord:thread-1",
+        hostWriter
+      );
+      expect(result.hint).toContain(stagedPath);
+      expect(result.inline).toEqual([]);
+      expect(hostWriter).toHaveBeenCalledOnce();
+      expect(hostWriter.mock.calls[0]![1].equals(bytes)).toBe(true);
+    } finally {
+      download.mockRestore();
+    }
+  });
 });
 
 describe("text attachment delivery", () => {

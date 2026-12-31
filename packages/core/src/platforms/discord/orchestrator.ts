@@ -551,7 +551,6 @@ import { mintBridgeToken, hashBridgeToken } from "../../core/bridge-pairing.js";
 import { FenceRegistry } from "../../plugins/fence-registry.js";
 import {
   isInlineableForAgent,
-  MAX_BYTES_PER_ATTACHMENT,
   resolveModelVisionRouting,
   type RejectedAttachment,
 } from "../../agents/attachments.js";
@@ -14639,8 +14638,7 @@ export class Orchestrator {
         toolVision &&
         ((a.contentType ?? "").toLowerCase().startsWith("image/") ||
           /\.(?:png|jpe?g|webp)$/i.test(a.filename));
-      const maxBytes = toolImage ? MAX_BYTES_PER_ATTACHMENT : STAGE_MAX;
-      if (a.size > maxBytes) {
+      if (a.size > STAGE_MAX) {
         stagedLines.push(`- \`${a.filename}\` — too large to stage (${a.size} B)`);
         continue;
       }
@@ -14648,7 +14646,7 @@ export class Orchestrator {
         const res = await fetch(a.url);
         if (!res.ok) throw new Error(`download ${res.status} ${res.statusText}`);
         const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length > maxBytes) {
+        if (buf.length > STAGE_MAX) {
           stagedLines.push(`- \`${a.filename}\` — too large to stage (${buf.length} B)`);
           continue;
         }
